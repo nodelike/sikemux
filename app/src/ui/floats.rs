@@ -31,7 +31,7 @@ pub fn float(cx: &App) -> Div {
     let t = Tokens::get(cx);
     div()
         .bg(Hsla {
-            a: 0.94,
+            a: 0.94 * t.surface_overlay.a,
             ..t.surface_overlay
         })
         .border(crate::theme::border())
@@ -250,7 +250,10 @@ impl MenuRow {
                             .child(label.clone()),
                     )
                     .children(hint.clone().map(|hint| {
-                        text(hint, TEXT_3XS_H, FontWeight::NORMAL).text_color(hint_ink)
+                        text(hint, TEXT_3XS_H, FontWeight::NORMAL)
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text_color(hint_ink)
                     }))
             })
         };
@@ -362,7 +365,10 @@ impl MenuRow {
                         })),
                 )
                 .children(hint.clone().map(|hint| {
-                    text(hint, TEXT_3XS_H, FontWeight::NORMAL).text_color(t.text_tertiary)
+                    text(hint, TEXT_3XS_H, FontWeight::NORMAL)
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_color(t.text_tertiary)
                 }))
         })
     }
@@ -421,6 +427,7 @@ impl Render for CardTooltipView {
             .pb(px(11.))
             .rounded(radius_3())
             .bg(t.surface_overlay)
+            .backdrop_blur(px(20.))
             .border(crate::theme::border())
             .border_color(t.border)
             .shadow(t.shadow_float())

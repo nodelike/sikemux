@@ -3,80 +3,40 @@ import {
   useAuth,
   useClerk,
   useSignIn,
-  useUser,
+  useSignUp,
 } from "@clerk/react";
-import {
-  useEffect,
-  useEffectEvent,
-  useRef,
-  useState,
-  type MouseEvent,
-} from "react";
+import { explain, ssoNext } from "@shared/account/account";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 
+import { Account } from "./Account.tsx";
+import { Consent } from "./Consent.tsx";
+import { AccountDeleted, DELETE_INTRO } from "./DeleteAccount.tsx";
 import {
-  IconActivity,
-  IconCreditCard,
-  IconGlobe,
-  IconStack,
-  IconPlug,
-  IconServer,
-  IconShield,
-  IconTag,
-  IconUser,
-  IconUsers,
-} from "@shared/ui/Icons";
-
-import { AccountPage } from "./AccountPage.tsx";
-import { Backdrop } from "./Backdrop.tsx";
-import { ConnectorsPage } from "./Connectors.tsx";
-import { BillingPage, useBillingShown } from "./Billing.tsx";
-import { Consent, Panel, SIGNED_IN, SignedIn } from "./Consent.tsx";
-import {
-  AccountDeleted,
-  DeleteAccount,
-  DeleteAccountIntro,
-} from "./DeleteAccount.tsx";
-import { Devices, useDevices } from "./Devices.tsx";
-import { FoldWaiting, useFoldGate } from "./Fold.tsx";
+  BrokenFoldLink,
+  captureFoldLink,
+  FoldWaiting,
+  useFoldGate,
+} from "./Fold.tsx";
+import { Field } from "./Field.tsx";
+import { Loading } from "./Frame.tsx";
 import { HostApproval } from "./HostApproval.tsx";
-import { useLive } from "./live.ts";
-import { PricingPage } from "./Pricing.tsx";
-import { ShedNotHost } from "./Shed.tsx";
+import { brandMark } from "./marks.ts";
 import { Pay } from "./Pay.tsx";
-import {
-  AuditPage,
-  PolicyPage,
-  DomainsPage,
-  OfferBanner,
-  TeamsPage,
-  useOffers,
-} from "./OrgPages.tsx";
-import { JoinPage, TeamPage } from "./Team.tsx";
-import { RestoreAccount, useAccountState } from "./RestoreAccount.tsx";
+import { SIGNED_IN, SignedIn } from "./SignedIn.tsx";
 import {
   appReturn,
-  AUDIT,
-  POLICY,
-  BILLING,
-  CONNECTORS,
   CONSENT,
   DELETE_ACCOUNT,
-  DOMAINS,
   HOST,
-  HOSTS,
+  isPagePath,
   isSharePath,
-  JOIN,
+  noteSignInProblem,
   PAY,
-  PRICING,
   takeReturn,
-  TEAM,
-  TEAMS,
   usePath,
 } from "./navigation.ts";
-import { SignIn } from "./SignIn.tsx";
-import { Shell, type NavGroup } from "./Shell.tsx";
-import { useSignIns } from "./SignIns.tsx";
-import { PageHead } from "./ui.tsx";
+import { SignIn, UNSUPPORTED_SIGN_IN } from "./SignIn.tsx";
+import { Hero, Toasts, Txt } from "./ui.tsx";
 import "./app.css";
 
 /** The deleted page's address, carrying when the account is deleted for good so it survives signing out. */
@@ -89,6 +49,8 @@ function deletesAtOf(search: string): string | undefined {
   return value && Number.isFinite(Date.parse(value)) ? value : undefined;
 }
 
+const INITIAL_FOLD_LINK = captureFoldLink();
+
 /** Clerk leaves a nonzero `__client_uat` cookie once signed in, so the first paint can guess the right screen. */
 const SIGNED_IN_BEFORE = /(?:^|;\s*)__client_uat(?:_\w+)?=[1-9]/.test(
   document.cookie,
@@ -98,6 +60,9 @@ export function App() {
   const { isLoaded, isSignedIn } = useAuth();
   const { signOut } = useClerk();
   const { path, go, follow } = usePath();
+  const [brokenFold, setBrokenFold] = useState(
+    INITIAL_FOLD_LINK === "missing_secret",
+  );
   const [deleted, setDeleted] = useState<{ deletesAt?: string } | null>(null);
   const signingOut = useRef(false);
   const signedIn = isLoaded ? isSignedIn : SIGNED_IN_BEFORE;
@@ -141,7 +106,7 @@ export function App() {
   }, [path, showDeleted, shellShown]);
 
   const returnTo = (to: string) => {
-    if (isSharePath(to)) location.replace(to);
+    if (isSharePath(to) || isPagePath(to)) location.replace(to);
     else go(to, { replace: true });
   };
   const afterSignIn = () => returnTo(takeReturn() ?? "/");
@@ -162,43 +127,36 @@ export function App() {
   }, [appReturning, isLoaded]);
 
   return (
-    <>
-      <Backdrop />
-      <div className="page">
+    <Field>
+      <Toasts>
         {appReturning ? (
-          <main className="center">
-            <Panel>
-              <p className="quiet">Loading…</p>
-            </Panel>
-          </main>
+          <Loading />
+        ) : brokenFold ? (
+          <BrokenFoldLink onContinue={() => setBrokenFold(false)} />
         ) : showDeleted ? (
-          <main className="center">
-            <AccountDeleted
-              deletesAt={deleted?.deletesAt ?? deletesAtOf(location.search)}
-            />
-          </main>
+          <AccountDeleted
+            deletesAt={deleted?.deletesAt ?? deletesAtOf(location.search)}
+          />
         ) : path === "/sso-callback" ? (
-          <main className="center">
-            <SsoCallback done={afterSignIn} />
-          </main>
+          <SsoCallback done={afterSignIn} ready={isLoaded} />
         ) : signedIn && path !== SIGNED_IN && !fold.open ? (
-          <main className="center">{fold.screen}</main>
+          fold.screen
         ) : path === PAY ? (
-          <main className="center">
-            <Pay />
-          </main>
+          <Pay />
         ) : path === SIGNED_IN ? (
-          <main className="center">
-            <SignedIn />
-          </main>
+          <SignedIn />
         ) : path === CONSENT ? (
-          <main className="center">
-            {signedIn ? <Consent /> : <SignIn ready={isLoaded} />}
-          </main>
+          signedIn ? (
+            <Consent />
+          ) : (
+            <SignIn ready={isLoaded} />
+          )
         ) : path === HOST ? (
-          <main className="center">
-            {signedIn ? <HostApproval /> : <SignIn ready={isLoaded} />}
-          </main>
+          signedIn ? (
+            <HostApproval />
+          ) : (
+            <SignIn ready={isLoaded} />
+          )
         ) : signedIn ? (
           <Account
             ready={isLoaded}
@@ -208,234 +166,110 @@ export function App() {
             onDeleted={onDeleted}
           />
         ) : (
-          <main className="center">
-            {path === DELETE_ACCOUNT ? <DeleteAccountIntro /> : null}
-            <FoldWaiting />
-            <SignIn ready={isLoaded} />
-            <footer className="legal">
-              <a href="https://sikemux.com/privacy">Privacy</a>
-              <a href="https://sikemux.com/terms">Terms</a>
-            </footer>
-          </main>
+          <SignIn
+            ready={isLoaded}
+            intro={path === DELETE_ACCOUNT ? DELETE_INTRO : undefined}
+            notice={<FoldWaiting />}
+          />
         )}
-      </div>
-    </>
-  );
-}
-
-const PAGE_TITLES: Record<string, string> = {
-  [CONNECTORS]: "Connectors",
-  [HOSTS]: "Hosts",
-  [BILLING]: "Plan and billing",
-  [TEAM]: "Team",
-  [TEAMS]: "Teams",
-  [DOMAINS]: "Domains",
-  [AUDIT]: "Audit log",
-  [POLICY]: "Policy",
-  [JOIN]: "Join an org",
-  [PRICING]: "Pricing",
-  [DELETE_ACCOUNT]: "Delete your account",
-};
-
-function Account({
-  ready,
-  path,
-  follow,
-  go,
-  onDeleted,
-}: {
-  ready: boolean;
-  path: string;
-  follow: (to: string) => (event: MouseEvent<HTMLAnchorElement>) => void;
-  go: (to: string) => void;
-  onDeleted: (deletesAt?: string) => void;
-}) {
-  const { user } = useUser();
-  const { isSignedIn } = useAuth();
-  const email = user?.primaryEmailAddress?.emailAddress;
-  const { account, staff, restored } = useAccountState(ready);
-  const active = account.state === "active";
-  const devices = useDevices(ready && active);
-  const signIns = useSignIns(ready && active);
-  const hostCount =
-    devices.load.state === "loaded"
-      ? devices.load.devices.filter((device) => device.role === "host").length
-      : undefined;
-  const billingShown = useBillingShown(ready && active);
-  const [planVersion, setPlanVersion] = useState(0);
-  const offers = useOffers(billingShown);
-  const shown: Record<string, boolean> = {
-    [BILLING]: billingShown,
-    [TEAM]: billingShown,
-    [TEAMS]: billingShown,
-    [DOMAINS]: billingShown,
-    [AUDIT]: billingShown,
-    [POLICY]: billingShown,
-    [JOIN]: billingShown,
-    [PRICING]: staff,
-  };
-  const page = path in PAGE_TITLES && shown[path] !== false ? path : "/";
-
-  useEffect(() => {
-    document.title = `${PAGE_TITLES[page] ?? "Account"} · Sikemux`;
-  }, [page]);
-
-  useLive(ready && isSignedIn === true && active, {
-    onEvents: (events) => {
-      devices.apply(events);
-      signIns.apply(events);
-      if (events.some((event) => event.type === "plan.changed"))
-        setPlanVersion((version) => version + 1);
-    },
-    onResync: () => {
-      devices.reload();
-      signIns.reload();
-      setPlanVersion((version) => version + 1);
-    },
-    onAccountDeleted: () => onDeleted(),
-  });
-
-  const groups: NavGroup[] = [
-    {
-      items: [
-        { path: "/", name: "Account", icon: <IconUser size={15} /> },
-        {
-          path: CONNECTORS,
-          name: "Connectors",
-          icon: <IconPlug size={15} />,
-        },
-        {
-          path: HOSTS,
-          name: "Hosts",
-          icon: <IconServer size={15} />,
-          count: hostCount ? String(hostCount) : undefined,
-        },
-      ],
-    },
-    ...(billingShown
-      ? [
-          {
-            label: "Billing",
-            items: [
-              {
-                path: BILLING,
-                name: "Plan and billing",
-                icon: <IconCreditCard size={15} />,
-              },
-            ],
-          },
-          {
-            label: "Org",
-            items: [
-              { path: TEAM, name: "Team", icon: <IconUsers size={15} /> },
-              { path: TEAMS, name: "Teams", icon: <IconStack size={15} /> },
-              {
-                path: DOMAINS,
-                name: "Domains",
-                icon: <IconGlobe size={15} />,
-              },
-              {
-                path: AUDIT,
-                name: "Audit log",
-                icon: <IconActivity size={15} />,
-              },
-              {
-                path: POLICY,
-                name: "Policy",
-                icon: <IconShield size={15} />,
-              },
-            ],
-          },
-        ]
-      : []),
-    ...(staff
-      ? [
-          {
-            label: "Staff",
-            items: [
-              {
-                path: PRICING,
-                name: "Pricing",
-                icon: <IconTag size={15} />,
-              },
-            ],
-          },
-        ]
-      : []),
-  ];
-
-  return (
-    <Shell
-      path={page === DELETE_ACCOUNT ? "/" : page === JOIN ? TEAM : page}
-      follow={follow}
-      groups={groups}
-      wide={page === PRICING}
-    >
-      {page !== TEAM && page !== JOIN && account.state === "active" ? (
-        <OfferBanner offers={offers.offers} onOpen={() => go(TEAM)} />
-      ) : null}
-      {account.state === "deleting" ? (
-        <RestoreAccount deletesAt={account.deletesAt} onRestored={restored} />
-      ) : page === DELETE_ACCOUNT ? (
-        <DeleteAccount
-          email={email}
-          restorableDays={
-            account.state === "active" ? account.restorableDays : undefined
-          }
-          load={devices.load}
-          onBack={() => go("/")}
-          onDeleted={onDeleted}
-        />
-      ) : page === JOIN ? (
-        <JoinPage follow={follow} />
-      ) : page === TEAM ? (
-        <TeamPage follow={follow} />
-      ) : page === TEAMS ? (
-        <TeamsPage />
-      ) : page === DOMAINS ? (
-        <DomainsPage />
-      ) : page === AUDIT ? (
-        <AuditPage />
-      ) : page === POLICY ? (
-        <PolicyPage />
-      ) : page === PRICING ? (
-        <PricingPage />
-      ) : page === BILLING ? (
-        <BillingPage version={planVersion} staff={staff} />
-      ) : page === HOSTS ? (
-        <>
-          <PageHead title="Hosts">
-            Every host you own, linked on one account. No plan caps how many. A
-            client connects to a host only after someone at the host allows it.
-          </PageHead>
-          <Devices load={devices.load} remove={devices.remove} />
-          {staff ? <ShedNotHost follow={follow} /> : null}
-        </>
-      ) : page === CONNECTORS ? (
-        <ConnectorsPage signIns={signIns.load} />
-      ) : (
-        <AccountPage onDelete={follow(DELETE_ACCOUNT)} />
-      )}
-    </Shell>
+      </Toasts>
+    </Field>
   );
 }
 
 /** A new account may first ask the person to prove they're human, in the widget Clerk draws inside the callback. */
-function SsoCallback({ done }: { done: () => void }) {
-  const { signIn } = useSignIn();
+function SsoCallback({ done, ready }: { done: () => void; ready: boolean }) {
+  const { signIn, errors: signInErrors } = useSignIn();
+  const { signUp, errors: signUpErrors } = useSignUp();
+  const [handoff, setHandoff] = useState<"signIn" | "signUp">();
+  const [resume, setResume] = useState<{
+    purpose: "verify" | "trust";
+    email: string;
+  }>();
+  const started = useRef(false);
+
+  const back = () => {
+    void signIn.reset();
+    void signUp.reset();
+    done();
+  };
+
+  const fail = useEffectEvent((message: string) => {
+    noteSignInProblem(message);
+    back();
+  });
+
+  const advance = useEffectEvent(async (kind: "signIn" | "signUp") => {
+    const next = ssoNext(
+      kind,
+      { signIn, signUp, signInErrors, signUpErrors },
+      UNSUPPORTED_SIGN_IN,
+    );
+    if (next.kind === "fail") return fail(next.message);
+    if (next.send) {
+      const answer =
+        next.purpose === "verify"
+          ? await signUp.verifications.sendEmailCode()
+          : await signIn.mfa.sendEmailCode();
+      if (answer.error) return fail(explain(answer.error));
+    }
+    setResume({ purpose: next.purpose, email: next.email });
+  });
+
+  useEffect(() => {
+    if (!handoff || started.current) return;
+    started.current = true;
+    void advance(handoff);
+  }, [handoff]);
+
+  const reloaded =
+    !resume &&
+    ready &&
+    !handoff &&
+    !signIn.isTransferable &&
+    !signUp.isTransferable &&
+    !signIn.existingSession &&
+    !signUp.existingSession &&
+    signIn.status !== "complete" &&
+    signIn.status !== "needs_first_factor" &&
+    signIn.status !== "needs_second_factor" &&
+    signUp.status === "missing_requirements" &&
+    signUp.missingFields.length === 0 &&
+    signUp.unverifiedFields.length === 1 &&
+    signUp.unverifiedFields[0] === "email_address" &&
+    signUp.verifications.emailAddress.strategy === "email_code" &&
+    signUp.verifications.emailAddress.status === "unverified"
+      ? { purpose: "verify" as const, email: signUp.emailAddress ?? "" }
+      : undefined;
+
+  const active = resume ?? reloaded;
+  if (active) {
+    return <SignIn ready={ready} resume={{ ...active, done, back }} />;
+  }
+
   return (
-    <Panel>
-      <p className="quiet">
-        {signIn.isTransferable ? "Creating your account…" : "Signing you in…"}
-      </p>
-      <HandleSSOCallback
-        navigateToApp={done}
-        navigateToSignIn={done}
-        navigateToSignUp={done}
-      />
-      <a className="link" href="/">
-        Back to sign in
-      </a>
-    </Panel>
+    <Hero
+      title={
+        handoff
+          ? "Sending a code…"
+          : signIn.isTransferable
+            ? "Creating your account…"
+            : "Signing you in…"
+      }
+      mark={brandMark}
+      scene="sign"
+      tone="waiting"
+    >
+      <div className="do">
+        <HandleSSOCallback
+          navigateToApp={done}
+          navigateToSignIn={() => setHandoff("signIn")}
+          navigateToSignUp={() => setHandoff("signUp")}
+        />
+        <div>
+          <Txt onClick={back}>Back to sign in</Txt>
+        </div>
+      </div>
+    </Hero>
   );
 }

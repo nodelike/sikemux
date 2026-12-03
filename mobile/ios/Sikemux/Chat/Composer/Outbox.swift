@@ -2,6 +2,77 @@ import Foundation
 import Observation
 import SikemuxCore
 
+/// Waiting offline messages kept on disk so they outlive app kills and send once on reconnect.
+enum OutboxStore {
+    struct Saved: Codable {
+        var messageId: String
+        var text: String
+        var files: [Attachment]
+        var paths: [String]
+        var context: [ChatContext]
+        var at: Int
+        var steers: Bool
+        var state: String?
+        var problem: String?
+    }
+
+    private static var folder: URL {
+        URL.applicationSupportDirectory.appending(path: "outbox", directoryHint: .isDirectory)
+    }
+
+    private static func file(core: String, agentId: String) -> URL {
+        let key = "\(core):\(agentId)"
+        return folder.appending(path: "\(key.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? key).json")
+    }
+
+    static func load(core: String, agentId: String) -> [Saved] {
+        let url = file(core: core, agentId: agentId)
+        guard FileManager.default.fileExists(atPath: url.path),
+            let data = try? Data(contentsOf: url),
+            let entries = try? JSONDecoder().decode([Saved].self, from: data)
+        else { return [] }
+        return entries
+    }
+
+    static func save(core: String, agentId: String, entries: [Saved]) {
+        let url = file(core: core, agentId: agentId)
+        if entries.isEmpty {
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try? JSONEncoder().encode(entries).write(to: url, options: .atomic)
+    }
+
+    static func listPending(for core: String) -> [String] {
+        guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        else { return [] }
+        var agents: [String] = []
+        for url in files where url.pathExtension == "json" {
+            let encoded = url.deletingPathExtension().lastPathComponent
+            guard let decoded = encoded.removingPercentEncoding,
+                let sep = decoded.firstIndex(of: ":")
+            else { continue }
+            if String(decoded[..<sep]) == core {
+                agents.append(String(decoded[decoded.index(after: sep)...]))
+            }
+        }
+        return agents
+    }
+
+    static func forgetHost(_ core: String) {
+        guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        else { return }
+        let prefix = "\(core):"
+        for url in files where url.pathExtension == "json" {
+            let encoded = url.deletingPathExtension().lastPathComponent
+            if let decoded = encoded.removingPercentEncoding, decoded.hasPrefix(prefix) {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+    }
+}
+
 /// What this phone sent that the host does not show yet, sent in order however long each one's files take.
 @MainActor @Observable
 final class Outbox {
@@ -18,6 +89,9 @@ final class Outbox {
         var state: State = .sending
         var problem: String?
         var waiting = false
+        /// Kept on disk until the host acknowledges or settles it, so kills mid-upload or on failure never lose it.
+        var kept = false
+        var steers = false
     }
 
     /// A message sent behind the running turn, shown in the queue until the host's own queue holds it.
@@ -30,22 +104,66 @@ final class Outbox {
     private(set) var sentFiles: [String: Attachment] = [:]
     private var entries: [Outgoing] = []
     private var holding: [Holding] = []
+    /// Bumped when the host is forgotten or unpaired so in-flight rejections never re-persist or re-watch.
+    @ObservationIgnored private var epoch = 0
     /// Messages reach the host in the order they were sent, however long their files take.
     @ObservationIgnored private var line: Task<Void, Never>?
+    @ObservationIgnored private var drainScheduled = false
 
+    @ObservationIgnored private let core: String
     @ObservationIgnored private let agentId: String
     @ObservationIgnored private let connection: () -> Connection?
+    @ObservationIgnored private let attached: () -> Bool
     @ObservationIgnored private let chat: () -> ChatRows
     @ObservationIgnored private let emit: () -> Void
+    @ObservationIgnored private let onPending: (Bool) -> Void
 
     init(
-        agentId: String, connection: @escaping () -> Connection?, chat: @escaping () -> ChatRows,
-        emit: @escaping () -> Void
+        core: String, agentId: String, connection: @escaping () -> Connection?,
+        attached: @escaping () -> Bool = { true }, chat: @escaping () -> ChatRows,
+        emit: @escaping () -> Void, onPending: @escaping (Bool) -> Void = { _ in }
     ) {
+        self.core = core
         self.agentId = agentId
         self.connection = connection
+        self.attached = attached
         self.chat = chat
         self.emit = emit
+        self.onPending = onPending
+        let saved = OutboxStore.load(core: core, agentId: agentId)
+        if !saved.isEmpty {
+            entries = saved.map {
+                let failed = $0.state == "failed"
+                return Outgoing(
+                    messageId: $0.messageId, text: $0.text, files: $0.files,
+                    named: Named(paths: $0.paths, context: $0.context), at: $0.at,
+                    state: failed ? .failed : .sending, problem: failed ? $0.problem : nil,
+                    waiting: !failed, kept: true, steers: $0.steers)
+            }
+            for entry in saved { show(entry.files) }
+        }
+    }
+
+    private func persistWaiting() {
+        let saved = entries.filter { ($0.waiting || $0.kept) && $0.state != .sent }.map {
+            OutboxStore.Saved(
+                messageId: $0.messageId, text: $0.text, files: $0.files,
+                paths: $0.named.paths, context: $0.named.context, at: $0.at, steers: $0.steers,
+                state: $0.state == .failed ? "failed" : "waiting",
+                problem: $0.state == .failed ? $0.problem : nil)
+        }
+        OutboxStore.save(core: core, agentId: agentId, entries: saved)
+        onPending(waiting || sending)
+    }
+
+    /// Drops all in-memory and on-disk pending messages (used when a host is forgotten or unpaired).
+    func clearAll() {
+        epoch &+= 1
+        entries.removeAll()
+        holding.removeAll()
+        OutboxStore.save(core: core, agentId: agentId, entries: [])
+        onPending(false)
+        emit()
     }
 
     /// Some message is still on its way.
@@ -77,15 +195,19 @@ final class Outbox {
         return unsent
     }
 
-    func deliver(_ text: String, _ files: [Attachment], waiting: Bool = false, named: Named = Named()) {
+    func deliver(
+        _ text: String, _ files: [Attachment], waiting: Bool = false, named: Named = Named(), steers: Bool = false
+    ) {
         show(files)
+        let keep = waiting || !steers
         let entry = Outgoing(
             messageId: UUID().uuidString.lowercased(), text: text, files: files, named: named,
-            at: Self.now, waiting: waiting
+            at: Self.now, waiting: waiting, kept: keep, steers: steers
         )
         entries.append(entry)
+        if keep { persistWaiting() }
         emit()
-        if !waiting { push(entry) }
+        if !waiting { drain() }
     }
 
     func retry(_ messageId: String) {
@@ -93,16 +215,32 @@ final class Outbox {
         update(messageId) {
             $0.state = .sending
             $0.problem = nil
+            $0.waiting = false
+            if !entry.steers { $0.kept = true }
         }
-        push(entry)
+        persistWaiting()
+        drain()
     }
 
     /// Sends what was shown before the chat was attached, now that it is.
     func pushWaiting() {
-        let waiting = entries.filter(\.waiting)
-        guard !waiting.isEmpty else { return }
-        for at in entries.indices { entries[at].waiting = false }
-        waiting.forEach(push)
+        guard releaseWaiting() else { return }
+        drain()
+    }
+
+    /// Deduplicates waiting entries against the host's chat and marks the rest ready to send.
+    @discardableResult
+    private func releaseWaiting() -> Bool {
+        guard entries.contains(where: \.waiting) else { return false }
+        let chat = chat()
+        let shown = Set(chat.messages.compactMap(\.promptId))
+        let queued = Set(chat.queued.map(\.id))
+        let alreadyLanded: (String) -> Bool = { shown.contains($0) || queued.contains($0) }
+        entries.removeAll { $0.waiting && alreadyLanded($0.messageId) }
+        for at in entries.indices where entries[at].waiting { entries[at].waiting = false }
+        persistWaiting()
+        emit()
+        return entries.contains { $0.state == .sending && !$0.waiting }
     }
 
     func failWaiting(_ problem: String) {
@@ -112,6 +250,7 @@ final class Outbox {
             entries[at].state = .failed
             entries[at].problem = problem
         }
+        persistWaiting()
     }
 
     /// Sends the message behind the running turn, or into it when it `steers`, showing it queued at once. Throws when
@@ -124,10 +263,13 @@ final class Outbox {
         holding.append(Holding(message: QueuedMessage(id: id, text: text, paths: shown, context: context)))
         emit()
         let connection = connection()
+        let generation = epoch
         do {
             try await inOrder {
+                guard self.epoch == generation else { return }
                 guard let connection, connection.isOpen() else { throw ChatProblem.notConnected }
                 let sent = try await self.put(connection, files) { _, _ in }
+                guard self.epoch == generation else { return }
                 let paths = Uploads.paths(sent) + named.paths
                 if !steers { return try await self.prompt(connection, id, text, paths, named.context) }
                 let ids = self.onHostQueue(self.chat().queued.map(\.id))
@@ -137,8 +279,22 @@ final class Outbox {
             }
         } catch {
             holding.removeAll { $0.message.id == id }
+            if epoch != generation { return }
+            if !steers, connection?.isOpen() != true {
+                entries.append(
+                    Outgoing(
+                        messageId: id, text: text, files: files, named: named,
+                        at: Self.now, state: .sending, waiting: true, kept: true, steers: false))
+                persistWaiting()
+                emit()
+                if let current = self.connection(), current !== connection, current.isOpen(), attached() {
+                    pushWaiting()
+                }
+                return
+            }
             throw error
         }
+        guard epoch == generation else { return }
         if let held = holding.first(where: { $0.message.id == id }),
             steers || notQueued([held], chat().queued).isEmpty
         {
@@ -163,18 +319,20 @@ final class Outbox {
     /// The host shows a message as the row that carries its id; one that met a running turn waits in the host's
     /// queue under it instead. Once a turn has ended, nothing the host took is still to come.
     func settle(turnEnded: Bool = false) {
-        guard entries.contains(where: { $0.state == .sent }) else { return }
-        if turnEnded {
-            entries.removeAll { $0.state == .sent }
-            return
-        }
+        guard !entries.isEmpty else { return }
         let chat = chat()
         let shown = Set(chat.messages.compactMap(\.promptId))
         let queued = Set(chat.queued.map(\.id))
-        let kept = entries.filter {
-            $0.state != .sent || (!shown.contains($0.messageId) && !queued.contains($0.messageId))
+        let kept = entries.filter { entry in
+            if shown.contains(entry.messageId) || queued.contains(entry.messageId) { return false }
+            if turnEnded && entry.state == .sent { return false }
+            return true
         }
-        if kept.count != entries.count { entries = kept }
+        if kept.count != entries.count {
+            let hadPersisted = entries.contains { $0.waiting || $0.kept }
+            entries = kept
+            if hadPersisted { persistWaiting() } else { onPending(waiting || sending) }
+        }
     }
 
     /// Puts each of `files` the host does not have yet on it, answering them all with their paths or throwing why one
@@ -226,33 +384,107 @@ final class Outbox {
         try await next.value
     }
 
-    private func push(_ entry: Outgoing) {
-        let connection = connection()
-        let id = entry.messageId
+    private func drain() {
+        guard !drainScheduled else { return }
+        drainScheduled = true
+        let generation = epoch
         Task {
             do {
                 try await inOrder {
-                    guard let connection, connection.isOpen() else { throw ChatProblem.notConnected }
-                    let files = self.entries.first(where: { $0.messageId == id })?.files ?? entry.files
-                    let sent = try await self.put(connection, files) { fileId, change in
-                        self.update(id) { outgoing in
-                            if let at = outgoing.files.firstIndex(where: { $0.id == fileId }) {
-                                change(&outgoing.files[at])
-                            }
+                    defer { self.drainScheduled = false }
+                    while self.epoch == generation {
+                        guard let next = self.entries.first(where: { $0.state == .sending && !$0.waiting }) else {
+                            return
                         }
+                        await self.sendEntry(next.messageId, generation: generation)
                     }
-                    try await self.prompt(
-                        connection, id, entry.text, Uploads.paths(sent) + entry.named.paths, entry.named.context)
                 }
-                update(id) { $0.state = .sent }
-                settle()
-                emit()
             } catch {
-                update(id) {
-                    $0.state = .failed
-                    $0.problem = problem(error)
+                self.drainScheduled = false
+            }
+            if self.epoch == generation, self.entries.contains(where: { $0.state == .sending && !$0.waiting }) {
+                self.drain()
+            }
+        }
+    }
+
+    private func sendEntry(_ id: String, generation: Int) async {
+        guard let entry = entries.first(where: { $0.messageId == id && $0.state == .sending && !$0.waiting }) else {
+            return
+        }
+        if !entry.steers {
+            let currentChat = chat()
+            let landed =
+                currentChat.messages.contains { $0.promptId == id }
+                || currentChat.queued.contains { $0.id == id }
+            if landed {
+                entries.removeAll { $0.messageId == id }
+                persistWaiting()
+                emit()
+                return
+            }
+        }
+        let connection = connection()
+        var steered = false
+        do {
+            guard self.epoch == generation else { return }
+            guard let connection, connection.isOpen() else { throw ChatProblem.notConnected }
+            let files = self.entries.first(where: { $0.messageId == id })?.files ?? entry.files
+            let sent = try await self.put(connection, files) { fileId, change in
+                self.update(id) { outgoing in
+                    if let at = outgoing.files.firstIndex(where: { $0.id == fileId }) {
+                        change(&outgoing.files[at])
+                    }
                 }
             }
+            guard self.epoch == generation else { return }
+            let paths = Uploads.paths(sent) + entry.named.paths
+            if entry.steers && self.chat().running {
+                steered = true
+                // Clear disk copy before putting a non-deduplicable steer on the wire.
+                self.update(id) { $0.kept = false }
+                self.persistWaiting()
+                let ids = self.onHostQueue(self.chat().queued.map(\.id))
+                let message = QueuedMessageParams(text: entry.text, paths: paths, context: entry.named.context)
+                _ = try await connection.call(
+                    PhoneCall.SteerQueued.self,
+                    QueuedParams(agentId: self.agentId, ids: ids, message: message))
+            } else {
+                try await self.prompt(connection, id, entry.text, paths, entry.named.context)
+            }
+            guard epoch == generation else { return }
+            if steered {
+                entries.removeAll { $0.messageId == id }
+            } else {
+                update(id) {
+                    $0.state = .sent
+                    $0.kept = false
+                }
+                settle()
+            }
+            persistWaiting()
+            emit()
+        } catch {
+            guard epoch == generation else { return }
+            if !entry.steers, connection?.isOpen() != true {
+                for at in entries.indices where entries[at].state == .sending && !entries[at].steers {
+                    entries[at].waiting = true
+                    entries[at].kept = true
+                    entries[at].problem = nil
+                }
+                persistWaiting()
+                emit()
+                if let current = self.connection(), current !== connection, current.isOpen(), attached() {
+                    releaseWaiting()
+                }
+                return
+            }
+            update(id) {
+                $0.state = .failed
+                $0.problem = problem(error)
+                if !entry.steers { $0.kept = true }
+            }
+            persistWaiting()
         }
     }
 

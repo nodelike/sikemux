@@ -35,7 +35,8 @@ use super::super::feed::Reach;
 use super::super::Respond;
 use super::file_link;
 use super::parts::{inline_picture, parts, Part};
-use super::pending::Purpose;
+use super::pending::{Purpose, STOPPED_BEFORE_ANSWERING};
+use super::predict;
 use super::process::{self, Lines, Process, Reading, Released, Writer};
 use super::servers;
 use super::session::{Backend, Opened, Prompt, Sink, Steered, Telling};
@@ -122,12 +123,13 @@ pub async fn read_options(
         "request_id": ASKED,
         "request": { "subtype": "initialize", "hooks": {} },
     });
-    let said = crate::agent_accounts::usage::ask(
+    let said = crate::agent_accounts::usage::ask_with_timeout(
         "claude",
         "model lookup",
         command,
         crate::agent_accounts::usage::CLAUDE_STREAM_ARGS,
         &format!("{request}\n"),
+        crate::agent_accounts::usage::MODEL_LOOKUP_TIMEOUT,
     )
     .await?;
     let models = crate::agent_accounts::usage::control_answer(&said, ASKED)
@@ -354,6 +356,19 @@ fn prompt_file(prompt: &str) -> Result<tempfile::TempPath, String> {
     Ok(file.into_temp_path())
 }
 
+fn effective_autocompact_model(
+    model: Option<&str>,
+    account: Option<&std::path::Path>,
+) -> Option<String> {
+    model
+        .filter(|model| *model != config::DEFAULT)
+        .map(str::to_owned)
+        .or_else(|| {
+            let config_path = account.and_then(|root| root.to_str());
+            crate::agent_accounts::defaults::configured_default_model("claude", config_path)
+        })
+}
+
 impl Claude {
     async fn spawn(
         launch: &ChatLaunch,
@@ -377,7 +392,6 @@ impl Claude {
             "--replay-user-messages",
             "--setting-sources=user,project,local",
             "--allow-dangerously-skip-permissions",
-            "--prompt-suggestions",
             "--thinking-display",
             "summarized",
             "--disallowedTools",
@@ -389,9 +403,14 @@ impl Claude {
         args.extend(["--permission-mode".to_owned(), mode.to_owned()]);
         let rotates = sink.rotates();
         shared.locked().tool_hook = rotates;
+        let account = account_root(AgentKind::Claude, None, &launch.env);
+        let autocompact_model = effective_autocompact_model(model, account.as_deref());
         args.extend([
             "--autocompact".to_owned(),
-            format!("{}k", cap::claude_window(model) / 1000),
+            format!(
+                "{}k",
+                cap::claude_window(autocompact_model.as_deref()) / 1000
+            ),
         ]);
         if let Some(model) = model {
             args.extend(["--model".to_owned(), model.to_owned()]);
@@ -416,15 +435,42 @@ impl Claude {
         if let Some(config) = mcp_config(&tools) {
             args.extend(["--mcp-config".to_owned(), config]);
         }
+        let spawned_worker = sink.spawned_worker();
+        if spawned_worker {
+            if let Some(settings) = config::worker_disabled_plugins(account.as_deref()) {
+                args.extend(["--settings".to_owned(), settings]);
+            }
+        }
         match start {
             Start::New(id) => args.push(format!("--session-id={id}")),
             Start::Resume(id) => args.push(format!("--resume={id}")),
         }
-        let env = [
+        let mut env: Vec<(String, String)> = [
             sikemux_process::vars::CLAUDE_ENTRYPOINT,
             ("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1"),
         ]
-        .map(|(key, value)| (key.to_owned(), value.to_owned()));
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .into();
+        if !launch.env.contains_key("BASH_MAX_OUTPUT_LENGTH")
+            && sikemux_process::user_environment::var("BASH_MAX_OUTPUT_LENGTH").is_none()
+        {
+            env.push((
+                "BASH_MAX_OUTPUT_LENGTH".to_owned(),
+                config::BASH_MAX_OUTPUT_CHARS.to_string(),
+            ));
+        }
+        if spawned_worker {
+            for (key, value) in [
+                ("ENABLE_CLAUDEAI_MCP_SERVERS", "false"),
+                ("CLAUDE_CODE_SKIP_PLUGIN_MCP_SERVERS", "1"),
+            ] {
+                if !launch.env.contains_key(key)
+                    && sikemux_process::user_environment::var(key).is_none()
+                {
+                    env.push((key.to_owned(), value.to_owned()));
+                }
+            }
+        }
         let (process, writer, lines) = Process::spawn(launch, args, env)?;
         let control = Control::new(writer);
         let apps = apps::Apps::default();
@@ -436,8 +482,8 @@ impl Claude {
             shared.clone(),
             apps.clone(),
         );
-        reader.on_account(account_root(AgentKind::Claude, None, &launch.env));
-        reader.launched_with(model);
+        reader.on_account(account);
+        reader.launched_with(autocompact_model.as_deref());
         if let Some(model) = model {
             reader.note_model(model);
         }
@@ -453,13 +499,19 @@ impl Claude {
             task_stops,
         };
         let initialized = tokio::select! {
+            biased;
             answer = control.request(json!({
                 "subtype": "initialize",
                 "hooks": cap::claude_hooks(rotates),
                 "forwardSubagentText": true,
                 "perTaskStopAffordance": true,
-            })) => answer,
-            ended = running.process.ended() => Err(ended),
+            })) => match answer {
+                Err(error) if control.is_closed() && error.contains(STOPPED_BEFORE_ANSWERING) => {
+                    Err(running.process.exit_or(error).await)
+                }
+                other => other,
+            },
+            ended = running.process.exited() => Err(ended),
         };
         match initialized {
             Ok(response) => Ok((running, response)),
@@ -547,7 +599,7 @@ impl Claude {
             if shared.turn.is_none() {
                 return Ok(Steered::PromptRequired);
             }
-            shared.sent.insert(uuid.clone());
+            shared.note_sent(uuid.clone());
             if let Some(turn) = shared.turn.as_mut() {
                 turn.messages.insert(uuid.clone());
                 turn.waiting.insert(uuid.clone());
@@ -684,7 +736,18 @@ impl Backend for Claude {
                     .filter(|effort| levels.contains(effort))
             })
             .unwrap_or_else(|| config::DEFAULT.to_owned());
-        let lifetimes = config::cache_lifetimes(&settings, &launch.env, routed);
+        let mut flag_settings = config::cache_lifetimes(&settings, &launch.env, routed);
+        if let Some(limit) = config::bash_output_limit(&settings, &launch.env) {
+            flag_settings.insert("bashOutputMaxChars".into(), json!(limit));
+        }
+        if sink.spawned_worker() {
+            if let Some(commands) = initialized.get("commands").and_then(Value::as_array) {
+                let overrides = config::worker_skill_overrides(commands);
+                if !overrides.is_empty() {
+                    flag_settings.insert("skillOverrides".into(), Value::Object(overrides));
+                }
+            }
+        }
         let fast = settings.get("fastMode") == Some(&json!(true))
             && settings.get("fastModePerSessionOptIn") != Some(&json!(true));
         let claude = Self {
@@ -710,17 +773,25 @@ impl Backend for Claude {
                 .await?;
         }
         if apply_effort {
-            claude.apply_effort().await?;
-        }
-        if !lifetimes.is_empty() {
-            let _ = claude
-                .running
-                .control
-                .request(json!({ "subtype": "apply_flag_settings", "settings": lifetimes }))
-                .await;
+            let level = if claude.kept.effort == config::DEFAULT {
+                Value::Null
+            } else {
+                json!(claude.kept.effort)
+            };
+            flag_settings.insert("effortLevel".into(), level);
         }
         if fast {
-            claude.apply_fast().await?;
+            flag_settings.insert("fastMode".into(), json!(true));
+        }
+        if !flag_settings.is_empty() {
+            let applied = claude
+                .running
+                .control
+                .request(json!({ "subtype": "apply_flag_settings", "settings": flag_settings }))
+                .await;
+            if apply_effort || fast {
+                applied?;
+            }
         }
         if let Some(commands) = initialized.get("commands") {
             sink.update(&session_id, reader::available_commands(commands));
@@ -741,7 +812,7 @@ impl Backend for Claude {
         let uuid = self.uuid_for(&prompt);
         let first = {
             let mut shared = self.shared.locked();
-            shared.sent.insert(uuid.clone());
+            shared.note_sent(uuid.clone());
             shared.turn = Some(Turn {
                 number: turn,
                 messages: HashSet::from([uuid.clone()]),
@@ -755,7 +826,10 @@ impl Backend for Claude {
         let sent = self.writer().send(&user_message(&uuid, content, None));
         if sent.is_err() {
             self.shared.locked().turn = None;
-        } else if let Some(description) = first.then(|| title_description(&prompt.text)).flatten() {
+        } else if let Some(description) = (first && !prompt.letter)
+            .then(|| title_description(&prompt.text))
+            .flatten()
+        {
             self.shared.locked().untitled = None;
             self.name_chat(description);
         }
@@ -862,13 +936,26 @@ impl Backend for Claude {
             if shared.turn.is_some() || shared.quiet.is_some() {
                 return Ok(());
             }
-            shared.sent.insert(uuid.clone());
+            shared.note_sent(uuid.clone());
             shared.quiet = Some(uuid.clone());
         }
         let command = json!({ "type": "text", "text": format!("/compact {}", cap::IDLE_FOCUS) });
         self.writer()
             .send(&user_message(&uuid, vec![command], None))
             .inspect_err(|_| self.shared.locked().quiet = None)
+    }
+
+    /// Claude Code's own suggestions drop one-word ones and stop near a usage limit, so it is
+    /// asked as a side question instead. Usage credits are not spent on it.
+    fn suggest(&mut self) {
+        let shared = self.shared.locked();
+        if shared.on_credits {
+            return;
+        }
+        let _ = self.running.control.send_for(
+            json!({ "subtype": "side_question", "question": predict::QUESTION }),
+            Purpose::Suggestion(shared.turns_ended),
+        );
     }
 
     async fn handoff(&mut self) -> Result<String, String> {
@@ -883,7 +970,7 @@ impl Backend for Claude {
             if shared.turn.is_some() || shared.quiet.is_some() {
                 return Err("Claude is at work".to_owned());
             }
-            shared.sent.insert(uuid.clone());
+            shared.note_sent(uuid.clone());
             shared.quiet = Some(uuid.clone());
             shared.hushed = true;
             shared.handed = None;
@@ -1117,6 +1204,9 @@ impl Backend for Claude {
 /// for its pictures, when there are enough of them.
 fn title_description(text: &str) -> Option<String> {
     let words = super::super::feed::without_image_tags(text);
+    if sikemux_fold::is_envelope_title(&words) {
+        return None;
+    }
     let description: String = words.trim().chars().take(1_000).collect();
     (description.chars().count() >= 10).then_some(description)
 }
@@ -1182,5 +1272,26 @@ mod tests {
             .last()
             .unwrap()
             .contains("<context ref=\"jira://X-1\">"));
+    }
+
+    #[test]
+    fn autocompact_model_reads_accounts_configured_default_when_unset_or_default() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("settings.json"),
+            r#"{"model":"claude-fable-5-2"}"#,
+        )
+        .unwrap();
+        let resolved = effective_autocompact_model(None, Some(dir.path()));
+        assert_eq!(resolved.as_deref(), Some("claude-fable-5-2"));
+        assert_eq!(cap::claude_window(resolved.as_deref()), 283_000);
+        assert_eq!(
+            effective_autocompact_model(Some(config::DEFAULT), Some(dir.path())).as_deref(),
+            Some("claude-fable-5-2")
+        );
+        assert_eq!(
+            effective_autocompact_model(Some("claude-opus-5-5"), Some(dir.path())).as_deref(),
+            Some("claude-opus-5-5")
+        );
     }
 }

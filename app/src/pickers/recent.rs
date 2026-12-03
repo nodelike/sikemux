@@ -20,7 +20,6 @@ use crate::workbench::Workbench;
 use sikemux_agents::sessions::recent::RecentCursor;
 use sikemux_calls::call;
 use sikemux_calls::workspace::RecentChatsParams;
-use sikemux_corekit::accounts::protocol::PlanFeature;
 
 /// The rail's filter of recent chats: its field, and what is typed there in lower case.
 pub struct Filter {
@@ -56,6 +55,7 @@ pub struct OlderChats {
     /// `found` still holds the last query's rows, until the core answers this one.
     stale: bool,
     loading: bool,
+    pub(crate) rev: u64,
 }
 
 impl Workbench {
@@ -98,6 +98,7 @@ impl Workbench {
                 _searches: Vec::new(),
                 stale: true,
                 loading: true,
+                rev: 0,
             });
         }
         let params = |quick| RecentChatsParams {
@@ -127,7 +128,7 @@ impl Workbench {
             let page = target.request_typed::<call::RecentChats>(full).await.ok();
             let _ = this.update(cx, |bench, cx| {
                 bench.take_page(&project, &query, page, true, cx);
-                if !same && !query.is_empty() && bench.may_search_hosts() {
+                if !same && !query.is_empty() {
                     let hosts = bench.other_copies();
                     bench.search_hosts(hosts, cx);
                 }
@@ -139,12 +140,6 @@ impl Workbench {
     /// front.
     pub fn searches_hosts(&self) -> bool {
         !self.other_copies().is_empty()
-    }
-
-    /// Whether the account's plan lets a search reach the other hosts.
-    pub fn may_search_hosts(&self) -> bool {
-        let account = self.this_view().and_then(|view| view.account.as_deref());
-        sikemux_corekit::accounts::allows(account, PlanFeature::HistorySearch)
     }
 
     /// The hosts other than the one in front that hold a copy of the project in front, by key.
@@ -186,7 +181,7 @@ impl Workbench {
                 });
             }));
         }
-        cx.notify();
+        self.parts.redraw(&self.parts.agents, cx);
     }
 
     fn take_host_page(
@@ -260,9 +255,10 @@ impl Workbench {
             });
             let found: Vec<FoundChat> = found.collect();
             older.found.extend(found);
+            older.rev = older.rev.wrapping_add(1);
         }
         self.refill_agent_palette(cx);
-        cx.notify();
+        self.parts.redraw(&self.parts.agents, cx);
     }
 
     /// Whether the rail can bring older chats of the front project than it shows.
@@ -427,7 +423,7 @@ impl Workbench {
                     filter.text = input.read(cx).value().to_lowercase();
                 }
                 bench.look_for_older(false, crate::pickers::recent::PAGE, cx);
-                cx.notify();
+                bench.parts.redraw(&bench.parts.agents, cx);
             }
         });
         input.update(cx, |state, cx| state.focus(window, cx));

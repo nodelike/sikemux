@@ -7,14 +7,16 @@
 use crate::reads::Read;
 use crate::ui::Clicks;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    actions, div, px, AnyElement, App, Context, FocusHandle, FontWeight, InteractiveElement,
-    IntoElement, KeyBinding, ParentElement, SharedString, Styled, Window,
+    actions, div, px, AnyElement, App, ClipboardItem, Context, FocusHandle, FontWeight,
+    InteractiveElement, IntoElement, KeyBinding, ParentElement, SharedString, Styled, Window,
 };
 use serde_json::Value;
+use sikemux_calls::account::SeatFoldLink;
 use sikemux_calls::call;
 use sikemux_calls::outside::OutsideAnswer;
 use sikemux_calls::outside::OutsideWaiting;
@@ -354,7 +356,10 @@ fn waiting_moved(bench: &mut Workbench, cx: &mut Context<Workbench>) {
         })
         .detach();
     }
-    cx.notify();
+    bench.redraw(
+        crate::workbench::PartSet::OVER | crate::workbench::PartSet::SHELL,
+        cx,
+    );
 }
 
 /// What is left of the two minutes, as m:ss.
@@ -492,12 +497,14 @@ pub fn overlay(
                 .items_center()
                 .gap(SPACE_3H)
                 .child(tile(match asker {
-                    Some(Asker::Host) => Icon::Laptop,
+                    Some(Asker::Host) => {
+                        crate::hosts::host_icon(sikemux_view::device::HostKind::default())
+                    }
                     Some(Asker::App) => Icon::Terminal,
                     _ => Icon::Phone,
                 }))
                 .child(div().w(px(48.)).h(px(1.)).bg(t.border))
-                .child(tile(Icon::Laptop)),
+                .child(tile(crate::hosts::host_icon(bench.this_host_kind()))),
         )
         .child(
             div()
@@ -611,7 +618,7 @@ pub fn overlay(
             .flex_col()
             .items_center()
             .justify_center()
-            .bg(t.surface)
+            .bg(crate::see_through::overlay(t.surface, &t))
             .child(column)
             .child(
                 div()
@@ -628,9 +635,54 @@ pub fn overlay(
     )
 }
 
+/// The box over the window while this host signs in to the person's Sikemux account in the
+/// browser.
+pub fn sign_in_box(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement> {
+    if !bench.signing_in {
+        return None;
+    }
+    let t = Tokens::get(cx).clone();
+    let this = cx.entity();
+    let cancel = {
+        let this = this.clone();
+        move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| this.update(cx, stop_sign_in)
+    };
+    let screen = ui::sign_in::Screen::new(
+        "sikemux-sign-in",
+        ui::picture(Icon::Logo, 26., t.text_primary),
+        t!("Sign in to Sikemux"),
+    )
+    .lede(t!("Your phone finds this host through it."))
+    .child(ui::sign_in::waiting(
+        "sikemux-sign-in-waiting",
+        t!("Finish signing in in your browser"),
+        cancel,
+        cx,
+    ));
+    let no: ui::dialog::Answer = std::rc::Rc::new(move |_, cx| this.update(cx, stop_sign_in));
+    let body = div().px(px(4.)).pt(px(4.)).child(screen);
+    Some(ui::dialog::floating(px(440.), body, std::rc::Rc::new(|_, _| {}), no).into_any_element())
+}
+
+fn stop_sign_in(bench: &mut Workbench, cx: &mut Context<Workbench>) {
+    bench.cancel_sign_in();
+    bench.redraw(
+        crate::workbench::PartSet::SIDE
+            | crate::workbench::PartSet::STAGE
+            | crate::workbench::PartSet::SHELL,
+        cx,
+    );
+}
+
 impl Workbench {
-    pub fn sign_in(&mut self) {
+    pub fn sign_in(&mut self, cx: &mut Context<Self>) {
         self.signing_in = true;
+        self.redraw(
+            crate::workbench::PartSet::SIDE
+                | crate::workbench::PartSet::STAGE
+                | crate::workbench::PartSet::SHELL,
+            cx,
+        );
         Target::here(&self.asks).answer::<call::AccountSignIn>(Read::SignIn, NoParams {});
     }
 
@@ -643,6 +695,172 @@ impl Workbench {
     pub fn sign_out(&self) {
         Target::here(&self.asks).call_typed::<call::AccountSignOut>(NoParams {});
     }
+
+    pub fn start_add_account(&mut self, cx: &mut Context<Self>) {
+        if self.adding_account.as_ref().is_some_and(|state| state.busy) {
+            return;
+        }
+        let baseline_orgs = sikemux_corekit::accounts::shown_orgs(
+            self.this_view().and_then(|view| view.account.as_deref()),
+        )
+        .map(|org| org.id.clone())
+        .collect();
+        let generation = ADD_ACCOUNT_GEN.fetch_add(1, Ordering::Relaxed);
+        self.adding_account = Some(AddAccount {
+            busy: true,
+            link: None,
+            copied: false,
+            baseline_orgs,
+            generation,
+            copy_generation: 0,
+        });
+        self.redraw(
+            crate::workbench::PartSet::SIDE | crate::workbench::PartSet::STAGE,
+            cx,
+        );
+        let asked = Target::here(&self.asks).request_typed::<call::AccountBringSeat>(NoParams {});
+        cx.spawn(async move |this, cx| {
+            let result = asked.await;
+            let _ = this.update(cx, |bench, cx| {
+                let Some(state) = bench.adding_account.as_mut() else {
+                    return;
+                };
+                if state.generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(link) => {
+                        let url = link.url.clone();
+                        state.busy = false;
+                        state.link = Some(link);
+                        cx.open_url(&url);
+                        bench.redraw(
+                            crate::workbench::PartSet::SIDE | crate::workbench::PartSet::STAGE,
+                            cx,
+                        );
+                        bench.expire_add_account(generation, cx);
+                    }
+                    Err(error) => {
+                        bench.adding_account = None;
+                        bench.notify(crate::toast::error(error), cx);
+                        bench.redraw(
+                            crate::workbench::PartSet::SIDE | crate::workbench::PartSet::STAGE,
+                            cx,
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn copy_add_account_link(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.adding_account.as_mut() else {
+            return;
+        };
+        let Some(url) = state.link.as_ref().map(|link| link.url.clone()) else {
+            return;
+        };
+        state.copied = true;
+        state.copy_generation = state.copy_generation.wrapping_add(1);
+        let (generation, copy_generation) = (state.generation, state.copy_generation);
+        cx.write_to_clipboard(ClipboardItem::new_string(url));
+        self.notify(crate::toast::success(t!("Sign-in link copied")), cx);
+        self.redraw(
+            crate::workbench::PartSet::SIDE | crate::workbench::PartSet::STAGE,
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED_FLASH).await;
+            let _ = this.update(cx, |bench, cx| {
+                let Some(state) = bench.adding_account.as_mut() else {
+                    return;
+                };
+                if state.generation == generation && state.copy_generation == copy_generation {
+                    state.copied = false;
+                    bench.redraw(
+                        crate::workbench::PartSet::SIDE | crate::workbench::PartSet::STAGE,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn cancel_add_account(&mut self, cx: &mut Context<Self>) {
+        if self.adding_account.take().is_some() {
+            self.redraw(
+                crate::workbench::PartSet::SIDE | crate::workbench::PartSet::STAGE,
+                cx,
+            );
+        }
+    }
+
+    pub(crate) fn settle_add_account(&mut self, cx: &mut Context<Self>) {
+        let Some(baseline) = self
+            .adding_account
+            .as_ref()
+            .map(|state| state.baseline_orgs.clone())
+        else {
+            return;
+        };
+        let account = self.this_view().and_then(|view| view.account.as_deref());
+        let Some(account) = account else {
+            self.cancel_add_account(cx);
+            return;
+        };
+        let added: Vec<String> = sikemux_corekit::accounts::shown_orgs(Some(account))
+            .filter(|org| !baseline.contains(&org.id))
+            .map(|org| org.name.clone())
+            .collect();
+        if added.is_empty() {
+            return;
+        }
+        self.adding_account = None;
+        let note = match added.as_slice() {
+            [name] => t!("{name} added to your account", name = name),
+            many => t!("{count} orgs added to your account", count = many.len()),
+        };
+        self.notify(crate::toast::success(note), cx);
+        self.redraw(
+            crate::workbench::PartSet::SIDE | crate::workbench::PartSet::STAGE,
+            cx,
+        );
+    }
+
+    fn expire_add_account(&self, generation: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(ADD_ACCOUNT_TTL).await;
+            let _ = this.update(cx, |bench, cx| {
+                if bench
+                    .adding_account
+                    .as_ref()
+                    .is_some_and(|state| state.generation == generation)
+                {
+                    bench.adding_account = None;
+                    bench.redraw(
+                        crate::workbench::PartSet::SIDE | crate::workbench::PartSet::STAGE,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+static ADD_ACCOUNT_GEN: AtomicU64 = AtomicU64::new(1);
+const ADD_ACCOUNT_TTL: Duration = Duration::from_secs(10 * 60);
+const COPIED_FLASH: Duration = Duration::from_millis(1600);
+
+pub struct AddAccount {
+    pub busy: bool,
+    pub link: Option<SeatFoldLink>,
+    pub copied: bool,
+    baseline_orgs: HashSet<String>,
+    generation: u64,
+    copy_generation: u64,
 }
 
 impl Workbench {

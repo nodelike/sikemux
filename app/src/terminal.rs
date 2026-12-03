@@ -48,6 +48,7 @@ use crate::workbench::actions::{TextSizeDecrease, TextSizeIncrease, TextSizeRese
 use crate::workbench::Workbench;
 
 const PAGE: u64 = 256;
+const LINES_RETRY_COOLDOWN: Duration = Duration::from_millis(500);
 /// History lines kept around the ones in view.
 const HISTORY_KEPT: usize = 4_000;
 const LINE_HEIGHT: f32 = 1.32;
@@ -69,12 +70,15 @@ pub fn install(cx: &mut App) {
         KeyBinding::new(keys("cmd-f", "ctrl-f"), OpenFind, context),
         KeyBinding::new("shift-pageup", PageUp, context),
         KeyBinding::new("shift-pagedown", PageDown, context),
-        // Kit's root binds Tab to moving focus, which would otherwise win over the key handler.
+        // Kit's root binds Tab to moving focus (and Ctrl+C to Copy off macOS), which would
+        // otherwise win over the key handler.
         KeyBinding::new("tab", gpui::NoAction, context),
         KeyBinding::new("shift-tab", gpui::NoAction, context),
     ]);
     if mac {
         cx.bind_keys([KeyBinding::new("cmd-alt-r", ResetModes, context)]);
+    } else {
+        cx.bind_keys([KeyBinding::new("ctrl-c", gpui::NoAction, context)]);
     }
 }
 
@@ -141,6 +145,7 @@ struct Terminal {
     /// History lines fetched so far, numbered as the core numbers them.
     history: BTreeMap<u64, Arc<Row>>,
     pages_asked: HashSet<u64>,
+    pages_retry_after: HashMap<u64, Instant>,
     /// The line on the top row while scrolled back; none follows the output.
     top: Option<u64>,
     selection: Option<(GridPoint, GridPoint)>,
@@ -148,6 +153,7 @@ struct Terminal {
     anchor: Option<GridPoint>,
     /// The mouse moved since the button went down, so letting go opens no link.
     dragged: bool,
+    last_hover_cell: Option<GridPoint>,
     link: Option<Link>,
     /// What an input method is composing.
     marked: Option<String>,
@@ -185,7 +191,10 @@ impl Link {
 
 impl Terminal {
     fn first_line(&self) -> u64 {
-        self.screen.header.history_end - u64::from(self.screen.header.history_len)
+        self.screen
+            .header
+            .history_end
+            .saturating_sub(u64::from(self.screen.header.history_len))
     }
 
     fn top_line(&self) -> u64 {
@@ -380,6 +389,7 @@ impl Terminal {
         self.screen = Screen::default();
         self.history.clear();
         self.pages_asked.clear();
+        self.pages_retry_after.clear();
         self.top = None;
         self.selection = None;
         self.acked = 0;
@@ -436,13 +446,17 @@ impl Terminals {
                 if frame.header.epoch != terminal.screen.header.epoch {
                     terminal.history.clear();
                     terminal.pages_asked.clear();
+                    terminal.pages_retry_after.clear();
                     terminal.top = None;
                     terminal.selection = None;
                 }
+                terminal.last_hover_cell = None;
                 terminal.screen.apply(frame);
             }
             Screenful::Lines(lines) => {
                 terminal.pages_asked.remove(&lines.start);
+                terminal.pages_retry_after.remove(&lines.start);
+                terminal.last_hover_cell = None;
                 if lines.epoch == terminal.screen.header.epoch {
                     terminal
                         .history
@@ -454,6 +468,19 @@ impl Terminals {
                     terminal
                         .history
                         .retain(|line, _| line.abs_diff(middle) < half);
+                }
+            }
+            Screenful::LinesFailed { start } => {
+                terminal.pages_asked.remove(&start);
+                terminal
+                    .pages_retry_after
+                    .insert(start, Instant::now() + LINES_RETRY_COOLDOWN);
+                if let Some(view) = self.views.borrow().get(&session).cloned() {
+                    cx.spawn(async move |cx| {
+                        cx.background_executor().timer(LINES_RETRY_COOLDOWN).await;
+                        view.update(cx, |_, cx| cx.repaint());
+                    })
+                    .detach();
                 }
             }
             Screenful::Copied(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
@@ -839,6 +866,32 @@ fn shell_chip(shell: &ShellMetadataSnapshot, cx: &App) -> impl IntoElement {
 
 const CHIP_GROUP: &str = "terminal";
 
+/// The cell every terminal is drawn in, at the font and scale of now.
+fn metrics(bench: &mut Workbench, window: &Window) -> Metrics {
+    let size = px(font_size(bench) as f32);
+    if bench.terminals.metrics.as_ref().is_some_and(|metrics| {
+        metrics.font_size != size
+            || metrics.scale != window.scale_factor()
+            || *metrics.family() != theme::mono_font()
+    }) {
+        bench.terminals.metrics = None;
+    }
+    bench
+        .terminals
+        .metrics
+        .get_or_insert_with(|| {
+            let mono = theme::mono();
+            Metrics::new(mono, size, LINE_HEIGHT, window)
+        })
+        .clone()
+}
+
+/// The columns and rows a terminal drawn in `room` has.
+pub fn fit(bench: &mut Workbench, room: gpui_kit::Size<Pixels>, window: &Window) -> (u16, u16) {
+    let grid = room.map(|length| length - SPACE_2 * 2.);
+    metrics(bench, window).fit(grid)
+}
+
 /// Attaches the terminal the first time, fits it to its bounds, acknowledges
 /// the frame about to be drawn, asks for history lines scrolled into view,
 /// and shapes the grid.
@@ -849,22 +902,7 @@ fn layout(
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) -> (Layout, FocusHandle) {
-    let size = px(font_size(bench) as f32);
-    if bench.terminals.metrics.as_ref().is_some_and(|metrics| {
-        metrics.font_size != size
-            || metrics.scale != window.scale_factor()
-            || *metrics.family() != theme::mono_font()
-    }) {
-        bench.terminals.metrics = None;
-    }
-    let metrics = bench
-        .terminals
-        .metrics
-        .get_or_insert_with(|| {
-            let mono = theme::mono();
-            Metrics::new(mono, size, LINE_HEIGHT, window)
-        })
-        .clone();
+    let metrics = metrics(bench, window);
     let asks = bench.asks.clone();
     if !bench.terminals.open.contains_key(&id) && bench.claims_keys(TakesKeys::Terminal) {
         cx.defer_in(window, move |bench, window, cx| {
@@ -880,10 +918,12 @@ fn layout(
             screen: Screen::default(),
             history: BTreeMap::new(),
             pages_asked: HashSet::new(),
+            pages_retry_after: HashMap::new(),
             top: None,
             selection: None,
             anchor: None,
             dragged: false,
+            last_hover_cell: None,
             link: None,
             marked: None,
             find: None,
@@ -936,11 +976,17 @@ fn layout(
     let top = terminal.top_line();
     let end = top + u64::from(header.rows);
     let mut page = top / PAGE * PAGE;
+    let now = Instant::now();
     while page < end.min(header.history_end) {
         let start = page.max(terminal.first_line());
         let missing = (start..(page + PAGE).min(header.history_end))
             .any(|line| !terminal.history.contains_key(&line));
-        if missing && terminal.pages_asked.insert(start) {
+        let cooled_down = terminal
+            .pages_retry_after
+            .get(&start)
+            .is_none_or(|&until| now >= until);
+        if missing && cooled_down && terminal.pages_asked.insert(start) {
+            terminal.pages_retry_after.remove(&start);
             let count = (page + PAGE).min(header.history_end) - start;
             let _ = asks.send(routed(
                 &bench.terminals.places,
@@ -1534,11 +1580,16 @@ fn mouse_move(bench: &mut Workbench, id: TermKey, event: &MouseMoveEvent) -> boo
         .anchor
         .filter(|_| event.pressed_button == Some(Button::Left))
     else {
+        if terminal.last_hover_cell == Some(point) {
+            return false;
+        }
+        terminal.last_hover_cell = Some(point);
         let link = terminal.link_at(point);
         let changed = link != terminal.link;
         terminal.link = link;
         return changed;
     };
+    terminal.last_hover_cell = None;
     if point == anchor && !terminal.dragged {
         return false;
     }

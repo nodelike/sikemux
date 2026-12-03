@@ -292,11 +292,12 @@ struct RowLine: View {
                     AgentLook(entry: entry, size: 20)
                 }
             }
+            .opacity(entry.reachable ? 1 : 0.55)
             .matchedGeometryEffect(id: entry.id, in: marks)
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 if entry.isChief {
                     Text("@Chief").font(Theme.ui(13, .medium)).foregroundStyle(Theme.ink).lineLimit(1).fixedSize()
-                    Text(entry.agent?.titled == true ? entry.title : "Chief of staff")
+                    Text("Chief of staff")
                         .font(Theme.ui(13)).foregroundStyle(Theme.inkFaint).lineLimit(1)
                 } else {
                     Text(entry.title).font(Theme.ui(13, .medium)).foregroundStyle(Theme.ink).lineLimit(1)
@@ -312,18 +313,30 @@ struct RowLine: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             ProjectLabel(project: entry.project).frame(maxWidth: 150, alignment: .trailing).fixedSize()
-            if entry.name != nil || entry.subagents > 0 || entry.tasks > 0 || entry.inLine != nil || entry.mark != .idle {
+            if entry.host != nil || entry.leadName != nil || entry.name != nil || entry.subagents > 0 || entry.tasks > 0 || entry.mark != .idle || entry.teamNeedsYou {
                 HStack(spacing: 8) {
+                    if let host = entry.host {
+                        IconView(icon: Icons.server, size: 11)
+                            .foregroundStyle(Theme.inkFaint)
+                            .help(entry.reachable ? "Runs on \(host)" : "Runs on \(host), out of reach")
+                    }
+                    if let leadName = entry.leadName {
+                        Text("@\(leadName) ›").font(Theme.ui(11)).foregroundStyle(Theme.inkFaint).lineLimit(1).fixedSize()
+                    }
                     if let name = entry.name, !entry.isChief {
                         Text("@\(name)").font(Theme.ui(11)).foregroundStyle(Theme.inkFaint).lineLimit(1).fixedSize()
                     }
                     if entry.subagents > 0 { SubagentCount(count: entry.subagents) }
                     if entry.tasks > 0 { ShellCount(count: entry.tasks) }
-                    if let line = entry.inLine { LinePlace(line: line) }
-                    TurnMark(mark: entry.mark, turn: entry.agent?.turn)
+                    if entry.isChief, entry.mark == .idle, entry.teamNeedsYou {
+                        Circle().fill(Theme.warn).frame(width: 7, height: 7).frame(width: 16, height: 16)
+                    } else {
+                        TurnMark(mark: entry.mark, turn: entry.agent?.turn)
+                    }
                 }
             }
         }
+        .padding(.leading, CGFloat(entry.depth) * 14)
     }
 }
 
@@ -376,7 +389,7 @@ struct DropTargets: View {
                 target(Self.answering) {
                     AgentLook(entry: asking, size: 20)
                     Text("Answer \(agentName(asking.provider))").font(Theme.ui(13, .semibold)).foregroundStyle(Theme.ink)
-                    Text(question.text).font(Theme.ui(11.5)).foregroundStyle(Theme.inkDim).lineLimit(1)
+                    Text(Markdown.plainLine(question.text)).font(Theme.ui(11.5)).foregroundStyle(Theme.inkDim).lineLimit(1)
                 }
             }
             if let recent, recent.id != asking?.id {

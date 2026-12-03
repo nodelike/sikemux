@@ -7,7 +7,6 @@ use crate::server::chat_state::ChatParts;
 use crate::server::device_view::DeviceViewCore;
 use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
-use crate::server::repo_state::RepoParts;
 use crate::server::serving::ServeCore;
 use crate::server::serving::ServeParts;
 use crate::server::workspace_state::WorkspaceCore;
@@ -77,7 +76,7 @@ pub(super) fn write_to_program(
         .filter(|_| agent::submits_line(&bytes))
     {
         core.harness().questions.typed(agent.agent_id());
-        core.ship().person_spoke(agent.agent_id());
+        core.seen().person_wrote(agent.agent_id());
         messages::worked(core, agent.agent_id());
     }
     if bytes.is_empty() {
@@ -354,7 +353,7 @@ pub(super) async fn run(
                 paths,
                 context,
             }) => {
-                core.ship().person_spoke(&agent_id);
+                core.seen().person_wrote(&agent_id);
                 super::usage::reach(&core, super::usage::Step::FirstMessage);
                 let params = chat_calls::PromptChatParams {
                     agent_id,
@@ -362,6 +361,7 @@ pub(super) async fn run(
                     text,
                     paths,
                     context,
+                    steer: false,
                 };
                 if chat_calls::must_wake(&core, &params) {
                     tokio::spawn(async move {
@@ -415,12 +415,16 @@ pub(super) async fn run(
                     .attachment_dir
                     .clone()
                     .ok_or_else(|| CoreError::from("this host has nowhere to keep files"));
-                let open = core.chats().running(&agent_id).map(drop).or_else(|error| {
-                    core.open_agents()
-                        .contains(&agent_id)
-                        .then_some(())
-                        .ok_or(error)
-                });
+                let open = if sikemux_view::chat::is_room_composer(&agent_id) {
+                    Ok(())
+                } else {
+                    core.chats().running(&agent_id).map(drop).or_else(|error| {
+                        core.open_agents()
+                            .contains(&agent_id)
+                            .then_some(())
+                            .ok_or(error)
+                    })
+                };
                 match open.and(dir) {
                     Ok(dir) => {
                         tokio::spawn(async move {
@@ -543,7 +547,10 @@ pub(super) async fn run(
                 client.answer::<ask::ClearNotifications>(request_id, result);
             }
             Request::SetForeground(ask::SetForeground { foreground }) => {
-                client.foreground.store(foreground, Ordering::Release);
+                let was = client.foreground.swap(foreground, Ordering::AcqRel);
+                if foreground && !was {
+                    core.device_view().mark_due();
+                }
                 client.answer::<ask::SetForeground>(request_id, Ok(()));
             }
             Request::WatchView => {

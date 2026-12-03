@@ -7,7 +7,7 @@ use sikemux_view::prefs::PreferenceChange;
 use std::cell::Cell;
 use std::collections::HashMap;
 
-use gpui_kit::component::input::{InputEvent, Position, TextareaState};
+use gpui_kit::component::input::{Copy, Cut, InputEvent, Position, TextareaState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AppContext, Context, Focusable, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -21,6 +21,7 @@ use sikemux_view::prefs::MidTurnSend;
 use sikemux_wire::protocol::PermissionMode;
 
 use super::*;
+use crate::calls::reply::About;
 use crate::chat::{Answering, Chat, Question};
 use crate::core::ChatAsk;
 use crate::ui::list_picker::{Choose, Close, Next, Previous};
@@ -45,19 +46,26 @@ fn append(draft: &Entity<TextareaState>, text: &str, window: &mut Window, cx: &m
 }
 
 impl Workbench {
-    /// The composer of the chat of agent `owner`, or the one a call is answered with.
+    /// The composer of the chat of agent `owner`, or the one outside a chat `owner` names.
     pub fn composing(&self, owner: &str) -> Option<&Composing> {
         match self.chats.open.get(owner) {
             Some(chat) => chat.composer.as_ref(),
-            None => self.chats.replies.get(owner),
+            None => self
+                .chats
+                .replies
+                .get(owner)
+                .or_else(|| self.rooms.composing(owner)),
         }
     }
 
     pub fn composing_mut(&mut self, owner: &str) -> Option<&mut Composing> {
-        match self.chats.open.get_mut(owner) {
-            Some(chat) => chat.composer.as_mut(),
-            None => self.chats.replies.get_mut(owner),
+        if let Some(chat) = self.chats.open.get_mut(owner) {
+            return chat.composer.as_mut();
         }
+        if let Some(reply) = self.chats.replies.get_mut(owner) {
+            return Some(reply);
+        }
+        self.rooms.composing_mut(owner)
     }
 
     /// Empties `owner`'s composer once what it held has gone, and keeps it so.
@@ -79,6 +87,7 @@ impl Workbench {
         (self.chats.open.iter())
             .filter_map(|(agent, chat)| Some((agent.as_str(), chat.composer.as_ref()?)))
             .chain((self.chats.replies.iter()).map(|(owner, reply)| (owner.as_str(), reply)))
+            .chain(self.rooms.composers())
     }
 }
 
@@ -102,8 +111,8 @@ pub struct Composing {
     pub suggested: Option<SharedString>,
     /// The suggestion the person turned away with Escape, which is not offered again.
     pub dismissed: Option<SharedString>,
-    /// The files going out with the next message, its pictures named in the draft by number.
-    pub attachments: Vec<PathBuf>,
+    /// The files going out with the next message.
+    pub attachments: super::pills::Files,
     /// Where the chat's core keeps each file sent to it from this host, so the same file
     /// dropped again while its copy is still going names that copy instead of sending it twice.
     pub kept_from: HashMap<PathBuf, PathBuf>,
@@ -167,6 +176,23 @@ pub struct Sent {
     pub attachments: Vec<PathBuf>,
     pub context: Vec<ChatContext>,
     pub tracked_context: HashMap<String, ChatContext>,
+}
+
+impl Composing {
+    /// What the composer holds, to put back later.
+    pub fn held(&self, cx: &App) -> Sent {
+        Sent {
+            content: self.content(cx),
+            attachments: self.attachments.to_vec(),
+            context: self.context.clone(),
+            tracked_context: self.tracked_context.clone(),
+        }
+    }
+
+    /// Whether nothing is written and no file is going.
+    pub fn is_empty(&self, cx: &App) -> bool {
+        self.draft.read(cx).value().is_empty() && self.attachments.is_empty()
+    }
 }
 
 /// The composer's mic: it listens and then types what was said, and the first click turns
@@ -287,7 +313,8 @@ pub(super) fn offered<A: gpui::Action>(
     }
 }
 
-/// Stops the running turn from an empty draft, so a half-written message never stops the agent.
+/// Stops the running turn, or the wait for a usage limit to reset, from an empty draft, so a
+/// half-written message never stops the agent.
 pub(super) fn stop_turn(
     agent: &str,
     cx: &mut Context<Workbench>,
@@ -300,13 +327,13 @@ pub(super) fn stop_turn(
             if !empty {
                 return None;
             }
-            if chat.running() {
+            if chat.running() || chat.resumes_at().is_some() {
                 bench.stop(&agent, window, cx);
                 return Some(());
             }
             let composing = bench.composing_mut(&agent)?;
             composing.dismissed = Some(composing.suggested.take()?);
-            cx.notify();
+            bench.redraw_composer(&agent, cx);
             Some(())
         });
         if !matches!(stopped, Ok(Some(()))) {
@@ -321,18 +348,24 @@ pub struct ComposerView {
     pub bench: WeakEntity<Workbench>,
     /// The composer it draws, as [`Workbench::composing`] names it.
     pub owner: String,
-    /// The chat's agent as the stage last drew it; a call's reply has none.
+    /// The chat's agent as the stage last drew it; a composer outside a chat has none.
     pub agent: Option<AgentRow>,
 }
 
 impl gpui::Render for ComposerView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (owner, agent) = (self.owner.clone(), self.agent.clone());
         self.bench
             .update(cx, |bench, cx| match agent {
                 Some(agent) => {
                     let chat = bench.chats.open.get(&agent.id)?;
                     mounted_composer(bench, &agent, chat, cx)
+                }
+                None if sikemux_view::chat::is_room_composer(&owner) => {
+                    if let Some(composing) = bench.rooms.composing_mut(&owner) {
+                        composing.take_arrived(window, cx);
+                    }
+                    crate::rooms::composer(bench, &owner, cx)
                 }
                 None => crate::calls::reply::composer(bench, &owner, cx),
             })
@@ -363,9 +396,12 @@ pub fn mounted(
     offering: bool,
     cx: &mut Context<Workbench>,
 ) -> gpui_kit::Div {
+    let draft = clip::Field::Composer(owner.to_owned());
     div()
         .key_context("ChatComposer")
         .capture_action(select_chip(owner, cx))
+        .capture_action(clip::copies::<Copy>(draft.clone(), cx.weak_entity()))
+        .capture_action(clip::copies::<Cut>(draft, cx.weak_entity()))
         .on_action(recall::<OlderPrompt>(owner, true, cx))
         .on_action(recall::<NewerPrompt>(owner, false, cx))
         .on_action(stop_turn(owner, cx))
@@ -510,14 +546,14 @@ pub fn drafting(
             tiles,
             on_add,
             Rc::new(attach::on_paste(owner, cx)),
-            attach::chip(cx.weak_entity()),
+            attach::chip(cx.weak_entity(), attach::numbers(owner, cx.weak_entity())),
         )
         .menu(dock);
     Some((composer, offering))
 }
 
 /// Takes a SnapShot into `owner`'s draft.
-fn snapshot(owner: &str, this: &WeakEntity<Workbench>) -> Act {
+pub fn snapshot(owner: &str, this: &WeakEntity<Workbench>) -> Act {
     let (this, owner) = (this.clone(), owner.to_owned());
     Rc::new(move |window: &mut Window, cx: &mut App| {
         crate::keymap::counted(crate::snapshot::COMMAND, cx);
@@ -559,6 +595,7 @@ fn models_unread(
     agent: &AgentRow,
     saved: &WorkspaceAgent,
     failure: &ChatFailure,
+    retry: crate::chat::model_picker::Retry,
 ) -> crate::chat::model_picker::Unread {
     let name = bench.agent_name(&agent.provider);
     let host = match &agent.place {
@@ -593,6 +630,7 @@ fn models_unread(
         sign_in: account.filter(|_| {
             failure.kind == FailureKind::SignIn && agent.place == crate::hosts::Place::This
         }),
+        retry: (failure.kind != FailureKind::SignIn).then_some(retry),
     }
 }
 
@@ -656,9 +694,9 @@ pub(super) fn composer(
     composer = composer
         .text_scale(chat.scale)
         .strip(strip)
-        .ready(settable(agent, head))
+        .ready(settable(agent, head, fresh))
         .running(chat.running())
-        .steers(bench.preferences().mid_turn_send == MidTurnSend::Steer)
+        .steers(bench.steers_mid_turn())
         .usage(
             head.and_then(|head| head.usage.clone()),
             head.and_then(|head| head.compactions.clone()),
@@ -716,7 +754,8 @@ pub(super) fn composer(
                     head.connection,
                     ChatConnection::Starting | ChatConnection::Initializing
                 )
-            });
+            })
+            || matches!(kind.and_then(|kind| kind.chat), Some(ChatDriver::Acp));
         let picked = crate::chat::model_picker::Picked {
             provider: agent.provider.clone(),
             profile: saved.profile_id.clone(),
@@ -735,9 +774,20 @@ pub(super) fn composer(
             unread: head
                 .and_then(|head| head.models_unread.as_ref())
                 .filter(|_| !started)
-                .map(|failure| models_unread(bench, agent, saved, failure)),
+                .map(|failure| {
+                    let (this, id) = (this.clone(), agent.id.clone());
+                    let retry = Rc::new(move |_: &mut Window, cx: &mut App| {
+                        this.update(cx, |bench, _| bench.read_models(&id)).ok();
+                    });
+                    models_unread(bench, agent, saved, failure, retry)
+                }),
             set: pick.clone(),
             moving,
+            account: matches!(
+                bench.chat_target(&agent.id).place(),
+                crate::hosts::Place::This
+            )
+            .then(|| account_pick(cx.entity(), agent.id.clone(), !fresh)),
             target: bench.chat_target(&agent.id),
         };
         let open = chat
@@ -753,7 +803,7 @@ pub(super) fn composer(
                     }
                     if let Some(composing) = bench.composing_mut(&agent) {
                         composing.model_open = open;
-                        cx.notify();
+                        bench.redraw_composer(&agent, cx);
                     }
                 })
                 .ok();
@@ -766,8 +816,10 @@ pub(super) fn composer(
     if model.is_some() || effort.is_some() {
         composer = composer.pickers(model, effort, pick.clone());
     }
-    if kind.is_some_and(|kind| kind.bypass) {
-        let mode = head.map_or(PermissionMode::WorkspaceWrite, |head| head.permission_mode);
+    let mode = (head.map(|head| head.permission_mode))
+        .or_else(|| saved.map(|saved| saved.permission_mode))
+        .filter(|_| kind.is_some_and(|kind| kind.bypass));
+    if let Some(mode) = mode {
         let held = head.is_some_and(|head| head.changing_mode || !head.permissions.is_empty());
         let agent = agent.id.clone();
         let offered = [
@@ -803,17 +855,43 @@ fn idle(head: Option<&ChatHead>) -> bool {
     })
 }
 
-/// Whether the chat takes a new account, mode or model now: its agent is up, or has not
-/// started yet, such as a new chat waiting for the person, and starts on what is picked.
-fn settable(agent: &AgentRow, head: Option<&ChatHead>) -> bool {
+/// Whether the chat takes a new account, mode or model now: its agent is up, or the chat is
+/// `fresh` and its agent not up yet, which takes what is picked as it starts.
+fn settable(agent: &AgentRow, head: Option<&ChatHead>, fresh: bool) -> bool {
     let unstarted = agent.status == AgentStatus::Starting
         && head.is_none_or(|head| head.connection == ChatConnection::Connecting);
-    unstarted || head.is_some_and(|head| head.connection == ChatConnection::Ready)
+    unstarted
+        || head.is_some_and(|head| match head.connection {
+            ChatConnection::Ready => true,
+            ChatConnection::Starting | ChatConnection::Initializing => fresh,
+            _ => false,
+        })
 }
 
 /// Where the chat runs, for the strip docked on its composer: its project, which names a
 /// worktree agent's project rather than its worktree's folder, the branch or worktree it works
 /// on, and the account it runs on.
+/// Moves the chat onto the account picked: a started chat hands over, a fresh one starts again.
+fn account_pick(
+    this: Entity<Workbench>,
+    agent: String,
+    started: bool,
+) -> crate::account_picker::Pick {
+    Rc::new(move |chosen, cx| {
+        this.update(cx, |bench, cx| match started {
+            true => crate::accounts::move_chat(bench, &agent, chosen, cx),
+            false => bench.start_as(
+                &agent,
+                AgentPatch {
+                    profile_id: Some(Some(chosen.id.clone())),
+                    ..AgentPatch::default()
+                },
+                &chosen.name,
+            ),
+        })
+    })
+}
+
 pub(super) fn strip(
     bench: &Workbench,
     agent: &AgentRow,
@@ -850,22 +928,7 @@ pub(super) fn strip(
     let here = host.is_none();
     let account = on.filter(|_| here).and_then(|on| {
         let started = !fresh;
-        let pick: crate::account_picker::Pick = {
-            let (this, agent) = (cx.entity(), agent.id.clone());
-            Rc::new(move |chosen, cx| {
-                this.update(cx, |bench, cx| match started {
-                    true => crate::accounts::move_chat(bench, &agent, chosen, cx),
-                    false => bench.start_as(
-                        &agent,
-                        AgentPatch {
-                            profile_id: Some(Some(chosen.id.clone())),
-                            ..AgentPatch::default()
-                        },
-                        &chosen.name,
-                    ),
-                })
-            })
-        };
+        let pick = account_pick(cx.entity(), agent.id.clone(), started);
         let chat = crate::account_picker::Chat {
             key: &agent.id,
             provider: &agent.provider,
@@ -874,7 +937,7 @@ pub(super) fn strip(
             pick,
         };
         let running = head.is_some_and(|head| head.running);
-        crate::account_picker::picker(bench, chat, running, !settable(agent, head), cx)
+        crate::account_picker::picker(bench, chat, running, !settable(agent, head, fresh), cx)
     });
     let any_other = (bench.host_choices().iter())
         .any(|option| matches!(option.choice, crate::hosts::HostChoice::Account(_)));
@@ -898,6 +961,7 @@ pub(super) fn strip(
             .and_then(|placed| placed.placed.clone().map(SharedString::from)),
         fresh,
         host,
+        host_kind: bench.host_kind_at(&place),
         hosts,
         project: folder
             .file_name()
@@ -922,13 +986,16 @@ pub(super) fn strip(
         }),
         worktree,
         pull: crate::worktrees::head::pull_badge(bench, &agent.id, cx),
-        listening: project
-            .filter(|_| place == bench.place())
-            .and_then(|project| {
-                let own = head.map_or(&[][..], |head| head.triggers.as_slice());
-                let folder = project.path.to_string_lossy();
-                super::listening::item(bench, &project.id, &folder, own, cx)
-            }),
+        listening: {
+            let own = head.map_or(&[][..], |head| head.triggers.as_slice());
+            let local_project = project
+                .filter(|_| place == bench.place())
+                .map(|project| (project.id.as_str(), project.path.to_string_lossy()));
+            let project_ref = local_project
+                .as_ref()
+                .map(|(id, folder)| (*id, folder.as_ref()));
+            super::listening::item(bench, agent, own, project_ref, cx)
+        },
         account,
     }
 }
@@ -1040,14 +1107,13 @@ impl Chat {
                 question = current.title(ix, open.len())
             );
         }
-        let ask = |commands: bool| match (to, commands) {
-            (Some((to, true)), true) => t!("{to}, or type / for commands", to = to),
-            (Some((to, _)), _) => to.to_owned(),
-            (None, true) => t!("Ask about this project, or type / for commands").to_owned(),
-            (None, false) => t!("Ask about this project").to_owned(),
+        let ask = || match to {
+            Some((to, true)) => t!("{to}, / for commands, $ for skills", to = to),
+            Some((to, false)) => to.to_owned(),
+            None => t!("Ask about this project, / for commands, $ for skills").to_owned(),
         };
         let Some(head) = &self.state else {
-            return ask(false);
+            return ask();
         };
         match head.connection {
             ChatConnection::Error | ChatConnection::Stopped => {
@@ -1059,8 +1125,7 @@ impl Chat {
             ChatConnection::Ready if head.running => {
                 t!("Send to queue behind the running turn").into()
             }
-            ChatConnection::Ready if head.commands.is_empty() => ask(false),
-            _ => ask(true),
+            _ => ask(),
         }
     }
 
@@ -1241,8 +1306,8 @@ impl Workbench {
                     InputEvent::PressEnter {
                         shift: false,
                         secondary,
-                    } => match crate::calls::reply::call_of(&owner) {
-                        Some(call) if *secondary => bench.follow_up(call, window, cx),
+                    } => match About::of(&owner) {
+                        Some(About::Call(call)) if *secondary => bench.follow_up(call, window, cx),
                         _ => bench.send(&owner, *secondary, window, cx),
                     },
                     InputEvent::Change => {
@@ -1251,10 +1316,17 @@ impl Workbench {
                             if !empty {
                                 bench.began_writing(&owner);
                             }
-                            cx.notify();
+                            bench.redraw_composer(&owner, cx);
+                            if bench
+                                .feeds
+                                .questions_outside_calls()
+                                .any(|question| question.asks(&owner) && !question.secret)
+                            {
+                                bench.parts.redraw(&bench.parts.stage, cx);
+                            }
                         }
                         if let Some(composing) = bench.composing_mut(&owner) {
-                            composing.drop_untagged(window, cx);
+                            composing.settle(cx);
                         }
                         bench.offer(&owner, cx);
                         bench.typed_draft(&owner, cx);
@@ -1272,12 +1344,12 @@ impl Workbench {
                     InputEvent::PressEnter { shift: false, .. } => {
                         bench.keep_secret(&owner, window, cx);
                     }
-                    InputEvent::Change => cx.notify(),
+                    InputEvent::Change => bench.parts.redraw(&bench.parts.stage, cx),
                     InputEvent::Focus | InputEvent::Blur => {
                         if let Some(composing) = bench.composing_mut(&owner) {
                             composing.secret_focused = matches!(event, InputEvent::Focus);
                         }
-                        cx.notify();
+                        bench.parts.redraw(&bench.parts.stage, cx);
                     }
                     _ => {}
                 },
@@ -1292,10 +1364,11 @@ impl Workbench {
             cx.new(|cx| crate::voice::MicButton::new(voice, owner, toggle, cx))
         };
         let bench = cx.weak_entity();
+        let agent = self.agent_by_id(owner);
         let view = cx.new(|_| crate::chat::ComposerView {
             bench,
             owner: owner.to_owned(),
-            agent: None,
+            agent,
         });
         Composing {
             draft,
@@ -1306,7 +1379,7 @@ impl Workbench {
             hint: SharedString::default(),
             suggested: None,
             dismissed: None,
-            attachments: Vec::new(),
+            attachments: super::pills::Files::default(),
             kept_from: HashMap::new(),
             fresh: None,
             menu: None,
@@ -1370,7 +1443,7 @@ impl Workbench {
         };
         append(&draft, &text, window, cx);
         draft.read(cx).focus_handle(cx).focus(window, cx);
-        cx.notify();
+        self.redraw_composer(agent, cx);
     }
 
     /// Stops the turn running in `agent`'s chat. The messages waiting behind it come back
@@ -1386,7 +1459,8 @@ impl Workbench {
         self.ask_chat(ChatAsk::Cancel {
             agent: agent.to_owned(),
         });
-        cx.notify();
+        self.redraw_composer(agent, cx);
+        self.parts.redraw(&self.parts.stage, cx);
     }
 
     /// Keeps what the empty draft of the chat in front says in step with how the chat stands.
@@ -1410,12 +1484,7 @@ impl Workbench {
                 }
             };
             if let Some(held) = returned_held.filter(|_| empty) {
-                composing
-                    .draft
-                    .update(cx, |draft, cx| draft.set_value(held.content, window, cx));
-                composing.attachments = held.attachments;
-                composing.context = held.context;
-                composing.tracked_context = held.tracked_context;
+                composing.put(held, window, cx);
                 returned = true;
             }
             composing.take_arrived(window, cx);
@@ -1424,7 +1493,7 @@ impl Workbench {
             self.keep_draft(&agent, cx);
         }
         self.focus_draft(&agent, window, cx);
-        let steer_first = self.preferences().mid_turn_send == MidTurnSend::Steer;
+        let steer_first = self.steers_mid_turn();
         let chief_hears = (self.chats.open.get(&agent))
             .and_then(|chat| chat.state.as_ref())
             .is_some_and(|head| head.chief_hears.is_some());
@@ -1472,10 +1541,31 @@ impl Workbench {
             .update(cx, |draft, cx| draft.set_placeholder(hint, window, cx));
     }
 
+    fn chat_may_take_focus(&self, agent: &str, cx: &App) -> bool {
+        if self.settings.read(cx).is_open()
+            || self.overlays.take_keys()
+            || self.front_asks().is_some()
+            || self.waits_for_keys()
+        {
+            return false;
+        }
+        self.focused_view()
+            .and_then(|id| crate::panes::view_in(&self.tab()?.pane, &id))
+            .is_none_or(|pane| match pane {
+                sikemux_view::layout::Pane::View { kind, target, .. } => {
+                    *kind == sikemux_view::layout::PaneKind::Agent && target == agent
+                }
+                sikemux_view::layout::Pane::Split { .. } => true,
+            })
+    }
+
     /// Puts the keys in the draft of the chat in front when it comes to the front, and again
     /// once its session is ready unless the person is typing somewhere other than a draft or
     /// the window itself.
     pub(crate) fn focus_draft(&mut self, agent: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.chat_may_take_focus(agent, cx) {
+            return;
+        }
         let Some(chat) = self.chats.open.get(agent) else {
             return;
         };
@@ -1504,9 +1594,21 @@ impl Workbench {
                     })
             });
         if free {
-            // A draft made in this same frame misses its own focus event, so start its caret here.
-            draft.update(cx, |draft, cx| draft.focus(window, cx));
+            let agent = agent.to_owned();
+            cx.defer_in(window, move |bench, window, cx| {
+                if bench.chat_may_take_focus(&agent, cx) {
+                    draft.update(cx, |draft, cx| draft.focus(window, cx));
+                }
+            });
         }
+    }
+
+    pub(crate) fn steers_mid_turn(&self) -> bool {
+        self.preferences().mid_turn_send == MidTurnSend::Steer
+    }
+
+    pub(crate) fn sends_as_steer(&self, primary: bool) -> bool {
+        primary != self.steers_mid_turn()
     }
 
     /// Sends what the person wrote: the answer to a question it answers, else words for
@@ -1520,18 +1622,19 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(call) = crate::calls::reply::call_of(agent) {
-            // A production call is never sent by a key; only a click sends it.
-            if !self.ships_to_production(call) {
-                self.reply(call, cx);
-            }
-            return;
+        match About::of(agent) {
+            Some(About::Call(call)) => return self.reply(call, cx),
+            Some(About::Page { .. }) => return self.write_about_page(agent, primary, window, cx),
+            None => {}
         }
         let waits = self
             .voice
             .update(cx, |voice, cx| voice.send_after_words(agent, primary, cx));
         if waits {
             return;
+        }
+        if sikemux_view::chat::is_room_composer(agent) {
+            return self.post_room_composer(agent, window, cx);
         }
         let preparing = self
             .chats
@@ -1554,7 +1657,7 @@ impl Workbench {
                 .chats
                 .open
                 .get(agent)
-                .and_then(|chat| Some(chat.composer.as_ref()?.draft.read(cx).value().to_string()))
+                .and_then(|chat| Some(chat.composer.as_ref()?.content(cx).text().to_string()))
                 .unwrap_or_default();
             return self.begin_worktree(agent, text, cx);
         }
@@ -1568,7 +1671,8 @@ impl Workbench {
         };
         let draft = composing.draft.clone();
         let outgoing = composing.outgoing(cx);
-        let text = draft.read(cx).value().trim().to_owned();
+        let content = composing.content(cx);
+        let text = content.text().trim().to_owned();
         if text.is_empty() && outgoing.0.is_empty() {
             if primary {
                 self.answer(
@@ -1580,7 +1684,7 @@ impl Workbench {
                     },
                     cx,
                 );
-                cx.notify();
+                self.parts.redraw(&self.parts.stage, cx);
             }
             return;
         }
@@ -1599,28 +1703,26 @@ impl Workbench {
             {
                 composing.refusal = Some(refused.into());
             }
-            return cx.notify();
+            self.redraw_composer(agent, cx);
+            self.parts.redraw(&self.parts.stage, cx);
+            return;
         }
-        let sent = Sent {
-            content: draft.read(cx).content(),
-            attachments: composing.attachments.clone(),
-            context: composing.context.clone(),
-            tracked_context: composing.tracked_context.clone(),
-        };
-        let steers = self.preferences().mid_turn_send == MidTurnSend::Steer;
+        let sent = composing.held(cx);
+        let queue = !self.sends_as_steer(primary);
         self.answer(
             agent,
             |chat, open| {
                 if let Some(composing) = chat.composer.as_mut() {
                     composing.stage = ComposeStage::Sent(sent);
                 }
-                chat.sent(agent, text, outgoing, primary == steers, open)
+                chat.sent(agent, text, outgoing, queue, open)
             },
             cx,
         );
         draft.update(cx, |draft, cx| draft.set_value("", window, cx));
         self.keep_draft(agent, cx);
-        cx.notify();
+        self.redraw_composer(agent, cx);
+        self.parts.redraw(&self.parts.stage, cx);
     }
 
     pub fn keep_secret(&mut self, agent: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1647,7 +1749,7 @@ impl Workbench {
             cx,
         );
         field.update(cx, |field, cx| field.set_value("", window, cx));
-        cx.notify();
+        self.parts.redraw(&self.parts.stage, cx);
     }
 
     /// Changes the chat of `agent` with its open questions to hand, and asks the core what that asks.

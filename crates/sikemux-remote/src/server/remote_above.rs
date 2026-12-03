@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use iroh::endpoint::Connection;
 use sikemux_calls::hosts::{HostRow, LinkedHost};
-use sikemux_fold::AgentNeed;
+use sikemux_calls::remote::Admission;
 use sikemux_plugin_api::vault::Book;
 use sikemux_view::inbox::InboxItem;
 use sikemux_view::push::ActivityGlance;
@@ -33,6 +33,10 @@ pub struct RemoteAbove {
     /// The person here removed the link with `host`: the other host hears of it
     /// if it can, and the agents working across the link are let go.
     pub hosts_unlink: fn(&Core, &str),
+    /// A device or host was let in here: the linked hosts are told, so each keeps a copy.
+    pub hosts_admitted: fn(&Core, &Admission),
+    /// The person removed a device the account does not list: the linked hosts take it off too.
+    pub hosts_remove_device: fn(&Core, &str),
     /// `host` is no longer linked with this one, for the reason `why`: what
     /// waits for it is dropped, and the leads of workers there are told.
     pub hosts_unlinked: fn(&Core, &str, &str),
@@ -48,6 +52,10 @@ pub struct RemoteAbove {
     pub turn_state_set_a_wake: fn(&Core, &str) -> bool,
     /// Linked hosts are dialled again at once.
     pub hosts_retry_now: fn(&Core),
+    /// Shared pages waiting to upload try again at once.
+    pub page_shares_retry_now: fn(&Core),
+    /// The host signed in to an account, so shared pages waiting on sign-in try again.
+    pub page_shares_signed_in: fn(&Core),
     /// The links to other hosts are looked at again.
     pub hosts_wake: fn(&Core),
     /// The hosts of the account are linked again.
@@ -77,8 +85,6 @@ pub struct RemoteAbove {
     pub account_catch_up: fn(&Arc<Core>),
     /// What the inbox tells the person of now.
     pub inbox_told: fn(&Core) -> Vec<InboxItem>,
-    /// What each agent needs of the person, for the chats that show it.
-    pub agent_needs: fn(&Core) -> Vec<AgentNeed>,
     /// What a phone's lock screen shows of this host at a glance.
     pub activity_glance: fn(&Core) -> ActivityGlance,
     /// Whether the agent waits on an answer to a question it asked.

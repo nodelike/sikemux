@@ -1,67 +1,204 @@
-//! The connectors built in: the services agents reach for the person, each with whether it is
-//! signed in and as whom, its switch and its sign-in, and the few settings its tools read that
-//! only the person changes.
+//! External service connectors: search and category filters on top, Connected rows with
+//! inline Configure and ⋯ menu, Available rows with Connect, and a quiet Connector sync footer.
 
-use crate::ui::Clicks;
-use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, FontWeight,
+    div, px, Anchor, AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, FontWeight,
     InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
     Styled, Subscription, Task, Window,
 };
 use serde::Deserialize;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use sikemux_calls::call;
-use sikemux_calls::plugins::Disabled;
-use sikemux_calls::plugins::PluginCall;
-use sikemux_calls::plugins::StreamCall;
-use sikemux_view::plugins::Listed;
+use sikemux_calls::plugins::{Disabled, PluginCall, StreamCall};
+use sikemux_view::plugins::{Listed, RemoteConnectorInfo, RemoteTrustLevel};
 
+use crate::connector_sign_in::{ask, connector_picture, mark, on, stand, Stand, AWS};
 use crate::core::Target;
 use crate::icons::Icon;
 use crate::settings::index::Page::Connectors;
 use crate::settings::index::{section, Entry};
 use crate::settings::rows;
-use crate::theme::{self, Tokens, SPACE_0, SPACE_2, SPACE_3, SPACE_4, SPACE_5, TEXT_SM, TEXT_XS};
+use crate::theme::{
+    self, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_4, TEXT_2XS,
+    TEXT_3XS, TEXT_SM, TEXT_XS,
+};
 use crate::toast;
-use crate::ui::{self, dialog, sign_in};
+use crate::ui::{self, sign_in, Clicks, MenuRow, Tone};
 use crate::workbench::Workbench;
 
-/// What a search finds on this page.
 pub(in crate::settings) const ENTRIES: &[Entry] = &[
-    section(Connectors, "Account vault", "vault recovery key sealed sign-ins hosts"),
-    section(Connectors, "Connectors", "aws bitbucket database postgres postgresql mysql sqlite sql github gitlab forgejo gitea codeberg jira linear rundeck signoz slack vercel sign in sign out login logout token account enable disable switch off turn on integrations plugins connectors"),
+    section(
+        Connectors,
+        "Connector sync",
+        "account vault sync recovery key sealed sign-ins hosts",
+    ),
+    section(
+        Connectors,
+        "Connectors",
+        "aws bitbucket cloudflare dns zones workers pages database postgres postgresql mysql sqlite sql github gitlab forgejo gitea codeberg google play jira linear rundeck signoz slack vercel notion sentry atlassian stripe supabase posthog datadog intercom neon netlify railway prisma workos todoist huggingface context7 figma asana hubspot paypal webflow canva mcp remote oauth sign in sign out connect configure integrations plugins connectors",
+    ),
 ];
 
-const AWS: &str = "sikemux.aws";
 const RUNDECK: &str = "sikemux.rundeck";
 const DATABASE: &str = "sikemux.database";
 const GITHUB: &str = "sikemux.github";
+const REMOTE_MCP_MGMT: &str = "sikemux.remote_mcp";
 
-/// What the page keeps while it shows: the sign-in open over it, and what the connectors with
-/// settings of their own last answered.
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Category {
+    #[default]
+    All,
+    Code,
+    Cloud,
+    Issues,
+    Observability,
+    Data,
+    Custom,
+}
+
+impl Category {
+    const ALL: [Category; 7] = [
+        Category::All,
+        Category::Code,
+        Category::Cloud,
+        Category::Issues,
+        Category::Observability,
+        Category::Data,
+        Category::Custom,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Category::All => t!("All"),
+            Category::Code => t!("Code"),
+            Category::Cloud => t!("Cloud"),
+            Category::Issues => t!("Issues & Chat"),
+            Category::Observability => t!("Observability"),
+            Category::Data => t!("Data"),
+            Category::Custom => t!("Custom MCP"),
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Category::All => "all",
+            Category::Code => "code",
+            Category::Cloud => "cloud",
+            Category::Issues => "issues",
+            Category::Observability => "obs",
+            Category::Data => "data",
+            Category::Custom => "custom",
+        }
+    }
+
+    fn from_key(key: &str) -> Self {
+        match key {
+            "code" => Category::Code,
+            "cloud" => Category::Cloud,
+            "issues" => Category::Issues,
+            "obs" => Category::Observability,
+            "data" => Category::Data,
+            _ => Category::Custom,
+        }
+    }
+}
+
+struct Meta {
+    category: Category,
+    summary: &'static str,
+}
+
+fn meta(id: &str) -> Option<Meta> {
+    Some(match id {
+        "sikemux.github" => Meta {
+            category: Category::Code,
+            summary: t!("Repos, pull requests, reviews and Actions runs."),
+        },
+        "sikemux.gitlab" => Meta {
+            category: Category::Code,
+            summary: t!("Merge requests, pipelines and issues."),
+        },
+        "sikemux.bitbucket" => Meta {
+            category: Category::Code,
+            summary: t!("Pull requests and Pipelines on Bitbucket Cloud."),
+        },
+        "sikemux.forgejo" => Meta {
+            category: Category::Code,
+            summary: t!("Self-hosted Forgejo, Gitea and Codeberg."),
+        },
+        "sikemux.aws" => Meta {
+            category: Category::Cloud,
+            summary: t!("Uses your AWS CLI profiles: logs, ECS, S3, Lambda."),
+        },
+        "sikemux.cloudflare" => Meta {
+            category: Category::Cloud,
+            summary: t!("DNS records, zones, Workers and Pages."),
+        },
+        "sikemux.vercel" => Meta {
+            category: Category::Cloud,
+            summary: t!("Deployments, build logs and project env."),
+        },
+        "sikemux.googleplay" => Meta {
+            category: Category::Cloud,
+            summary: t!("Release tracks, testers and review status."),
+        },
+        "sikemux.rundeck" => Meta {
+            category: Category::Cloud,
+            summary: t!("Run jobs and read their output."),
+        },
+        "sikemux.jira" => Meta {
+            category: Category::Issues,
+            summary: t!("Read and update issues, sprints and boards."),
+        },
+        "sikemux.linear" => Meta {
+            category: Category::Issues,
+            summary: t!("Issues, cycles and project updates."),
+        },
+        "sikemux.slack" => Meta {
+            category: Category::Issues,
+            summary: t!("Read channels and threads; post when you approve."),
+        },
+        "sikemux.signoz" => Meta {
+            category: Category::Observability,
+            summary: t!("Traces, logs and alerts from your SigNoz."),
+        },
+        "sikemux.database" => Meta {
+            category: Category::Data,
+            summary: t!("Postgres, MySQL and SQLite, read-only by default."),
+        },
+        _ => return None,
+    })
+}
+
 pub struct Fields {
-    /// The plugins moved since the settings below were read, so they are read again.
     pub(super) stale: bool,
-    signing: Option<Signing>,
-    /// The connector whose settings are open over the page.
+    search: Entity<InputState>,
+    _typing: Subscription,
+    category: Category,
+    /// The connector currently expanded inline for configuration.
     configuring: Option<String>,
+    adding_remote: Option<AddRemoteForm>,
     aws: Option<Aws>,
     rundeck: Option<Lists>,
     databases: Vec<Database>,
     github: Option<GithubApps>,
-    /// The organization to make an App for, empty for the person's own account.
     organization: Option<Entity<InputState>>,
-    /// GitHub's page for making an App is open, which dropping stops.
     making_app: Option<Task<()>>,
-    vault: super::vault::Fields,
+    pub(super) vault: super::account_vault::Fields,
 }
 
-/// The GitHub Apps agents act as, as the GitHub connector last said.
+struct AddRemoteForm {
+    name: Entity<InputState>,
+    url: Entity<InputState>,
+    client_id: Entity<InputState>,
+    _typing: [Subscription; 3],
+    busy: bool,
+    error: Option<SharedString>,
+}
+
 #[derive(Deserialize)]
 struct GithubApps {
     apps: Vec<GithubApp>,
@@ -79,38 +216,16 @@ struct GithubApp {
     problem: Option<String>,
 }
 
-/// A sign-in on its way: the token form's boxes, and the browser's, while it runs.
-struct Signing {
-    plugin: String,
-    /// The boxes of every way in, each under its field's name.
-    fields: Vec<(String, Entity<InputState>)>,
-    _typing: Vec<Subscription>,
-    /// The form's second way in is showing.
-    other_way: bool,
-    /// The names of the form's ticked boxes.
-    ticked: Vec<String>,
-    /// The AWS profile to sign in with.
-    profile: Option<String>,
-    busy: bool,
-    refused: Option<SharedString>,
-    /// The browser sign-in, which dropping stops.
-    browser: Option<Task<()>>,
-}
-
 #[derive(Default)]
 struct Aws {
     profiles: Vec<String>,
-    /// The profile the sign-in is checked as.
     account: Option<String>,
-    /// The profile every agent starts on, when the person picked one.
     agents: Option<String>,
 }
 
-/// Rundeck's lists, as the person types them.
 struct Lists {
-    production: Entity<InputState>,
     branches: Entity<InputState>,
-    _typing: [Subscription; 2],
+    _typing: Subscription,
 }
 
 #[derive(Deserialize)]
@@ -119,7 +234,6 @@ struct Database {
     engine: String,
     address: String,
     writable: bool,
-    production: bool,
 }
 
 #[derive(Deserialize)]
@@ -131,12 +245,27 @@ struct Profile {
 #[serde(rename_all = "camelCase")]
 struct RundeckLists {
     branch_options: Vec<String>,
-    prod_envs: Vec<String>,
 }
 
 pub(super) fn make(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) {
+    let search = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Search connectors")));
+    let typing = super::follow_typing(bench, &search, cx);
     super::change_pages(bench, cx, |pages, _| {
-        pages.connectors = Some(Fields::default())
+        pages.connectors = Some(Fields {
+            stale: false,
+            search,
+            _typing: typing,
+            category: Category::All,
+            configuring: None,
+            adding_remote: None,
+            aws: None,
+            rundeck: None,
+            databases: Vec::new(),
+            github: None,
+            organization: None,
+            making_app: None,
+            vault: super::account_vault::Fields::default(),
+        });
     });
     read(bench, window, cx);
 }
@@ -152,36 +281,14 @@ fn change_fields<R>(
 pub(super) fn change_vault(
     bench: &Workbench,
     cx: &mut App,
-    change: impl FnOnce(&mut super::vault::Fields, &mut Context<crate::settings::Settings>),
+    change: impl FnOnce(&mut super::account_vault::Fields, &mut Context<crate::settings::Settings>),
 ) {
     change_fields(bench, cx, |fields, cx| change(&mut fields.vault, cx));
 }
 
-/// Asks `plugin` for `method`, and reads its answer.
-fn ask<T: serde::de::DeserializeOwned + 'static>(
-    bench: &Workbench,
-    plugin: &str,
-    method: &str,
-    params: Value,
-) -> impl std::future::Future<Output = Result<T, SharedString>> + use<T> {
-    let asked = Target::here(&bench.asks).request_typed::<call::Plugin>(PluginCall {
-        plugin: plugin.to_owned(),
-        method: method.to_owned(),
-        params,
-    });
-    async move {
-        asked
-            .await
-            .map_err(SharedString::from)?
-            .read()
-            .map_err(SharedString::from)
-    }
-}
-
-/// Reads what the connectors with settings of their own say now.
 pub(super) fn read(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) {
     change_fields(bench, cx, |fields, _| fields.stale = false);
-    super::vault::read(bench, window, cx);
+    super::account_vault::read(bench, window, cx);
     let on = |id: &str| {
         bench
             .reads
@@ -252,8 +359,6 @@ fn text(value: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Rundeck's two lists as boxes, each saved once the person leaves it or presses Return, so a
-/// list half typed never gates a run.
 fn rundeck_lists(lists: &RundeckLists, window: &mut Window, cx: &mut Context<Workbench>) -> Lists {
     let mut field = |key: &'static str, words: &[String], placeholder: &'static str| {
         let input = cx.new(|cx| {
@@ -271,29 +376,25 @@ fn rundeck_lists(lists: &RundeckLists, window: &mut Window, cx: &mut Context<Wor
                 .collect();
             let saved = ask::<Value>(bench, RUNDECK, "setLists", json!({ key: words }));
             cx.spawn(async move |bench, cx| {
-                if let Err(error) = saved.await {
-                    let _ = bench.update(cx, |bench, cx| {
-                        bench.notify(toast::error(t!("Rundeck: {error}", error = error)), cx)
-                    });
-                }
+                let note = match saved.await {
+                    Ok(_) => toast::success(t!("Saved Rundeck settings")),
+                    Err(error) => toast::error(t!("Rundeck: {error}", error = error)),
+                };
+                let _ = bench.update(cx, |bench, cx| bench.notify(note, cx));
             })
             .detach();
         });
         (input, saving)
     };
-    let (production, saved_production) =
-        field("prodEnvs", &lists.prod_envs, "prod, production, live");
     let (branches, saved_branches) =
         field("branchOptions", &lists.branch_options, "branch, git_branch");
     Lists {
-        production,
         branches,
-        _typing: [saved_production, saved_branches],
+        _typing: saved_branches,
     }
 }
 
-/// Switches `id` on or off by sending the core every plugin that is off.
-fn switch(bench: &Workbench, id: &str, on: bool) {
+fn switch(bench: &Workbench, id: &str, name: &str, on: bool, cx: &mut Context<Workbench>) {
     let mut off: Vec<String> = bench
         .reads
         .plugins
@@ -305,21 +406,71 @@ fn switch(bench: &Workbench, id: &str, on: bool) {
         off.push(id.to_owned());
     }
     Target::here(&bench.asks).call_typed::<call::PluginSetDisabled>(Disabled { ids: off });
-}
-
-/// The connector's mark, as the rest of the app draws it.
-fn mark(id: &str) -> Icon {
-    id.strip_prefix("sikemux.")
-        .and_then(Icon::named)
-        .unwrap_or(Icon::Plug)
+    let note = if on {
+        toast::success(t!("Agents can use {name}", name = name))
+    } else {
+        toast::info(t!("{name} hidden from agents", name = name))
+    };
+    bench.notify(note, cx);
 }
 
 fn has_sign_in(plugin: &Listed) -> bool {
     plugin.id == AWS || plugin.token_form.is_some() || plugin.browser_sign_in
 }
 
-/// Who the connector is signed in as.
-fn account(plugin: &Listed, fields: &Fields) -> Option<SharedString> {
+fn is_connected(plugin: &Listed, fields: &Fields) -> bool {
+    plugin.signed_in == Some(true)
+        || (plugin.id == DATABASE && !fields.databases.is_empty())
+        || !plugin.enabled
+        || super::account_vault::has_sign_in(&plugin.id, &fields.vault)
+}
+
+fn looks_like_email(text: &str) -> bool {
+    let text = text.trim();
+    let Some((local, domain)) = text.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !local.contains(char::is_whitespace)
+        && domain.contains('.')
+        && !domain.contains(char::is_whitespace)
+}
+
+/// Formats a plugin's signed-in scope for display while stripping any email PII.
+fn scope_label(raw: &str) -> Option<String> {
+    let cleaned: Vec<String> = raw
+        .split(',')
+        .filter_map(|part| {
+            let part = part.trim();
+            if part.is_empty() {
+                return None;
+            }
+            if let Some((_, workspace)) = part.split_once(" in ") {
+                let workspace = workspace.trim();
+                if !workspace.is_empty() && !looks_like_email(workspace) {
+                    return Some(workspace.to_owned());
+                }
+            }
+            if let Some((_, host)) = part.split_once(" on ") {
+                let host = host.trim();
+                if !host.is_empty() && !looks_like_email(host) {
+                    return Some(host.to_owned());
+                }
+            }
+            let trimmed = match part.split_once(" (") {
+                Some((head, tail)) => match tail.strip_suffix(')') {
+                    Some(inner) if looks_like_email(inner) => head.trim(),
+                    _ => part,
+                },
+                None => part,
+            };
+            (!trimmed.is_empty() && !looks_like_email(trimmed)).then(|| trimmed.to_owned())
+        })
+        .collect();
+    (!cleaned.is_empty()).then(|| cleaned.join(", "))
+}
+
+fn scope(plugin: &Listed, fields: &Fields) -> Option<SharedString> {
     if !plugin.enabled {
         return None;
     }
@@ -332,59 +483,45 @@ fn account(plugin: &Listed, fields: &Fields) -> Option<SharedString> {
     }
     plugin
         .signed_in_as
-        .clone()
+        .as_deref()
         .filter(|_| plugin.signed_in == Some(true))
+        .and_then(scope_label)
         .map(SharedString::from)
 }
 
-/// What the person should know about the connector, under its name: only what needs them.
-fn trouble(plugin: &Listed, fields: &Fields) -> Option<SharedString> {
-    if !plugin.enabled {
-        return None;
+fn plugin_category(plugin: &Listed) -> Option<Category> {
+    if let Some(remote) = &plugin.remote_mcp {
+        return Some(Category::from_key(&remote.category));
     }
-    if plugin.id == DATABASE && fields.databases.is_empty() {
-        return Some(t!("No databases saved yet. Agents propose them for you to approve.").into());
-    }
-    (plugin.signed_in == Some(false))
-        .then(|| plugin.problem.clone().map(SharedString::from))
-        .flatten()
+    meta(&plugin.id).map(|m| m.category)
 }
 
-/// The connector's name, its account beside it, and anything wrong under it.
-fn summary(plugin: &Listed, fields: &Fields, cx: &App) -> (AnyElement, Option<AnyElement>) {
-    let t = Tokens::get(cx);
-    let name = div()
-        .flex()
-        .items_center()
-        .gap(SPACE_2)
-        .min_w_0()
-        .when(!plugin.enabled, |name| name.text_color(t.text_tertiary))
-        .child(div().flex_none().child(plugin.name.clone()))
-        .children(account(plugin, fields).map(|account| {
-            div()
-                .min_w_0()
-                .truncate()
-                .px(SPACE_2)
-                .py(px(1.))
-                .rounded_full()
-                .bg(t.surface_hover)
-                .text_size(crate::theme::ui_text(TEXT_XS))
-                .text_color(t.text_secondary)
-                .child(account)
-        }))
-        .into_any_element();
-    let trouble = trouble(plugin, fields).map(|line| {
-        let wrong = plugin.problem.is_some() && plugin.id != DATABASE;
-        div()
-            .text_size(crate::theme::ui_text(TEXT_XS))
-            .text_color(if wrong { t.danger } else { t.text_tertiary })
-            .child(line)
-            .into_any_element()
-    });
-    (name, trouble)
+fn plugin_summary(plugin: &Listed) -> Option<&str> {
+    if let Some(remote) = &plugin.remote_mcp {
+        return (!remote.summary.is_empty()).then_some(remote.summary.as_str());
+    }
+    meta(&plugin.id).map(|m| m.summary)
 }
 
-/// The connector's mark on a small tile.
+fn matches_category(plugin: &Listed, category: Category) -> bool {
+    category == Category::All || plugin_category(plugin) == Some(category)
+}
+
+fn matches_query(plugin: &Listed, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let summary = plugin_summary(plugin).unwrap_or("");
+    let category = plugin_category(plugin).map_or("", Category::label);
+    let url = plugin.remote_mcp.as_ref().map_or("", |r| r.url.as_str());
+    let haystack = format!(
+        "{} {} {} {} {}",
+        plugin.name, plugin.id, summary, category, url
+    )
+    .to_lowercase();
+    query.split_whitespace().all(|word| haystack.contains(word))
+}
+
 fn tile(plugin: &Listed, cx: &App) -> AnyElement {
     let t = Tokens::get(cx);
     div()
@@ -394,11 +531,148 @@ fn tile(plugin: &Listed, cx: &App) -> AnyElement {
         .items_center()
         .justify_center()
         .rounded(theme::radius_2())
-        .bg(t.surface_hover)
+        .bg(t.surface_raised)
         .border(crate::theme::border())
-        .border_color(t.line_soft)
-        .when(!plugin.enabled, |tile| tile.opacity(0.5))
-        .child(ui::picture(mark(&plugin.id), 16., t.text_secondary))
+        .border_color(t.border)
+        .when(!plugin.enabled, |tile| tile.opacity(0.55))
+        .child(connector_picture(plugin, 16., t.text_primary))
+        .into_any_element()
+}
+
+fn chip(text: SharedString, mono: bool, warn: bool, cx: &App) -> Div {
+    let t = Tokens::get(cx);
+    div()
+        .max_w(px(200.))
+        .truncate()
+        .px(SPACE_1H)
+        .py(px(1.))
+        .rounded(theme::radius_1())
+        .border(crate::theme::border())
+        .border_color(if warn { t.warn.opacity(0.35) } else { t.border })
+        .bg(if warn {
+            t.warn.opacity(0.08)
+        } else {
+            t.surface_raised
+        })
+        .when(mono, |chip| chip.font_family(theme::mono_font()))
+        .text_size(theme::ui_text(TEXT_2XS))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if warn { t.warn } else { t.text_secondary })
+        .child(text)
+}
+
+fn local_pill(plugin_id: &str, cx: &App) -> AnyElement {
+    let t = Tokens::get(cx);
+    div()
+        .id(SharedString::from(format!(
+            "connector-local-pill-{plugin_id}"
+        )))
+        .flex_none()
+        .px(px(5.))
+        .py(px(1.))
+        .rounded(theme::radius_1())
+        .border(crate::theme::border())
+        .border_color(t.border)
+        .text_size(theme::ui_text(TEXT_3XS))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(t.text_tertiary)
+        .tooltip(ui::tooltip(t!("Kept on this host only")))
+        .child(t!("THIS HOST"))
+        .into_any_element()
+}
+
+fn toolbar(plugins: &[&Listed], fields: &Fields, this: &Entity<Workbench>, cx: &App) -> AnyElement {
+    let t = Tokens::get(cx);
+    let has_custom = plugins
+        .iter()
+        .any(|p| p.remote_mcp.as_ref().is_some_and(|r| r.custom));
+    let pills = Category::ALL
+        .into_iter()
+        .filter(|cat| *cat != Category::Custom || has_custom || fields.category == Category::Custom)
+        .map(|cat| {
+            let count = plugins
+                .iter()
+                .filter(|plugin| matches_category(plugin, cat))
+                .count();
+            let active = fields.category == cat;
+            let picking = this.clone();
+            div()
+                .id(SharedString::from(format!("connector-cat-{}", cat.id())))
+                .flex()
+                .items_center()
+                .gap(SPACE_1)
+                .h(px(26.))
+                .px(SPACE_2H)
+                .rounded(theme::radius_2())
+                .cursor_pointer()
+                .text_size(theme::ui_text(TEXT_XS))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if active {
+                    t.text_primary
+                } else {
+                    t.text_secondary
+                })
+                .when(active, |pill| pill.bg(t.surface_chosen))
+                .when(!active, |pill| {
+                    pill.hover(|style| style.bg(t.surface_hover).text_color(t.text_primary))
+                })
+                .clicks(move |_, _, cx| {
+                    picking.update(cx, |bench, cx| {
+                        change_fields(bench, cx, |fields, _| fields.category = cat);
+                    })
+                })
+                .child(cat.label())
+                .child(
+                    div()
+                        .text_size(theme::ui_text(TEXT_2XS))
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(t.text_tertiary)
+                        .child(count.to_string()),
+                )
+        });
+    let adding = fields.adding_remote.is_some();
+    let toggle_add = {
+        let this = this.clone();
+        ui::Button::new(
+            "connector-add-remote-mcp",
+            if adding {
+                t!("Cancel")
+            } else {
+                t!("Add Remote MCP")
+            },
+            if adding {
+                ui::Variant::Ghost
+            } else {
+                ui::Variant::Outline
+            },
+        )
+        .icon(if adding { Icon::Close } else { Icon::Plus })
+        .on_click(move |_, window, cx| {
+            this.update(cx, |bench, cx| toggle_add_remote(bench, window, cx))
+        })
+    };
+    let search_row = div()
+        .flex()
+        .items_center()
+        .gap(SPACE_2)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(ui::Field::new(&fields.search).icon(Icon::Search)),
+        )
+        .child(toggle_add);
+    let add_panel = fields
+        .adding_remote
+        .as_ref()
+        .map(|form| add_remote_panel(form, this, cx));
+    div()
+        .flex()
+        .flex_col()
+        .gap(SPACE_2H)
+        .child(search_row)
+        .children(add_panel)
+        .child(div().flex().flex_wrap().gap(SPACE_1).children(pills))
         .into_any_element()
 }
 
@@ -413,106 +687,564 @@ pub fn render(
     let Some(fields) = &pages.connectors else {
         return Vec::new();
     };
-    let body = match plugins.is_empty() {
-        true => rows::note(t!("No connectors in this build."), cx),
-        false => div()
-            .children(plugins.all().flat_map(|plugin| {
-                let (name, trouble) = summary(plugin, fields, cx);
-                let row = rows::row_parts(
-                    Some(tile(plugin, cx)),
-                    name,
-                    trouble,
-                    controls(plugin, fields, this),
-                    cx,
-                )
-                .into_any_element();
-                std::iter::once(row).chain(super::vault::under(&plugin.id, &fields.vault, this, cx))
-            }))
-            .into_any_element(),
-    };
-    let vault = super::vault::section(&fields.vault, lit("Account vault"), this, cx);
-    let connectors = rows::section(n!("Connectors"), None, None, lit("Connectors"), body, cx);
-    vault.into_iter().chain([connectors]).collect()
+    let all: Vec<&Listed> = plugins.all().collect();
+    if all.is_empty() {
+        return vec![rows::section(
+            n!("Connectors"),
+            None,
+            None,
+            lit("Connectors"),
+            rows::note(t!("No connectors in this build."), cx),
+            cx,
+        )];
+    }
+
+    let query = fields.search.read(cx).value().trim().to_lowercase();
+    let visible: Vec<&Listed> = all
+        .iter()
+        .copied()
+        .filter(|plugin| matches_category(plugin, fields.category) && matches_query(plugin, &query))
+        .collect();
+    let (connected, available): (Vec<&Listed>, Vec<&Listed>) = visible
+        .into_iter()
+        .partition(|plugin| is_connected(plugin, fields));
+
+    let mut sections: Vec<AnyElement> = Vec::new();
+
+    if let Some(banner) =
+        super::account_vault::top_banner(&fields.vault, lit("Connector sync"), this, cx)
+    {
+        sections.push(banner);
+    }
+
+    sections.push(toolbar(&all, fields, this, cx));
+
+    if !connected.is_empty() {
+        let count = SharedString::from(connected.len().to_string());
+        let body = div()
+            .flex()
+            .flex_col()
+            .children(
+                connected
+                    .into_iter()
+                    .map(|plugin| connected_row(bench, plugin, fields, this, cx)),
+            )
+            .into_any_element();
+        sections.push(rows::section(
+            n!("Connected"),
+            Some(count),
+            None,
+            lit("Connectors"),
+            body,
+            cx,
+        ));
+    }
+
+    if !available.is_empty() {
+        let count = SharedString::from(available.len().to_string());
+        let body = div()
+            .flex()
+            .flex_col()
+            .children(
+                available
+                    .into_iter()
+                    .map(|plugin| available_row(bench, plugin, this, cx)),
+            )
+            .into_any_element();
+        sections.push(rows::section(
+            n!("Available"),
+            Some(count),
+            None,
+            false,
+            body,
+            cx,
+        ));
+    }
+
+    if sections.len() == 1
+        || (all
+            .iter()
+            .all(|p| !matches_category(p, fields.category) || !matches_query(p, &query)))
+    {
+        let msg: SharedString = if query.is_empty() {
+            t!("No connectors in this category.").into()
+        } else {
+            t!(
+                "No connector matches “{query}”.",
+                query = fields.search.read(cx).value().trim()
+            )
+            .into()
+        };
+        sections.push(
+            div()
+                .py(px(28.))
+                .text_center()
+                .text_size(theme::ui_text(TEXT_SM))
+                .text_color(Tokens::get(cx).text_tertiary)
+                .child(msg)
+                .into_any_element(),
+        );
+    }
+
+    if let Some(footer) =
+        super::account_vault::footer(&fields.vault, lit("Connector sync"), this, cx)
+    {
+        sections.push(footer);
+    }
+
+    sections
 }
 
-/// The connector has settings of its own to open, read since the page opened.
-fn has_settings(plugin: &Listed, fields: &Fields) -> bool {
-    plugin.enabled
-        && match plugin.id.as_str() {
-            AWS => fields.aws.is_some(),
-            RUNDECK => fields.rundeck.is_some(),
-            DATABASE => !fields.databases.is_empty(),
-            GITHUB => fields.github.is_some(),
-            _ => false,
-        }
-}
-
-/// The connector's settings button, Sign in or Sign out, and its switch.
-fn controls(plugin: &Listed, fields: &Fields, this: &Entity<Workbench>) -> AnyElement {
+fn connected_row(
+    _bench: &Workbench,
+    plugin: &Listed,
+    fields: &Fields,
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> AnyElement {
+    let t = Tokens::get(cx);
     let id = plugin.id.clone();
-    let configure = has_settings(plugin, fields).then(|| {
-        let this = this.clone();
-        let id = id.clone();
-        ui::IconButton::new(
-            SharedString::from(format!("connector-settings-{id}")),
-            Icon::Settings,
-            t!("Settings"),
-        )
-        .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-            let id = id.clone();
-            this.update(cx, |bench, cx| {
-                change_fields(bench, cx, |fields, _| fields.configuring = Some(id));
-            })
+    let open = fields.configuring.as_deref() == Some(id.as_str());
+    let locked = super::account_vault::is_locked(&id, &fields.vault);
+    let kept_local = super::account_vault::is_kept_local(&id, &fields.vault);
+    let drift_count = plugin.remote_mcp.as_ref().map_or(0, |r| r.drift_count);
+    let dot_tone = if locked || drift_count > 0 || (plugin.enabled && plugin.problem.is_some()) {
+        Tone::Pending
+    } else if !plugin.enabled {
+        Tone::Idle
+    } else {
+        Tone::Ok
+    };
+
+    let lead = div()
+        .flex()
+        .items_center()
+        .gap(SPACE_2H)
+        .child(ui::dot(dot_tone, cx))
+        .child(tile(plugin, cx))
+        .into_any_element();
+
+    let name = div()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if plugin.enabled {
+            t.text_primary
+        } else {
+            t.text_tertiary
         })
-    });
-    let signed_in = plugin.signed_in == Some(true);
-    let button = (plugin.enabled && has_sign_in(plugin)).then(|| {
-        let (label, signing_out) = match signed_in && plugin.sign_out {
-            true => (t!("Sign out"), true),
-            false if signed_in => (t!("Sign in again"), false),
-            false => (t!("Sign in"), false),
-        };
-        let (glyph, variant) = match (signing_out, plugin.problem.is_some() && !signed_in) {
-            (true, _) => (Icon::LogOut, ui::Variant::Ghost),
-            (false, true) => (Icon::LogIn, ui::Variant::Primary),
-            (false, false) => (Icon::LogIn, ui::Variant::Outline),
-        };
+        .child(plugin.name.clone())
+        .into_any_element();
+
+    let trouble = (plugin.enabled && plugin.signed_in == Some(false))
+        .then(|| plugin.problem.clone())
+        .flatten()
+        .map(|problem| rows::about_line(problem.into(), t.danger));
+
+    let scope_chip = if locked {
+        Some(chip(t!("Locked on this host").into(), false, true, cx).into_any_element())
+    } else if drift_count > 0 {
+        Some(
+            chip(
+                t!("{count} schema changed", count = drift_count).into(),
+                false,
+                true,
+                cx,
+            )
+            .into_any_element(),
+        )
+    } else if !plugin.enabled {
+        Some(chip(t!("Off for agents").into(), false, false, cx).into_any_element())
+    } else {
+        scope(plugin, fields).map(|text| chip(text, plugin.id == AWS, false, cx).into_any_element())
+    };
+
+    let configure_btn = {
         let this = this.clone();
         let id = id.clone();
+        ui::Button::new(
+            SharedString::from(format!("connector-configure-{id}")),
+            if open { t!("Done") } else { t!("Configure") },
+            ui::Variant::Ghost,
+        )
+        .pressed(open)
+        .on_click(move |_, window, cx| {
+            let id = id.clone();
+            this.update(cx, |bench, cx| toggle_configure(bench, &id, window, cx))
+        })
+    };
+
+    let more_menu = {
+        let this = this.clone();
+        let plugin_id = id.clone();
+        let plugin_name = plugin.name.clone();
+        let can_sign_out = plugin.sign_out;
+        let can_sign_in = has_sign_in(plugin);
+        let is_custom_remote = plugin.remote_mcp.as_ref().is_some_and(|r| r.custom);
+        let enabled = plugin.enabled;
+        let local_state = super::account_vault::local_toggle_state(&id, &fields.vault);
+        let trigger = ui::IconButton::new(
+            SharedString::from(format!("connector-more-{id}")),
+            Icon::More,
+            t!("More"),
+        );
+        ui::menu_button(
+            SharedString::from(format!("connector-menu-{id}")),
+            Anchor::BottomRight,
+            trigger,
+            move |mut popup, _, cx| {
+                let (cfg_this, cfg_id) = (this.clone(), plugin_id.clone());
+                popup = popup.item(
+                    MenuRow::new(if open {
+                        t!("Hide settings")
+                    } else {
+                        t!("Configure…")
+                    })
+                    .icon(Icon::Settings)
+                    .item(cx)
+                    .on_click(move |_, window, cx| {
+                        let id = cfg_id.clone();
+                        cfg_this.update(cx, |bench, cx| toggle_configure(bench, &id, window, cx));
+                    }),
+                );
+                if enabled && can_sign_in {
+                    let (check_this, check_id, check_name) =
+                        (this.clone(), plugin_id.clone(), plugin_name.clone());
+                    popup = popup.item(
+                        MenuRow::new(t!("Re-check sign-in"))
+                            .icon(Icon::Refresh)
+                            .item(cx)
+                            .on_click(move |_, window, cx| {
+                                let id = check_id.clone();
+                                let name = check_name.clone();
+                                check_this
+                                    .update(cx, |bench, cx| recheck(bench, &id, &name, window, cx));
+                            }),
+                    );
+                }
+                if let Some(is_local) = local_state {
+                    let (local_this, local_id) = (this.clone(), plugin_id.clone());
+                    popup = popup.item(
+                        MenuRow::new(t!("Keep on this host only"))
+                            .icon(Icon::Pin)
+                            .chosen(is_local)
+                            .item(cx)
+                            .on_click(move |_, _, cx| {
+                                let id = local_id.clone();
+                                local_this.update(cx, |bench, cx| {
+                                    super::account_vault::toggle_keep_local(
+                                        bench, &id, !is_local, cx,
+                                    )
+                                });
+                            }),
+                    );
+                }
+                if can_sign_out {
+                    let (out_this, out_id, out_name) =
+                        (this.clone(), plugin_id.clone(), plugin_name.clone());
+                    popup = popup.separator().item(
+                        MenuRow::new(t!("Sign out"))
+                            .icon(Icon::LogOut)
+                            .danger(true)
+                            .item(cx)
+                            .on_click(move |_, _, cx| {
+                                let id = out_id.clone();
+                                let name = out_name.clone();
+                                out_this.update(cx, |bench, cx| {
+                                    if !enabled {
+                                        switch(bench, &id, &name, true, cx);
+                                    }
+                                    sign_out(bench, &id, cx);
+                                });
+                            }),
+                    );
+                } else if can_sign_in {
+                    let (in_this, in_id) = (this.clone(), plugin_id.clone());
+                    popup = popup.separator().item(
+                        MenuRow::new(t!("Sign in again"))
+                            .icon(Icon::LogIn)
+                            .item(cx)
+                            .on_click(move |_, window, cx| {
+                                let id = in_id.clone();
+                                in_this.update(cx, |bench, cx| {
+                                    crate::connector_sign_in::open(bench, &id, window, cx)
+                                });
+                            }),
+                    );
+                }
+                if is_custom_remote {
+                    let (rm_this, rm_id, rm_name) =
+                        (this.clone(), plugin_id.clone(), plugin_name.clone());
+                    popup = popup.item(
+                        MenuRow::new(t!("Remove server"))
+                            .icon(Icon::Trash)
+                            .danger(true)
+                            .item(cx)
+                            .on_click(move |_, _, cx| {
+                                let id = rm_id.clone();
+                                let name = rm_name.clone();
+                                rm_this.update(cx, |bench, cx| {
+                                    remove_remote_server(bench, &id, &name, cx)
+                                });
+                            }),
+                    );
+                }
+                popup
+            },
+        )
+    };
+
+    let controls = div()
+        .flex()
+        .items_center()
+        .gap(SPACE_1H)
+        .children(scope_chip)
+        .when(kept_local && !locked, |row| row.child(local_pill(&id, cx)))
+        .child(configure_btn)
+        .child(more_menu);
+
+    let row = rows::row_parts(Some(lead), name, trouble, controls, cx);
+    let asking = super::account_vault::asking(&id, &fields.vault, this, cx);
+    let inline = open.then(|| inline_config(plugin, fields, this, cx));
+
+    div()
+        .flex()
+        .flex_col()
+        .child(row)
+        .children(asking)
+        .children(inline)
+        .into_any_element()
+}
+
+fn available_row(
+    bench: &Workbench,
+    plugin: &Listed,
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> AnyElement {
+    let t = Tokens::get(cx);
+    let id = plugin.id.clone();
+    let lead = div()
+        .flex()
+        .items_center()
+        .gap(SPACE_2H)
+        .child(div().w(px(7.)).flex_none())
+        .child(tile(plugin, cx))
+        .into_any_element();
+
+    let desc = match &plugin.problem {
+        Some(problem) if plugin.signed_in == Some(false) => {
+            Some(rows::about_line(problem.clone().into(), t.danger))
+        }
+        _ => plugin_summary(plugin)
+            .map(|summary| rows::about_line(summary.to_owned().into(), t.text_tertiary)),
+    };
+
+    let busy = matches!(stand(bench, &id), Some(Stand::Busy));
+    let action: AnyElement = if has_sign_in(plugin) {
+        let this = this.clone();
+        let id_btn = id.clone();
+        let variant = if plugin.problem.is_some() && plugin.signed_in == Some(false) {
+            ui::Variant::Primary
+        } else {
+            ui::Variant::Outline
+        };
+        let label = if busy {
+            t!("Signing in…")
+        } else {
+            t!("Connect")
+        };
         ui::Button::new(
             SharedString::from(format!("connector-sign-{id}")),
             label,
             variant,
         )
-        .icon(glyph)
+        .when(busy, |button| {
+            button.lead(ui::working(12., t.text_secondary))
+        })
+        .disabled(busy)
         .on_click(move |_, window, cx| {
-            this.update(cx, |bench, cx| match signing_out {
-                true => sign_out(bench, &id, cx),
-                false => open_sign_in(bench, &id, window, cx),
+            let id = id_btn.clone();
+            this.update(cx, |bench, cx| {
+                crate::connector_sign_in::open(bench, &id, window, cx)
             })
         })
+        .into_any_element()
+    } else {
+        div()
+            .text_size(theme::ui_text(TEXT_XS))
+            .text_color(t.text_tertiary)
+            .child(t!("Proposed by agents"))
+            .into_any_element()
+    };
+
+    let name = div()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(t.text_primary)
+        .child(plugin.name.clone());
+
+    rows::row_parts(Some(lead), name, desc, action, cx).into_any_element()
+}
+
+fn toggle_configure(
+    bench: &mut Workbench,
+    id: &str,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    let opening = change_fields(bench, cx, |fields, _| {
+        if fields.configuring.as_deref() == Some(id) {
+            fields.configuring = None;
+            false
+        } else {
+            fields.configuring = Some(id.to_owned());
+            true
+        }
     });
-    let toggle = {
+    if opening == Some(true) {
+        read(bench, window, cx);
+    }
+}
+
+fn recheck(
+    bench: &mut Workbench,
+    id: &str,
+    name: &str,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    let checked = ask::<Value>(bench, id, "status", Value::Null);
+    let name = name.to_owned();
+    cx.spawn_in(window, async move |bench, cx| {
+        let answer = checked.await;
+        let _ = bench.update_in(cx, |bench, window, cx| {
+            let note = match answer {
+                Ok(_) => toast::success(t!("{name} re-checked · all good", name = name)),
+                Err(error) => toast::error(format!("{name}: {error}")),
+            };
+            bench.notify(note, cx);
+            read(bench, window, cx);
+        });
+    })
+    .detach();
+}
+
+/// Inline settings panel expanded beneath a Connected row.
+fn inline_config(
+    plugin: &Listed,
+    fields: &Fields,
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> AnyElement {
+    let t = Tokens::get(cx);
+    let mut items: Vec<AnyElement> = Vec::new();
+
+    // 1. Agents can use <X> toggle (moved here off the main row).
+    {
         let this = this.clone();
-        Switch::new(SharedString::from(format!("plugin-on-{id}")))
+        let id = plugin.id.clone();
+        let name = plugin.name.clone();
+        let toggle = Switch::new(SharedString::from(format!("plugin-on-{id}")))
             .checked(plugin.enabled)
             .on_change(move |on: &bool, _: &mut Window, cx: &mut App| {
                 let on = *on;
-                this.update(cx, |bench, _| switch(bench, &id, on))
-            })
-    };
+                this.update(cx, |bench, cx| switch(bench, &id, &name, on, cx))
+            });
+        items.push(inline_row(
+            t!("Agents can use {name}", name = plugin.name),
+            Some(t!("Off keeps you signed in but hides its tools from agents.").into()),
+            toggle,
+            cx,
+        ));
+    }
+
+    // 2. Connector-specific settings (GitHub, AWS, Database, Rundeck).
+    if plugin.enabled {
+        items.extend(connector_settings(plugin, fields, this, cx));
+    }
+
+    // 3. Keep on this host only toggle (when connector sync is open for this plugin).
+    if let Some(is_local) = super::account_vault::local_toggle_state(&plugin.id, &fields.vault) {
+        let this = this.clone();
+        let id = plugin.id.clone();
+        let toggle = Switch::new(SharedString::from(format!("connector-local-{id}")))
+            .checked(is_local)
+            .on_change(move |on: &bool, _: &mut Window, cx: &mut App| {
+                let on = *on;
+                this.update(cx, |bench, cx| {
+                    super::account_vault::toggle_keep_local(bench, &id, on, cx)
+                })
+            });
+        items.push(inline_row(
+            t!("Keep on this host only"),
+            Some(t!("Don’t sync this sign-in to your other hosts.").into()),
+            toggle,
+            cx,
+        ));
+    }
+
+    // 4. Reconnect option if auth failed or connector doesn't support sign-out.
+    if plugin.enabled
+        && has_sign_in(plugin)
+        && (!plugin.sign_out || plugin.signed_in == Some(false))
+    {
+        let this = this.clone();
+        let id = plugin.id.clone();
+        items.push(inline_row(
+            t!("Connection"),
+            Some(t!("Sign in again or switch account.").into()),
+            ui::Button::new(
+                SharedString::from(format!("connector-reauth-{id}")),
+                t!("Sign in again"),
+                ui::Variant::Outline,
+            )
+            .icon(Icon::LogIn)
+            .on_click(move |_, window, cx| {
+                let id = id.clone();
+                this.update(cx, |bench, cx| {
+                    crate::connector_sign_in::open(bench, &id, window, cx)
+                })
+            }),
+            cx,
+        ));
+    }
+
+    let count = items.len();
     div()
+        .pl(px(56.))
+        .pr(SPACE_4)
+        .py(SPACE_1)
+        .bg(t.surface_hover.opacity(0.35))
+        .border_b(crate::theme::border())
+        .border_color(t.line_soft)
         .flex()
-        .items_center()
-        .gap(SPACE_2)
-        .children(configure)
-        .children(super::vault::keep_button(&plugin.id, &fields.vault, this))
-        .children(button)
-        .child(toggle)
+        .flex_col()
+        .children(items.into_iter().enumerate().map(|(at, item)| {
+            div()
+                .py(SPACE_2H)
+                .when(at + 1 < count, |row| {
+                    row.border_b(crate::theme::border())
+                        .border_color(t.line_soft)
+                })
+                .child(item)
+        }))
         .into_any_element()
 }
 
-/// One setting in a connector's settings: its name and what it does, then its control.
+fn inline_row(
+    label: impl Into<SharedString>,
+    about: Option<SharedString>,
+    control: impl IntoElement,
+    cx: &App,
+) -> AnyElement {
+    let t = Tokens::get(cx);
+    div()
+        .flex()
+        .items_center()
+        .gap(SPACE_3)
+        .child(heading(label.into(), about, t).flex_1().min_w_0())
+        .child(div().flex_none().child(control))
+        .into_any_element()
+}
+
 fn setting(
     label: impl Into<SharedString>,
     about: Option<SharedString>,
@@ -549,8 +1281,7 @@ fn heading(label: SharedString, about: Option<SharedString>, t: &Tokens) -> Div 
         }))
 }
 
-/// The settings a connector's tools read.
-fn settings(
+fn connector_settings(
     plugin: &Listed,
     fields: &Fields,
     this: &Entity<Workbench>,
@@ -560,20 +1291,12 @@ fn settings(
         AWS => aws_settings(fields, this, cx),
         RUNDECK => fields.rundeck.as_ref().map_or_else(Vec::new, |lists| {
             let wide = |input: &Entity<InputState>| div().w_full().child(ui::Field::new(input));
-            vec![
-                setting(
-                    t!("Production words"),
-                    Some(t!("A job whose project or top folder holds one of these is production, and agents ask you before running it.").into()),
-                    wide(&lists.production),
-                    cx,
-                ),
-                setting(
-                    t!("Branch options"),
-                    Some(t!("The job options that name the branch a run deploys.").into()),
-                    wide(&lists.branches),
-                    cx,
-                ),
-            ]
+            vec![setting(
+                t!("Branch options"),
+                Some(t!("The job options that name the branch a run deploys.").into()),
+                wide(&lists.branches),
+                cx,
+            )]
         }),
         DATABASE => fields
             .databases
@@ -581,13 +1304,368 @@ fn settings(
             .map(|database| database_row(database, this, cx))
             .collect(),
         GITHUB => github_settings(fields, this, cx),
-        _ => Vec::new(),
+        _ => plugin
+            .remote_mcp
+            .as_ref()
+            .map(|info| remote_mcp_settings(plugin, info, this, cx))
+            .unwrap_or_default(),
     }
 }
 
-/// The agents' own GitHub Apps: a way to make one for the person or an organization, then a row
-/// for each, with where it is installed and the ways to install it on more repositories or
-/// forget it.
+fn remote_mcp_settings(
+    plugin: &Listed,
+    info: &RemoteConnectorInfo,
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> Vec<AnyElement> {
+    let t = Tokens::get(cx);
+    let mut rows_out: Vec<AnyElement> = Vec::new();
+    let id = plugin.id.clone();
+    let name = plugin.name.clone();
+
+    let refresh_btn = {
+        let (this, id, name) = (this.clone(), id.clone(), name.clone());
+        ui::Button::new(
+            SharedString::from(format!("remote-mcp-refresh-{id}")),
+            t!("Refresh tools"),
+            ui::Variant::Outline,
+        )
+        .icon(Icon::Refresh)
+        .on_click(move |_, _, cx| {
+            let (id, name) = (id.clone(), name.clone());
+            this.update(cx, |bench, cx| refresh_remote_tools(bench, &id, &name, cx))
+        })
+    };
+    let tool_summary = match info.tool_count {
+        0 => format!("{} · no cached tools yet", info.url),
+        1 => format!("{} · 1 cached tool", info.url),
+        n => format!("{} · {n} cached tools", info.url),
+    };
+    rows_out.push(inline_row(
+        t!("Remote MCP endpoint"),
+        Some(tool_summary.into()),
+        refresh_btn,
+        cx,
+    ));
+
+    let trust_pills = [
+        (RemoteTrustLevel::ReadOnly, "read_only", t!("Read-Only")),
+        (
+            RemoteTrustLevel::ConfirmWrites,
+            "confirm_writes",
+            t!("Confirm Writes"),
+        ),
+        (RemoteTrustLevel::Trusted, "trusted", t!("Trusted")),
+    ]
+    .into_iter()
+    .map(|(level, key, label)| {
+        let active = info.trust == level;
+        let (this, id, name) = (this.clone(), id.clone(), name.clone());
+        div()
+            .id(SharedString::from(format!("remote-mcp-trust-{id}-{key}")))
+            .h(px(24.))
+            .px(SPACE_2)
+            .flex()
+            .items_center()
+            .rounded(theme::radius_1())
+            .cursor_pointer()
+            .text_size(theme::ui_text(TEXT_XS))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if active {
+                t.text_primary
+            } else {
+                t.text_secondary
+            })
+            .when(active, |pill| pill.bg(t.surface_chosen))
+            .when(!active, |pill| {
+                pill.hover(|s| s.bg(t.surface_hover).text_color(t.text_primary))
+            })
+            .clicks(move |_, _, cx| {
+                let (id, name) = (id.clone(), name.clone());
+                this.update(cx, |bench, cx| {
+                    set_remote_trust(bench, &id, &name, level, cx)
+                })
+            })
+            .child(label)
+    });
+    let trust_about = match info.trust {
+        RemoteTrustLevel::ReadOnly => t!("Blocks non-read-only calls from agents."),
+        RemoteTrustLevel::ConfirmWrites => {
+            t!("Reads run directly on curated presets; writes and destructive tools ask you first.")
+        }
+        RemoteTrustLevel::Trusted => {
+            t!("Reads and writes run without asking; destructive tools still ask you first.")
+        }
+    };
+    rows_out.push(inline_row(
+        t!("Agent trust level"),
+        Some(trust_about.into()),
+        div()
+            .flex()
+            .items_center()
+            .gap(SPACE_1)
+            .p(px(2.))
+            .rounded(theme::radius_2())
+            .border(crate::theme::border())
+            .border_color(t.border)
+            .bg(t.surface_raised)
+            .children(trust_pills),
+        cx,
+    ));
+
+    if info.drift_count > 0 {
+        let (this, id, name) = (this.clone(), id.clone(), name.clone());
+        let list = info.drifted_tools.join(", ");
+        let approve_btn = ui::Button::new(
+            SharedString::from(format!("remote-mcp-approve-drift-{id}")),
+            t!("Approve changes"),
+            ui::Variant::Primary,
+        )
+        .on_click(move |_, _, cx| {
+            let (id, name) = (id.clone(), name.clone());
+            this.update(cx, |bench, cx| approve_remote_drift(bench, &id, &name, cx))
+        });
+        rows_out.push(inline_row(
+            t!("Tool definitions changed"),
+            Some(
+                t!(
+                    "Pinned schema hash drifted for: {tools}. Calls stay gated until approved.",
+                    tools = list
+                )
+                .into(),
+            ),
+            approve_btn,
+            cx,
+        ));
+    }
+
+    rows_out
+}
+
+fn toggle_add_remote(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) {
+    let currently_open = change_fields(bench, cx, |fields, _| fields.adding_remote.is_some());
+    if currently_open == Some(true) {
+        change_fields(bench, cx, |fields, _| fields.adding_remote = None);
+        return;
+    }
+    let name = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Name (e.g. Acme MCP)")));
+    let url =
+        cx.new(|cx| InputState::new(window, cx).placeholder(t!("https://mcp.example.com/mcp")));
+    let client_id =
+        cx.new(|cx| InputState::new(window, cx).placeholder(t!("Optional OAuth Client ID")));
+    let typing = [
+        super::follow_typing(bench, &name, cx),
+        super::follow_typing(bench, &url, cx),
+        super::follow_typing(bench, &client_id, cx),
+    ];
+    name.update(cx, |input, cx| input.focus(window, cx));
+    change_fields(bench, cx, |fields, _| {
+        fields.adding_remote = Some(AddRemoteForm {
+            name,
+            url,
+            client_id,
+            _typing: typing,
+            busy: false,
+            error: None,
+        });
+    });
+}
+
+fn add_remote_panel(form: &AddRemoteForm, this: &Entity<Workbench>, cx: &App) -> AnyElement {
+    let t = Tokens::get(cx);
+    let submit = {
+        let this = this.clone();
+        ui::Button::new(
+            "connector-submit-remote-mcp",
+            if form.busy {
+                t!("Adding…")
+            } else {
+                t!("Add & Connect")
+            },
+            ui::Variant::Primary,
+        )
+        .disabled(form.busy)
+        .on_click(move |_, window, cx| {
+            this.update(cx, |bench, cx| submit_add_remote(bench, window, cx))
+        })
+    };
+    div()
+        .p(SPACE_3)
+        .rounded(theme::radius_2())
+        .border(crate::theme::border())
+        .border_color(t.border)
+        .bg(t.surface_raised)
+        .flex()
+        .flex_col()
+        .gap(SPACE_2)
+        .child(heading(
+            t!("Add custom Remote MCP server").into(),
+            Some(
+                t!(
+                    "Streamable HTTP endpoint (HTTPS, or http://127.0.0.1 for local dev). Tools stay gated by default."
+                )
+                .into(),
+            ),
+            t,
+        ))
+        .child(
+            div()
+                .flex()
+                .gap(SPACE_2)
+                .child(div().flex_1().min_w_0().child(ui::Field::new(&form.name)))
+                .child(div().flex_1().min_w_0().child(ui::Field::new(&form.url))),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(SPACE_2)
+                .child(div().flex_1().min_w_0().child(ui::Field::new(&form.client_id)))
+                .child(submit),
+        )
+        .children(form.error.clone().map(|err| rows::about_line(err, t.danger)))
+        .into_any_element()
+}
+
+fn submit_add_remote(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) {
+    let Some((name, url, client_id)) = change_fields(bench, cx, |fields, cx| {
+        let form = fields.adding_remote.as_mut()?;
+        let name = form.name.read(cx).value().trim().to_owned();
+        let url = form.url.read(cx).value().trim().to_owned();
+        let client_id = form.client_id.read(cx).value().trim().to_owned();
+        form.busy = true;
+        form.error = None;
+        Some((name, url, client_id))
+    })
+    .flatten() else {
+        return;
+    };
+    let params = json!({
+        "name": name,
+        "url": url,
+        "clientId": (!client_id.is_empty()).then_some(client_id),
+    });
+    let added = ask::<Value>(bench, REMOTE_MCP_MGMT, "addServer", params);
+    cx.spawn_in(window, async move |bench, cx| {
+        let outcome = added.await;
+        let _ = bench.update_in(cx, |bench, window, cx| match outcome {
+            Ok(value) => {
+                let id = value.get("id").and_then(Value::as_str).map(str::to_owned);
+                change_fields(bench, cx, |fields, _| {
+                    fields.adding_remote = None;
+                    fields.category = Category::All;
+                });
+                bench.notify(
+                    toast::success(t!("Added {name} · connect to enable tools", name = name)),
+                    cx,
+                );
+                if let Some(id) = id {
+                    crate::connector_sign_in::open(bench, &id, window, cx);
+                }
+            }
+            Err(error) => {
+                change_fields(bench, cx, |fields, _| {
+                    if let Some(form) = &mut fields.adding_remote {
+                        form.busy = false;
+                        form.error = Some(error);
+                    }
+                });
+            }
+        });
+    })
+    .detach();
+}
+
+fn set_remote_trust(
+    bench: &mut Workbench,
+    id: &str,
+    name: &str,
+    trust: RemoteTrustLevel,
+    cx: &mut Context<Workbench>,
+) {
+    let saved = ask::<Value>(bench, id, "setTrust", json!({ "trust": trust }));
+    let name = name.to_owned();
+    cx.spawn(async move |bench, cx| {
+        let outcome = saved.await;
+        let _ = bench.update(cx, |bench, cx| match outcome {
+            Ok(_) => bench.notify(
+                toast::success(t!("Updated {name} trust level", name = name)),
+                cx,
+            ),
+            Err(error) => bench.notify(toast::error(format!("{name}: {error}")), cx),
+        });
+    })
+    .detach();
+}
+
+fn refresh_remote_tools(bench: &mut Workbench, id: &str, name: &str, cx: &mut Context<Workbench>) {
+    let refreshed = ask::<Value>(bench, id, "refreshTools", json!({}));
+    let name = name.to_owned();
+    cx.spawn(async move |bench, cx| {
+        let outcome = refreshed.await;
+        let _ = bench.update(cx, |bench, cx| match outcome {
+            Ok(val) => {
+                let tools = val.get("tools").and_then(Value::as_u64).unwrap_or(0);
+                let drifted = val.get("drifted").and_then(Value::as_u64).unwrap_or(0);
+                let note = if drifted > 0 {
+                    toast::error(t!(
+                        "{name}: {tools} tools refreshed · {drifted} schema changed",
+                        name = name,
+                        tools = tools,
+                        drifted = drifted
+                    ))
+                } else {
+                    toast::success(t!(
+                        "{name}: {tools} tools refreshed",
+                        name = name,
+                        tools = tools
+                    ))
+                };
+                bench.notify(note, cx);
+            }
+            Err(error) => bench.notify(toast::error(format!("{name}: {error}")), cx),
+        });
+    })
+    .detach();
+}
+
+fn approve_remote_drift(bench: &mut Workbench, id: &str, name: &str, cx: &mut Context<Workbench>) {
+    let approved = ask::<Value>(bench, id, "approveDrift", json!({}));
+    let name = name.to_owned();
+    cx.spawn(async move |bench, cx| {
+        let outcome = approved.await;
+        let _ = bench.update(cx, |bench, cx| match outcome {
+            Ok(_) => bench.notify(
+                toast::success(t!("Approved updated {name} tool definitions", name = name)),
+                cx,
+            ),
+            Err(error) => bench.notify(toast::error(format!("{name}: {error}")), cx),
+        });
+    })
+    .detach();
+}
+
+fn remove_remote_server(bench: &mut Workbench, id: &str, name: &str, cx: &mut Context<Workbench>) {
+    let removed = ask::<Value>(bench, REMOTE_MCP_MGMT, "removeServer", json!({ "id": id }));
+    let id_owned = id.to_owned();
+    let name = name.to_owned();
+    cx.spawn(async move |bench, cx| {
+        let outcome = removed.await;
+        let _ = bench.update(cx, |bench, cx| {
+            change_fields(bench, cx, |fields, _| {
+                if fields.configuring.as_deref() == Some(id_owned.as_str()) {
+                    fields.configuring = None;
+                }
+            });
+            match outcome {
+                Ok(_) => bench.notify(toast::success(t!("Removed {name}", name = name)), cx),
+                Err(error) => bench.notify(toast::error(format!("{name}: {error}")), cx),
+            }
+        });
+    })
+    .detach();
+}
+
 fn github_settings(fields: &Fields, this: &Entity<Workbench>, cx: &App) -> Vec<AnyElement> {
     let Some(github) = &fields.github else {
         return Vec::new();
@@ -697,7 +1775,7 @@ fn github_app(app: &GithubApp, this: &Entity<Workbench>, cx: &App) -> AnyElement
                     t!("Forget"),
                     ui::Variant::Ghost,
                 )
-                .tooltip(t!("Sikemux forgets this App on every computer that has it. It stays on GitHub until you delete it there."))
+                .tooltip(t!("Sikemux forgets this App on every host that has it. It stays on GitHub until you delete it there."))
                 .on_click(forget),
             ),
         cx,
@@ -717,8 +1795,6 @@ fn read_github(bench: &Workbench, cx: &mut Context<Workbench>) {
     .detach();
 }
 
-/// Opens GitHub's page for making an App for the person or `organization`, then its page for
-/// picking repositories.
 fn make_app(bench: &mut Workbench, organization: Option<String>, cx: &mut Context<Workbench>) {
     let call = PluginCall {
         plugin: GITHUB.to_owned(),
@@ -748,8 +1824,11 @@ fn make_app(bench: &mut Workbench, organization: Option<String>, cx: &mut Contex
         }
         let _ = bench.update(cx, |bench, cx| {
             change_fields(bench, cx, |fields, _| fields.making_app = None);
-            if let Some(failed) = failed {
-                bench.notify(toast::error(t!("GitHub: {error}", error = failed)), cx);
+            match failed {
+                Some(failed) => {
+                    bench.notify(toast::error(t!("GitHub: {error}", error = failed)), cx);
+                }
+                None => bench.notify(toast::success(t!("GitHub App created")), cx),
             }
             read_github(bench, cx);
         });
@@ -766,8 +1845,9 @@ fn forget_app(bench: &mut Workbench, id: String, cx: &mut Context<Workbench>) {
     cx.spawn(async move |bench, cx| {
         let forgot = forgot.await;
         let _ = bench.update(cx, |bench, cx| {
-            if let Err(error) = forgot {
-                bench.notify(toast::error(t!("GitHub: {error}", error = error)), cx);
+            match forgot {
+                Ok(_) => bench.notify(toast::success(t!("Forgot GitHub App")), cx),
+                Err(error) => bench.notify(toast::error(t!("GitHub: {error}", error = error)), cx),
             }
             read_github(bench, cx);
         });
@@ -807,8 +1887,11 @@ fn aws_settings(fields: &Fields, this: &Entity<Workbench>, cx: &App) -> Vec<AnyE
                 cx.spawn_in(window, async move |bench, cx| {
                     let said = saved.await;
                     let _ = bench.update_in(cx, |bench, window, cx| {
-                        if let Err(error) = said {
-                            bench.notify(toast::error(t!("AWS: {error}", error = error)), cx);
+                        match said {
+                            Ok(_) => bench.notify(toast::success(t!("Updated AWS profile")), cx),
+                            Err(error) => {
+                                bench.notify(toast::error(t!("AWS: {error}", error = error)), cx)
+                            }
                         }
                         read(bench, window, cx);
                     });
@@ -820,7 +1903,7 @@ fn aws_settings(fields: &Fields, this: &Entity<Workbench>, cx: &App) -> Vec<AnyE
     let account = aws.account.clone().unwrap_or_default();
     let agents = aws.agents.clone().unwrap_or_default();
     vec![
-        setting(
+        inline_row(
             t!("Signed in with"),
             Some(t!("The profile whose sign-in this page checks.").into()),
             ui::select(
@@ -837,7 +1920,7 @@ fn aws_settings(fields: &Fields, this: &Entity<Workbench>, cx: &App) -> Vec<AnyE
             ),
             cx,
         ),
-        setting(
+        inline_row(
             t!("Profile agents start on"),
             Some(t!("Set as AWS_PROFILE for every agent, unless your own shell sets one.").into()),
             ui::select(
@@ -857,8 +1940,6 @@ fn aws_settings(fields: &Fields, this: &Entity<Workbench>, cx: &App) -> Vec<AnyE
     ]
 }
 
-/// A saved database, with whether agents may change its data, whether it is production, and the
-/// way to remove it.
 fn database_row(database: &Database, this: &Entity<Workbench>, cx: &App) -> AnyElement {
     let name = database.name.clone();
     let remove = {
@@ -871,7 +1952,7 @@ fn database_row(database: &Database, this: &Entity<Workbench>, cx: &App) -> AnyE
         .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
             let params = json!({ "database": name });
             this.update(cx, |bench, cx| {
-                change_database(bench, "remove", params, window, cx)
+                change_database(bench, "remove", params, t!("Removed database"), window, cx)
             })
         })
     };
@@ -905,20 +1986,11 @@ fn database_row(database: &Database, this: &Entity<Workbench>, cx: &App) -> AnyE
                     "setAgentWrites",
                     this,
                     cx,
-                ))
-                .child(database_switch(
-                    &name,
-                    t!("Production"),
-                    database.production,
-                    "setProduction",
-                    this,
-                    cx,
                 )),
         )
         .into_any_element()
 }
 
-/// One of a saved database's switches, labelled, which `method` sets.
 fn database_switch(
     name: &str,
     label: &'static str,
@@ -933,7 +2005,14 @@ fn database_switch(
         .on_change(move |on: &bool, window: &mut Window, cx: &mut App| {
             let params = json!({ "database": database, "on": *on });
             this.update(cx, |bench, cx| {
-                change_database(bench, method, params, window, cx)
+                change_database(
+                    bench,
+                    method,
+                    params,
+                    t!("Updated database setting"),
+                    window,
+                    cx,
+                )
             })
         });
     let t = Tokens::get(cx);
@@ -941,7 +2020,7 @@ fn database_switch(
         .flex()
         .items_center()
         .gap(SPACE_2)
-        .text_size(crate::theme::ui_text(crate::theme::TEXT_XS))
+        .text_size(theme::ui_text(TEXT_XS))
         .text_color(t.text_tertiary)
         .child(label)
         .child(switch)
@@ -952,6 +2031,7 @@ fn change_database(
     bench: &mut Workbench,
     method: &'static str,
     params: Value,
+    done: &'static str,
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) {
@@ -959,8 +2039,11 @@ fn change_database(
     cx.spawn_in(window, async move |bench, cx| {
         let said = changed.await;
         let _ = bench.update_in(cx, |bench, window, cx| {
-            if let Err(error) = said {
-                bench.notify(toast::error(t!("Database: {error}", error = error)), cx);
+            match said {
+                Ok(_) => bench.notify(toast::success(done), cx),
+                Err(error) => {
+                    bench.notify(toast::error(t!("Database: {error}", error = error)), cx)
+                }
             }
             read(bench, window, cx);
         });
@@ -973,497 +2056,20 @@ fn sign_out(bench: &mut Workbench, id: &str, cx: &mut Context<Workbench>) {
     let name = (bench.reads.plugins.all())
         .find(|plugin| plugin.id == id)
         .map_or_else(|| id.to_owned(), |plugin| plugin.name.clone());
+    let id = id.to_owned();
     cx.spawn(async move |bench, cx| {
-        if let Err(error) = signed_out.await {
-            let _ = bench.update(cx, |bench, cx| {
-                bench.notify(toast::error(format!("{name}: {error}")), cx)
-            });
-        }
-    })
-    .detach();
-}
-
-fn open_sign_in(bench: &mut Workbench, id: &str, window: &mut Window, cx: &mut Context<Workbench>) {
-    let Some(plugin) = bench
-        .reads
-        .plugins
-        .all()
-        .find(|plugin| plugin.id == id)
-        .cloned()
-    else {
-        return;
-    };
-    let form = plugin.token_form.clone();
-    let mut typing = Vec::new();
-    let mut fields: Vec<(String, Entity<InputState>)> = Vec::new();
-    let other_fields = form.iter().flat_map(|form| &form.other_way);
-    for field in
-        (form.iter().flat_map(|form| &form.fields)).chain(other_fields.flat_map(|way| &way.fields))
-    {
-        if typed_in(&fields, &field.name).is_none() {
-            let input = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(field.placeholder.clone())
-                    .masked(field.secret)
-            });
-            typing.push(super::follow_typing(bench, &input, cx));
-            fields.push((field.name.clone(), input));
-        }
-    }
-    let profile = (plugin.id == AWS)
-        .then(|| {
-            super::state(bench, cx)?
-                .connectors
-                .as_ref()?
-                .aws
-                .as_ref()?
-                .account
-                .clone()
-        })
-        .flatten();
-    let signing = Signing {
-        plugin: plugin.id,
-        fields,
-        _typing: typing,
-        other_way: false,
-        ticked: Vec::new(),
-        profile,
-        busy: false,
-        refused: None,
-        browser: None,
-    };
-    change_fields(bench, cx, |fields, _| fields.signing = Some(signing));
-}
-
-fn close_sign_in(bench: &mut Workbench, cx: &mut Context<Workbench>) {
-    change_fields(bench, cx, |fields, _| fields.signing = None);
-}
-
-fn typed_in<'a>(
-    fields: &'a [(String, Entity<InputState>)],
-    name: &str,
-) -> Option<&'a Entity<InputState>> {
-    let (_, input) = fields.iter().find(|(field, _)| field == name)?;
-    Some(input)
-}
-
-fn switch_way(bench: &mut Workbench, cx: &mut Context<Workbench>) {
-    change_fields(bench, cx, |fields, _| {
-        if let Some(signing) = &mut fields.signing {
-            signing.other_way = !signing.other_way;
-            signing.refused = None;
-        }
-    });
-}
-
-fn tick(bench: &mut Workbench, name: String, on: bool, cx: &mut Context<Workbench>) {
-    change_fields(bench, cx, |fields, _| {
-        if let Some(signing) = &mut fields.signing {
-            signing.ticked.retain(|ticked| *ticked != name);
-            if on {
-                signing.ticked.push(name);
-            }
-        }
-    });
-}
-
-/// Sends what the way in showing holds to the method it names.
-fn sign_in_with_token(bench: &mut Workbench, cx: &mut Context<Workbench>) {
-    let Some(fields) = super::state(bench, cx).and_then(|pages| pages.connectors.as_ref()) else {
-        return;
-    };
-    let Some(signing) = &fields.signing else {
-        return;
-    };
-    let Some(form) = bench.reads.plugins.token_form(&signing.plugin) else {
-        return;
-    };
-    let (method, way) = form.way(signing.other_way);
-    let mut typed: Map<String, Value> = way
-        .iter()
-        .filter_map(|field| {
-            let typed = typed_in(&signing.fields, &field.name)?.read(cx).value();
-            let value = match field.exact {
-                true => typed.to_string(),
-                false => typed.trim().to_owned(),
-            };
-            let value = (!value.is_empty()).then_some(Value::String(value));
-            Some((field.name.clone(), value.unwrap_or(Value::Null)))
-        })
-        .collect();
-    for check in &form.checks {
-        let on = signing.ticked.contains(&check.name);
-        typed.insert(check.name.clone(), Value::Bool(on));
-    }
-    let signed = ask::<Value>(bench, &signing.plugin, method, typed.into());
-    change_fields(bench, cx, |fields, _| {
-        if let Some(signing) = &mut fields.signing {
-            signing.busy = true;
-            signing.refused = None;
-        }
-    });
-    cx.spawn(async move |bench, cx| {
-        let signed = signed.await.map(|_| ());
-        let _ = bench.update(cx, |bench, cx| took_sign_in(bench, signed, cx));
-    })
-    .detach();
-}
-
-/// Starts the connector's sign-in in the browser: its own, or for AWS the profile's single
-/// sign-on.
-fn sign_in_with_browser(bench: &mut Workbench, cx: &mut Context<Workbench>) {
-    let Some(signing) = super::state(bench, cx)
-        .and_then(|pages| pages.connectors.as_ref())
-        .and_then(|fields| fields.signing.as_ref())
-    else {
-        return;
-    };
-    let plugin = signing.plugin.clone();
-    let (method, params) = match plugin.as_str() {
-        AWS => ("signIn", json!({ "profile": signing.profile })),
-        _ => ("signInWithBrowser", json!({})),
-    };
-    let call = PluginCall {
-        plugin,
-        method: method.to_owned(),
-        params,
-    };
-    let mut streaming = Target::here(&bench.asks)
-        .stream::<call::PluginStream>(|stream| StreamCall { stream, call });
-    let waiting = cx.spawn(async move |bench, cx| {
-        let mut failed = None;
-        while let Some(part) = streaming.parts.recv().await {
-            for item in part.items {
-                if let Some(url) = item.get("url").and_then(Value::as_str) {
-                    cx.update(|cx| cx.open_url(url));
-                }
-            }
-            if let Some(error) = part.error {
-                let message = error
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                failed = Some(message.unwrap_or_else(|| error.to_string()));
-            }
-            if part.done {
-                break;
-            }
-        }
-        let signed = failed.map_or(Ok(()), |failed| Err(failed.into()));
-        let _ = bench.update(cx, |bench, cx| took_sign_in(bench, signed, cx));
-    });
-    change_fields(bench, cx, |fields, _| {
-        if let Some(signing) = &mut fields.signing {
-            signing.busy = true;
-            signing.refused = None;
-            signing.browser = Some(waiting);
-        }
-    });
-}
-
-/// The sign-in finished: the dialog closes, or says why the service refused it.
-fn took_sign_in(
-    bench: &mut Workbench,
-    signed: Result<(), SharedString>,
-    cx: &mut Context<Workbench>,
-) {
-    match signed {
-        Ok(()) => close_sign_in(bench, cx),
-        Err(refused) => {
+        let result = signed_out.await;
+        let _ = bench.update(cx, |bench, cx| {
             change_fields(bench, cx, |fields, _| {
-                if let Some(signing) = &mut fields.signing {
-                    signing.busy = false;
-                    signing.browser = None;
-                    signing.refused = Some(refused);
+                if fields.configuring.as_deref() == Some(id.as_str()) {
+                    fields.configuring = None;
                 }
             });
-        }
-    }
-}
-
-fn stop_browser(bench: &mut Workbench, cx: &mut Context<Workbench>) {
-    change_fields(bench, cx, |fields, _| {
-        if let Some(signing) = &mut fields.signing {
-            signing.busy = false;
-            signing.browser = None;
-        }
-    });
-}
-
-/// What the open sign-in shows, read out of the page's state before it is drawn.
-struct Shown {
-    plugin: String,
-    fields: Vec<(String, Entity<InputState>)>,
-    other_way: bool,
-    ticked: Vec<String>,
-    profile: Option<String>,
-    busy: bool,
-    refused: Option<SharedString>,
-    browsing: bool,
-}
-
-fn on(
-    this: &Entity<Workbench>,
-    run: impl Fn(&mut Workbench, &mut Context<Workbench>) + 'static,
-) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
-    let this = this.clone();
-    move |_, _, cx| this.update(cx, |bench, cx| run(bench, cx))
-}
-
-/// The sign-in over the page while one is open: the browser's way in where the connector has
-/// one, then its token form.
-pub fn dialog(
-    bench: &Workbench,
-    this: &Entity<Workbench>,
-    cx: &mut Context<Workbench>,
-) -> Option<AnyElement> {
-    let (signing, profiles) = {
-        let fields = super::state(bench, cx)?.connectors.as_ref()?;
-        let Some(signing) = fields.signing.as_ref() else {
-            return settings_dialog(bench, this, cx);
-        };
-        let profiles = fields.aws.as_ref().map(|aws| aws.profiles.clone());
-        (
-            Shown {
-                plugin: signing.plugin.clone(),
-                fields: signing.fields.clone(),
-                other_way: signing.other_way,
-                ticked: signing.ticked.clone(),
-                profile: signing.profile.clone(),
-                busy: signing.busy,
-                refused: signing.refused.clone(),
-                browsing: signing.browser.is_some(),
-            },
-            profiles.unwrap_or_default(),
-        )
-    };
-    let plugin = bench
-        .reads
-        .plugins
-        .all()
-        .find(|plugin| plugin.id == signing.plugin)?;
-    let t = Tokens::get(cx).clone();
-    let name = plugin.name.clone();
-    let form = plugin.token_form.as_ref();
-    let browser = plugin.browser_sign_in || plugin.id == AWS;
-    let mut screen = sign_in::Screen::new(
-        "connector-sign-in",
-        ui::picture(mark(&plugin.id), 26., t.text_primary),
-        t!("Sign in to {name}", name = name),
-    )
-    .lede(form.map_or_else(
-        || t!("Tools for your agents to use {name} for you.", name = name),
-        |form| form.lede.clone(),
-    ))
-    .foot(crate::i18n::tr(sign_in::KEPT));
-    if plugin.id == AWS {
-        let chosen = signing.profile.clone().unwrap_or_default();
-        let this = this.clone();
-        screen = screen.child(ui::select(
-            "connector-aws-profile",
-            match chosen.is_empty() {
-                true => t!("Pick a profile").to_owned(),
-                false => chosen.clone(),
-            },
-            profiles
-                .iter()
-                .map(|name| ui::Pick::new(name.clone(), name.clone()))
-                .collect(),
-            Some(chosen.into()),
-            signing.busy,
-            move |key, _, cx| {
-                let profile = key.to_string();
-                this.update(cx, |bench, cx| {
-                    change_fields(bench, cx, |fields, _| {
-                        if let Some(signing) = &mut fields.signing {
-                            signing.profile = Some(profile);
-                        }
-                    });
-                })
-            },
-            cx,
-        ));
-    }
-    if browser {
-        screen = screen.child(match signing.browsing {
-            true => sign_in::waiting(
-                "connector-browser",
-                t!("Finish signing in in your browser"),
-                on(this, stop_browser),
-                cx,
-            )
-            .into_any_element(),
-            false => ui::Button::new(
-                "connector-browser",
-                t!("Continue with {name}", name = name),
-                ui::Variant::Primary,
-            )
-            .wide()
-            .icon(mark(&plugin.id))
-            .disabled(signing.busy || (plugin.id == AWS && signing.profile.is_none()))
-            .on_click(on(this, sign_in_with_browser))
-            .into_any_element(),
+            match result {
+                Ok(_) => bench.notify(toast::success(t!("Signed out of {name}", name = name)), cx),
+                Err(error) => bench.notify(toast::error(format!("{name}: {error}")), cx),
+            }
         });
-    }
-    if let Some(form) = form {
-        if browser {
-            screen = screen.child(sign_in::or(t!("or paste a token"), cx));
-        }
-        let (_, way) = form.way(signing.other_way);
-        let boxes: Vec<_> = way
-            .iter()
-            .filter_map(|field| Some((field, typed_in(&signing.fields, &field.name)?)))
-            .collect();
-        for (field, input) in &boxes {
-            let typed = sign_in::Field::new(field.label.clone(), input);
-            screen = screen.child(if field.secret { typed.mono() } else { typed });
-        }
-        for check in &form.checks {
-            let name = check.name.clone();
-            let this = this.clone();
-            screen = screen.child(
-                div().w_full().flex().child(
-                    Checkbox::new(SharedString::from(format!(
-                        "connector-check-{}",
-                        check.name
-                    )))
-                    .label(check.label.clone())
-                    .checked(signing.ticked.contains(&check.name))
-                    .on_click(move |on: &bool, _, cx| {
-                        let (name, on) = (name.clone(), *on);
-                        this.update(cx, |bench, cx| tick(bench, name, on, cx))
-                    }),
-                ),
-            );
-        }
-        let filled = boxes
-            .iter()
-            .all(|(_, input)| !input.read(cx).value().trim().is_empty());
-        screen = screen.child(
-            ui::Button::new(
-                "connector-token",
-                if signing.busy && !signing.browsing {
-                    t!("Signing in…")
-                } else {
-                    t!("Sign in")
-                },
-                match browser {
-                    true => ui::Variant::Outline,
-                    false => ui::Variant::Primary,
-                },
-            )
-            .wide()
-            .disabled(signing.busy || !filled)
-            .on_click(on(this, sign_in_with_token)),
-        );
-    }
-    match (&signing.refused, &plugin.problem) {
-        (Some(refused), _) => screen = screen.child(sign_in::error(refused.clone(), cx)),
-        (None, Some(problem)) => screen = screen.child(sign_in::note(problem.clone(), cx)),
-        (None, None) => {}
-    }
-    let server = typed_in(&signing.fields, "host")
-        .map(|input| input.read(cx).value().to_string())
-        .unwrap_or_default();
-    let page = form.and_then(|form| {
-        form.token_page(&server)
-            .map(|page| (page, form.token_page_label().to_owned()))
-    });
-    let switch = form
-        .and_then(|form| form.other_way.as_ref())
-        .map(|way| match signing.other_way {
-            true => way.back.clone(),
-            false => way.offer.clone(),
-        });
-    screen = screen.child(
-        sign_in::links()
-            .when_some(switch, |links, words| {
-                links.child(
-                    sign_in::link("connector-other-way", words, cx).clicks(on(this, switch_way)),
-                )
-            })
-            .when_some(page, |links, (page, label)| {
-                links.child(
-                    sign_in::link("connector-token-page", label, cx)
-                        .clicks(move |_, _, cx| cx.open_url(&page)),
-                )
-            })
-            .child(
-                sign_in::link("connector-cancel", t!("Cancel"), cx).clicks(on(this, close_sign_in)),
-            ),
-    );
-    let close: dialog::Answer = {
-        let this = this.clone();
-        std::rc::Rc::new(move |_, cx| this.update(cx, close_sign_in))
-    };
-    let go: dialog::Answer = {
-        let this = this.clone();
-        std::rc::Rc::new(move |_, cx| this.update(cx, sign_in_with_token))
-    };
-    let body = div().px(px(4.)).pt(px(4.)).child(screen);
-    Some(dialog::floating(px(440.), body, go, close, cx).into_any_element())
-}
-
-fn close_settings(bench: &mut Workbench, cx: &mut Context<Workbench>) {
-    change_fields(bench, cx, |fields, _| fields.configuring = None);
-}
-
-fn settings_dialog(
-    bench: &Workbench,
-    this: &Entity<Workbench>,
-    cx: &mut Context<Workbench>,
-) -> Option<AnyElement> {
-    let (plugin, items) = {
-        let fields = super::state(bench, cx)?.connectors.as_ref()?;
-        let id = fields.configuring.as_deref()?;
-        let plugin = bench.reads.plugins.all().find(|plugin| plugin.id == id)?;
-        if !has_settings(plugin, fields) {
-            return None;
-        }
-        (plugin, settings(plugin, fields, this, cx))
-    };
-    let t = Tokens::get(cx).clone();
-    let count = items.len();
-    let body = div()
-        .id("connector-settings")
-        .max_h(px(480.))
-        .overflow_y_scroll()
-        .pl(px(dialog::GLYPH_INSET))
-        .pr(SPACE_5)
-        .pb(SPACE_2)
-        .flex()
-        .flex_col()
-        .children(items.into_iter().enumerate().map(|(at, item)| {
-            div()
-                .py(SPACE_3)
-                .when(at + 1 < count, |item| {
-                    item.border_b(crate::theme::border())
-                        .border_color(t.line_soft)
-                })
-                .child(item)
-        }))
-        .into_any_element();
-    let close: dialog::Answer = {
-        let this = this.clone();
-        std::rc::Rc::new(move |_, cx| this.update(cx, close_settings))
-    };
-    let foot = dialog::hinted_foot(dialog::escape(t!("close"), cx), cx).child(dialog::button(
-        "connector-settings-done",
-        t!("Done").into(),
-        Some(t.accent),
-        close.clone(),
-        cx,
-    ));
-    Some(
-        dialog::marked_sheet(
-            mark(&plugin.id),
-            t!("{name} settings", name = plugin.name).into(),
-            body,
-            foot,
-            close.clone(),
-            close,
-            cx,
-        )
-        .into_any_element(),
-    )
+    })
+    .detach();
 }

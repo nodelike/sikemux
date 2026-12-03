@@ -122,6 +122,8 @@ pub(super) fn unnamed(rule: &MemoryRule) -> MemoryRule {
     if let Some(moved) = &mut rule.moved {
         moved.by.person = None;
     }
+    rule.sync_id = None;
+    rule.updated_at = None;
     rule
 }
 
@@ -134,9 +136,14 @@ pub(super) fn as_shared(known: &Knowledge) -> Knowledge {
         moved.by.person = None;
     }
     known.checked = None;
-    if matches!(known.stale, Some(Stale::Failed { .. })) {
+    if matches!(
+        known.stale,
+        Some(Stale::Failed { .. } | Stale::CodeChanged { .. })
+    ) {
         known.stale = None;
     }
+    known.sync_id = None;
+    known.updated_at = None;
     known
 }
 
@@ -150,8 +157,9 @@ fn with_local_checks(knowledge: Vec<Knowledge>, had: &[Knowledge]) -> Vec<Knowle
             if let Some(tested) = tested {
                 known.checked = tested.checked.clone();
                 if known.stale.is_none() {
-                    known.stale = (tested.stale.clone())
-                        .filter(|stale| matches!(stale, Stale::Failed { .. }));
+                    known.stale = (tested.stale.clone()).filter(|stale| {
+                        matches!(stale, Stale::Failed { .. } | Stale::CodeChanged { .. })
+                    });
                 }
             }
             known
@@ -302,7 +310,7 @@ async fn sync(core: &Arc<Core>) {
     let Some(Sharing {
         shared,
         shut,
-        unheard,
+        aside,
         orgs,
     }) = sharing
     else {
@@ -311,7 +319,7 @@ async fn sync(core: &Arc<Core>) {
     {
         let memory = core.memory();
         let mut state = memory.state.locked();
-        end(core, &mut state, &shared, &unheard);
+        end(core, &mut state, &shared, &aside);
         let reshut = state.shut != shut;
         let cleared = super::waiting::follow_shares(core, &mut state, &orgs);
         state.shared = shared.clone();
@@ -346,9 +354,9 @@ struct Sharing {
     shared: HashMap<String, Shared>,
     /// Those whose org's vault this host cannot open, with the org's name.
     shut: HashMap<String, String>,
-    /// The orgs whose vault this host holds no key to and has not heard from yet, whose projects
-    /// are in neither map.
-    unheard: HashSet<String>,
+    /// The orgs whose vault this host holds no key to and has not heard from yet, and those it
+    /// doesn't show, whose projects are in neither map.
+    aside: HashSet<String>,
     /// The org each project open here is shared with, by its store's key, whether or not this
     /// host can open its vault.
     orgs: HashMap<String, String>,
@@ -368,7 +376,7 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
             }
         }
     }
-    let (mut shared, mut shut, mut unheard) = (HashMap::new(), HashMap::new(), HashSet::new());
+    let (mut shared, mut shut, mut aside) = (HashMap::new(), HashMap::new(), HashSet::new());
     let mut shared_orgs = HashMap::new();
     for identity in (core.workspaces().projects().into_iter()).filter_map(|known| known.identity) {
         let project = crate::server::shares::key(&identity);
@@ -384,6 +392,10 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
         ) else {
             continue;
         };
+        if org.hidden {
+            aside.insert(list.org.clone());
+            continue;
+        }
         match vault::holds_key(core, &list.org) {
             Some(true) => {}
             Some(false) => {
@@ -391,7 +403,7 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
                 continue;
             }
             None => {
-                unheard.insert(list.org.clone());
+                aside.insert(list.org.clone());
                 continue;
             }
         }
@@ -421,20 +433,20 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
     Some(Sharing {
         shared,
         shut,
-        unheard,
+        aside,
         orgs: shared_orgs,
     })
 }
 
 /// Ends each org's store kept here that no project open here is shared with any more, leaving
-/// those of `unheard` orgs alone: what this account's person put there comes back to the project's
+/// those of `aside` orgs alone: what this account's person put there comes back to the project's
 /// own store, and the rest goes.
-fn end(core: &Core, state: &mut State, now: &HashMap<String, Shared>, unheard: &HashSet<String>) {
+fn end(core: &Core, state: &mut State, now: &HashMap<String, Shared>, aside: &HashSet<String>) {
     let open: HashSet<String> = now.values().map(Shared::key).collect();
     let waits = |key: &str| {
         (key.strip_prefix("org:")
             .and_then(|rest| rest.split(':').next()))
-        .is_some_and(|org| unheard.contains(org))
+        .is_some_and(|org| aside.contains(org))
     };
     let was = |key: &str| {
         (state.shared.iter())
@@ -478,7 +490,8 @@ fn forget_org(core: &Core, state: &mut State, key: &str, kept_for: Option<KeptFo
                 own.rules.push(rule);
             }
         }
-        for known in org.knowledge.into_iter().filter(|known| theirs(known.id)) {
+        for mut known in org.knowledge.into_iter().filter(|known| theirs(known.id)) {
+            super::check::leaves_org(&mut known);
             if !(own.knowledge.iter()).any(|kept| kept.text.eq_ignore_ascii_case(&known.text)) {
                 own.knowledge.push(known);
             }
@@ -745,6 +758,7 @@ fn give_back(core: &Core, shared: &Shared, why: &str) {
     for mut known in added_knowledge {
         let to = home(&state, &known.moved);
         known.moved = None;
+        super::check::leaves_org(&mut known);
         let held = holding_or_personal(&mut state, &to, Store::Project);
         held.refused.insert(known.id, why.to_owned());
         held.knowledge.push(known);
@@ -765,6 +779,7 @@ fn give_back(core: &Core, shared: &Shared, why: &str) {
         for mut known in reworded_knowledge {
             known.id = state.next_id(&to);
             known.moved = None;
+            super::check::leaves_org(&mut known);
             let held = holding_or_personal(&mut state, &to, Store::Project);
             held.refused.insert(known.id, kept_as_it_was.clone());
             held.knowledge.push(known);

@@ -40,7 +40,7 @@ fn hermes_sessions_in(conn: &Connection, projects: Option<&[&str]>) -> Vec<Found
     };
     let sql = format!(
         "SELECT id, \
-         COALESCE(NULLIF(TRIM(title), ''), substr(id, 1, 13)) AS title, \
+         COALESCE(title, ''), \
          CAST(COALESCE(started_at, 0) AS INTEGER) AS mtime, \
          cwd \
          FROM sessions {filter} ORDER BY started_at DESC"
@@ -50,14 +50,18 @@ fn hermes_sessions_in(conn: &Connection, projects: Option<&[&str]>) -> Vec<Found
     };
     let params = projects.unwrap_or_default();
     let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(params), |row| {
+        let id = row.get::<_, String>(0)?;
+        let title = row.get::<_, String>(1)?;
+        let title = super::condense(&title).unwrap_or_else(|| id.chars().take(13).collect());
         Ok(Found {
             project: row.get::<_, String>(3)?,
             session: AgentSession {
-                id: row.get::<_, String>(0)?,
-                title: row.get::<_, String>(1)?,
+                id,
+                title,
                 mtime: row.get::<_, i64>(2).unwrap_or(0).max(0) as u64,
             },
             place: None,
+            stamp: None,
         })
     }) else {
         return Vec::new();
@@ -221,11 +225,22 @@ impl AgentOps for Hermes {
         tools: &'a Tools,
         agent_id: &'a str,
         program: &'a str,
-        library: &'a Path,
+        library: Option<&'a Path>,
+        instructions: Option<&'a str>,
     ) -> Option<Pending<'a, Result<Vec<(String, String)>, String>>> {
+        if library.is_none() && instructions.is_none() {
+            return None;
+        }
         Some(Box::pin(async move {
             let home = tools
-                .hermes_home("hermes-chat", agent_id, program, None, Some(library))
+                .hermes_home(
+                    "hermes-chat",
+                    agent_id,
+                    program,
+                    None,
+                    library,
+                    instructions.map(|text| ("acp", text)),
+                )
                 .await?;
             Ok(vec![home])
         }))

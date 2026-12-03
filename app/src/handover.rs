@@ -52,6 +52,7 @@ pub fn follow(bench: &mut Workbench, cx: &mut Context<Workbench>) {
         #[cfg(target_os = "macos")]
         sikemux_browser::macos::save_cookies();
         bench.voice.update(cx, |voice, _| voice.shutdown());
+        bench.desktop.drain();
         let simulators = bench.sims.read(cx).engine();
         if handed_over.get() {
             simulators.step_aside();
@@ -78,7 +79,7 @@ fn now() -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
-fn write(path: &Option<PathBuf>, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write(path: &Option<PathBuf>, bytes: &[u8]) -> std::io::Result<()> {
     let path = path
         .as_deref()
         .ok_or_else(|| std::io::Error::other("no config folder"))?;
@@ -93,18 +94,32 @@ fn write(path: &Option<PathBuf>, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 fn pages(bench: &Workbench, cx: &App) -> Option<Vec<u8>> {
-    let strips = bench.desks.read(cx).engine()?.saved_strips();
+    let desks = bench.desks.read(cx);
+    let strips = desks.engine()?.saved_strips(|agent| {
+        bench
+            .linked_host_of(agent)
+            .or_else(|| desks.awaited_host(agent))
+    });
     serde_json::to_vec(&strips).ok()
 }
 
 fn keep_pages(cx: &mut Context<Workbench>) {
     cx.spawn(async move |bench, cx| {
         let mut written = Vec::new();
+        let mut last_revision = None;
         loop {
             cx.background_executor().timer(SAVE_PAGES_EVERY).await;
+            let Ok(revision) = bench.update(cx, |bench, cx| bench.desks.read(cx).strips_revision())
+            else {
+                return;
+            };
+            if last_revision == Some(revision) {
+                continue;
+            }
             let Ok(bytes) = bench.update(cx, |bench, cx| pages(bench, cx)) else {
                 return;
             };
+            last_revision = Some(revision);
             let Some(bytes) = bytes.filter(|bytes| *bytes != written) else {
                 continue;
             };
@@ -115,7 +130,10 @@ fn keep_pages(cx: &mut Context<Workbench>) {
                 .await;
             match saved {
                 Ok(()) => written = bytes,
-                Err(error) => eprintln!("sikemux: agents' pages were not saved: {error}"),
+                Err(error) => {
+                    last_revision = None;
+                    eprintln!("sikemux: agents' pages were not saved: {error}");
+                }
             }
         }
     })
@@ -149,10 +167,16 @@ fn restore(bench: &mut Workbench, cx: &mut Context<Workbench>) {
         .engine()
         .map(|engine| engine.reopen(strips))
         .unwrap_or_default();
-    let devices = restore_simulators(bench, cx);
+    let devices = restore_simulators(bench, cx)
+        .into_iter()
+        .map(|agent| (agent, None));
     bench
         .desks
         .update(cx, |desks, _| desks.expect(tabs.into_iter().chain(devices)));
+    let files = bench.desks.read(cx).page_files.clone();
+    cx.background_executor()
+        .spawn(async move { files.sweep_unused() })
+        .detach();
 }
 
 fn restore_simulators(bench: &mut Workbench, cx: &mut Context<Workbench>) -> Vec<String> {

@@ -4,17 +4,22 @@ use std::sync::Arc;
 use sikemux_process::sync::Locked;
 use tempfile::TempDir;
 
+use super::tools::Steps;
 use super::SimulatorManager;
 
 /// Tests that drive a real simulator share it, so they take turns.
 static REAL_DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn helper(script: &str) -> (TempDir, Arc<SimulatorManager>) {
+    helper_with_steps(script, Steps::STAND_IN)
+}
+
+fn helper_with_steps(script: &str, steps: Steps) -> (TempDir, Arc<SimulatorManager>) {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("sikemux-sim");
     std::fs::write(&path, script).expect("write helper");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    (dir, SimulatorManager::with_helper(path))
+    (dir, SimulatorManager::with_helper(path, steps))
 }
 
 /// The helper built beside the tests, as `SIKEMUX_SIM_EXECUTABLE` names it. The manager throws
@@ -32,7 +37,10 @@ fn real_helper() -> (HelperErrors, Arc<SimulatorManager>) {
     );
     std::fs::write(&path, script).expect("write helper");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    (HelperErrors(dir), SimulatorManager::with_helper(path))
+    (
+        HelperErrors(dir),
+        SimulatorManager::with_helper(path, Steps::DEVICE),
+    )
 }
 
 const HELPER_ERRORS: &str = "helper-stderr.log";
@@ -71,7 +79,7 @@ fn an_agents_calls_run_one_at_a_time_and_a_cancel_stops_them() {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    let manager = SimulatorManager::with_helper("/nonexistent".into());
+    let manager = SimulatorManager::with_helper("/nonexistent".into(), Steps::STAND_IN);
     let order = Arc::new(Mutex::new(Vec::new()));
     let call = |name: &'static str, agent: &'static str| {
         let (manager, order) = (Arc::clone(&manager), Arc::clone(&order));
@@ -137,12 +145,21 @@ mod tools {
     use serde_json::json;
 
     use super::{helper, real_helper, REAL_DEVICE};
-    use crate::claims::Claim;
-    use crate::tools::{
-        app_size, cap_logs, changes, choose_device, edge_warning, element_lines, elements_from,
-        inside_project, inspect, labelled, launching, newest_iphone, pick_device, run, tap_point,
-        Device, Element, Numbered, Numbering, Pick,
+    use crate::bundle::{
+        app_bundle_ancestor, duplicate_scheme_conflicts_from, url_types_handle_scheme,
     };
+    use crate::claims::Claim;
+    use crate::load::{Machine, Wait};
+    use crate::tools::{
+        app_size, cap_logs, changes, choose_device, custom_url_scheme, dropped_text_warning,
+        duplicate_scheme_install_warning, duplicate_scheme_open_warning, edge_warning,
+        element_lines, elements_from, frontmost_bundle_id, frontmost_pid, inside_project, inspect,
+        labelled, landed, launching, newest_iphone, pick_device, queued_text, run, screen_from,
+        tap_point, text_fields_from, trailing_escaped_newline, type_steps,
+        unhandled_custom_url_scheme_error, Device, Element, Numbered, Numbering, Pick, Read,
+        TypeStep,
+    };
+    use crate::Queued;
     use sikemux_process::sync::Locked;
     use std::collections::{HashMap, HashSet};
 
@@ -198,6 +215,7 @@ mod tools {
     fn device(name: &str, os: &str, booted: bool) -> Device {
         Device {
             udid: format!("{name}-{os}"),
+            serial: None,
             name: name.into(),
             os: os.into(),
             booted,
@@ -840,6 +858,1190 @@ done
         );
     }
 
+    fn read_from(reply: &serde_json::Value) -> Read {
+        let size = app_size(reply);
+        let (app, elements, frames) = screen_from(reply, size);
+        let mut flat = Vec::new();
+        fn collect<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a serde_json::Value>) {
+            for element in value.as_array().into_iter().flatten() {
+                out.push(element);
+                collect(&element["children"], out);
+            }
+        }
+        collect(&reply["elements"], &mut flat);
+        let keyboard = flat.iter().any(|element| {
+            element["traits"]
+                .as_array()
+                .is_some_and(|traits| traits.iter().any(|trait_| trait_ == "KeyboardKey"))
+        });
+        let text_fields = text_fields_from(&flat);
+        Read {
+            app,
+            pid: frontmost_pid(reply),
+            bundle_id: frontmost_bundle_id(reply),
+            elements,
+            frames,
+            size,
+            keyboard,
+            text_fields,
+        }
+    }
+
+    #[test]
+    fn sim_type_dispatches_newlines_control_keys_and_submit_as_key_events() {
+        assert_eq!(
+            type_steps("mobile-e2e@swishx.com\n", false),
+            vec![
+                TypeStep::Text("mobile-e2e@swishx.com".into()),
+                TypeStep::Key("Enter"),
+            ]
+        );
+        assert_eq!(
+            type_steps("mobile-e2e@swishx.com", true),
+            vec![
+                TypeStep::Text("mobile-e2e@swishx.com".into()),
+                TypeStep::Key("Enter"),
+            ]
+        );
+        assert_eq!(
+            type_steps("a\r\nb\rc\td\u{8}", false),
+            vec![
+                TypeStep::Text("a".into()),
+                TypeStep::Key("Enter"),
+                TypeStep::Text("b".into()),
+                TypeStep::Key("Enter"),
+                TypeStep::Text("c".into()),
+                TypeStep::Key("Tab"),
+                TypeStep::Text("d".into()),
+                TypeStep::Key("Backspace"),
+            ]
+        );
+        let boundary = format!("{}\r\nz", "x".repeat(39));
+        assert_eq!(
+            type_steps(&boundary, false),
+            vec![
+                TypeStep::Text("x".repeat(39)),
+                TypeStep::Key("Enter"),
+                TypeStep::Text("z".into()),
+            ],
+            "CRLF at a 40-char chunk boundary still sends a single Enter"
+        );
+        assert_eq!(
+            type_steps(r"mobile-e2e@swishx.com\n", false),
+            vec![TypeStep::Text(r"mobile-e2e@swishx.com\n".into())],
+            "literal backslash-n is not silently rewritten"
+        );
+        assert!(trailing_escaped_newline(r"mobile-e2e@swishx.com\n"));
+        assert!(trailing_escaped_newline(r"\n"));
+        assert!(!trailing_escaped_newline(r"path\\n"));
+        assert!(!trailing_escaped_newline(r"C:\new\file"));
+
+        let log_dir = tempfile::tempdir().unwrap();
+        let log = log_dir.path().join("requests");
+        let value_file = log_dir.path().join("field-value");
+        std::fs::write(&value_file, "").unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{log}'
+  id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+  case "$line" in
+    *'"type":"devices"'*) echo "{{\"id\":$id,\"type\":\"result\",\"devices\":[{{\"udid\":\"U1\",\"name\":\"iPhone 17\",\"runtime\":\"iOS 27.0\",\"state\":\"booted\"}}]}}" ;;
+    *'"type":"screen"'*) echo "{{\"id\":$id,\"type\":\"result\",\"width\":402,\"height\":874,\"scale\":3}}" ;;
+    *'"type":"text"'*)
+      val=$(printf '%s' "$line" | sed -E 's/.*"text":"([^"]*)".*/\1/')
+      printf '%s' "$val" > '{value_file}'
+      echo "{{\"id\":$id,\"type\":\"result\"}}"
+      ;;
+    *'"type":"tree"'*)
+      val=$(cat '{value_file}')
+      echo "{{\"id\":$id,\"type\":\"result\",\"elements\":[{{\"type\":\"Application\",\"label\":\"App\",\"frame\":{{\"x\":0,\"y\":0,\"width\":402,\"height\":874}},\"children\":[{{\"type\":\"TextField\",\"label\":\"Email\",\"value\":\"$val\",\"enabled\":true,\"traits\":[\"IsEditing\"],\"frame\":{{\"x\":20,\"y\":200,\"width\":360,\"height\":44}}}}]}}]}}"
+      ;;
+    *) echo "{{\"id\":$id,\"type\":\"result\"}}" ;;
+  esac
+done
+"#,
+            log = log.display(),
+            value_file = value_file.display(),
+        );
+        let (_dir, manager) = helper(&script);
+        let call = |method: &str, params: serde_json::Value| {
+            run_now(&manager, "agent-type", "/tmp", method, &params)
+        };
+        call("sim.attach", json!({ "device": "iPhone 17" })).expect("attach");
+
+        let ok = call("sim.type", json!({ "text": "mobile-e2e@swishx.com\n" })).expect("newline");
+        assert!(ok.get("warning").is_none());
+
+        let submitted = call(
+            "sim.type",
+            json!({ "text": "next@swishx.com", "submit": true }),
+        )
+        .expect("submit");
+        assert!(submitted.get("warning").is_none());
+
+        let escaped = call("sim.type", json!({ "text": r"literal@swishx.com\n" }))
+            .expect("escaped newline still types");
+        assert!(
+            escaped["warning"]
+                .as_str()
+                .is_some_and(|w| w.contains("submit: true")),
+            "{escaped}"
+        );
+
+        let sent: Vec<(String, serde_json::Value)> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|req| matches!(req["type"].as_str(), Some("text" | "key")))
+            .filter(|req| req["key"].as_str() != Some("Shift"))
+            .map(|req| {
+                let kind = req["type"].as_str().unwrap().to_owned();
+                let payload = if kind == "text" {
+                    req["text"].clone()
+                } else {
+                    req["key"].clone()
+                };
+                (kind, payload)
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            vec![
+                ("text".into(), json!("mobile-e2e@swishx.com")),
+                ("key".into(), json!("Enter")),
+                ("text".into(), json!("next@swishx.com")),
+                ("key".into(), json!("Enter")),
+                ("text".into(), json!(r"literal@swishx.com\n")),
+            ]
+        );
+    }
+
+    #[test]
+    fn sim_type_accepts_text_matching_placeholder_when_focused_and_rejects_missed_focus() {
+        let otp_screen = |value: &str,
+                          traits: Vec<&str>,
+                          button_enabled: bool,
+                          clock: &str,
+                          keyboard: bool| {
+            let mut children = vec![
+                json!({ "type": "StaticText", "label": clock, "frame": { "x": 60, "y": 20, "width": 50, "height": 20 } }),
+                json!({ "type": "TextField", "label": "OTP", "value": value, "enabled": true, "traits": traits,
+                        "frame": { "x": 20, "y": 240, "width": 360, "height": 48 } }),
+                json!({ "type": "Button", "label": "Verify & Sign In", "enabled": button_enabled,
+                        "frame": { "x": 20, "y": 320, "width": 360, "height": 48 } }),
+            ];
+            if keyboard {
+                children.push(
+                    json!({ "type": "Button", "label": "0", "traits": ["KeyboardKey"],
+                        "frame": { "x": 150, "y": 780, "width": 80, "height": 44 } }),
+                );
+            }
+            read_from(&json!({ "elements": [
+                { "type": "Application", "label": "Academy", "frame": { "x": 0, "y": 0, "width": 402, "height": 874 },
+                  "children": children }
+            ]}))
+        };
+
+        // Repro: OTP TextField reports placeholder "000000" as AXValue before typing and
+        // real "000000" after typing, with IsEditing focused and Verify button enabled.
+        let before_focused = otp_screen("000000", vec!["IsEditing"], false, "9:27", false);
+        let after_enabled = otp_screen("000000", vec!["IsEditing"], true, "9:27", false);
+        assert!(landed(
+            false,
+            &before_focused,
+            &after_enabled,
+            "000000",
+            false
+        ));
+
+        // Even when no other button changes state, a focused field whose value equals the typed text counts as landed.
+        assert!(landed(
+            false,
+            &before_focused,
+            &before_focused,
+            "000000",
+            false
+        ));
+
+        // Submitting blurs the field (IsEditing only before) and still counts as landed.
+        let after_blurred = otp_screen("000000", vec![], true, "9:27", false);
+        assert!(landed(
+            false,
+            &before_focused,
+            &after_blurred,
+            "000000\n",
+            true
+        ));
+
+        // Custom input without IsEditing: either an active iOS keyboard before Shift or an app UI change confirms delivery.
+        let before_unmarked = otp_screen("000000", vec![], false, "9:27", false);
+        assert!(landed(
+            true,
+            &before_unmarked,
+            &before_unmarked,
+            "000000",
+            false
+        ));
+        assert!(landed(
+            false,
+            &before_unmarked,
+            &after_blurred,
+            "000000",
+            false
+        ));
+
+        // Missed focus: field is unfocused, no keyboard was up, and nothing changed — MUST fail even if text matches placeholder.
+        assert!(!landed(
+            false,
+            &before_unmarked,
+            &before_unmarked,
+            "000000",
+            false
+        ));
+
+        // Missed focus with only a status-bar clock tick — MUST still fail.
+        let after_clock_tick = otp_screen("000000", vec![], false, "9:28", false);
+        assert!(!landed(
+            false,
+            &before_unmarked,
+            &after_clock_tick,
+            "000000",
+            false
+        ));
+
+        // Focused field where keystrokes were dropped (typed "123456" but value stayed "000000") — MUST still fail.
+        assert!(!landed(
+            true,
+            &before_focused,
+            &before_focused,
+            "123456",
+            false
+        ));
+
+        // Two fields: Field 1 unfocused with placeholder "000000", Field 2 focused with "Email".
+        // Dropping "000000" into Field 2 must NOT falsely match unfocused Field 1.
+        let two_fields = read_from(&json!({ "elements": [
+            { "type": "Application", "label": "Academy", "frame": { "x": 0, "y": 0, "width": 402, "height": 874 },
+              "children": [
+                { "type": "TextField", "label": "OTP", "value": "000000", "enabled": true, "traits": [],
+                  "frame": { "x": 20, "y": 240, "width": 360, "height": 48 } },
+                { "type": "TextField", "label": "Email", "value": "Email", "enabled": true, "traits": ["IsEditing"],
+                  "frame": { "x": 20, "y": 160, "width": 360, "height": 48 } },
+              ] }
+        ]}));
+        assert!(!landed(true, &two_fields, &two_fields, "000000", false));
+
+        // Multiline React Native TextInput reports role "TextArea" and must be tracked as a text field.
+        let text_area = read_from(&json!({ "elements": [
+            { "type": "Application", "label": "Academy", "frame": { "x": 0, "y": 0, "width": 402, "height": 874 },
+              "children": [
+                { "type": "TextArea", "label": "Notes", "value": "", "enabled": true, "traits": ["TextArea", "TextEntry"],
+                  "frame": { "x": 20, "y": 556, "width": 326, "height": 66 } },
+              ] }
+        ]}));
+        assert_eq!(text_area.text_fields.len(), 1);
+        assert!(!landed(false, &text_area, &text_area, "hello", false));
+
+        // End-to-end sim.type repro: focused OTP field with placeholder "000000" succeeds when typing "000000",
+        // while an unfocused field still fails with NOT_TYPED.
+        let dir = tempfile::tempdir().unwrap();
+        let focused_flag = dir.path().join("focused");
+        std::fs::write(&focused_flag, "1").unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+  case "$line" in
+    *'"type":"devices"'*) echo "{{\"id\":$id,\"type\":\"result\",\"devices\":[{{\"udid\":\"U1\",\"name\":\"iPhone 17\",\"runtime\":\"iOS 27.0\",\"state\":\"booted\"}}]}}" ;;
+    *'"type":"screen"'*) echo "{{\"id\":$id,\"type\":\"result\",\"width\":402,\"height\":874,\"scale\":3}}" ;;
+    *'"type":"tree"'*)
+      if [ -e '{flag}' ]; then
+        traits='["IsEditing"]'
+      else
+        traits='[]'
+      fi
+      echo "{{\"id\":$id,\"type\":\"result\",\"elements\":[{{\"type\":\"Application\",\"label\":\"Academy\",\"frame\":{{\"x\":0,\"y\":0,\"width\":402,\"height\":874}},\"children\":[{{\"type\":\"TextField\",\"label\":\"OTP\",\"value\":\"000000\",\"enabled\":true,\"traits\":$traits,\"frame\":{{\"x\":20,\"y\":240,\"width\":360,\"height\":48}}}}]}}]}}"
+      ;;
+    *) echo "{{\"id\":$id,\"type\":\"result\"}}" ;;
+  esac
+done
+"#,
+            flag = focused_flag.display(),
+        );
+        let (_dir, manager) = helper(&script);
+        let call = |method: &str, params: serde_json::Value| {
+            run_now(&manager, "agent-otp", "/tmp", method, &params)
+        };
+        call("sim.attach", json!({ "device": "iPhone 17" })).expect("attach");
+        call("sim.type", json!({ "text": "000000" }))
+            .expect("typing text equal to placeholder into a focused field succeeds");
+        std::fs::remove_file(&focused_flag).unwrap();
+        let missed = call("sim.type", json!({ "text": "000000" })).unwrap_err();
+        assert!(missed.contains("no text field's value changed"), "{missed}");
+    }
+
+    #[test]
+    fn sim_tap_auto_retaps_once_when_popover_dismiss_region_intercepts_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("requests");
+        let mode = dir.path().join("mode");
+        std::fs::write(&mode, "popover").unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{log}'
+  id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+  case "$line" in
+    *'"type":"devices"'*) echo "{{\"id\":$id,\"type\":\"result\",\"devices\":[{{\"udid\":\"P1\",\"name\":\"iPad Pro 11-inch (M5)\",\"runtime\":\"iOS 27.0\",\"state\":\"booted\"}}]}}" ;;
+    *'"type":"screen"'*) echo "{{\"id\":$id,\"type\":\"result\",\"width\":834,\"height\":1194,\"scale\":2}}" ;;
+    *'"type":"tap"'*)
+      cur=$(cat '{mode}')
+      if [ "$cur" = "popover" ]; then
+        printf 'open' > '{mode}'
+      elif [ "$cur" = "open" ]; then
+        printf 'signed_in' > '{mode}'
+      elif [ "$cur" = "shifted_popover" ]; then
+        printf 'shifted_open' > '{mode}'
+      elif [ "$cur" = "nested_popover" ]; then
+        printf 'popover' > '{mode}'
+      fi
+      echo "{{\"id\":$id,\"type\":\"result\"}}"
+      ;;
+    *'"type":"tree"'*)
+      cur=$(cat '{mode}')
+      if [ "$cur" = "popover" ] || [ "$cur" = "shifted_popover" ] || [ "$cur" = "nested_popover" ]; then
+        echo "{{\"id\":$id,\"type\":\"result\",\"elements\":[{{\"type\":\"Application\",\"label\":\"Academy\",\"frame\":{{\"x\":0,\"y\":0,\"width\":834,\"height\":1194}},\"children\":[{{\"type\":\"Button\",\"label\":\"Verify & Sign In\",\"enabled\":true,\"frame\":{{\"x\":200,\"y\":420,\"width\":400,\"height\":48}}}},{{\"type\":\"Button\",\"label\":\"Popover Action\",\"enabled\":true,\"frame\":{{\"x\":500,\"y\":700,\"width\":160,\"height\":44}}}},{{\"type\":\"Group\",\"label\":\"dismiss popup\",\"identifier\":\"PopoverDismissRegion\",\"enabled\":true,\"frame\":{{\"x\":0,\"y\":0,\"width\":834,\"height\":1194}}}}]}}]}}"
+      elif [ "$cur" = "open" ]; then
+        echo "{{\"id\":$id,\"type\":\"result\",\"elements\":[{{\"type\":\"Application\",\"label\":\"Academy\",\"frame\":{{\"x\":0,\"y\":0,\"width\":834,\"height\":1194}},\"children\":[{{\"type\":\"Button\",\"label\":\"Verify & Sign In\",\"enabled\":true,\"frame\":{{\"x\":200,\"y\":420,\"width\":400,\"height\":48}}}}]}}]}}"
+      elif [ "$cur" = "shifted_open" ]; then
+        echo "{{\"id\":$id,\"type\":\"result\",\"elements\":[{{\"type\":\"Application\",\"label\":\"Academy\",\"frame\":{{\"x\":0,\"y\":0,\"width\":834,\"height\":1194}},\"children\":[{{\"type\":\"Button\",\"label\":\"Verify & Sign In\",\"enabled\":true,\"frame\":{{\"x\":200,\"y\":620,\"width\":400,\"height\":48}}}}]}}]}}"
+      else
+        echo "{{\"id\":$id,\"type\":\"result\",\"elements\":[{{\"type\":\"Application\",\"label\":\"Academy\",\"frame\":{{\"x\":0,\"y\":0,\"width\":834,\"height\":1194}},\"children\":[{{\"type\":\"StaticText\",\"label\":\"Signed In\",\"enabled\":true,\"frame\":{{\"x\":200,\"y\":200,\"width\":200,\"height\":32}}}}]}}]}}"
+      fi
+      ;;
+    *) echo "{{\"id\":$id,\"type\":\"result\"}}" ;;
+  esac
+done
+"#,
+            log = log.display(),
+            mode = mode.display(),
+        );
+        let (_dir, manager) = helper(&script);
+        let call = |method: &str, params: serde_json::Value| {
+            run_now(&manager, "agent-ipad", "/tmp", method, &params)
+        };
+        let tap_count = || {
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .filter(|line| line.contains(r#""type":"tap""#))
+                .count()
+        };
+        call("sim.attach", json!({ "device": "iPad Pro 11-inch (M5)" })).expect("attach");
+
+        // 1. Tapping a target by label underneath PopoverDismissRegion auto-retaps once and activates it.
+        let before_taps = tap_count();
+        let retapped = call(
+            "sim.tap",
+            json!({ "label": "Verify & Sign In", "report": "full" }),
+        )
+        .expect("label tap");
+        assert_eq!(tap_count() - before_taps, 2);
+        assert!(
+            retapped["note"]
+                .as_str()
+                .is_some_and(|n| n.contains("PopoverDismissRegion") && n.contains("tapped again")),
+            "{retapped}"
+        );
+        assert!(
+            retapped["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|line| line.as_str().unwrap().contains("Signed In")),
+            "{retapped}"
+        );
+
+        // 2. Tapping a target by index underneath PopoverDismissRegion also auto-retaps once.
+        std::fs::write(&mode, "popover").unwrap();
+        let state = call("sim.state", json!({})).expect("state");
+        let verify_index: u64 = state["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|line| {
+                let s = line.as_str()?;
+                s.contains("Verify & Sign In")
+                    .then(|| s.split_whitespace().next()?.parse().ok())
+                    .flatten()
+            })
+            .expect("verify button index");
+        let before_taps = tap_count();
+        let by_index = call("sim.tap", json!({ "index": verify_index })).expect("index tap");
+        assert_eq!(tap_count() - before_taps, 2);
+        assert!(by_index["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("tapped again")));
+
+        // 3. Point tap directly on an interactive target underneath auto-retaps once.
+        std::fs::write(&mode, "popover").unwrap();
+        let before_taps = tap_count();
+        let by_point = call("sim.tap", json!({ "x": 400, "y": 444 })).expect("point tap on button");
+        assert_eq!(tap_count() - before_taps, 2);
+        assert!(by_point["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("tapped again")));
+
+        // 4. Point tap on empty space intentionally dismisses without double-tapping.
+        std::fs::write(&mode, "popover").unwrap();
+        let before_taps = tap_count();
+        let empty = call("sim.tap", json!({ "x": 40, "y": 100 })).expect("point tap empty space");
+        assert_eq!(tap_count() - before_taps, 1, "must not retap empty space");
+        assert!(empty.get("note").is_none(), "{empty}");
+
+        // 5. Explicitly targeting PopoverDismissRegion does not retap or warn.
+        std::fs::write(&mode, "popover").unwrap();
+        let before_taps = tap_count();
+        let explicit = call("sim.tap", json!({ "label": "dismiss popup" })).expect("dismiss");
+        assert_eq!(tap_count() - before_taps, 1);
+        assert!(explicit.get("note").is_none(), "{explicit}");
+
+        // 6. Tapping an action inside the popover that closes it (and disappears) does NOT retap.
+        std::fs::write(&mode, "popover").unwrap();
+        let before_taps = tap_count();
+        let inside = call("sim.tap", json!({ "label": "Popover Action" })).expect("popover action");
+        assert_eq!(tap_count() - before_taps, 1);
+        assert!(inside.get("note").is_none(), "{inside}");
+
+        // 7. Point tap where layout shifted away after popover dismissal does NOT retap the old point.
+        std::fs::write(&mode, "shifted_popover").unwrap();
+        let before_taps = tap_count();
+        let shifted = call("sim.tap", json!({ "x": 400, "y": 444 })).expect("shifted point tap");
+        assert_eq!(tap_count() - before_taps, 1);
+        assert!(
+            shifted["note"]
+                .as_str()
+                .is_some_and(|n| n.contains("tap again")),
+            "{shifted}"
+        );
+
+        // 8. Nested popover stays bounded (no retap when PopoverDismissRegion is still present).
+        std::fs::write(&mode, "nested_popover").unwrap();
+        let before_taps = tap_count();
+        let _nested = call("sim.tap", json!({ "label": "Verify & Sign In" })).expect("nested");
+        assert_eq!(tap_count() - before_taps, 1);
+    }
+
+    #[test]
+    fn sim_tap_retries_label_after_hot_reload_and_disambiguates_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("requests");
+        let mode = dir.path().join("mode");
+        let reads = dir.path().join("reads");
+
+        let empty_tree = json!({ "elements": [
+            { "type": "Application", "label": "Academy", "pid": 42, "frame": { "x": 0, "y": 0, "width": 402, "height": 874 }, "children": [] }
+        ]});
+        let remounted_tabs = json!({ "elements": [
+            { "type": "Application", "label": "Academy", "pid": 42, "frame": { "x": 0, "y": 0, "width": 402, "height": 874 }, "children": [
+                { "type": "GenericElement", "label": "Profile", "enabled": true,
+                  "frame": { "x": 300, "y": 810, "width": 80, "height": 44 } }
+            ] }
+        ]});
+        let heading_and_button = json!({ "elements": [
+            { "type": "Application", "label": "Academy", "pid": 42, "frame": { "x": 0, "y": 0, "width": 402, "height": 874 }, "children": [
+                { "type": "Heading", "label": "Change email", "enabled": true,
+                  "frame": { "x": 20, "y": 100, "width": 200, "height": 30 } },
+                { "type": "Button", "label": "Change email", "enabled": true,
+                  "frame": { "x": 20, "y": 400, "width": 362, "height": 48 } }
+            ] }
+        ]});
+        let nested_row = json!({ "elements": [
+            { "type": "Application", "label": "Academy", "pid": 42, "frame": { "x": 0, "y": 0, "width": 402, "height": 874 }, "children": [
+                { "type": "GenericElement", "label": "Change email", "enabled": true,
+                  "frame": { "x": 0, "y": 300, "width": 402, "height": 120 },
+                  "children": [
+                    { "type": "StaticText", "label": "Change email", "enabled": true,
+                      "frame": { "x": 24, "y": 320, "width": 120, "height": 24 } }
+                  ] }
+            ] }
+        ]});
+        let clipped_bottom = json!({ "elements": [
+            { "type": "Application", "label": "Academy", "pid": 42, "frame": { "x": 0, "y": 0, "width": 402, "height": 874 }, "children": [
+                { "type": "Button", "label": "Continue", "enabled": true,
+                  "frame": { "x": 16, "y": 820, "width": 370, "height": 100 } }
+            ] }
+        ]});
+        let shadowed_noop = json!({ "elements": [
+            { "type": "Application", "label": "Academy", "pid": 42, "frame": { "x": 0, "y": 0, "width": 402, "height": 874 }, "children": [
+                { "type": "StaticText", "label": "Change email", "enabled": true,
+                  "frame": { "x": 20, "y": 140, "width": 140, "height": 24 } },
+                { "type": "Button", "label": "Change email, alex@example.com", "enabled": true,
+                  "frame": { "x": 20, "y": 220, "width": 362, "height": 48 } }
+            ] }
+        ]});
+
+        let esc = |value: &serde_json::Value| {
+            let s = value.to_string();
+            s.get(1..s.len() - 1)
+                .unwrap_or_default()
+                .replace('"', "\\\"")
+        };
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{log}'
+  id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+  case "$line" in
+    *'"type":"devices"'*) echo "{{\"id\":$id,\"type\":\"result\",\"devices\":[{{\"udid\":\"U1\",\"name\":\"iPhone 17\",\"runtime\":\"iOS 27.0\",\"state\":\"booted\"}}]}}" ;;
+    *'"type":"screen"'*) echo "{{\"id\":$id,\"type\":\"result\",\"width\":402,\"height\":874,\"scale\":3}}" ;;
+    *'"type":"tree"'*)
+      m=$(cat '{mode}')
+      case "$m" in
+        hot_reload)
+          r=$(cat '{reads}')
+          r=$((r + 1))
+          printf '%s' "$r" > '{reads}'
+          if [ "$r" -lt 3 ]; then
+            echo "{{\"id\":$id,\"type\":\"result\",{empty}}}"
+          else
+            echo "{{\"id\":$id,\"type\":\"result\",{remounted}}}"
+          fi
+          ;;
+        heading_and_button) echo "{{\"id\":$id,\"type\":\"result\",{heading_and_button}}}" ;;
+        nested_row) echo "{{\"id\":$id,\"type\":\"result\",{nested_row}}}" ;;
+        clipped_bottom) echo "{{\"id\":$id,\"type\":\"result\",{clipped_bottom}}}" ;;
+        shadowed_noop) echo "{{\"id\":$id,\"type\":\"result\",{shadowed_noop}}}" ;;
+        *) echo "{{\"id\":$id,\"type\":\"result\",{remounted}}}" ;;
+      esac
+      ;;
+    *) echo "{{\"id\":$id,\"type\":\"result\"}}" ;;
+  esac
+done
+"#,
+            log = log.display(),
+            mode = mode.display(),
+            reads = reads.display(),
+            empty = esc(&empty_tree),
+            remounted = esc(&remounted_tabs),
+            heading_and_button = esc(&heading_and_button),
+            nested_row = esc(&nested_row),
+            clipped_bottom = esc(&clipped_bottom),
+            shadowed_noop = esc(&shadowed_noop),
+        );
+        std::fs::write(&mode, "ready").unwrap();
+        std::fs::write(&reads, "0").unwrap();
+        let (_dir, manager) = helper(&script);
+        let call = |method: &str, params: serde_json::Value| {
+            run_now(&manager, "agent-1", "/tmp", method, &params)
+        };
+        let last_tap_point = || -> (f64, f64) {
+            let line = std::fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .rfind(|line| line.contains(r#""type":"tap""#))
+                .unwrap()
+                .to_owned();
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            (v["x"].as_f64().unwrap(), v["y"].as_f64().unwrap())
+        };
+
+        call("sim.attach", json!({ "device": "iPhone 17" })).expect("attach");
+
+        // 1. After a hot reload leaves the AX tree briefly empty, label tap retries and finds GenericElement tab item.
+        std::fs::write(&mode, "hot_reload").unwrap();
+        std::fs::write(&reads, "0").unwrap();
+        call("sim.tap", json!({ "label": "Profile" }))
+            .expect("label tap should retry across transient hot-reload tree");
+        assert_eq!(last_tap_point(), (340.0, 832.0));
+
+        // 2. When Heading and Button share exact label, prefer the interactive Button.
+        std::fs::write(&mode, "heading_and_button").unwrap();
+        call("sim.tap", json!({ "label": "Change email" }))
+            .expect("should pick interactive Button over Heading");
+        assert_eq!(last_tap_point(), (201.0, 424.0));
+
+        // 3. When a GenericElement container wraps an identically-labelled child, tap the innermost child.
+        std::fs::write(&mode, "nested_row").unwrap();
+        call("sim.tap", json!({ "label": "Change email" }))
+            .expect("should pick innermost element of nested match");
+        assert_eq!(last_tap_point(), (84.0, 332.0));
+
+        // 4. Partially clipped bottom button is tapped at the center of its visible intersection.
+        std::fs::write(&mode, "clipped_bottom").unwrap();
+        call("sim.tap", json!({ "label": "Continue" })).expect("clipped tap");
+        assert_eq!(last_tap_point(), (201.0, 847.0));
+
+        // 5. Silent no-op on non-interactive StaticText emits a note pointing to the interactive partial match.
+        std::fs::write(&mode, "shadowed_noop").unwrap();
+        let noop = call("sim.tap", json!({ "label": "Change email" })).expect("noop tap");
+        assert!(
+            noop["note"]
+                .as_str()
+                .is_some_and(|n| n.contains("StaticText") && n.contains("alex@example.com")),
+            "{noop}"
+        );
+    }
+
+    #[test]
+    fn sim_type_warns_when_readback_misses_a_dropped_character() {
+        let field_screen = |role: &str, value: &str| {
+            read_from(&json!({ "elements": [
+                { "type": "Application", "label": "Academy", "frame": { "x": 0, "y": 0, "width": 834, "height": 1194 },
+                  "children": [
+                    { "type": role, "label": "Slug", "value": value, "enabled": true, "traits": ["IsEditing"],
+                      "frame": { "x": 40, "y": 240, "width": 400, "height": 48 } }
+                  ] }
+            ]}))
+        };
+
+        let empty = field_screen("TextField", "");
+        let dropped = field_screen("TextField", "dem-owner");
+        let warning = dropped_text_warning(&empty, &dropped, "demo-owner", false)
+            .expect("should warn when 'o' was dropped");
+        assert!(
+            warning.contains("demo-owner") && warning.contains("dem-owner"),
+            "{warning}"
+        );
+
+        // Exact match, case fold, non-alphanumeric stripping, formatting, and SecureTextField do not warn.
+        assert_eq!(
+            dropped_text_warning(
+                &empty,
+                &field_screen("TextField", "demo-owner"),
+                "demo-owner",
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            dropped_text_warning(
+                &empty,
+                &field_screen("TextField", "demo-owner"),
+                "Demo-Owner",
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            dropped_text_warning(
+                &empty,
+                &field_screen("TextField", "5551234"),
+                "555-1234",
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            dropped_text_warning(
+                &empty,
+                &field_screen("TextField", "(555) 123-4"),
+                "5551234",
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            dropped_text_warning(
+                &empty,
+                &field_screen("SecureTextField", "•••••"),
+                "secret",
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            dropped_text_warning(&empty, &dropped, "demo-owner", true),
+            None
+        );
+
+        // Appending into an existing value detects a drop in the newly appended suffix.
+        let prefixed = field_screen("TextField", "team-");
+        let appended_drop = field_screen("TextField", "team-dem-owner");
+        assert!(dropped_text_warning(&prefixed, &appended_drop, "demo-owner", false).is_some());
+    }
+
+    #[test]
+    fn sim_open_url_errors_when_no_app_handles_custom_scheme_and_allows_system_schemes() {
+        assert_eq!(
+            custom_url_scheme("MyApp://expo-development-client/?url=http://127.0.0.1:8081"),
+            Some("myapp".into())
+        );
+        for system in [
+            "http://127.0.0.1:8081",
+            "https://example.com/invite",
+            "tel:5551234",
+            "mailto:test@example.com",
+            "prefs:root=WIFI",
+            "maps://?q=apple",
+        ] {
+            assert_eq!(custom_url_scheme(system), None, "{system}");
+        }
+
+        let url_types = json!([{ "CFBundleURLSchemes": ["SwishXAcademy", "com.swishx.academy"] }]);
+        assert!(url_types_handle_scheme(&url_types, "swishxacademy"));
+        assert!(!url_types_handle_scheme(&url_types, "otherapp"));
+
+        let springboard = read_from(&home_screen());
+        let system_blank = read_from(&json!({ "elements": [
+            { "type": "Application", "label": " ", "frame": { "x": 0, "y": 0, "width": 402, "height": 874 },
+              "children": [{ "type": "StaticText", "label": "9:41", "frame": { "x": 40, "y": 20, "width": 44, "height": 20 } }] }
+        ]}));
+        let system_alert = read_from(&json!({ "elements": [
+            { "type": "Application", "label": " ", "frame": { "x": 0, "y": 0, "width": 402, "height": 874 },
+              "children": [{ "type": "Button", "label": "Open", "frame": { "x": 200, "y": 460, "width": 120, "height": 44 } }] }
+        ]}));
+        let opened_app = read_from(&json!({ "elements": [
+            { "type": "Application", "label": "Academy", "frame": { "x": 0, "y": 0, "width": 402, "height": 874 },
+              "children": [{ "type": "StaticText", "label": "Welcome", "frame": { "x": 40, "y": 200, "width": 200, "height": 32 } }] }
+        ]}));
+
+        let err = unhandled_custom_url_scheme_error(
+            "myapp://open",
+            &springboard,
+            &springboard,
+            Some(false),
+        )
+        .expect("unhandled custom scheme on Home Screen must error");
+        assert!(
+            err.contains("myapp://") && err.contains("sim install"),
+            "{err}"
+        );
+
+        assert!(unhandled_custom_url_scheme_error(
+            "myapp://open",
+            &system_blank,
+            &system_blank,
+            None,
+        )
+        .is_some());
+        assert_eq!(
+            unhandled_custom_url_scheme_error("myapp://open", &springboard, &opened_app, None),
+            None
+        );
+        assert_eq!(
+            unhandled_custom_url_scheme_error("myapp://open", &springboard, &system_alert, None),
+            None
+        );
+        assert_eq!(
+            unhandled_custom_url_scheme_error(
+                "https://example.com",
+                &springboard,
+                &springboard,
+                Some(false)
+            ),
+            None
+        );
+
+        // End-to-end sim.openUrl through the fake helper: stays on Home Screen -> error for custom scheme, ok for https.
+        let dir = tempfile::tempdir().unwrap();
+        let (_helper_dir, manager) = helper(&recording_helper(&dir.path().join("requests")));
+        let call = |method: &str, params: serde_json::Value| {
+            run_now(&manager, "agent-url", "/tmp", method, &params)
+        };
+        call("sim.attach", json!({ "device": "iPhone 17" })).expect("attach");
+        let missing = call("sim.openUrl", json!({ "url": "swishxacademy://open" })).unwrap_err();
+        assert!(
+            missing.contains("no installed app handles scheme 'swishxacademy://'")
+                && missing.contains("sim install"),
+            "{missing}"
+        );
+        call("sim.openUrl", json!({ "url": "https://example.com" }))
+            .expect("built-in https scheme must not false-positive");
+    }
+
+    #[test]
+    fn duplicate_custom_url_scheme_warns_on_open_and_install_and_uninstall_removes_bundle() {
+        let conflicts = duplicate_scheme_conflicts_from(
+            &[
+                (
+                    "com.swishx.salesacademy".into(),
+                    vec!["swishxacademy".into()],
+                ),
+                ("com.swishx.academy".into(), vec!["swishxacademy".into()]),
+                ("com.example.other".into(), vec!["other".into()]),
+            ],
+            "com.swishx.academy",
+            &["swishxacademy".into()],
+        );
+        assert_eq!(
+            conflicts,
+            vec![(
+                "swishxacademy".into(),
+                vec![
+                    "com.swishx.academy".into(),
+                    "com.swishx.salesacademy".into()
+                ]
+            )]
+        );
+        let install_warn =
+            duplicate_scheme_install_warning(&conflicts).expect("install should warn");
+        assert!(
+            install_warn.contains("swishxacademy://")
+                && install_warn.contains("com.swishx.academy")
+                && install_warn.contains("com.swishx.salesacademy")
+                && install_warn.contains("sim uninstall"),
+            "{install_warn}"
+        );
+        assert_eq!(duplicate_scheme_install_warning(&[]), None);
+
+        let open_warn = duplicate_scheme_open_warning(
+            "swishxacademy",
+            &[
+                "com.swishx.academy".into(),
+                "com.swishx.salesacademy".into(),
+            ],
+            Some("com.swishx.salesacademy"),
+            "Sales Academy",
+        )
+        .expect("open should warn");
+        assert!(
+            open_warn.contains("swishxacademy://")
+                && open_warn.contains("com.swishx.academy")
+                && open_warn.contains("com.swishx.salesacademy")
+                && open_warn.contains("opened com.swishx.salesacademy in the foreground")
+                && open_warn.contains("sim uninstall"),
+            "{open_warn}"
+        );
+        assert_eq!(
+            app_bundle_ancestor(std::path::Path::new(
+                "/Devices/U1/data/Containers/Bundle/Application/UUID/Academy.app/Academy"
+            )),
+            Some(std::path::Path::new(
+                "/Devices/U1/data/Containers/Bundle/Application/UUID/Academy.app"
+            ))
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("requests");
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{log}'
+  id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+  case "$line" in
+    *'"type":"devices"'*) echo "{{\"id\":$id,\"type\":\"result\",\"devices\":[{{\"udid\":\"U1\",\"name\":\"iPhone 17\",\"runtime\":\"iOS 27.0\",\"state\":\"booted\"}}]}}" ;;
+    *'"type":"screen"'*) echo "{{\"id\":$id,\"type\":\"result\",\"width\":402,\"height\":874,\"scale\":3}}" ;;
+    *'"type":"openUrl"'*) echo "{{\"id\":$id,\"type\":\"result\",\"scheme\":\"swishxacademy\",\"matchingBundleIds\":[\"com.swishx.academy\",\"com.swishx.salesacademy\"]}}" ;;
+    *'"type":"tree"'*) echo "{{\"id\":$id,\"type\":\"result\",\"elements\":[{{\"type\":\"Application\",\"label\":\"Sales Academy\",\"bundleId\":\"com.swishx.salesacademy\",\"pid\":999,\"frame\":{{\"x\":0,\"y\":0,\"width\":402,\"height\":874}},\"children\":[{{\"type\":\"StaticText\",\"label\":\"Welcome\",\"frame\":{{\"x\":40,\"y\":200,\"width\":200,\"height\":32}}}}]}}]}}" ;;
+    *) echo "{{\"id\":$id,\"type\":\"result\"}}" ;;
+  esac
+done
+"#,
+            log = log.display(),
+        );
+        let (_helper_dir, manager) = helper(&script);
+        let call = |method: &str, params: serde_json::Value| {
+            run_now(&manager, "agent-dup", "/tmp", method, &params)
+        };
+        call("sim.attach", json!({ "device": "iPhone 17" })).expect("attach");
+        let opened = call(
+            "sim.openUrl",
+            json!({ "url": "swishxacademy://expo-development-client/?url=http%3A%2F%2F127.0.0.1%3A8081" }),
+        )
+        .expect("openUrl with duplicate scheme succeeds with warning");
+        let warning = opened["warning"].as_str().expect("duplicate warning");
+        assert!(
+            warning.contains("com.swishx.academy")
+                && warning.contains("com.swishx.salesacademy")
+                && warning.contains("opened com.swishx.salesacademy in the foreground")
+                && warning.contains("sim uninstall"),
+            "{opened}"
+        );
+
+        let removed = call(
+            "sim.uninstall",
+            json!({ "bundleId": "com.swishx.salesacademy" }),
+        )
+        .expect("uninstall");
+        assert_eq!(removed["uninstalled"], json!("com.swishx.salesacademy"));
+        let sent = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            sent.contains(r#""type":"uninstall""#)
+                && sent.contains(r#""bundleId":"com.swishx.salesacademy""#),
+            "{sent}"
+        );
+    }
+
+    #[test]
+    fn sim_attach_reclaims_idle_booted_simulator_and_reports_slot_holders() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("requests");
+        let iphone_state = dir.path().join("iphone-state");
+        let ipad_state = dir.path().join("ipad-state");
+        std::fs::write(&iphone_state, "booted").unwrap();
+        std::fs::write(&ipad_state, "shutdown").unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{log}'
+  id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+  case "$line" in
+    *'"type":"devices"'*)
+      ip=$(cat '{iphone}')
+      pd=$(cat '{ipad}')
+      echo "{{\"id\":$id,\"type\":\"result\",\"devices\":[{{\"udid\":\"U-IPHONE\",\"name\":\"iPhone 17\",\"runtime\":\"iOS 27.0\",\"state\":\"$ip\"}},{{\"udid\":\"U-IPAD\",\"name\":\"iPad Pro 11-inch (M5)\",\"runtime\":\"iOS 27.0\",\"state\":\"$pd\"}}]}}"
+      ;;
+    *'"type":"shutdown"'*)
+      case "$line" in
+        *'"udid":"U-IPHONE"'*) printf 'shutdown' > '{iphone}' ;;
+        *'"udid":"U-IPAD"'*) printf 'shutdown' > '{ipad}' ;;
+      esac
+      echo "{{\"id\":$id,\"type\":\"result\"}}"
+      ;;
+    *'"type":"boot"'*)
+      case "$line" in
+        *'"udid":"U-IPHONE"'*) printf 'booted' > '{iphone}' ;;
+        *'"udid":"U-IPAD"'*) printf 'booted' > '{ipad}' ;;
+      esac
+      echo "{{\"id\":$id,\"type\":\"result\"}}"
+      ;;
+    *'"type":"screen"'*) echo "{{\"id\":$id,\"type\":\"result\",\"width\":834,\"height\":1194,\"scale\":2}}" ;;
+    *'"type":"tree"'*) echo "{{\"id\":$id,\"type\":\"result\",\"elements\":[{{\"type\":\"Application\",\"label\":\"Academy\",\"frame\":{{\"x\":0,\"y\":0,\"width\":834,\"height\":1194}},\"children\":[{{\"type\":\"StaticText\",\"label\":\"Home\",\"frame\":{{\"x\":40,\"y\":200,\"width\":200,\"height\":32}}}}]}}]}}" ;;
+    *) echo "{{\"id\":$id,\"type\":\"result\"}}" ;;
+  esac
+done
+"#,
+            log = log.display(),
+            iphone = iphone_state.display(),
+            ipad = ipad_state.display(),
+        );
+        let (_helper_dir, manager) = helper(&script);
+        let busy_machine = Machine {
+            cores: 10,
+            free_memory: Some(8 << 30),
+            load: Some(20.0),
+        };
+        manager.set_test_machine(busy_machine, false);
+        manager.note_booted("U-IPHONE");
+
+        // 1. Idle unattached iPhone 17 blocks slot under high load -> reclaimed immediately so iPad boots.
+        let attached = run_now(
+            &manager,
+            "agent-ino",
+            "/work/academy-mobile",
+            "sim.attach",
+            &json!({ "device": "iPad Pro 11-inch (M5)", "fresh": true }),
+        )
+        .expect("should reclaim idle iPhone 17 and boot iPad");
+        assert!(
+            attached["device"]
+                .as_str()
+                .is_some_and(|d| d.contains("iPad Pro 11-inch (M5)")),
+            "{attached}"
+        );
+        assert_eq!(std::fs::read_to_string(&iphone_state).unwrap(), "shutdown");
+        assert_eq!(std::fs::read_to_string(&ipad_state).unwrap(), "booted");
+
+        // 2. Switching from own attached iPhone 17 to iPad Pro also reclaims own iPhone 17 cleanly.
+        manager.release("agent-ino");
+        std::fs::write(&iphone_state, "booted").unwrap();
+        std::fs::write(&ipad_state, "shutdown").unwrap();
+        manager.note_booted("U-IPHONE");
+        run_now(
+            &manager,
+            "agent-ino",
+            "/work/academy-mobile",
+            "sim.attach",
+            &json!({ "device": "iPhone 17" }),
+        )
+        .expect("attach iphone");
+        run_now(
+            &manager,
+            "agent-ino",
+            "/work/academy-mobile",
+            "sim.attach",
+            &json!({ "device": "iPad Pro 11-inch (M5)", "fresh": true }),
+        )
+        .expect("switching devices reclaims own previous simulator");
+        assert_eq!(std::fs::read_to_string(&iphone_state).unwrap(), "shutdown");
+
+        // 3. When another active agent holds the slot, room() reports the exact device & agent.
+        manager.release("agent-ino");
+        std::fs::write(&iphone_state, "booted").unwrap();
+        std::fs::write(&ipad_state, "shutdown").unwrap();
+        run_now(
+            &manager,
+            "agent-other",
+            "/work/academy-mobile",
+            "sim.attach",
+            &json!({ "device": "iPhone 17" }),
+        )
+        .expect("other agent attaches iphone");
+        let devices = [
+            Device {
+                udid: "U-IPHONE".into(),
+                serial: None,
+                name: "iPhone 17".into(),
+                os: "iOS 27.0".into(),
+                booted: true,
+                busy: false,
+                warm: true,
+                screen: None,
+            },
+            Device {
+                udid: "U-IPAD".into(),
+                serial: None,
+                name: "iPad Pro 11-inch (M5)".into(),
+                os: "iOS 27.0".into(),
+                booted: false,
+                busy: false,
+                warm: true,
+                screen: None,
+            },
+        ];
+        let queued = manager
+            .room("agent-ino", &devices, false, Some("U-IPAD"))
+            .err()
+            .expect("slot held by active agent should wait");
+        let wait_msg = queued_text(&queued);
+        assert!(
+            wait_msg.contains("iPhone 17")
+                && wait_msg.contains("agent-other")
+                && wait_msg.contains("academy-mobile"),
+            "{wait_msg}"
+        );
+        let too_long_msg = queued_text(&Queued::TooLong {
+            wait: Some(Wait::Full {
+                running: 1,
+                limit: 1,
+            }),
+            machine: busy_machine,
+            slots: vec!["iPhone 17 (held by agent-other in academy-mobile)".into()],
+        });
+        assert!(
+            too_long_msg.contains("iPhone 17")
+                && too_long_msg.contains("agent-other")
+                && too_long_msg.contains("academy-mobile"),
+            "{too_long_msg}"
+        );
+
+        // 4. External simulator open in Simulator.app at hard memory/core cap fails fast with clear message.
+        manager.release("agent-other");
+        manager.forget_booted("U-IPHONE");
+        manager.set_test_machine(
+            Machine {
+                cores: 3,
+                free_memory: Some(1 << 30),
+                load: Some(1.0),
+            },
+            true,
+        );
+        let blocked = run_now(
+            &manager,
+            "agent-ino",
+            "/work/academy-mobile",
+            "sim.attach",
+            &json!({ "device": "iPad Pro 11-inch (M5)", "fresh": true }),
+        )
+        .unwrap_err();
+        assert!(
+            blocked.contains("no simulator slot is available")
+                && blocked.contains("iPhone 17")
+                && blocked.contains("booted outside Sikemux"),
+            "{blocked}"
+        );
+    }
+
+    #[test]
+    fn sim_tap_waits_out_transient_empty_tree_and_bounds_genuinely_empty_screens() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("requests");
+        let mode = dir.path().join("mode");
+        let count = dir.path().join("empty-count");
+        std::fs::write(&mode, "modal").unwrap();
+        std::fs::write(&count, "0").unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{log}'
+  id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+  case "$line" in
+    *'"type":"devices"'*) echo "{{\"id\":$id,\"type\":\"result\",\"devices\":[{{\"udid\":\"P1\",\"name\":\"iPad Pro 11-inch (M5)\",\"runtime\":\"iOS 27.0\",\"state\":\"booted\"}}]}}" ;;
+    *'"type":"screen"'*) echo "{{\"id\":$id,\"type\":\"result\",\"width\":834,\"height\":1194,\"scale\":2}}" ;;
+    *'"type":"tap"'*)
+      cur=$(cat '{mode}')
+      if [ "$cur" = "modal" ]; then
+        printf 'fade' > '{mode}'
+        printf '0' > '{count}'
+      elif [ "$cur" = "home" ]; then
+        printf 'blank' > '{mode}'
+      fi
+      echo "{{\"id\":$id,\"type\":\"result\"}}"
+      ;;
+    *'"type":"tree"'*)
+      cur=$(cat '{mode}')
+      if [ "$cur" = "modal" ]; then
+        echo "{{\"id\":$id,\"type\":\"result\",\"elements\":[{{\"type\":\"Application\",\"label\":\"Academy\",\"frame\":{{\"x\":0,\"y\":0,\"width\":834,\"height\":1194}},\"children\":[{{\"type\":\"Button\",\"label\":\"Continue Watching\",\"enabled\":true,\"frame\":{{\"x\":200,\"y\":500,\"width\":400,\"height\":48}}}}]}}]}}"
+      elif [ "$cur" = "fade" ]; then
+        n=$(cat '{count}')
+        n=$((n + 1))
+        printf '%s' "$n" > '{count}'
+        if [ "$n" -le 3 ]; then
+          echo "{{\"id\":$id,\"type\":\"result\",\"elements\":[{{\"type\":\"Application\",\"label\":\"Academy\",\"frame\":{{\"x\":0,\"y\":0,\"width\":834,\"height\":1194}},\"children\":[]}}]}}"
+        else
+          printf 'home' > '{mode}'
+          echo "{{\"id\":$id,\"type\":\"result\",\"elements\":[{{\"type\":\"Application\",\"label\":\"Academy\",\"frame\":{{\"x\":0,\"y\":0,\"width\":834,\"height\":1194}},\"children\":[{{\"type\":\"StaticText\",\"label\":\"Course Home\",\"enabled\":true,\"frame\":{{\"x\":40,\"y\":120,\"width\":300,\"height\":32}}}},{{\"type\":\"Button\",\"label\":\"Open Canvas\",\"enabled\":true,\"frame\":{{\"x\":40,\"y\":220,\"width\":300,\"height\":48}}}}]}}]}}"
+        fi
+      elif [ "$cur" = "home" ]; then
+        echo "{{\"id\":$id,\"type\":\"result\",\"elements\":[{{\"type\":\"Application\",\"label\":\"Academy\",\"frame\":{{\"x\":0,\"y\":0,\"width\":834,\"height\":1194}},\"children\":[{{\"type\":\"StaticText\",\"label\":\"Course Home\",\"enabled\":true,\"frame\":{{\"x\":40,\"y\":120,\"width\":300,\"height\":32}}}},{{\"type\":\"Button\",\"label\":\"Open Canvas\",\"enabled\":true,\"frame\":{{\"x\":40,\"y\":220,\"width\":300,\"height\":48}}}}]}}]}}"
+      else
+        echo "{{\"id\":$id,\"type\":\"result\",\"elements\":[{{\"type\":\"Application\",\"label\":\"Academy\",\"frame\":{{\"x\":0,\"y\":0,\"width\":834,\"height\":1194}},\"children\":[]}}]}}"
+      fi
+      ;;
+    *) echo "{{\"id\":$id,\"type\":\"result\"}}" ;;
+  esac
+done
+"#,
+            log = log.display(),
+            mode = mode.display(),
+            count = count.display(),
+        );
+        let (_dir, manager) = helper(&script);
+        let call = |method: &str, params: serde_json::Value| {
+            run_now(&manager, "agent-fade", "/tmp", method, &params)
+        };
+        let tree_reads = || {
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .filter(|line| line.contains(r#""type":"tree""#))
+                .count()
+        };
+
+        call("sim.attach", json!({ "device": "iPad Pro 11-inch (M5)" })).expect("attach");
+
+        // Dismissing a fading modal returns 3 transient empty trees before the underlying screen appears.
+        let dismissed = call(
+            "sim.tap",
+            json!({ "label": "Continue Watching", "report": "full" }),
+        )
+        .expect("dismiss modal");
+        let lines: Vec<&str> = dismissed["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| line.as_str().unwrap())
+            .collect();
+        assert!(
+            lines.iter().any(|line| line.contains("Course Home")),
+            "transient empty fade should settle onto the underlying screen: {dismissed}"
+        );
+
+        // Transitioning to a genuinely empty screen stops after a bounded number of empty retries.
+        let before_blank = tree_reads();
+        let blank = call(
+            "sim.tap",
+            json!({ "label": "Open Canvas", "report": "full" }),
+        )
+        .expect("open blank screen");
+        assert_eq!(blank["elements"], json!([]));
+        let blank_reads = tree_reads() - before_blank;
+        // 1 pre-tap read + 1 initial post-tap read + 5 bounded empty retries = 7 tree reads.
+        assert_eq!(blank_reads, 7, "genuinely empty screen must stop promptly");
+    }
+
     /// Drives the fixture app the way an agent would, through every kind of tool:
     /// `pnpm build:sim-fixture`, then
     /// `SIKEMUX_SIM_EXECUTABLE=… SIKEMUX_SIM_FIXTURE=…/SimFixture.app cargo test --lib simulator -- --ignored`.
@@ -874,7 +2076,12 @@ done
         assert!(shows(&opened, "Count: 0"), "{opened}");
 
         let tapped = call("sim.tap", json!({ "label": "Add one" }));
-        assert!(shows(&tapped, "Count: 1"), "{tapped}");
+        assert!(
+            shows(&tapped, "Count: 1"),
+            "{tapped}, then {} and the app logged {}",
+            call("sim.state", json!({})),
+            call("sim.logs", json!({ "process": "SimFixture" }))["lines"]
+        );
 
         call("sim.tap", json!({ "label": "field" }));
         let typed = call("sim.type", json!({ "text": "Hi there 42" }));
@@ -941,6 +2148,975 @@ done
             json!({ "bundleId": "com.nodelike.sikemux.simfixture" }),
         );
         call("sim.detach", json!({}));
+    }
+
+    #[test]
+    fn ios_log_filter_applies_level_and_tag_before_limit_and_keeps_exact_cursor() {
+        let mut reply = json!({
+            "lines": [
+                "2026-10-06 14:00:00.100 Db My App[123:456] [com.example.app:net] debug noise",
+                "2026-10-06 14:00:00.101 Df My App[123:456] [com.example.app:net] info msg",
+                "2026-10-06 14:00:00.102 E  My App[123:456] [com.example.app:auth] wrong tag",
+                "2026-10-06 14:00:00.103 E  My App[123:456] [com.example.app:net] err 1",
+                "2026-10-06 14:00:00.104 F  My App[123:456] [com.example.app:net] err 2",
+                "2026-10-06 14:00:00.105 Df My App[123:456] [com.example.app:net] trailing info",
+            ],
+            "cursor": 16,
+            "more": false,
+            "dropped": 0,
+        });
+        let filter = crate::tools::LogFilter {
+            level: Some(crate::tools::LogLevel::Error),
+            tag: Some("net".into()),
+            ..crate::tools::LogFilter::default()
+        };
+        crate::tools::filter_ios_logs(&mut reply, &filter, 1, 10_000);
+        assert_eq!(
+            reply["lines"],
+            json!(["2026-10-06 14:00:00.103 E  My App[123:456] [com.example.app:net] err 1"])
+        );
+        assert_eq!(reply["cursor"], json!(14));
+        assert_eq!(reply["more"], json!(true));
+
+        // Second page starting after cursor 14 scans the rest and advances cursor to end (16).
+        let mut page2 = json!({
+            "lines": [
+                "2026-10-06 14:00:00.104 F  My App[123:456] [com.example.app:net] err 2",
+                "2026-10-06 14:00:00.105 Df My App[123:456] [com.example.app:net] trailing info",
+            ],
+            "cursor": 16,
+            "more": false,
+            "dropped": 0,
+        });
+        crate::tools::filter_ios_logs(&mut page2, &filter, 10, 10_000);
+        assert_eq!(
+            page2["lines"],
+            json!(["2026-10-06 14:00:00.104 F  My App[123:456] [com.example.app:net] err 2"])
+        );
+        assert_eq!(page2["cursor"], json!(16));
+        assert_eq!(page2["more"], json!(false));
+    }
+
+    fn android_manager(
+        adb_script: &str,
+    ) -> (tempfile::TempDir, std::sync::Arc<crate::SimulatorManager>) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let helper_path = dir.path().join("sikemux-sim");
+        let empty_ios = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+  case "$line" in
+    *'"type":"devices"'*) echo "{\"id\":$id,\"type\":\"result\",\"devices\":[]}" ;;
+    *) echo "{\"id\":$id,\"type\":\"result\"}" ;;
+  esac
+done
+"#;
+        std::fs::write(&helper_path, empty_ios).expect("write helper");
+        std::fs::set_permissions(&helper_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod helper");
+
+        let sdk = dir.path().join("sdk");
+        let adb = sdk.join("platform-tools/adb");
+        std::fs::create_dir_all(adb.parent().unwrap()).expect("mkdir platform-tools");
+        std::fs::write(&adb, adb_script).expect("write adb");
+        std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o755)).expect("chmod adb");
+
+        let avds = vec![crate::android::sdk::Avd {
+            id: "Pixel_10_Pro_XL".into(),
+            name: "Pixel 10 Pro XL".into(),
+            api: Some("37".into()),
+        }];
+        let running = vec![crate::android::sdk::Running {
+            avd: "Pixel_10_Pro_XL".into(),
+            serial: "emulator-5554".into(),
+            grpc: None,
+        }];
+        let android = crate::android::Android::with_test_devices(sdk, avds, running);
+        let manager =
+            crate::SimulatorManager::with_android(helper_path, android, super::Steps::STAND_IN);
+        (dir, manager)
+    }
+
+    #[test]
+    fn android_emulator_enforces_exclusive_claim_and_in_use_by_across_avd_and_serial() {
+        let adb_script = r#"#!/bin/sh
+if [ "$1" = "-s" ]; then shift 2; fi
+case "$1" in
+  devices)
+    echo "List of devices attached"
+    echo "emulator-5554          device product:sdk_gphone64_arm64 model:Pixel_10_Pro_XL"
+    ;;
+  get-state) echo "device" ;;
+  exec-in) cat >/dev/null ;;
+  logcat)
+    echo "11-29 18:00:00.001  6484  6484 I Academy: ready"
+    sleep 10
+    ;;
+  shell)
+    shift
+    case "$*" in
+      *"settings get system font_scale"*)
+        echo "Physical size: 1344x2992"
+        echo "---"
+        echo "Physical density: 480"
+        echo "---"
+        echo "1.0"
+        echo "---"
+        echo "1"
+        ;;
+      *"wm size"*"wm density"*)
+        echo "Physical size: 1344x2992"
+        echo "---"
+        echo "Physical density: 480"
+        ;;
+      *"user_rotation"*) echo "0" ;;
+      *"df -k /data"*)
+        echo "Filesystem 1K-blocks Used Available Use% Mounted on"
+        echo "/dev/block/dm-5 6082144 2000000 4082144 33% /data"
+        ;;
+      *"resolve-activity"*"HOME"*) echo "com.google.android.apps.nexuslauncher/.NexusLauncherActivity" ;;
+      *"com.sikemux.device.Main"*)
+        echo '{"type":"ready"}'
+        while IFS= read -r line; do
+          id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+          case "$line" in
+            *'"type":"tree"'*)
+              echo "{\"id\":$id,\"type\":\"result\",\"package\":\"com.swishx.academy\",\"bounds\":[0,0,1344,2992],\"nodes\":[{\"class\":\"android.widget.Button\",\"text\":\"Home\",\"enabled\":true,\"clickable\":true,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[60,240,600,360]}],\"display\":{\"width\":1344,\"height\":2992,\"density\":480,\"rotation\":0}}"
+              ;;
+            *) echo "{\"id\":$id,\"type\":\"result\"}" ;;
+          esac
+        done
+        ;;
+    esac
+    ;;
+esac
+"#;
+        let (_dir, manager) = android_manager(adb_script);
+
+        let attached = run_now(
+            &manager,
+            "agent-sanemi",
+            "/work/academy-mobile",
+            "sim.attach",
+            &json!({ "device": "avd:Pixel_10_Pro_XL" }),
+        )
+        .expect("@Sanemi attaches Pixel 10 Pro XL");
+        assert_eq!(attached["serial"], json!("emulator-5554"));
+
+        let sanemi_devices = run_now(
+            &manager,
+            "agent-sanemi",
+            "/work/academy-mobile",
+            "sim.devices",
+            &json!({}),
+        )
+        .expect("sanemi sim.devices");
+        let pixel_for_sanemi = &sanemi_devices["devices"][0];
+        assert_eq!(pixel_for_sanemi["udid"], json!("avd:Pixel_10_Pro_XL"));
+        assert_eq!(pixel_for_sanemi["serial"], json!("emulator-5554"));
+        assert_eq!(pixel_for_sanemi["attached"], json!(true));
+        assert_eq!(pixel_for_sanemi["inUseBy"], json!(null));
+
+        let tianzi_devices = run_now(
+            &manager,
+            "agent-tianzi",
+            "/work/academy-mobile",
+            "sim.devices",
+            &json!({}),
+        )
+        .expect("tianzi sim.devices");
+        let pixel_for_tianzi = &tianzi_devices["devices"][0];
+        assert_eq!(pixel_for_tianzi["udid"], json!("avd:Pixel_10_Pro_XL"));
+        assert_eq!(pixel_for_tianzi["attached"], json!(false));
+        assert_eq!(
+            pixel_for_tianzi["inUseBy"],
+            json!("another agent in academy-mobile")
+        );
+
+        for alias in [
+            "avd:Pixel_10_Pro_XL",
+            "Pixel 10 Pro XL",
+            "emulator-5554",
+            "adb:emulator-5554",
+        ] {
+            let err = run_now(
+                &manager,
+                "agent-tianzi",
+                "/work/academy-mobile",
+                "sim.attach",
+                &json!({ "device": alias }),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("Pixel 10 Pro XL is in use by another agent in academy-mobile"),
+                "alias {alias} must be rejected while held: {err}"
+            );
+        }
+
+        // Once @Sanemi detaches, @Tianzi can attach by emulator serial and claims the canonical AVD.
+        run_now(
+            &manager,
+            "agent-sanemi",
+            "/work/academy-mobile",
+            "sim.detach",
+            &json!({}),
+        )
+        .expect("sanemi detach");
+        let free_devices = run_now(
+            &manager,
+            "agent-tianzi",
+            "/work/academy-mobile",
+            "sim.devices",
+            &json!({}),
+        )
+        .expect("free sim.devices");
+        assert_eq!(free_devices["devices"][0]["attached"], json!(false));
+        assert_eq!(free_devices["devices"][0]["inUseBy"], json!(null));
+
+        run_now(
+            &manager,
+            "agent-tianzi",
+            "/work/academy-mobile",
+            "sim.attach",
+            &json!({ "device": "emulator-5554" }),
+        )
+        .expect("@Tianzi attaches via emulator-5554 serial");
+        let blocked = run_now(
+            &manager,
+            "agent-sanemi",
+            "/work/academy-mobile",
+            "sim.attach",
+            &json!({ "device": "avd:Pixel_10_Pro_XL" }),
+        )
+        .unwrap_err();
+        assert!(
+            blocked.contains("Pixel 10 Pro XL is in use by another agent in academy-mobile"),
+            "{blocked}"
+        );
+        manager.android().drain();
+    }
+
+    #[test]
+    fn android_sim_state_retries_transient_empty_tree_and_bounds_empty_screens() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let mode = state_dir.path().join("mode");
+        let reads = state_dir.path().join("reads");
+        let tree_log = state_dir.path().join("tree.log");
+        std::fs::write(&mode, "ready").unwrap();
+        std::fs::write(&reads, "0").unwrap();
+        std::fs::write(&tree_log, "").unwrap();
+
+        let adb_script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "-s" ]; then shift 2; fi
+case "$1" in
+  devices)
+    echo "List of devices attached"
+    echo "emulator-5554          device product:sdk_gphone64_arm64 model:Pixel_10_Pro_XL"
+    ;;
+  get-state) echo "device" ;;
+  exec-in) cat >/dev/null ;;
+  logcat)
+    echo "11-29 18:00:00.001  6484  6484 I Academy: ready"
+    sleep 10
+    ;;
+  shell)
+    shift
+    case "$*" in
+      *"settings get system font_scale"*)
+        echo "Physical size: 1344x2992"
+        echo "---"
+        echo "Physical density: 480"
+        echo "---"
+        echo "1.0"
+        echo "---"
+        echo "1"
+        ;;
+      *"wm size"*"wm density"*)
+        echo "Physical size: 1344x2992"
+        echo "---"
+        echo "Physical density: 480"
+        ;;
+      *"user_rotation"*) echo "0" ;;
+      *"df -k /data"*)
+        echo "Filesystem 1K-blocks Used Available Use% Mounted on"
+        echo "/dev/block/dm-5 6082144 2000000 4082144 33% /data"
+        ;;
+      *"resolve-activity"*"HOME"*) echo "com.google.android.apps.nexuslauncher/.NexusLauncherActivity" ;;
+      *"com.sikemux.device.Main"*)
+        echo '{{"type":"ready"}}'
+        while IFS= read -r line; do
+          id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+          case "$line" in
+            *'"type":"tree"'*)
+              printf '%s\n' "$line" >> '{tree_log}'
+              m=$(cat '{mode}')
+              case "$m" in
+                transition)
+                  c=$(cat '{reads}')
+                  c=$((c + 1))
+                  printf '%s' "$c" > '{reads}'
+                  if [ "$c" -le 3 ]; then
+                    echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.swishx.academy\",\"bounds\":[0,0,1344,2992],\"nodes\":[{{\"class\":\"android.widget.FrameLayout\",\"enabled\":true,\"clickable\":false,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[0,0,1344,2992]}}],\"display\":{{\"width\":1344,\"height\":2992,\"density\":480,\"rotation\":0}}}}"
+                  else
+                    echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.swishx.academy\",\"bounds\":[0,0,1344,2992],\"nodes\":[{{\"class\":\"android.widget.TextView\",\"text\":\"Welcome Home\",\"enabled\":true,\"clickable\":false,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[60,180,900,260]}},{{\"class\":\"android.widget.Button\",\"text\":\"Start Lesson\",\"enabled\":true,\"clickable\":true,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[60,320,900,440]}}],\"display\":{{\"width\":1344,\"height\":2992,\"density\":480,\"rotation\":0}}}}"
+                  fi
+                  ;;
+                blank)
+                  echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.swishx.academy\",\"bounds\":[0,0,1344,2992],\"nodes\":[],\"display\":{{\"width\":1344,\"height\":2992,\"density\":480,\"rotation\":0}}}}"
+                  ;;
+                *)
+                  echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.swishx.academy\",\"bounds\":[0,0,1344,2992],\"nodes\":[{{\"class\":\"android.widget.Button\",\"text\":\"Start Lesson\",\"enabled\":true,\"clickable\":true,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[60,320,900,440]}}],\"display\":{{\"width\":1344,\"height\":2992,\"density\":480,\"rotation\":0}}}}"
+                  ;;
+              esac
+              ;;
+            *) echo "{{\"id\":$id,\"type\":\"result\"}}" ;;
+          esac
+        done
+        ;;
+    esac
+    ;;
+esac
+"#,
+            mode = mode.display(),
+            reads = reads.display(),
+            tree_log = tree_log.display(),
+        );
+        let (_dir, manager) = android_manager(&adb_script);
+        let call = |method: &str, params: serde_json::Value| {
+            run_now(
+                &manager,
+                "agent-sanemi",
+                "/work/academy-mobile",
+                method,
+                &params,
+            )
+        };
+        call("sim.attach", json!({ "device": "avd:Pixel_10_Pro_XL" })).expect("attach");
+
+        // 1. Happy path: populated screen does zero extra retries and sends no refresh flag.
+        std::fs::write(&tree_log, "").unwrap();
+        let ready = call("sim.state", json!({})).expect("ready state");
+        assert_eq!(ready["app"], json!("com.swishx.academy"));
+        let happy_log = std::fs::read_to_string(&tree_log).unwrap();
+        assert_eq!(
+            happy_log.lines().count(),
+            2,
+            "happy path should do only normal 2 settle reads: {happy_log}"
+        );
+        assert!(!happy_log.contains(r#""refresh":true"#), "{happy_log}");
+
+        // 2. Post-transition transient empty tree (container-only FrameLayout for 3 reads) settles onto Home controls.
+        std::fs::write(&mode, "transition").unwrap();
+        std::fs::write(&reads, "0").unwrap();
+        std::fs::write(&tree_log, "").unwrap();
+        let recovered = call("sim.state", json!({})).expect("recovered state");
+        assert_eq!(recovered["app"], json!("com.swishx.academy"));
+        let elements: Vec<&str> = recovered["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|el| el.as_str().unwrap())
+            .collect();
+        assert!(
+            elements.iter().any(|el| el.contains("Welcome Home"))
+                && elements.iter().any(|el| el.contains("Start Lesson")),
+            "sim state must recover populated Home screen after transient empty reads: {recovered}"
+        );
+        let retry_log = std::fs::read_to_string(&tree_log).unwrap();
+        assert!(
+            retry_log.contains(r#""refresh":true"#),
+            "retry pass should request cache refresh on device: {retry_log}"
+        );
+
+        // 3. Genuinely empty screen stays tightly bounded and returns elements: [].
+        std::fs::write(&mode, "blank").unwrap();
+        std::fs::write(&tree_log, "").unwrap();
+        let blank = call("sim.state", json!({})).expect("blank state");
+        assert_eq!(blank["app"], json!("com.swishx.academy"));
+        assert_eq!(blank["elements"], json!([]));
+        let blank_reads = std::fs::read_to_string(&tree_log).unwrap().lines().count();
+        assert_eq!(
+            blank_reads, 10,
+            "2 settle passes x (1 initial + 4 retries) = 10 bounded tree reads"
+        );
+        manager.android().drain();
+    }
+
+    #[test]
+    fn android_sim_logs_seeds_backlog_waits_for_initial_lines_and_surfaces_errors() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let mode = state_dir.path().join("mode");
+        let logcat_args = state_dir.path().join("logcat-args");
+        std::fs::write(&mode, "ok").unwrap();
+        std::fs::write(&logcat_args, "").unwrap();
+
+        let adb_script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "-s" ]; then shift 2; fi
+case "$1" in
+  devices)
+    echo "List of devices attached"
+    echo "emulator-5554          device product:sdk_gphone64_arm64 model:Pixel_10_Pro_XL"
+    ;;
+  get-state) echo "device" ;;
+  exec-in) cat >/dev/null ;;
+  logcat)
+    printf '%s\n' "$*" > '{args}'
+    if [ "$(cat '{mode}')" = "fail" ]; then
+      echo "logcat: failed to open log device" >&2
+      exit 1
+    fi
+    sleep 0.05
+    echo "--------- beginning of main"
+    echo "11-29 18:01:00.100  6484  6484 W ReactNativeJS: OTA bundle download started"
+    echo "11-29 18:01:00.200  1000  1001 W SystemServer: background warning"
+    echo "11-29 18:01:00.300  6484  6484 E ReactNativeJS: OTA manifest failed"
+    sleep 10
+    ;;
+  shell)
+    shift
+    case "$*" in
+      *"pidof"*) echo "6484" ;;
+      *"settings get system font_scale"*)
+        echo "Physical size: 1344x2992"
+        echo "---"
+        echo "Physical density: 480"
+        echo "---"
+        echo "1.0"
+        echo "---"
+        echo "1"
+        ;;
+      *"wm size"*"wm density"*)
+        echo "Physical size: 1344x2992"
+        echo "---"
+        echo "Physical density: 480"
+        ;;
+      *"user_rotation"*) echo "0" ;;
+      *"df -k /data"*)
+        echo "Filesystem 1K-blocks Used Available Use% Mounted on"
+        echo "/dev/block/dm-5 6082144 2000000 4082144 33% /data"
+        ;;
+      *"resolve-activity"*"HOME"*) echo "com.google.android.apps.nexuslauncher/.NexusLauncherActivity" ;;
+      *"com.sikemux.device.Main"*)
+        echo '{{"type":"ready"}}'
+        while IFS= read -r line; do
+          id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+          case "$line" in
+            *'"type":"tree"'*)
+              echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.swishx.academy\",\"bounds\":[0,0,1344,2992],\"nodes\":[{{\"class\":\"android.widget.Button\",\"text\":\"Home\",\"enabled\":true,\"clickable\":true,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[60,240,600,360]}}],\"display\":{{\"width\":1344,\"height\":2992,\"density\":480,\"rotation\":0}}}}"
+              ;;
+            *) echo "{{\"id\":$id,\"type\":\"result\"}}" ;;
+          esac
+        done
+        ;;
+    esac
+    ;;
+esac
+"#,
+            mode = mode.display(),
+            args = logcat_args.display(),
+        );
+        let (_dir, manager) = android_manager(&adb_script);
+        let call = |method: &str, params: serde_json::Value| {
+            run_now(
+                &manager,
+                "agent-tianzi",
+                "/work/academy-mobile",
+                method,
+                &params,
+            )
+        };
+        call("sim.attach", json!({ "device": "avd:Pixel_10_Pro_XL" })).expect("attach");
+
+        // Stop logcat (simulating a restart) and verify the very first sim.logs waits for initial backlog instead of returning cursor: 0.
+        sikemux_base::runtime::block_on(
+            manager.request("stopLogs", json!({ "udid": "avd:Pixel_10_Pro_XL" })),
+        )
+        .expect("stopLogs");
+        let app_logs = call(
+            "sim.logs",
+            json!({ "process": "com.swishx.academy", "level": "warn" }),
+        )
+        .expect("app logs");
+        assert!(
+            app_logs["cursor"].as_u64().unwrap_or(0) > 0,
+            "first sim.logs after start must not return cursor 0: {app_logs}"
+        );
+        assert_eq!(
+            app_logs["lines"].as_array().map(Vec::len),
+            Some(2),
+            "{app_logs}"
+        );
+        let ran_args = std::fs::read_to_string(&logcat_args).unwrap();
+        assert!(
+            ran_args.contains("-T 500"),
+            "should seed backlog: {ran_args}"
+        );
+
+        let unfiltered = call("sim.logs", json!({ "level": "warn" })).expect("unfiltered logs");
+        assert!(
+            unfiltered["cursor"].as_u64().unwrap_or(0) >= 4,
+            "{unfiltered}"
+        );
+        assert_eq!(
+            unfiltered["lines"].as_array().map(Vec::len),
+            Some(3),
+            "{unfiltered}"
+        );
+
+        // If adb logcat fails immediately with stderr, surface the error rather than returning empty cursor 0.
+        sikemux_base::runtime::block_on(
+            manager.request("stopLogs", json!({ "udid": "avd:Pixel_10_Pro_XL" })),
+        )
+        .expect("stopLogs");
+        std::fs::write(&mode, "fail").unwrap();
+        let err = call("sim.logs", json!({ "level": "warn" })).unwrap_err();
+        assert!(
+            err.contains("failed to open log device"),
+            "logcat error should surface clearly: {err}"
+        );
+        manager.android().drain();
+    }
+
+    #[test]
+    fn involuntary_detach_explains_reason_and_sim_devices_does_not_drop_idle_leases() {
+        let log_dir = tempfile::tempdir().unwrap();
+        let log = log_dir.path().join("requests");
+        let (_dir, manager) = helper(&recording_helper(&log));
+
+        run_now(
+            &manager,
+            "agent-akiyama",
+            "/work/academy-mobile",
+            "sim.attach",
+            &json!({ "device": "iPhone 17" }),
+        )
+        .expect("akiyama attach");
+
+        // Age the attachment past the 10-minute idle lease.
+        manager.age_attachment("agent-akiyama", std::time::Duration::from_secs(15 * 60));
+
+        // Another agent listing devices sees it available (inUseBy: null) without dropping akiyama.
+        let listed = run_now(
+            &manager,
+            "agent-other",
+            "/work/other",
+            "sim.devices",
+            &json!({}),
+        )
+        .expect("other sim.devices");
+        assert_eq!(listed["devices"][0]["inUseBy"], json!(null));
+        assert!(
+            manager.attached("agent-akiyama").is_some(),
+            "read-only sim.devices must not silently detach an idle holder"
+        );
+
+        // When another agent actually attaches that device, it reclaims the expired lease and
+        // akiyama's next sim call explains why it was detached.
+        run_now(
+            &manager,
+            "agent-other",
+            "/work/other",
+            "sim.attach",
+            &json!({ "device": "iPhone 17" }),
+        )
+        .expect("other reclaims idle device");
+        let idle_err = run_now(
+            &manager,
+            "agent-akiyama",
+            "/work/academy-mobile",
+            "sim.state",
+            &json!({}),
+        )
+        .unwrap_err();
+        assert!(
+            idle_err.contains("iPhone 17 (U1)")
+                && idle_err.contains("15 min idle")
+                && idle_err.contains("sim attach"),
+            "{idle_err}"
+        );
+
+        // Turn ended, sleep, and person stop each record their own plain reason.
+        manager.end_turn("agent-other");
+        let turn_err = run_now(
+            &manager,
+            "agent-other",
+            "/work/other",
+            "sim.state",
+            &json!({}),
+        )
+        .unwrap_err();
+        assert!(
+            turn_err.contains("previous turn ended") && turn_err.contains("sim attach"),
+            "{turn_err}"
+        );
+
+        run_now(
+            &manager,
+            "agent-other",
+            "/work/other",
+            "sim.attach",
+            &json!({ "device": "iPhone 17" }),
+        )
+        .expect("reattach clears reason");
+        manager.sleep_agent("agent-other");
+        let sleep_err = run_now(
+            &manager,
+            "agent-other",
+            "/work/other",
+            "sim.state",
+            &json!({}),
+        )
+        .unwrap_err();
+        assert!(
+            sleep_err.contains("asleep") && sleep_err.contains("sim attach"),
+            "{sleep_err}"
+        );
+
+        run_now(
+            &manager,
+            "agent-other",
+            "/work/other",
+            "sim.attach",
+            &json!({ "device": "iPhone 17" }),
+        )
+        .expect("reattach");
+        manager.stop("agent-other");
+        let stop_err = run_now(
+            &manager,
+            "agent-other",
+            "/work/other",
+            "sim.detach",
+            &json!({}),
+        )
+        .unwrap_err();
+        assert!(
+            stop_err.contains("stopped by the person") && stop_err.contains("sim attach"),
+            "{stop_err}"
+        );
+
+        // Explicit sim.detach clears any involuntary detach reason back to the standard error.
+        run_now(
+            &manager,
+            "agent-other",
+            "/work/other",
+            "sim.attach",
+            &json!({ "device": "iPhone 17" }),
+        )
+        .expect("reattach");
+        run_now(
+            &manager,
+            "agent-other",
+            "/work/other",
+            "sim.detach",
+            &json!({}),
+        )
+        .expect("explicit detach");
+        assert_eq!(
+            run_now(
+                &manager,
+                "agent-other",
+                "/work/other",
+                "sim.state",
+                &json!({}),
+            )
+            .unwrap_err(),
+            "no simulator is attached; call sim attach first"
+        );
+    }
+
+    #[test]
+    fn sim_screenshot_saves_inside_project_and_rejects_escapes() {
+        let project = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), project.path().join("escape")).unwrap();
+        let project_str = project.path().to_str().unwrap();
+
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+  case "$line" in
+    *'"type":"devices"'*)
+      echo "{\"id\":$id,\"type\":\"result\",\"devices\":[{\"udid\":\"U1\",\"name\":\"iPhone 17\",\"runtime\":\"iOS 27\",\"state\":\"booted\"}]}"
+      ;;
+    *'"type":"screen"'*)
+      echo "{\"id\":$id,\"type\":\"result\",\"width\":390,\"height\":844,\"scale\":3,\"orientation\":\"portrait\"}"
+      ;;
+    *'"type":"tree"'*)
+      echo "{\"id\":$id,\"type\":\"result\",\"elements\":[{\"type\":\"Application\",\"label\":\"App\",\"frame\":{\"x\":0,\"y\":0,\"width\":390,\"height\":844},\"children\":[]}]}"
+      ;;
+    *'"type":"screenshot"'*)
+      case "$line" in
+        *'"format":"png"'*)
+          echo "{\"id\":$id,\"type\":\"result\",\"png\":\"iVBORw0K\",\"width\":390,\"height\":844}"
+          ;;
+        *)
+          echo "{\"id\":$id,\"type\":\"result\",\"jpeg\":\"/9j/4AAQ\",\"width\":390,\"height\":844}"
+          ;;
+      esac
+      ;;
+    *) echo "{\"id\":$id,\"type\":\"result\"}" ;;
+  esac
+done
+"#;
+        let (_dir, manager) = helper(script);
+        run_now(
+            &manager,
+            "agent-shot",
+            project_str,
+            "sim.attach",
+            &json!({ "device": "iPhone 17" }),
+        )
+        .expect("attach");
+
+        let saved_png = run_now(
+            &manager,
+            "agent-shot",
+            project_str,
+            "sim.screenshot",
+            &json!({ "path": "shots/home.png" }),
+        )
+        .expect("save png");
+        assert_eq!(saved_png["mimeType"], json!("image/png"));
+        assert_eq!(saved_png["data"], json!("iVBORw0K"));
+        assert_eq!(saved_png["bytes"], json!(6));
+        let png_path = std::path::PathBuf::from(saved_png["path"].as_str().unwrap());
+        assert_eq!(
+            std::fs::read(&png_path).unwrap(),
+            vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]
+        );
+
+        let saved_jpg = run_now(
+            &manager,
+            "agent-shot",
+            project_str,
+            "sim.screenshot",
+            &json!({ "path": "shots/home.jpg" }),
+        )
+        .expect("save jpg");
+        assert_eq!(saved_jpg["mimeType"], json!("image/jpeg"));
+        assert!(std::path::Path::new(saved_jpg["path"].as_str().unwrap()).is_file());
+
+        assert!(run_now(
+            &manager,
+            "agent-shot",
+            project_str,
+            "sim.screenshot",
+            &json!({ "path": "../outside.png" }),
+        )
+        .unwrap_err()
+        .contains("inside the project"));
+
+        assert!(run_now(
+            &manager,
+            "agent-shot",
+            project_str,
+            "sim.screenshot",
+            &json!({ "path": "escape/outside.png" }),
+        )
+        .unwrap_err()
+        .contains("inside the project"));
+
+        let temp_sub = outside.path().join("nested/temp-shot.png");
+        let saved_temp = run_now(
+            &manager,
+            "agent-shot",
+            project_str,
+            "sim.screenshot",
+            &json!({ "path": temp_sub.to_str().unwrap() }),
+        )
+        .expect("save inside temp dir");
+        assert_eq!(saved_temp["mimeType"], json!("image/png"));
+        assert!(std::path::Path::new(saved_temp["path"].as_str().unwrap()).is_file());
+
+        let temp_name = outside.path().file_name().unwrap().to_str().unwrap();
+        let double_slash_temp = format!(
+            "{}//{temp_name}/double-slash.png",
+            std::env::temp_dir().display()
+        );
+        let saved_double_slash = run_now(
+            &manager,
+            "agent-shot",
+            project_str,
+            "sim.screenshot",
+            &json!({ "path": double_slash_temp }),
+        )
+        .expect("save with $TMPDIR double slash");
+        assert!(std::path::Path::new(saved_double_slash["path"].as_str().unwrap()).is_file());
+
+        let temp_traversal = format!("{}/../outside.png", outside.path().display());
+        assert!(run_now(
+            &manager,
+            "agent-shot",
+            project_str,
+            "sim.screenshot",
+            &json!({ "path": temp_traversal }),
+        )
+        .unwrap_err()
+        .contains("inside the project or temp folder"));
+
+        let real_temp = sikemux_process::files::real_path(std::env::temp_dir()).unwrap();
+        let host_outside = real_temp.parent().unwrap();
+        assert!(run_now(
+            &manager,
+            "agent-shot",
+            project_str,
+            "sim.screenshot",
+            &json!({ "path": host_outside.join("outside.png").to_str().unwrap() }),
+        )
+        .unwrap_err()
+        .contains("inside the project or temp folder"));
+
+        std::os::unix::fs::symlink(host_outside, outside.path().join("host-escape")).unwrap();
+        assert!(run_now(
+            &manager,
+            "agent-shot",
+            project_str,
+            "sim.screenshot",
+            &json!({ "path": outside.path().join("host-escape/outside.png").to_str().unwrap() }),
+        )
+        .unwrap_err()
+        .contains("inside the project or temp folder"));
+    }
+
+    #[test]
+    fn settle_read_caps_continuously_animating_screens_without_snapping_transitions() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("requests");
+        let mode = dir.path().join("mode");
+        let tick = dir.path().join("tick");
+        std::fs::write(&mode, "practice").unwrap();
+        std::fs::write(&tick, "0").unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{log}'
+  id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+  case "$line" in
+    *'"type":"devices"'*) echo "{{\"id\":$id,\"type\":\"result\",\"devices\":[{{\"udid\":\"U1\",\"name\":\"iPhone 17\",\"runtime\":\"iOS 27.0\",\"state\":\"booted\"}}]}}" ;;
+    *'"type":"screen"'*) echo "{{\"id\":$id,\"type\":\"result\",\"width\":402,\"height\":874,\"scale\":3}}" ;;
+    *'"type":"tap"'*)
+      cur=$(cat '{mode}')
+      if [ "$cur" = "practice" ]; then
+        printf 'animating' > '{mode}'
+        printf '0' > '{tick}'
+      else
+        printf 'transition' > '{mode}'
+        printf '0' > '{tick}'
+      fi
+      echo "{{\"id\":$id,\"type\":\"result\"}}"
+      ;;
+    *'"type":"tree"'*)
+      cur=$(cat '{mode}')
+      if [ "$cur" = "practice" ]; then
+        echo "{{\"id\":$id,\"type\":\"result\",\"elements\":[{{\"type\":\"Application\",\"label\":\"Academy\",\"frame\":{{\"x\":0,\"y\":0,\"width\":402,\"height\":874}},\"children\":[{{\"type\":\"Button\",\"label\":\"Rehearse\",\"enabled\":true,\"frame\":{{\"x\":150,\"y\":800,\"width\":100,\"height\":44}}}}]}}]}}"
+      elif [ "$cur" = "animating" ]; then
+        sleep 0.05
+        n=$(cat '{tick}')
+        n=$((n + 1))
+        printf '%s' "$n" > '{tick}'
+        echo "{{\"id\":$id,\"type\":\"result\",\"elements\":[{{\"type\":\"Application\",\"label\":\"Academy\",\"frame\":{{\"x\":0,\"y\":0,\"width\":402,\"height\":874}},\"children\":[{{\"type\":\"StaticText\",\"label\":\"0:$n\",\"enabled\":true,\"frame\":{{\"x\":300,\"y\":150,\"width\":60,\"height\":24}}}},{{\"type\":\"Button\",\"label\":\"Set up a call\",\"enabled\":true,\"frame\":{{\"x\":40,\"y\":480,\"width\":320,\"height\":48}}}}]}}]}}"
+      else
+        n=$(cat '{tick}')
+        n=$((n + 1))
+        printf '%s' "$n" > '{tick}'
+        if [ "$n" -le 2 ]; then
+          y=$((300 + n * 40))
+          echo "{{\"id\":$id,\"type\":\"result\",\"elements\":[{{\"type\":\"Application\",\"label\":\"Academy\",\"frame\":{{\"x\":0,\"y\":0,\"width\":402,\"height\":874}},\"children\":[{{\"type\":\"StaticText\",\"label\":\"Opening\",\"enabled\":true,\"frame\":{{\"x\":40,\"y\":$y,\"width\":200,\"height\":32}}}}]}}]}}"
+        else
+          echo "{{\"id\":$id,\"type\":\"result\",\"elements\":[{{\"type\":\"Application\",\"label\":\"Academy\",\"frame\":{{\"x\":0,\"y\":0,\"width\":402,\"height\":874}},\"children\":[{{\"type\":\"StaticText\",\"label\":\"Call Setup Ready\",\"enabled\":true,\"frame\":{{\"x\":40,\"y\":120,\"width\":260,\"height\":32}}}}]}}]}}"
+        fi
+      fi
+      ;;
+    *) echo "{{\"id\":$id,\"type\":\"result\"}}" ;;
+  esac
+done
+"#,
+            log = log.display(),
+            mode = mode.display(),
+            tick = tick.display(),
+        );
+        let steps = crate::tools::Steps {
+            settle: std::time::Duration::from_millis(20),
+            turn: std::time::Duration::from_millis(10),
+            empty: std::time::Duration::from_millis(10),
+            change_budget: std::time::Duration::from_millis(200),
+            settle_budget: std::time::Duration::from_millis(180),
+        };
+        let (helper_dir, manager) = super::helper_with_steps(&script, steps);
+        let _keep = (dir, helper_dir);
+        let call = |method: &str, params: serde_json::Value| {
+            run_now(&manager, "agent-anim", "/tmp", method, &params)
+        };
+        let tree_reads = || {
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .filter(|line| line.contains(r#""type":"tree""#))
+                .count()
+        };
+
+        call("sim.attach", json!({ "device": "iPhone 17" })).expect("attach");
+
+        // 1. Tapping onto a continuously animating screen caps settle reads by wall-clock budget.
+        let before_anim = tree_reads();
+        let rehearse = call("sim.tap", json!({ "label": "Rehearse", "report": "full" }))
+            .expect("tap onto animating screen");
+        let anim_reads = tree_reads() - before_anim;
+        assert!(
+            anim_reads < 8,
+            "continuous animation must stop at settle_budget instead of burning all 12 reads (saw {anim_reads})"
+        );
+        assert!(
+            rehearse["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|el| el.as_str().is_some_and(|s| s.contains("Set up a call"))),
+            "animating screen should still return its live elements: {rehearse}"
+        );
+
+        // 2. Normal multi-frame transition settles onto the final screen instead of snapping mid-animation.
+        let setup = call(
+            "sim.tap",
+            json!({ "label": "Set up a call", "report": "full" }),
+        )
+        .expect("tap onto transitioning screen");
+        assert!(
+            setup["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|el| el.as_str().is_some_and(|s| s.contains("Call Setup Ready"))),
+            "normal animated transition should settle onto final screen: {setup}"
+        );
+    }
+
+    #[test]
+    fn with_helper_isolates_unit_tests_from_host_android_emulators() {
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+  case "$line" in
+    *'"type":"devices"'*)
+      echo "{\"id\":$id,\"type\":\"result\",\"devices\":[{\"udid\":\"U-IOS\",\"name\":\"iPhone 17\",\"runtime\":\"iOS 27.0\",\"state\":\"booted\"}]}"
+      ;;
+    *) echo "{\"id\":$id,\"type\":\"result\"}" ;;
+  esac
+done
+"#;
+        let (_dir, manager) = helper(script);
+        assert!(
+            manager.android().sdk().is_none(),
+            "isolated test helper must never touch the host Android SDK"
+        );
+        let listed = run_now(&manager, "agent-iso", "/tmp", "sim.devices", &json!({}))
+            .expect("list devices");
+        let devices = listed["devices"].as_array().expect("devices array");
+        assert_eq!(devices.len(), 1, "host Android devices leaked: {listed}");
+        assert_eq!(devices[0]["udid"], json!("U-IOS"));
     }
 
     /// An agent's whole round on a real simulator:

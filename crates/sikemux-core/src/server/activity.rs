@@ -59,10 +59,11 @@ impl ActivityCore for Core {
                 }
                 super::board::chat_goal::turn_started(self, agent_id);
                 super::why::turn_started(agent_id);
-                self.ship().turn_started(agent_id);
                 self.seen().started(agent_id);
                 super::settling::turn_started(self, agent_id);
+                let stopped_by = self.inbox().stopped_by(agent_id);
                 self.inbox().started(agent_id);
+                super::agent_stop::began_unasked(self, agent_id, stopped_by);
                 super::pins::turn_started(self, agent_id);
                 self.boards().wake.now();
                 let open = self.person_calls().open_questions();
@@ -105,8 +106,13 @@ impl ActivityCore for Core {
                         self.inbox().asked(agent_id);
                     }
                     super::turn_state::read_work(self, agent_id);
+                    if self.names().reports_to(agent_id).is_some() {
+                        let until = self.harness().mailbox.report_due(agent_id);
+                        self.finishing().wake.at(until);
+                    }
                 }
                 super::finished::moved(self);
+                super::messages::recheck_calm_for_child(self, agent_id);
                 self.notify().send(Signal::TurnCompleted {
                     agent_id: agent_id.to_owned(),
                     cancelled,
@@ -125,6 +131,7 @@ impl ActivityCore for Core {
                 super::pins::turn_ended(self, agent_id, false);
                 self.seen().wants_a_look(agent_id);
                 self.inbox().ended(agent_id, Some(message), None);
+                super::messages::recheck_calm_for_child(self, agent_id);
                 self.notify().send(Signal::Problem {
                     agent_id: agent_id.to_owned(),
                     message: message.to_owned(),
@@ -138,7 +145,7 @@ impl ActivityCore for Core {
     }
 
     fn came_to_rest(&self, agent_id: &str) {
-        self.ship().turn_ended(agent_id);
+        self.seen().turn_ended(agent_id);
         self.line().turn_ended(self, agent_id);
         if let Some(place) = super::activity_log::place(self, agent_id) {
             self.activity_log().turn_ended(agent_id, place);
@@ -151,10 +158,14 @@ impl ActivityCore for Core {
 
     fn note_linked_turn_ended(&self, agent_id: &str) {
         super::questions::turn_ended(self, agent_id);
+        if self.harness().mailbox.remote_lead_ended(agent_id) {
+            super::finished::moved(self);
+        }
     }
 
     fn note_agent_gone(&self, agent_id: &str) {
         self.journal_agent(agent_id, Happened::Gone);
+        super::messages::recheck_calm_for_child(self, agent_id);
         super::pictures::tidy(self, true);
         self.changed(What::Agents);
     }

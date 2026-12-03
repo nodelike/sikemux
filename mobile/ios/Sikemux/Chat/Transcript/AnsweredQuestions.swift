@@ -2,7 +2,9 @@ import SwiftUI
 
 /// One question an agent asked and how the person answered it.
 struct Answered {
+    var id: String
     var question: String
+    var questionTree: PartTree?
     var answer: String
     var secret: Bool
     var files: [String] = []
@@ -37,9 +39,12 @@ struct AnsweredQuestions: View {
                             }
                         }
                         .frame(width: Self.mark)
-                        Text(answered.question).sentWords(palette).textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .theirBubble(palette)
+                        LongText(
+                            id: answered.id, text: answered.question, md: answered.questionTree, live: false,
+                            style: ProseStyle(size: 14, lineHeight: 22, color: palette.ink)
+                        )
+                        .textSelection(.enabled)
+                        .theirBubble(palette)
                     }
                     .sentWidth(0.86, alignment: .leading)
                     VStack(alignment: .trailing, spacing: 6) {

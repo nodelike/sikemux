@@ -53,7 +53,9 @@ mod writing;
 pub(crate) use test_results::module_tests;
 use test_results::*;
 use trust::*;
-pub(crate) use trust::{answer_trust, ask_person, asks, config_needs, config_trusted};
+pub(crate) use trust::{
+    answer_trust, ask_person, asks, command_allowed, config_needs, config_trusted,
+};
 pub use writing::*;
 
 const TRUST_FILE: &str = "task-trust.json";
@@ -156,31 +158,36 @@ impl Tasks {
                 ),
             }
         }
-        let mut state = self.state.locked();
-        let trust = &mut state.trust;
-        match grant {
-            Grant::Config(config) => {
-                trust
-                    .configs
-                    .retain(|known| known.trusted.path != config.path);
-                trust.configs.push(Granted {
-                    trusted: config,
-                    answered_by,
-                });
-                let over = trust.configs.len().saturating_sub(MAX_TRUSTED);
-                trust.configs.drain(..over);
+        let save = {
+            let mut state = self.state.locked();
+            let trust = &mut state.trust;
+            match grant {
+                Grant::Config(config) => {
+                    trust
+                        .configs
+                        .retain(|known| known.trusted.path != config.path);
+                    trust.configs.push(Granted {
+                        trusted: config,
+                        answered_by,
+                    });
+                    let over = trust.configs.len().saturating_sub(MAX_TRUSTED);
+                    trust.configs.drain(..over);
+                }
+                Grant::Personal(task) => {
+                    trust.personal.retain(|known| known.trusted != task);
+                    trust.personal.push(Granted {
+                        trusted: task,
+                        answered_by,
+                    });
+                    let over = trust.personal.len().saturating_sub(MAX_TRUSTED);
+                    trust.personal.drain(..over);
+                }
             }
-            Grant::Personal(task) => {
-                trust.personal.retain(|known| known.trusted != task);
-                trust.personal.push(Granted {
-                    trusted: task,
-                    answered_by,
-                });
-                let over = trust.personal.len().saturating_sub(MAX_TRUSTED);
-                trust.personal.drain(..over);
-            }
+            self.kept.prepare(&state.trust)
+        };
+        if let Some(save) = save {
+            save.write_blocking();
         }
-        self.kept.save(&state.trust);
     }
 
     /// A run of a test task ended; what it left is read once.
@@ -495,7 +502,7 @@ pub(crate) fn inspect(core: &Core, project: &Path) -> Value {
             let (kind, label) = match &port.listening.owner {
                 PortOwner::Terminal { .. } => ("terminal", "terminal".to_owned()),
                 PortOwner::Task { label, .. } => ("process", label.clone()),
-                PortOwner::Agent { label, .. } => ("agent", label.clone()),
+                PortOwner::Agent { label, .. } => ("agent", super::names::at_name(label)),
             };
             json!({
                 "port": port.listening.port,
@@ -685,9 +692,9 @@ pub(crate) async fn launch(
     };
     let (mut task, config) = resolved;
     if !bypasses(core, run.agent_id.as_deref()) {
-        if let Some(ask) = trust_for(core, &project, &task, &config) {
+        if let Some(ask) = trust_for(core, &project, &task, &config, run.agent_id.as_deref()) {
             if !ask_person(core, &run.project, ask, Some(execution_id)).await {
-                return Err("Project configuration was not approved".into());
+                return Err("The person did not approve it".into());
             }
             if let ConfigLoad::Valid { fingerprint, .. } = &config {
                 let now = config::load(&project);
@@ -697,9 +704,6 @@ pub(crate) async fn launch(
                 }
             }
         }
-    }
-    if let Some(agent_id) = &run.agent_id {
-        super::ship::check_process(core, agent_id, &task.command, &task.env, &task.cwd).await?;
     }
     let here = {
         let (core, cwd) = (core.clone(), task.cwd.clone());

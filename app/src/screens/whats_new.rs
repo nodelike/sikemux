@@ -358,7 +358,7 @@ pub fn render(
         .max_h_full()
         .flex()
         .overflow_hidden()
-        .bg(t.surface)
+        .bg(crate::see_through::overlay(t.surface, &t))
         .border(crate::theme::border())
         .border_color(t.border)
         .rounded(theme::radius_4())
@@ -604,7 +604,7 @@ fn contributors(
                 .border(crate::theme::border())
                 .border_color(gpui_kit::transparent_black())
                 .rounded(theme::radius_2())
-                .bg(t.surface_overlay)
+                .bg(crate::see_through::lifted(t.surface_overlay, &t))
                 .hover(|row| row.border_color(t.border).bg(t.surface_raised))
                 .clicks(open(&person.login))
                 .child(avatar(news, person, 30., cx))
@@ -716,9 +716,11 @@ fn main(
             error = error
         ))
         .into_any_element(),
-        (None, Some(Ok(_))) => {
-            status(t!("v{version} shipped without notes.", version = version)).into_any_element()
-        }
+        (None, Some(Ok(_))) => status(t!(
+            "Nothing you'd notice changed in v{version}.",
+            version = version
+        ))
+        .into_any_element(),
         (None, None) => {
             status(t!("Loading the notes for v{version}…", version = version)).into_any_element()
         }
@@ -848,10 +850,7 @@ fn notes_markdown(
         line_soft: t.line_soft,
         selection: Hsla { a: 0.3, ..t.accent },
         mark_ground: Hsla { a: 0.1, ..t.accent },
-        table_ground: Hsla {
-            a: 0.72,
-            ..t.line_soft
-        },
+        table_ground: crate::see_through::table_ground(t),
         card: crate::reading::code_card(t),
         numbered_sections: true,
         on_link: Some(Rc::new(|link: &str, _: &mut Window, cx: &mut App| {

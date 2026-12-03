@@ -8,15 +8,17 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui_kit::base::input::{InlineToken, InputContent};
+use gpui_kit::base::input::InlineToken;
 use gpui_kit::{App, Context, EntityInputHandler as _, Focusable, Window};
 use sikemux_calls::call;
 use sikemux_calls::drafts::SetDraftParams;
 use sikemux_calls::params::AgentParams;
-use sikemux_view::chat::{chat_draft_key, DraftExtra, DraftToken, QUOTE_MAX, REPLY_URI};
+use sikemux_view::chat::{
+    chat_draft_key, openings, quote_cut, reply_written, DraftExtra, DraftToken, REPLY_URI,
+};
 use sikemux_wire::protocol::ChatContext;
 
-use super::{Composing, Sent};
+use super::{pills, Composing, Sent};
 use crate::core::Target;
 use crate::reads::Drafts;
 use crate::workbench::Workbench;
@@ -25,7 +27,7 @@ use crate::workbench::Workbench;
 const PAUSE: Duration = Duration::from_millis(300);
 
 /// The draft as the composer last agreed it with the core.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Kept {
     text: String,
     extra: DraftExtra,
@@ -33,61 +35,59 @@ pub struct Kept {
 
 /// The draft as `setDraft` takes it and `drafts` answers it.
 fn kept(composing: &Composing, cx: &App) -> Kept {
-    let content = composing.draft.read(cx).content();
-    let tokens: Vec<DraftToken> = content
-        .tokens()
-        .iter()
-        .map(|span| {
-            let token = span.token();
-            DraftToken {
-                start: span.range().start,
-                end: span.range().end,
-                id: token.id().to_string(),
-                label: Some(token.label().to_string()),
-            }
-        })
-        .collect();
-    let tracked = composing
-        .tracked_context
-        .iter()
-        .filter(|(id, _)| tokens.iter().any(|token| &token.id == *id))
-        .map(|(id, context)| (id.clone(), context.clone()))
-        .collect();
-    Kept {
-        text: content.text().to_string(),
-        extra: DraftExtra {
-            tokens,
-            attachments: composing
-                .attachments
-                .iter()
-                .map(|path| path.to_string_lossy().into_owned())
-                .collect(),
-            context: composing.context.clone(),
-            tracked,
-            rest: Default::default(),
-        },
+    Kept::of(composing.held(cx))
+}
+
+impl Kept {
+    pub(super) fn of(held: Sent) -> Self {
+        let tokens: Vec<DraftToken> = (held.content.tokens().iter())
+            .map(|span| {
+                let token = span.token();
+                DraftToken {
+                    start: span.range().start,
+                    end: span.range().end,
+                    id: token.id().to_string(),
+                    label: Some(token.label().to_string()),
+                }
+            })
+            .collect();
+        let tracked = (held.tracked_context.into_iter())
+            .filter(|(id, _)| tokens.iter().any(|token| &token.id == id))
+            .collect();
+        let attachments = (held.attachments.iter())
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        Self {
+            text: held.content.text().to_string(),
+            extra: DraftExtra {
+                tokens,
+                attachments,
+                context: held.context,
+                tracked,
+                rest: Default::default(),
+            },
+        }
+    }
+
+    pub(super) fn text(&self) -> &str {
+        &self.text
     }
 }
 
 /// A kept draft as the composer holds one; a chip that no longer matches its text is left
 /// out rather than refusing the whole draft.
-fn restored(draft: &Kept) -> Sent {
-    let mut content = InputContent::new(draft.text.clone());
-    for token in &draft.extra.tokens {
+pub(super) fn restored(draft: &Kept) -> Sent {
+    let tokens = draft.extra.tokens.iter().filter_map(|token| {
         let range = token.start..token.end;
-        let Some(written) = draft.text.get(range.clone()) else {
-            continue;
-        };
+        let written = draft.text.get(range.clone())?;
         let mut chip = InlineToken::new(token.id.clone(), written.to_owned());
         if let Some(label) = &token.label {
             chip = chip.with_label(label.clone());
         }
-        if let Ok(with) = content.clone().with_token(range, chip) {
-            content = with;
-        }
-    }
+        Some((range, chip))
+    });
     Sent {
-        content,
+        content: pills::with_tokens(draft.text.clone(), tokens),
         attachments: draft.extra.attachments.iter().map(PathBuf::from).collect(),
         context: draft.extra.context.clone(),
         tracked_context: draft
@@ -142,37 +142,55 @@ impl Saving {
     }
 }
 
-/// Takes the drafts the core keeps into every composer, of chats on this host or `elsewhere`,
-/// that has not moved on.
+/// Takes the drafts the core keeps into every composer, of chats and rooms on this host or
+/// `elsewhere`, that has not moved on.
 pub fn take(
     chats: &mut super::Chats,
+    rooms: &mut crate::rooms::Rooms,
     drafts: &Drafts,
     elsewhere: bool,
     cx: &mut Context<Workbench>,
-) {
+) -> bool {
+    let mut arrived = false;
     let open = (chats.open.iter_mut())
         .filter(|(_, chat)| is_elsewhere(chat) == elsewhere)
         .filter_map(|(agent, chat)| Some((agent.as_str(), chat.composer.as_mut()?)));
     for (owner, composing) in open {
-        if composing.saving.on_its_way() {
-            continue;
-        }
-        let draft = held(drafts, owner);
-        if draft == composing.synced {
-            composing.read_rev = rev(drafts, owner);
-            continue;
-        }
-        let shown = kept(composing, cx);
-        let untouched = match composing.arrived.take() {
-            Some((_, was, _)) => shown == was,
-            None => shown == composing.synced,
-        };
-        if untouched {
-            composing.arrived = Some((restored(&draft), shown, rev(drafts, owner)));
-            cx.notify();
-        }
-        composing.synced = draft;
+        arrived |= take_one(owner, composing, drafts, cx);
     }
+    for (owner, composing) in rooms.composers_mut_at(elsewhere) {
+        arrived |= take_one(owner, composing, drafts, cx);
+    }
+    arrived
+}
+
+fn take_one(
+    owner: &str,
+    composing: &mut Composing,
+    drafts: &Drafts,
+    cx: &mut Context<Workbench>,
+) -> bool {
+    if composing.saving.on_its_way() {
+        return false;
+    }
+    let draft = held(drafts, owner);
+    if draft == composing.synced {
+        composing.read_rev = rev(drafts, owner);
+        return false;
+    }
+    let shown = kept(composing, cx);
+    let untouched = match composing.arrived.take() {
+        Some((_, was, _)) => shown == was,
+        None => shown == composing.synced,
+    };
+    let mut arrived = false;
+    if untouched {
+        composing.arrived = Some((restored(&draft), shown, rev(drafts, owner)));
+        gpui_kit::App::notify(cx, composing.view.entity_id());
+        arrived = true;
+    }
+    composing.synced = draft;
+    arrived
 }
 
 /// Whether the chat runs on another host, whose core keeps its draft.
@@ -184,7 +202,9 @@ impl Workbench {
     /// The person began writing, so a new chat's agent starts while they write. A host whose
     /// core predates this answers that it does not know the method, which nobody needs to hear.
     pub fn began_writing(&self, agent: &str) {
-        if crate::calls::reply::call_of(agent).is_some() {
+        if crate::calls::reply::About::of(agent).is_some()
+            || sikemux_view::chat::is_room_composer(agent)
+        {
             return;
         }
         drop(
@@ -255,13 +275,19 @@ impl Workbench {
                 });
             }
             None => {
-                let quote = match quote.char_indices().nth(QUOTE_MAX) {
-                    Some((cut, _)) => format!("{}…", quote.get(..cut).unwrap_or(quote).trim_end()),
-                    None => quote.to_owned(),
-                };
-                let opening = opening_words(&quote);
+                let quote = quote_cut(quote);
+                let written: Vec<String> = (draft.read(cx).tokens().iter())
+                    .map(|span| span.token().text().to_string())
+                    .collect();
+                let mut opening = String::new();
+                for longer in openings(&quote) {
+                    opening = longer;
+                    if !written.contains(&reply_written(&opening)) {
+                        break;
+                    }
+                }
                 let token =
-                    InlineToken::new(uri.clone(), format!("“{opening}”")).with_label(opening);
+                    InlineToken::new(uri.clone(), reply_written(&opening)).with_label(opening);
                 composing.tracked_context.insert(
                     uri.clone(),
                     ChatContext {
@@ -287,7 +313,7 @@ impl Workbench {
         }
         draft.read(cx).focus_handle(cx).focus(window, cx);
         self.typed_draft(agent, cx);
-        cx.notify();
+        self.redraw_composer(agent, cx);
     }
 
     /// Keeps `agent`'s draft once the person pauses.
@@ -306,7 +332,7 @@ impl Workbench {
 
     /// Keeps `agent`'s draft with the core.
     pub fn keep_draft(&mut self, agent: &str, cx: &mut Context<Self>) {
-        if crate::calls::reply::call_of(agent).is_some() {
+        if crate::calls::reply::About::of(agent).is_some() {
             return;
         }
         let Some(composing) = self.composing_mut(agent) else {
@@ -348,32 +374,11 @@ impl Composing {
         self.read_rev = rev(drafts, agent);
     }
 
-    fn put(&mut self, draft: Sent, window: &mut Window, cx: &mut App) {
+    pub(crate) fn put(&mut self, draft: Sent, window: &mut Window, cx: &mut App) {
+        self.attachments = pills::Files::of(draft.attachments, draft.content.tokens());
         self.draft
             .update(cx, |input, cx| input.set_value(draft.content, window, cx));
-        self.attachments = draft.attachments;
         self.context = draft.context;
         self.tracked_context = draft.tracked_context;
     }
-}
-
-/// The first few words of `quote`, without its markdown, as a reply's token shows them.
-fn opening_words(quote: &str) -> String {
-    const MOST: usize = 28;
-    let plain: String = quote
-        .chars()
-        .filter(|letter| !matches!(letter, '*' | '_' | '`' | '#' | '>' | '[' | ']'))
-        .collect();
-    let mut words = plain.split_whitespace().filter(|word| *word != "-");
-    let mut opening = String::new();
-    for word in words.by_ref() {
-        if !opening.is_empty() && opening.chars().count() + 1 + word.chars().count() > MOST {
-            return format!("{opening}…");
-        }
-        if !opening.is_empty() {
-            opening.push(' ');
-        }
-        opening.push_str(word);
-    }
-    opening
 }

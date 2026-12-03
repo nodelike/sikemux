@@ -13,7 +13,7 @@ pub const ACTION: &str = "action";
 #[derive(Clone, Deserialize, PartialEq)]
 pub struct Family {
     pub name: String,
-    description: String,
+    pub(super) description: String,
 }
 
 impl Family {
@@ -26,7 +26,7 @@ impl Family {
         tool.strip_prefix(self.name.as_str())?.strip_prefix('_')
     }
 
-    fn members<'a>(&self, tools: &[&'a Tool]) -> Vec<(&'a str, &'a Tool)> {
+    pub(super) fn members<'a>(&self, tools: &[&'a Tool]) -> Vec<(&'a str, &'a Tool)> {
         tools
             .iter()
             .filter_map(|tool| Some((self.action(&tool.name)?, *tool)))
@@ -212,7 +212,7 @@ pub fn member<'a>(
     named(&family.name, &family.members(tools), asked).map(|(_, tool)| tool)
 }
 
-fn named<'a>(
+pub(super) fn named<'a>(
     family: &str,
     members: &[(&'a str, &'a Tool)],
     asked: &str,

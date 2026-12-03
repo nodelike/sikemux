@@ -331,6 +331,15 @@ impl Line {
     }
 
     /// What is held of the things only so many use at once, oldest first, as clients show it.
+    pub(crate) fn running_builds(&self) -> u32 {
+        self.state
+            .locked()
+            .running
+            .iter()
+            .filter(|run| !run.released && run.in_line)
+            .count() as u32
+    }
+
     pub(crate) fn in_use(&self) -> Vec<InUse> {
         let state = self.state.locked();
         let mut held: Vec<InUse> = (state.running.iter())

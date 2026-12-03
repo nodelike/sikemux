@@ -24,6 +24,7 @@ pub mod claude;
 pub mod codex;
 pub mod context;
 pub mod delete;
+mod dir_cache;
 pub mod for_agent;
 pub mod found_projects;
 pub mod grok;
@@ -171,19 +172,6 @@ impl FileStamp {
     }
 }
 
-/// Stats each transcript once and hands back the newest first, which is all the
-/// ordering, the mtime and the index need.
-fn stamped_transcripts(paths: impl Iterator<Item = PathBuf>) -> Vec<(PathBuf, FileStamp)> {
-    let mut stamped: Vec<(PathBuf, FileStamp)> = paths
-        .map(|path| {
-            let stamp = file_stamp(&path);
-            (path, stamp)
-        })
-        .collect();
-    stamped.sort_unstable_by_key(|(_, stamp)| std::cmp::Reverse(stamp.modified_ns));
-    stamped
-}
-
 pub(crate) fn file_stamp(path: &Path) -> FileStamp {
     let metadata = fs::metadata(path).ok();
     FileStamp {
@@ -202,7 +190,7 @@ const MAX_TITLE_CHARS: usize = 72;
 
 fn condense(text: &str) -> Option<String> {
     let c = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if c.is_empty() || c.starts_with('<') {
+    if c.is_empty() || sikemux_fold::is_envelope_title(&c) {
         return None;
     }
     Some(c.chars().take(MAX_TITLE_CHARS).collect())
@@ -326,24 +314,4 @@ pub(crate) fn decoded_window(
         start = decoded - max;
     }
     Some((window, start.min(decoded), decoded))
-}
-
-fn collect_transcripts(dir: &Path, wanted: fn(&Path) -> bool, out: &mut Vec<PathBuf>, depth: u32) {
-    if depth > 6 || out.len() >= MAX_AGENT_TRANSCRIPT_PATHS {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if out.len() >= MAX_AGENT_TRANSCRIPT_PATHS {
-            break;
-        }
-        let path = entry.path();
-        if path.is_dir() {
-            collect_transcripts(&path, wanted, out, depth + 1);
-        } else if wanted(&path) {
-            out.push(path);
-        }
-    }
 }

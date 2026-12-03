@@ -2,11 +2,10 @@
 //! letters from other agents, the context sent with it, and the notes an
 //! agent's harness writes to itself, which the person never sees.
 
-use sikemux_markdown::paths::is_image_path;
-use sikemux_view::chat::{
-    tracked_title, AgentLetter, LetterKind, SentChip, SentChipKind, SentContext, SentSpan,
-    TrackedKind, AGENT_URI, EARLIER_URI, WOKEN_URI,
-};
+use std::collections::{BTreeMap, VecDeque};
+
+use sikemux_view::chat::{AgentLetter, LetterKind, SentContext, AGENT_URI, SKILL_URI};
+pub use sikemux_view::sent::{sent_spans, SentNames};
 
 /// Tags Claude Code writes to itself. A finished background agent's notice
 /// carries its whole report, paragraphs and all, so these are recognised by
@@ -23,6 +22,14 @@ const HARNESS_TAGS: [&str; 8] = [
 ];
 
 const LETTER_TAGS: [&str; 2] = ["agent-message", "question-answer"];
+const ENVELOPE_MARKERS: [&str; 6] = [
+    "<agent-message ",
+    "</agent-message>",
+    "<question-answer ",
+    "</question-answer>",
+    "<USER_REQUEST>",
+    "</USER_REQUEST>",
+];
 /// The sender the core names on the prompts of a chat's triggers.
 const TRIGGER: &str = "trigger";
 
@@ -33,6 +40,14 @@ pub fn is_agent_letter(text: &str) -> bool {
             .and_then(|rest| rest.strip_prefix(tag))
             .is_some_and(|rest| rest.starts_with(' '))
     })
+}
+
+pub fn is_envelope_title(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with('<')
+        || ENVELOPE_MARKERS
+            .iter()
+            .any(|marker| trimmed.contains(marker))
 }
 
 fn tag_name(text: &str) -> Option<&str> {
@@ -177,16 +192,19 @@ pub(super) fn agent_letters(text: &str) -> Option<Vec<AgentLetter>> {
         };
         letters.push(if tag == "question-answer" {
             let (text, attachments) = split_attached(&body);
+            let question = attribute("question");
+            let question_tree = (!question.is_empty()).then(|| super::send::read(&question));
             AgentLetter {
                 kind: LetterKind::Answer,
-                name: attribute("asker"),
+                name: attribute("asker").trim_start_matches('@').to_owned(),
                 agent_id: attribute("asker-id"),
                 cli: attribute("cli"),
-                question: attribute("question"),
+                question,
                 text,
                 secret: attribute("secret") == "true",
                 attachments,
                 tree: None,
+                question_tree,
                 trigger: None,
             }
         } else {
@@ -200,11 +218,12 @@ pub(super) fn agent_letters(text: &str) -> Option<Vec<AgentLetter>> {
                     Some(_) => LetterKind::Trigger,
                     None => LetterKind::Message,
                 },
-                name: attribute("from"),
+                name: attribute("from").trim_start_matches('@').to_owned(),
                 agent_id,
                 cli: attribute("cli"),
                 question: String::new(),
                 tree: Some(super::send::read(&text)),
+                question_tree: None,
                 text,
                 secret: false,
                 attachments: Vec::new(),
@@ -216,26 +235,78 @@ pub(super) fn agent_letters(text: &str) -> Option<Vec<AgentLetter>> {
     (!letters.is_empty() && outside.trim().is_empty()).then_some(letters)
 }
 
-/// `text` without the `[@name](file://path)` links at its end, and their paths. A saved
-/// Claude session keeps the files sent with a message as such links after its text.
-pub(super) fn split_trailing_file_links(text: &str) -> (&str, Vec<String>) {
-    let mut rest = text.trim_end();
-    let mut paths = Vec::new();
-    while let Some(inner) = rest.strip_suffix(')') {
-        let Some((head, path)) = inner.rsplit_once("](file://") else {
-            break;
+/// `text` without the `[@name](file://path)` links a saved session keeps the files sent with a
+/// message as, and their paths: a picture's where the `[Image #n]` before its link numbers it,
+/// the others in the order of the text.
+pub(super) fn split_file_links(text: &str) -> (String, Vec<String>) {
+    let mut said = String::new();
+    let mut pictures = BTreeMap::new();
+    let mut others = VecDeque::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once("[@") {
+        said.push_str(before);
+        let Some((path, after_link)) = file_link(after) else {
+            said.push_str("[@");
+            rest = after;
+            continue;
         };
-        let Some((before, label)) = head.rsplit_once("[@") else {
-            break;
-        };
-        if path.is_empty() || path.contains([')', '\n']) || label.contains('\n') {
-            break;
+        match image_number(&said).filter(|number| !pictures.contains_key(number)) {
+            Some(number) => {
+                pictures.insert(number, path);
+            }
+            None => others.push_back(path),
         }
-        paths.push(path.to_owned());
-        rest = before.trim_end();
+        rest = after_link;
     }
-    paths.reverse();
-    (rest, paths)
+    said.push_str(rest);
+    let mut paths = Vec::new();
+    while let Some((number, path)) = pictures.pop_first() {
+        while paths.len() + 1 < number {
+            let Some(other) = others.pop_front() else {
+                break;
+            };
+            paths.push(other);
+        }
+        paths.push(path);
+    }
+    paths.extend(others);
+    (said, paths)
+}
+
+/// The path of the link that starts `text`, after its `[@`, and what follows the link. Its words
+/// are the file's name, which tells its closing bracket from one in the path.
+fn file_link(text: &str) -> Option<(String, &str)> {
+    let line = text.split('\n').next()?;
+    let (label, linked) = line.split_once("](file://")?;
+    linked.match_indices(')').find_map(|(end, _)| {
+        let path = percent_decoded(linked.get(..end)?)?;
+        let path = match path.as_bytes() {
+            [b'/', drive, b':', ..] if drive.is_ascii_alphabetic() => path.get(1..)?.to_owned(),
+            _ => path,
+        };
+        let name = path.trim_end_matches('/').rsplit('/').next()?;
+        let after = label.len() + "](file://".len() + end + 1;
+        (name == label).then_some((path.clone(), text.get(after..)?))
+    })
+}
+
+fn percent_decoded(uri: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(uri.len());
+    let mut rest = uri;
+    while let Some((before, after)) = rest.split_once('%') {
+        bytes.extend_from_slice(before.as_bytes());
+        let (hex, after) = after.split_at_checked(2)?;
+        bytes.push(u8::from_str_radix(hex, 16).ok()?);
+        rest = after;
+    }
+    bytes.extend_from_slice(rest.as_bytes());
+    String::from_utf8(bytes).ok()
+}
+
+/// The number of the `[Image #n]` that ends `text`.
+fn image_number(text: &str) -> Option<usize> {
+    let (_, number) = text.trim_end().strip_suffix(']')?.rsplit_once("[Image #")?;
+    number.parse().ok()
 }
 
 /// An answer's typed text and the files listed under the `Attached:` the core wrote after it,
@@ -376,126 +447,7 @@ fn headed_fence(text: &str) -> Option<(SentContext, usize)> {
 }
 
 pub(super) fn is_mention(uri: &str) -> bool {
-    uri.starts_with(AGENT_URI)
-}
-
-/// What a draft wrote into a text, as far as the text itself says.
-#[derive(Default)]
-pub struct SentNames<'a> {
-    pub attachments: &'a [String],
-    /// Which of `attachments` are folders.
-    pub folders: &'a [String],
-    pub context: &'a [SentContext],
-    /// Agents the text may name by `@name`, as `(name, id)`, when no context item says so.
-    pub agents: &'a [(String, String)],
-    /// Commands the text may name by `/name`.
-    pub commands: &'a [String],
-}
-
-/// `text` read in order, its words and the chips its draft wrote into it; empty when it holds
-/// no chip. The core reads this once, so each client draws the same chips, whether or not the
-/// agent a chip names is still open under that name.
-pub fn sent_spans(text: &str, names: SentNames<'_>) -> Vec<SentSpan> {
-    let found = sent_chips(text, &names);
-    let mut spans = Vec::new();
-    let mut rest = text;
-    loop {
-        let next = (found.iter())
-            .filter_map(|(written, chip)| Some((rest.find(written.as_str())?, written, chip)))
-            .min_by_key(|(at, written, _)| (*at, std::cmp::Reverse(written.len())));
-        let Some((at, written, chip)) = next else {
-            break;
-        };
-        let Some((before, from)) = rest.split_at_checked(at) else {
-            break;
-        };
-        if !before.is_empty() {
-            spans.push(SentSpan {
-                text: before.to_owned(),
-                chip: None,
-            });
-        }
-        spans.push(SentSpan {
-            text: written.clone(),
-            chip: Some(chip.clone()),
-        });
-        rest = from.get(written.len()..).unwrap_or_default();
-    }
-    if spans.is_empty() {
-        return spans;
-    }
-    if !rest.is_empty() {
-        spans.push(SentSpan {
-            text: rest.to_owned(),
-            chip: None,
-        });
-    }
-    spans
-}
-
-fn sent_chips(text: &str, names: &SentNames<'_>) -> Vec<(String, SentChip)> {
-    let chip = |kind, label: &str, carried: Option<&str>| SentChip {
-        kind,
-        label: label.to_owned(),
-        carried: carried.map(str::to_owned),
-    };
-    let mut found: Vec<(String, SentChip)> = Vec::new();
-    for (name, id) in names.agents {
-        let written = format!("@{name}");
-        let carried = format!("{AGENT_URI}{id}");
-        let agent = chip(SentChipKind::Agent, &written, Some(&carried));
-        found.push((written, agent));
-    }
-    for name in names.commands {
-        let written = format!("/{name}");
-        let command = chip(SentChipKind::Command, &written, None);
-        found.push((written, command));
-    }
-    for (index, path) in names.attachments.iter().enumerate() {
-        if is_image_path(path) {
-            let number = index + 1;
-            let label = format!("Image #{number}");
-            let image = chip(SentChipKind::Image, &label, Some(path));
-            found.push((format!("[Image #{number}]"), image));
-            continue;
-        }
-        let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
-        let tag = (0..parts.len())
-            .filter_map(|from| parts.get(from..))
-            .map(|tail| format!("+{}", tail.join("/")))
-            .find(|tag| text.contains(tag.as_str()));
-        if let Some(tag) = tag {
-            let kind = match names.folders.contains(path) {
-                true => SentChipKind::Folder,
-                false => SentChipKind::File,
-            };
-            let file = chip(kind, &tag, Some(path));
-            found.push((tag, file));
-        }
-    }
-    for item in names.context {
-        if item.uri.starts_with(AGENT_URI) || item.uri.starts_with(WOKEN_URI) {
-            let written = item.title.split(' ').next().unwrap_or_default();
-            if written.starts_with('@') {
-                let agent = chip(SentChipKind::Agent, written, Some(&item.uri));
-                found.push((written.to_owned(), agent));
-            }
-        } else if item.uri.starts_with(EARLIER_URI) && item.title.starts_with('@') {
-            let earlier = chip(SentChipKind::Chat, &item.title, Some(&item.uri));
-            found.push((item.title.clone(), earlier));
-        } else if let Some(tracked) = &item.tracked {
-            let (sign, kind) = match tracked.kind {
-                TrackedKind::Pull => ('!', SentChipKind::Pull),
-                TrackedKind::Issue => ('#', SentChipKind::Issue),
-            };
-            let number = &tracked.number;
-            let label = format!("#{number} {}", tracked_title(&item.title, number));
-            let named = chip(kind, &label, Some(&item.uri));
-            found.push((format!("{sign}{number}"), named));
-        }
-    }
-    found.retain(|(written, _)| text.contains(written.as_str()));
-    found
+    uri.starts_with(AGENT_URI) || uri.starts_with(SKILL_URI)
 }
 
 #[cfg(test)]
@@ -505,9 +457,29 @@ mod tests {
     #[test]
     fn reads_a_resumed_answer_whose_image_follows_it_as_a_link() {
         let saved = "<question-answer asker=\"Zouken\" asker-id=\"agent-1\" cli=\"claude\" question=\"Keep it?\" note=\"\">\nKeep the App line\n</question-answer>[@shot.png](file:///Users/me/shot.png)";
-        let (lettered, linked) = split_trailing_file_links(saved);
-        let letters = agent_letters(lettered).expect("an answer");
+        let (lettered, linked) = split_file_links(saved);
+        let letters = agent_letters(&lettered).expect("an answer");
         assert_eq!(letters[0].text, "Keep the App line");
         assert_eq!(linked, ["/Users/me/shot.png"]);
+    }
+
+    #[test]
+    fn parses_markdown_tree_for_answered_question() {
+        let saved = "<question-answer asker=\"Chief\" asker-id=\"chief\" cli=\"claude\" question=\"Which UI from `@Mahado`'s mockups?\n\n**Pick:** **A · Quiet Inline Ribbon** (`Handed over by @Gabi · Done`)\n**Against:** Uses 36px.\" note=\"\">\nA · Quiet Inline Ribbon\n</question-answer>";
+        let letters = agent_letters(saved).expect("an answer");
+        let tree = letters[0]
+            .question_tree
+            .as_ref()
+            .expect("question markdown tree");
+        let json = tree.blocks.to_string();
+        assert!(
+            json.contains("\"t\":\"strong\""),
+            "expected strong node: {json}"
+        );
+        assert!(
+            json.contains("\"t\":\"code\""),
+            "expected code node: {json}"
+        );
+        assert!(json.contains("@Mahado"), "expected @Mahado mention: {json}");
     }
 }

@@ -31,7 +31,7 @@ fn prose(message: &ChatMessage) -> Vec<String> {
 }
 
 /// A prompt's own text, or at the end of an answer, all of the answer's prose.
-fn copied(rows: &[ChatRow], ix: usize) -> Option<String> {
+pub(super) fn copied(rows: &[ChatRow], ix: usize) -> Option<String> {
     let message = &rows.get(ix)?.message;
     let from = if message.role == ChatRole::User {
         ix
@@ -67,7 +67,7 @@ fn sent(at: u64, mine: bool) -> Option<String> {
     })
 }
 
-/// When a message came, as the line over a teammate's bubble says it.
+/// When a message came, as the line over a teammate's message says it.
 pub fn clock(at: u64) -> Option<String> {
     sent(at, true)
 }
@@ -131,7 +131,6 @@ pub fn line(
     let editable =
         user && looks.reading.editable && message.prompt_id.is_some() && message.context.is_empty();
     let edit = editable.then(|| {
-        let text = super::edit::written(message);
         let (bench, agent, row) = (looks.bench.clone(), looks.agent.clone(), message.id.clone());
         IconButton::new(
             SharedString::from(format!("edit:{}", message.id)),
@@ -142,9 +141,7 @@ pub fn line(
         .width(24.)
         .on_click(move |_, window, cx| {
             bench
-                .update(cx, |bench, cx| {
-                    bench.edit_message(&agent, &row, text.clone(), window, cx)
-                })
+                .update(cx, |bench, cx| bench.edit_message(&agent, &row, window, cx))
                 .ok();
         })
     });

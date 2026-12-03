@@ -83,7 +83,13 @@ pub(super) fn focused_tab(event: &NSEvent, mtm: MainThreadMarker) -> Option<(Str
         tabs.borrow()
             .iter()
             .find(|(_, tab)| view.isDescendantOf(&tab.webview))
-            .map(|(id, tab)| (id.clone(), tab.agent_id.clone()))
+            .map(|(id, tab)| {
+                let desk = tab
+                    .events
+                    .display_desk()
+                    .unwrap_or_else(|| tab.owner_agent_id.clone());
+                (id.clone(), desk)
+            })
     })
 }
 

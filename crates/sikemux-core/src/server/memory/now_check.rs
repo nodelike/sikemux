@@ -349,7 +349,17 @@ fn bring_back(core: &Core, project: &str, id: u64, agent: Option<&str>) -> Resul
         });
         let held = (state.held.get_mut(&key)).ok_or("the store went while it was changed")?;
         if !kept_again {
-            held.rules.push(apart.rule.clone());
+            let mut restored = apart.rule.clone();
+            if held.store == Store::Personal {
+                let now = epoch_ms();
+                restored.updated_at = Some(now);
+                let sid = restored
+                    .sync_id
+                    .get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
+                    .clone();
+                held.tombstones.remove(&sid);
+            }
+            held.rules.push(restored);
         }
         let store = held.store;
         core.memory().save(&mut state, &key);

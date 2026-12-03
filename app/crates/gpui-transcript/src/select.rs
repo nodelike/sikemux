@@ -2,7 +2,10 @@ use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 
-use gpui::{MouseDownEvent, MouseMoveEvent, Pixels, Point, SharedString, TextLayout};
+use gpui::{
+    px, Bounds, DispatchPhase, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, ScrollHandle, SharedString, TextLayout, Window,
+};
 
 use crate::draw::LayoutBudget;
 use crate::find::DocFind;
@@ -49,6 +52,22 @@ impl Selecting {
             .position(|held| std::ptr::eq(*held, doc))
             .unwrap_or(self.docs.len())
     }
+}
+
+/// The most a selection dragged past an edge scrolls in one step.
+const MOST_EDGE_STEP: f32 = 60.;
+
+/// How far to scroll toward a pointer at `at`, past `low` or `high`, as a selection is dragged:
+/// negative toward `low`, none while it is between them.
+pub(crate) fn edge_step(at: Pixels, low: Pixels, high: Pixels) -> Pixels {
+    let past = if at < low {
+        at - low
+    } else if at > high {
+        at - high
+    } else {
+        Pixels::ZERO
+    };
+    px(f32::from(past).clamp(-MOST_EDGE_STEP, MOST_EDGE_STEP))
 }
 
 /// A text as it was last placed, for finding what the pointer is over.
@@ -144,12 +163,20 @@ pub(crate) struct Selecting {
     pub budget: Rc<LayoutBudget>,
 }
 
-/// A place found in a row: the text it is in, by doc, block and text, its bytes there, and
-/// whether it is the one the reader is on.
+/// A place marked in a row: the text it is in, by doc, block and text, its bytes there, and why.
 pub struct RowHit {
     pub text: (usize, usize, u32),
     pub range: Range<usize>,
-    pub current: bool,
+    pub mark: Mark,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mark {
+    Found,
+    /// The place found the reader is on.
+    Current,
+    /// A passage shown for a moment, as strongly as this.
+    Passage(f32),
 }
 
 /// The text `span` covers in `markdown`, the `doc`th of row `ix`, a string per block it reaches.
@@ -177,6 +204,11 @@ pub struct DocSelect {
 }
 
 impl DocSelect {
+    pub fn clear(&self) {
+        self.ends.borrow_mut().take();
+        self.dragging.set(false);
+    }
+
     fn span(&self) -> Option<Span> {
         let ends = self.ends.borrow();
         let (anchor, head) = ends.as_ref()?;
@@ -187,6 +219,11 @@ impl DocSelect {
 
     /// A pen that draws `doc` with the selection, and every place `found` found marked.
     pub fn pen(&self, style: Rc<Style>, doc: &Markdown, found: Option<&DocFind>) -> Pen {
+        self.pen_many(style, &[doc], found)
+    }
+
+    /// A pen that draws any of `docs` with one shared selection, and every place `found` marked.
+    pub fn pen_many(&self, style: Rc<Style>, docs: &[&Markdown], found: Option<&DocFind>) -> Pen {
         self.shown.borrow_mut().clear();
         self.budget.reset();
         Pen::selecting(
@@ -194,7 +231,7 @@ impl DocSelect {
             Some(Selecting {
                 row: SharedString::default(),
                 ix: 0,
-                docs: vec![doc as *const Markdown],
+                docs: docs.iter().map(|doc| *doc as *const Markdown).collect(),
                 span: self.span(),
                 shown: self.shown.clone(),
                 hits: found.map(DocFind::row_hits).unwrap_or_default(),
@@ -205,13 +242,19 @@ impl DocSelect {
 
     /// Starts a selection at the press, or picks the word or text under a double or triple click.
     pub fn press(&self, event: &MouseDownEvent, doc: &Markdown) {
+        self.press_many(event, &[doc]);
+    }
+
+    /// Starts a selection across `docs` at the press, or picks the word or text under a double
+    /// or triple click.
+    pub fn press_many(&self, event: &MouseDownEvent, docs: &[&Markdown]) {
         let Some(spot) = spot_at(&self.shown.borrow(), event.position) else {
             return;
         };
-        let (_, _, block, n) = spot.key;
-        let text = (doc.texts(block))
-            .get((n as usize).wrapping_sub(1))
-            .cloned();
+        let (_, doc_ix, block, n) = spot.key;
+        let text = docs
+            .get(doc_ix)
+            .and_then(|doc| doc.texts(block).get((n as usize).wrapping_sub(1)).cloned());
         let mut ends = self.ends.borrow_mut();
         if let (true, Some(text)) = (event.click_count > 1, text) {
             let range = match event.click_count {
@@ -239,27 +282,60 @@ impl DocSelect {
         self.dragging.set(true);
     }
 
-    /// Moves the selection's free end to the text nearest the pointer; whether it moved.
-    pub fn drag(&self, event: &MouseMoveEvent) -> bool {
-        if !self.dragging.get() || !event.dragging() {
-            return false;
+    /// While a selection is dragged, called as each frame is painted: follows the pointer
+    /// anywhere in the window, and scrolls `scroll` a step while the pointer is above or below
+    /// `view`, until the button is let go.
+    pub fn follow(&self, view: Bounds<Pixels>, scroll: &ScrollHandle, window: &mut Window) {
+        if !self.dragging.get() {
+            return;
         }
-        let spot = spot_at(&self.shown.borrow(), event.position);
-        match (spot, self.ends.borrow_mut().as_mut()) {
-            (Some(spot), Some((_, head))) => {
-                *head = spot;
-                true
+        let pointer = window.mouse_position();
+        let step = edge_step(pointer.y, view.top(), view.bottom());
+        if step != Pixels::ZERO {
+            let (was, room) = (scroll.offset(), scroll.max_offset());
+            let y = (was.y - step).clamp(-room.y, Pixels::ZERO);
+            if y != was.y {
+                scroll.set_offset(Point::new(was.x, y));
+                window.request_animation_frame();
             }
-            _ => false,
         }
-    }
-
-    pub fn release(&self) {
-        self.dragging.set(false);
+        let inside = Point::new(
+            pointer.x,
+            pointer.y.clamp(view.top(), view.bottom() - px(1.)),
+        );
+        let spot = spot_at(&self.shown.borrow(), inside);
+        if let (Some(spot), Some((_, head))) = (spot, self.ends.borrow_mut().as_mut()) {
+            if *head != spot {
+                *head = spot;
+                window.refresh();
+            }
+        }
+        let moved = self.dragging.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
+            if phase == DispatchPhase::Capture && moved.get() {
+                moved.set(event.dragging());
+                window.refresh();
+            }
+        });
+        let released = self.dragging.clone();
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, _| {
+            if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                released.set(false);
+            }
+        });
     }
 
     pub fn selected_text(&self, doc: &Markdown) -> Option<String> {
-        let blocks = picked(doc, self.span()?, 0, 0);
+        self.selected_text_many(&[doc])
+    }
+
+    pub fn selected_text_many(&self, docs: &[&Markdown]) -> Option<String> {
+        let span = self.span()?;
+        let blocks: Vec<String> = docs
+            .iter()
+            .enumerate()
+            .flat_map(|(ix, doc)| picked(doc, span, 0, ix))
+            .collect();
         (!blocks.is_empty()).then(|| blocks.join("\n\n"))
     }
 }

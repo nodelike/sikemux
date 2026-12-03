@@ -21,12 +21,14 @@ pub async fn set_owner(
         core.remote().bind(Some(owner.clone()))?;
     }
     let live = core.remote().inner.locked().accounts_api.is_some();
+    let joining = owner.is_some() && core.remote().owner() != owner;
     let mut dropped = Vec::new();
     let leaving = core.remote().change(|stored| {
         match owner {
             Some(owner) => {
                 if stored.owner.as_ref() != Some(&owner) {
                     stored.account_event_id = 0;
+                    stored.listed.clear();
                 }
                 dropped = stored.forget_joined_elsewhere(&owner);
                 stored.owner = Some(owner);
@@ -36,6 +38,7 @@ pub async fn set_owner(
             }
             None => {
                 stored.enabled = false;
+                stored.listed.clear();
                 if let Some(previous) = stored.owner.take().filter(|_| live) {
                     stored.pending_leave = Some(previous);
                 }
@@ -49,6 +52,9 @@ pub async fn set_owner(
     if core.remote().owner().is_none() {
         unlink_all(core);
     }
+    if joining && live {
+        crate::server::account::devices::note_listed(core).await;
+    }
     if core.remote().is_enabled() {
         if let Err(error) = listen(core).await {
             eprintln!("sikemux core: remote access did not start: {error}");
@@ -56,8 +62,12 @@ pub async fn set_owner(
     } else {
         stop(core).await;
     }
+    core.remote().refresh.notify_one();
     ensure_live(core);
     core.vault().wake();
+    if core.remote().owner().is_some() {
+        (core.remote_above().page_shares_signed_in)(core);
+    }
     if leaving {
         let confirmed = async {
             loop {
@@ -357,6 +367,7 @@ pub fn apply_events(core: &Core, events: &[AccountEvent]) {
             if let Some(device) = stored.forget(key) {
                 forgotten.push((device, *reason));
             }
+            stored.note_gone(key, *at);
             let latest = stored.revoked.entry(key.clone()).or_default();
             *latest = (*latest).max(*at);
         }
@@ -404,9 +415,11 @@ pub fn apply_events(core: &Core, events: &[AccountEvent]) {
 /// A host off its account is linked with none of the account's hosts; it
 /// links with them again by itself once it signs in.
 pub fn unlink_all(core: &Core) {
-    let links = core
-        .remote()
-        .change(|stored| Ok(std::mem::take(&mut stored.links)));
+    let links = core.remote().change(|stored| {
+        stored.approved_hosts.clear();
+        Ok(std::mem::take(&mut stored.links))
+    });
+    core.remote().inner.locked().asked_about.clear();
     for link in links.unwrap_or_default() {
         (core.remote_above().hosts_unlinked)(core, &link.id, "this host left your account");
     }
@@ -469,12 +482,23 @@ fn take_off(core: &Core, id: &str, by_the_person: bool) -> CoreResult<RemoteStat
         let linked = stored.links.iter().any(|link| link.id == id);
         let device = stored.forget(id);
         if by_the_person {
+            stored.note_gone(id, epoch_ms());
             if let Some(device) = device {
                 stored.removed_here.insert(device.id, device.access);
             } else if linked {
                 stored
                     .removed_here
                     .insert(id.to_owned(), DeviceAccess::Full);
+            } else if stored
+                .admissions
+                .iter()
+                .any(|admission| admission.key == id)
+            {
+                // One that already left waits for the person too, should it come back.
+                stored
+                    .removed_here
+                    .entry(id.to_owned())
+                    .or_insert(DeviceAccess::Full);
             }
         }
         Ok(linked)

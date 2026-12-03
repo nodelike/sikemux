@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 
 /// The host's words for its projects and what runs in them, as every device screen names them.
 extension DeviceView {
@@ -35,6 +36,7 @@ func listed(_ scope: ProjectInfo?, _ provider: String?, project: String?, type: 
 final class Folded {
     enum Group: String {
         case snoozed
+        case snoozedAsks
     }
 
     static let shared = Folded()
@@ -58,14 +60,33 @@ final class Folded {
         if teams.contains(agentId) { teams.remove(agentId) } else { teams.insert(agentId) }
         UserDefaults.standard.set(Array(teams), forKey: Self.teamsKey)
     }
+
+    func unfoldTeam(_ agentId: String) {
+        guard teams.remove(agentId) != nil else { return }
+        UserDefaults.standard.set(Array(teams), forKey: Self.teamsKey)
+    }
 }
 
-extension PairedDevice.Kind {
+extension HostKind {
     var icon: IconDef {
         switch self {
-        case .laptop: Icons.laptop
-        case .desktop: Icons.desktop
-        case .mini: Icons.mini
+        case .server: Icons.server
+        case .laptop, .unknown: Icons.laptop
         }
     }
+}
+
+func resolveHostKind(
+    viewKind: HostKind? = nil,
+    infoKind: HostKind? = nil,
+    savedKind: HostKind? = nil
+) -> HostKind {
+    if let viewKind, viewKind != .unknown { return viewKind }
+    if let infoKind, infoKind != .unknown { return infoKind }
+    if let savedKind, savedKind != .unknown { return savedKind }
+    return .laptop
+}
+
+extension WireDevice {
+    var hostKind: HostKind { .laptop }
 }

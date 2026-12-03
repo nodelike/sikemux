@@ -1,14 +1,21 @@
-//! Calls: every decision put to the person, whatever raised it. A question an agent's `ask`
-//! takes to the person is one, and so is an action held at a production place. Each is asked
-//! once and waits until the person answers it; nothing times it out. Every client draws the same
-//! card from the device view and answers it with `answerCall`, and the answer reaches whatever
-//! raised the call. A production call passes only on a client that drew it, by its button.
+//! Calls: every decision put to the person, whatever raised it. Each is asked once and waits
+//! until the person answers it; nothing times it out. Every client draws the same card from the
+//! device view and answers it with `answerCall`, and the answer reaches whatever raised the call.
 
+mod delivery;
+mod legacy;
 mod log;
+mod writer;
+
+pub use delivery::{answer, HOLD_ALLOW, HOLD_REFUSE};
+pub use legacy::{answer_questions, not_mine};
+
+use delivery::{after_restart, call_of};
+use writer::LogWriter;
 
 use crate::server::changed::ChangedCore;
-use crate::server::remote_state::RemoteParts;
 use crate::server::repo_state::RepoParts;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,9 +25,8 @@ use serde::{Deserialize, Serialize};
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::calls::{
-    AnswerCallParams, CallAnswer, CallAsker, CallBrief, CallClient, CallEvidence, CallKind,
-    CallOption, CallOutcome, CallParams, CallPlace, CallResult, CallState, CallWhy, PersonCall,
-    DO_NOT_DOING,
+    CallAnswer, CallAsker, CallBrief, CallClient, CallEvidence, CallKind, CallOption, CallOutcome,
+    CallPlace, CallResult, CallState, CallWhy, PersonCall, SnoozeCallParams,
 };
 use sikemux_wire::protocol::ErrorKind;
 
@@ -28,9 +34,7 @@ use self::log::{CallLog, Entry};
 use super::access::Peer;
 use super::activity_log::ActivityLog;
 use super::changed::What;
-use super::edits::workflows;
-use super::{ship, Core, CoreError, CoreResult};
-use sikemux_calls::questions::{AnswerParams, AnswersParams};
+use super::{Core, CoreError, CoreResult};
 
 /// How long an answered or closed call stays in the device view.
 const SHOWN_AFTER_MS: u64 = 24 * 60 * 60 * 1000;
@@ -42,8 +46,6 @@ const MAX_SHOWN_CLOSED: usize = 16;
 pub enum Source {
     /// A question an agent put to the person, by the question's id.
     Question(String),
-    /// An action held for the person, by the hold's id.
-    Hold(String),
     /// Raised by [`raise`], which hears the answer through its `key`.
     Raised,
 }
@@ -52,13 +54,13 @@ pub enum Source {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Also {
-    source: Source,
+    pub(super) source: Source,
     agent: String,
 }
 
-struct Kept {
-    call: PersonCall,
-    source: Source,
+pub(super) struct Kept {
+    pub(super) call: PersonCall,
+    pub(super) source: Source,
     /// What else raised the same decision since, each waiting on its answer.
     also: Vec<Also>,
     /// Calls raised with the same key are joined into one.
@@ -67,8 +69,6 @@ struct Kept {
     yes: Option<String>,
     /// When what its yes lets run started, so a restart can't say nothing ran.
     started: Option<u64>,
-    /// The clients that drew it, and when each first did.
-    seen: Vec<(CallClient, u64)>,
 }
 
 impl Kept {
@@ -80,26 +80,52 @@ impl Kept {
 
 /// Calls a restart caught between the person's answer and what came of it.
 #[derive(Default)]
-struct AfterStart {
-    /// Calls whose yes had not started what it lets run: their askers hear it lapsed.
-    lapsed: Vec<String>,
+pub(super) struct AfterStart {
+    /// Calls whose yes was never used, where Sikemux runs what it lets run or counts its one
+    /// use: their askers hear it lapsed.
+    pub(super) lapsed: Vec<String>,
     /// Calls whose yes had started what it lets run, unseen to its end: their askers hear it may
     /// have run.
-    interrupted: Vec<String>,
-    /// Held actions, which a restart lets go of: their agents hear to run them again.
-    dropped: Vec<String>,
+    pub(super) interrupted: Vec<String>,
     /// Other calls whose answer may not have reached their askers.
-    undelivered: Vec<String>,
+    pub(super) undelivered: Vec<String>,
 }
 
 /// Every call open, and those settled lately, as their entries left them.
-type Book = Vec<Kept>;
+#[derive(Default)]
+pub(super) struct Book {
+    entries: HashMap<String, Kept>,
+}
+
+impl Book {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = &Kept> {
+        self.entries.values()
+    }
+
+    fn get(&self, id: &str) -> Option<&Kept> {
+        self.entries.get(id)
+    }
+
+    fn get_mut(&mut self, id: &str) -> Option<&mut Kept> {
+        self.entries.get_mut(id)
+    }
+
+    fn into_values(self) -> impl Iterator<Item = Kept> {
+        self.entries.into_values()
+    }
+}
 
 pub struct PersonCalls {
-    book: Mutex<Book>,
+    pub(super) book: Mutex<Book>,
     /// What a restart left to do once the core runs, as `PersonCalls::new` found it.
     after_start: Mutex<AfterStart>,
     log: CallLog,
+    writer: LogWriter,
+    history_cache: Mutex<HashMap<String, Vec<PersonCall>>>,
     /// Counts how long each call waited and who answered it.
     activity: Arc<ActivityLog>,
 }
@@ -127,7 +153,7 @@ pub struct Raise {
 }
 
 impl Raise {
-    fn into_call(self, id: String) -> (PersonCall, Option<String>, Option<String>) {
+    fn into_entry(self, id: String) -> Entry {
         let call = PersonCall {
             id,
             project: self.project,
@@ -137,11 +163,14 @@ impl Raise {
             asker: self.asker,
             joined: Vec::new(),
             about: None,
+            from_person: None,
             page: None,
             more_pages: Vec::new(),
             shown_in: Vec::new(),
             link: None,
+            tab: None,
             question: self.question,
+            headline: String::new(),
             context: self.context,
             assumption: None,
             options: self.options,
@@ -156,10 +185,17 @@ impl Raise {
             secret: false,
             raised_at: epoch_ms(),
             state: CallState::Open,
+            snoozed_until: None,
             answer: None,
             outcome: None,
         };
-        (call, self.key, self.yes)
+        Entry::Raised {
+            call: Box::new(call),
+            source: Source::Raised,
+            also: Vec::new(),
+            key: self.key,
+            yes: self.yes,
+        }
     }
 }
 
@@ -172,7 +208,7 @@ pub struct AgentCall {
     pub count: usize,
 }
 
-fn client_of(peer: &Peer) -> Option<CallClient> {
+pub(super) fn client_of(peer: &Peer) -> Option<CallClient> {
     match peer {
         Peer::App => Some(CallClient::App),
         Peer::Device { id } => Some(CallClient::Device { id: id.clone() }),
@@ -180,21 +216,29 @@ fn client_of(peer: &Peer) -> Option<CallClient> {
     }
 }
 
-const NOT_A_CLIENT: &str =
+pub(super) const NOT_A_CLIENT: &str =
     "only the person answers a call, from Sikemux, its notch or a paired phone";
-const GONE: &str = "that call no longer waits on you";
+pub(super) const GONE: &str = "that call no longer waits on you";
 
 fn waits_on(call: &PersonCall, agent_id: &str) -> bool {
     call.asker.agent_id == agent_id || call.joined.iter().any(|asker| asker.agent_id == agent_id)
 }
 
-fn outcome(result: CallResult) -> CallOutcome {
+pub(super) fn outcome(result: CallResult) -> CallOutcome {
     CallOutcome {
         result,
         healthy: None,
         roll_back: false,
         why: None,
         at: epoch_ms(),
+    }
+}
+
+/// What comes of a yes that a restart ended with nothing seen to run on it.
+pub(super) fn ended_unused() -> CallOutcome {
+    CallOutcome {
+        why: Some(CallWhy::Restarted),
+        ..outcome(CallResult::NotShipped)
     }
 }
 
@@ -217,18 +261,18 @@ pub fn key_of(core: &Core, id: &str) -> Option<String> {
     kept(&core.person_calls().book.locked(), id).and_then(|kept| kept.key.clone())
 }
 
-fn kept<'a>(book: &'a Book, id: &str) -> Option<&'a Kept> {
-    book.iter().find(|kept| kept.call.id == id)
+pub(super) fn kept<'a>(book: &'a Book, id: &str) -> Option<&'a Kept> {
+    book.get(id)
 }
 
-fn open<'a>(book: &'a Book, id: &str) -> CoreResult<&'a Kept> {
+pub(super) fn open<'a>(book: &'a Book, id: &str) -> CoreResult<&'a Kept> {
     (kept(book, id))
         .filter(|kept| kept.call.state == CallState::Open)
         .ok_or_else(gone)
 }
 
 /// The call was answered or closed already, which a client tells apart from other refusals.
-fn gone() -> CoreError {
+pub(super) fn gone() -> CoreError {
     CoreError::of(ErrorKind::NotPending, GONE)
 }
 
@@ -249,29 +293,27 @@ fn apply_with(book: &mut Book, entry: Entry, prune: bool) {
         yes,
     } = entry
     {
-        let now = epoch_ms();
-        let seen = (book.iter())
-            .find(|kept| kept.call.id == id)
-            .map(|kept| kept.seen.clone())
-            .unwrap_or_default();
-        book.retain(|kept| {
-            kept.call.id != id
-                && (!prune
-                    || kept.call.state == CallState::Open
-                    || now.saturating_sub(settled_at(&kept.call)) < SHOWN_AFTER_MS)
-        });
-        book.push(Kept {
-            call: *call,
-            source,
-            also,
-            key,
-            yes,
-            started: None,
-            seen,
-        });
+        if prune {
+            let now = epoch_ms();
+            book.entries.retain(|_, kept| {
+                kept.call.state == CallState::Open
+                    || now.saturating_sub(settled_at(&kept.call)) < SHOWN_AFTER_MS
+            });
+        }
+        book.entries.insert(
+            id,
+            Kept {
+                call: *call,
+                source,
+                also,
+                key,
+                yes,
+                started: None,
+            },
+        );
         return;
     }
-    let Some(kept) = book.iter_mut().find(|kept| kept.call.id == id) else {
+    let Some(kept) = book.get_mut(&id) else {
         return;
     };
     let call = &mut kept.call;
@@ -318,18 +360,21 @@ fn apply_with(book: &mut Book, entry: Entry, prune: bool) {
             call.page = edited.page;
             call.more_pages = edited.more_pages;
             call.link = edited.link;
+            call.snoozed_until = None;
         }
-        Entry::Shown { by, at, .. } => {
-            if !kept.seen.iter().any(|(seer, _)| *seer == by) {
-                kept.seen.push((by, at));
+        Entry::Snoozed { until, .. } => {
+            if call.state == CallState::Open {
+                call.snoozed_until = until;
             }
         }
         Entry::Answered { answer, .. } => {
             call.state = CallState::Answered;
+            call.snoozed_until = None;
             call.answer = Some(answer);
         }
         Entry::Reopened { .. } => {
             call.state = CallState::Open;
+            call.snoozed_until = None;
             call.answer = None;
             call.outcome = None;
             kept.started = None;
@@ -338,6 +383,7 @@ fn apply_with(book: &mut Book, entry: Entry, prune: bool) {
             if call.state == CallState::Open {
                 call.state = CallState::Closed;
             }
+            call.snoozed_until = None;
             call.outcome = Some(outcome);
         }
     }
@@ -396,25 +442,16 @@ fn kind_name(kind: CallKind) -> &'static str {
 
 /// Entries that write each of the project's open calls down again whole.
 fn still_open(book: &Book, project: &str) -> Vec<Entry> {
-    let open = book
-        .iter()
-        .filter(|kept| kept.call.project == project && kept.call.state == CallState::Open);
-    open.flat_map(|kept| {
-        let raised = Entry::Raised {
+    book.iter()
+        .filter(|kept| kept.call.project == project && kept.call.state == CallState::Open)
+        .map(|kept| Entry::Raised {
             call: Box::new(kept.call.clone()),
             source: kept.source.clone(),
             also: kept.also.clone(),
             key: kept.key.clone(),
             yes: kept.yes.clone(),
-        };
-        let shown = kept.seen.iter().map(|(by, at)| Entry::Shown {
-            id: kept.call.id.clone(),
-            by: by.clone(),
-            at: *at,
-        });
-        std::iter::once(raised).chain(shown)
-    })
-    .collect()
+        })
+        .collect()
 }
 
 impl PersonCalls {
@@ -430,6 +467,7 @@ impl PersonCalls {
         for entry in log.read_all() {
             apply(&mut book, entry);
         }
+        let now = epoch_ms();
         let mut after_start = AfterStart::default();
         let mut closing = Vec::new();
         for kept in book
@@ -438,16 +476,18 @@ impl PersonCalls {
         {
             let id = kept.call.id.clone();
             let dead = match &kept.source {
-                Source::Hold(_) => {
-                    after_start.dropped.push(id.clone());
-                    true
-                }
                 Source::Question(question) => !question_open(question),
                 Source::Raised => false,
             };
             if dead {
                 let outcome = outcome(CallResult::Withdrawn);
                 closing.push(Entry::Came { id, outcome });
+            } else if kept.call.snoozed_until.is_some_and(|until| until <= now) {
+                closing.push(Entry::Snoozed {
+                    id,
+                    until: None,
+                    at: now,
+                });
             }
         }
         for kept in book.iter() {
@@ -465,14 +505,13 @@ impl PersonCalls {
                 continue;
             }
             let picked = (kept.call.answer.as_ref()).and_then(|answer| answer.option.as_deref());
-            let yes = kept.yes.is_some() && picked.is_some_and(|option| allows(kept, option));
+            let yes = kept.yes.is_some() && picked.is_some() && kept.yes.as_deref() == picked;
             if !yes {
                 after_start.undelivered.push(id);
                 continue;
             }
-            let mut outcome = outcome(CallResult::NotShipped);
-            outcome.why = Some(CallWhy::Restarted);
             after_start.lapsed.push(id.clone());
+            let outcome = ended_unused();
             closing.push(Entry::Came { id, outcome });
         }
         for entry in closing {
@@ -485,58 +524,25 @@ impl PersonCalls {
             }
             apply(&mut book, entry);
         }
+        let writer = LogWriter::start(log.clone());
         Self {
             book: Mutex::new(book),
             after_start: Mutex::new(after_start),
             log,
+            writer,
+            history_cache: Mutex::default(),
             activity,
         }
     }
 
-    /// Writes `entry` down in its project's file and applies it, even when the file could not
-    /// take it: what the person sees goes on, and the next restart knows less.
-    fn write(&self, book: &mut Book, entry: Entry) {
-        if let Err(error) = self.record(book, entry, false) {
-            eprintln!("sikemux core: a call was not written down: {error}");
-        }
-    }
-
-    /// Writes `entry` down and on to the disk itself before applying it, for what must outlast a
-    /// power loss before anything runs on it. Nothing is applied when it could not be.
-    fn write_sure(&self, book: &mut Book, entry: Entry) -> Result<(), String> {
-        self.record(book, entry, true)
-    }
-
-    /// Writes `entry` down, sure of a production call's raising: one the file could not take
-    /// is not raised, so it never lives in memory alone, and the next look raises it again.
-    fn put(&self, book: &mut Book, entry: Entry) -> Result<(), String> {
-        match &entry {
-            Entry::Raised { call, .. } if call.kind == CallKind::Production => {
-                self.write_sure(book, entry)
-            }
-            _ => {
-                self.write(book, entry);
-                Ok(())
-            }
-        }
-    }
-
-    fn record(&self, book: &mut Book, entry: Entry, sure: bool) -> Result<(), String> {
-        let project = match &entry {
+    fn entry_project(book: &Book, entry: &Entry) -> Option<String> {
+        match entry {
             Entry::Raised { call, .. } => Some(call.project.clone()),
             entry => kept(book, entry.id()).map(|kept| kept.call.project.clone()),
-        };
-        let Some(project) = project else {
-            return Err(GONE.to_owned());
-        };
-        let written = (self.log).append(&project, &entry, sure, || still_open(book, &project));
-        if let (true, Err(error)) = (sure, &written) {
-            return Err(format!(
-                "Sikemux could not record it, so nothing ran: {error}"
-            ));
         }
-        let closes = closing(book, &entry);
-        apply(book, entry);
+    }
+
+    fn note_closed(&self, closes: Option<(CallKind, Option<CallClient>, u64)>) {
         if let Some((kind, by, waited)) = closes {
             let (kind, waited) = (kind_name(kind), Duration::from_millis(waited));
             match by {
@@ -549,10 +555,42 @@ impl PersonCalls {
                 Some(CallClient::Unknown) | None => self.activity.call_closed(kind, None, waited),
             }
         }
-        written
     }
 
-    fn changed(&self, core: &Core) {
+    /// Writes `entry` down in its project's file via the serialized writer and applies it
+    /// without doing disk I/O while holding `book`.
+    pub(super) fn write(&self, book: &mut Book, entry: Entry) {
+        let Some(project) = Self::entry_project(book, &entry) else {
+            return;
+        };
+        let open_entries = still_open(book, &project);
+        let closes = closing(book, &entry);
+        self.history_cache.locked().remove(&project);
+        self.writer.enqueue(project, entry.clone(), open_entries);
+        apply(book, entry);
+        self.note_closed(closes);
+    }
+
+    /// Writes `entry` durably to disk via the serialized writer WITHOUT holding `self.book`.
+    fn append_sure_off_lock(
+        &self,
+        project: String,
+        entry: Entry,
+        open_entries: Vec<Entry>,
+    ) -> Result<(), String> {
+        self.history_cache.locked().remove(&project);
+        self.writer
+            .append_sure(&self.log, project, entry, open_entries)
+            .map_err(|error| format!("Sikemux could not record it, so nothing ran: {error}"))
+    }
+
+    fn apply_recorded(&self, book: &mut Book, entry: Entry) {
+        let closes = closing(book, &entry);
+        apply(book, entry);
+        self.note_closed(closes);
+    }
+
+    pub(super) fn changed(&self, core: &Core) {
         core.changed(What::View);
     }
 
@@ -561,9 +599,15 @@ impl PersonCalls {
     pub fn shown(&self) -> Vec<PersonCall> {
         let now = epoch_ms();
         let book = self.book.locked();
-        let open = (book.iter())
+        let mut open: Vec<PersonCall> = (book.iter())
             .filter(|kept| kept.call.state == CallState::Open)
-            .map(|kept| kept.call.clone());
+            .map(|kept| {
+                let mut call = kept.call.clone();
+                call.snoozed_until = snoozed_until_at(&call, now);
+                call
+            })
+            .collect();
+        open.sort_by_key(|call| call.raised_at);
         let mut closed: Vec<PersonCall> = (book.iter())
             .filter(|kept| kept.call.state != CallState::Open)
             .filter(|kept| now.saturating_sub(settled_at(&kept.call)) < SHOWN_AFTER_MS)
@@ -571,34 +615,44 @@ impl PersonCalls {
             .collect();
         closed.sort_by_key(|call| std::cmp::Reverse(settled_at(call)));
         closed.truncate(MAX_SHOWN_CLOSED);
-        open.chain(closed).collect()
+        open.into_iter().chain(closed).collect()
     }
 
     /// The open call `agent_id` has waited on longest, and how many it waits on; a look call
-    /// waits on nothing.
+    /// or a snoozed call waits on nothing active.
     pub fn of_agent(&self, agent_id: &str) -> Option<AgentCall> {
+        let now = epoch_ms();
         let book = self.book.locked();
         let open: Vec<&PersonCall> = (book.iter())
             .map(|kept| &kept.call)
-            .filter(|call| call.state == CallState::Open && waits_on(call, agent_id))
+            .filter(|call| {
+                call.state == CallState::Open && !is_snoozed(call, now) && waits_on(call, agent_id)
+            })
             .filter(|call| call.kind != CallKind::Look)
             .collect();
         let top = open.iter().min_by_key(|call| call.raised_at)?;
         Some(AgentCall {
             id: top.id.clone(),
-            question: top.question.clone(),
+            question: sikemux_fold::first_words(&top.question),
             waiting_since: top.raised_at,
             count: open.len(),
         })
     }
 
-    /// What came of the newest production call `agent_id` asked or joined that has an outcome.
-    pub fn latest_outcome(&self, agent_id: &str) -> Option<CallOutcome> {
+    /// When the open call raised or joined by `source` resurfaces, if it is currently snoozed.
+    pub fn source_snoozed_until(&self, source: &Source) -> Option<u64> {
+        let now = epoch_ms();
         (self.book.locked().iter())
-            .map(|kept| &kept.call)
-            .filter(|call| call.kind == CallKind::Production && waits_on(call, agent_id))
-            .filter_map(|call| call.outcome.clone())
-            .max_by_key(|outcome| outcome.at)
+            .find(|kept| kept.call.state == CallState::Open && raised_by(kept, source))
+            .and_then(|kept| snoozed_until_at(&kept.call, now))
+    }
+
+    pub fn question_snoozed_until(&self, id: &str) -> Option<u64> {
+        self.source_snoozed_until(&Source::Question(id.to_owned()))
+    }
+
+    pub fn known_ids(&self) -> HashSet<String> {
+        self.book.locked().entries.keys().cloned().collect()
     }
 
     /// The first call of `project` that `matches`, open or not.
@@ -650,7 +704,6 @@ impl PersonCalls {
                 kept.call.state == CallState::Open
                     && matches!(kept.source, Source::Question(_))
                     && matches!(source, Source::Question(_))
-                    && call.kind != CallKind::Production
                     && kept.call.secret == call.secret
                     && kept.call.multi == call.multi
                     && same_decision(&kept.call, &call)
@@ -686,9 +739,7 @@ impl PersonCalls {
         }
         let moved = !entries.is_empty();
         for entry in entries {
-            if let Err(error) = self.put(&mut book, entry) {
-                eprintln!("sikemux core: a call was not raised: {error}");
-            }
+            self.write(&mut book, entry);
         }
         drop(book);
         if moved {
@@ -696,19 +747,14 @@ impl PersonCalls {
         }
     }
 
-    fn seen_by(&self, id: &str, client: &CallClient) -> bool {
-        kept(&self.book.locked(), id)
-            .is_some_and(|kept| kept.seen.iter().any(|(seer, _)| seer == client))
-    }
-
-    fn id_of(&self, source: &Source) -> Option<String> {
+    pub(super) fn id_of(&self, source: &Source) -> Option<String> {
         (self.book.locked().iter())
             .find(|kept| raised_by(kept, source) && kept.call.state == CallState::Open)
             .map(|kept| kept.call.id.clone())
     }
 
     /// The questions waiting on the call `id`: the one that raised it, then those that joined.
-    fn questions_of(&self, id: &str) -> Vec<String> {
+    pub(super) fn questions_of(&self, id: &str) -> Vec<String> {
         let book = self.book.locked();
         let Some(kept) = kept(&book, id) else {
             return Vec::new();
@@ -716,29 +762,30 @@ impl PersonCalls {
         kept.sources()
             .filter_map(|source| match source {
                 Source::Question(id) => Some(id.clone()),
-                Source::Hold(_) | Source::Raised => None,
+                Source::Raised => None,
             })
             .collect()
     }
 
     /// Takes the person's answer to the open call `id`, which waits for what came of it.
-    fn take_answer(&self, id: &str, answer: CallAnswer) -> CoreResult<(PersonCall, Source)> {
-        let mut book = self.book.locked();
-        let production = open(&book, id)?.call.kind == CallKind::Production;
+    pub(super) fn take_answer(
+        &self,
+        id: &str,
+        answer: CallAnswer,
+    ) -> CoreResult<(PersonCall, Source)> {
         let answered = Entry::Answered {
             id: id.to_owned(),
             answer,
         };
-        match production {
-            true => self.write_sure(&mut book, answered)?,
-            false => self.write(&mut book, answered),
-        }
+        let mut book = self.book.locked();
+        open(&book, id)?;
+        self.write(&mut book, answered);
         let kept = kept(&book, id).ok_or(GONE)?;
         Ok((kept.call.clone(), kept.source.clone()))
     }
 
     /// The answer could not reach what raised the call, so it waits on the person again.
-    fn reopen(&self, id: &str) {
+    pub(super) fn reopen(&self, id: &str) {
         let mut book = self.book.locked();
         self.write(
             &mut book,
@@ -749,7 +796,7 @@ impl PersonCalls {
         );
     }
 
-    fn settle(&self, id: &str, result: CallResult) {
+    pub(super) fn settle(&self, id: &str, result: CallResult) {
         let mut book = self.book.locked();
         self.write(
             &mut book,
@@ -761,16 +808,8 @@ impl PersonCalls {
     }
 }
 
-/// Whether answering `option` lets what the call holds run: its yes, or always allowing a held
-/// action.
-fn allows(kept: &Kept, option: &str) -> bool {
-    kept.yes.as_deref() == Some(option)
-        || (kept.yes.is_some() && option == super::ship::FROM_NOW_ON)
-        || (matches!(kept.source, Source::Hold(_)) && option == HOLD_ALWAYS)
-}
-
 /// Whether `source` raised the call, first or since.
-fn raised_by(kept: &Kept, source: &Source) -> bool {
+pub(super) fn raised_by(kept: &Kept, source: &Source) -> bool {
     kept.sources().any(|raised| raised == source)
 }
 
@@ -804,8 +843,9 @@ fn settled_at(call: &PersonCall) -> u64 {
 /// Puts a call to the person, or joins `raise.asker` to the open call of the project with the
 /// same key. Answers the call's id, or why a production call could not be raised.
 pub fn raise(core: &Core, raise: Raise) -> Result<String, String> {
+    let calls = core.person_calls();
     let id = {
-        let mut book = core.person_calls().book.locked();
+        let mut book = calls.book.locked();
         let same = book.iter().find(|kept| {
             kept.call.state == CallState::Open
                 && kept.call.project == raise.project
@@ -821,42 +861,27 @@ pub fn raise(core: &Core, raise: Raise) -> Result<String, String> {
                     source: None,
                     at: epoch_ms(),
                 };
-                core.person_calls().write(&mut book, joined);
+                calls.write(&mut book, joined);
                 id
             }
             None => {
-                let (call, key, yes) = raise.into_call(uuid::Uuid::new_v4().simple().to_string());
-                let id = call.id.clone();
-                let raised = Entry::Raised {
-                    call: Box::new(call),
-                    source: Source::Raised,
-                    also: Vec::new(),
-                    key,
-                    yes,
-                };
-                core.person_calls().put(&mut book, raised)?;
+                let id = uuid::Uuid::new_v4().simple().to_string();
+                let raised = raise.into_entry(id.clone());
+                calls.write(&mut book, raised);
                 id
             }
         }
     };
-    core.person_calls().changed(core);
+    calls.changed(core);
     Ok(id)
 }
 
-/// Puts a call the person is only told of, already settled with `outcome`: a production change
-/// at a place they asked to hear of, which ran. It never waits on them.
+/// Puts a call the person is only told of, already settled with `outcome`. It never waits on them.
 pub fn told(core: &Core, raise: Raise, outcome: CallOutcome) -> String {
-    let (call, key, yes) = raise.into_call(uuid::Uuid::new_v4().simple().to_string());
-    let id = call.id.clone();
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let raised = raise.into_entry(id.clone());
     {
         let mut book = core.person_calls().book.locked();
-        let raised = Entry::Raised {
-            call: Box::new(call),
-            source: Source::Raised,
-            also: Vec::new(),
-            key,
-            yes,
-        };
         core.person_calls().write(&mut book, raised);
         core.person_calls().write(
             &mut book,
@@ -870,29 +895,7 @@ pub fn told(core: &Core, raise: Raise, outcome: CallOutcome) -> String {
     id
 }
 
-/// The newest call of `project` raised with `key`, open or not.
-pub fn find_key(core: &Core, project: &str, key: &str) -> Option<PersonCall> {
-    (core.person_calls().book.locked().iter())
-        .filter(|kept| kept.call.project == project && kept.key.as_deref() == Some(key))
-        .max_by_key(|kept| kept.call.raised_at)
-        .map(|kept| kept.call.clone())
-}
-
-/// Every call of `project` whose key `matches`, with that key.
-pub fn find_keys(
-    core: &Core,
-    project: &str,
-    matches: impl Fn(&str) -> bool,
-) -> Vec<(String, PersonCall)> {
-    (core.person_calls().book.locked().iter())
-        .filter(|kept| kept.call.project == project)
-        .filter_map(|kept| Some((kept.key.clone()?, kept)))
-        .filter(|(key, _)| matches(key))
-        .map(|(key, kept)| (key, kept.call.clone()))
-        .collect()
-}
-
-/// Says what came of an answered call, such as that it shipped and its place stayed healthy.
+/// Says what came of an answered call.
 pub fn set_outcome(core: &Core, id: &str, outcome: CallOutcome) {
     let mut book = core.person_calls().book.locked();
     if kept(&book, id).is_some() {
@@ -912,7 +915,6 @@ pub fn set_outcome(core: &Core, id: &str, outcome: CallOutcome) {
 pub struct Wanted {
     pub source: Source,
     pub call: PersonCall,
-    /// What a gate finds the call's yes by.
     pub key: Option<String>,
     /// The option that lets what it holds run, on a call where one does.
     pub yes: Option<String>,
@@ -923,68 +925,36 @@ pub fn sync_questions(core: &Core, wanted: Vec<Wanted>) {
     (core.person_calls()).sync(core, |source| matches!(source, Source::Question(_)), wanted);
 }
 
-/// The actions now held for the person, as calls.
-pub fn sync_holds(core: &Core, wanted: Vec<(String, PersonCall)>) {
-    let wanted = (wanted.into_iter())
-        .map(|(id, call)| Wanted {
-            source: Source::Hold(id),
-            call,
-            key: None,
-            yes: Some(HOLD_ALLOW.to_owned()),
-        })
-        .collect();
-    (core.person_calls()).sync(core, |source| matches!(source, Source::Hold(_)), wanted);
-}
-
-/// What the yes of the call `id` lets run is about to start, so a restart says it may have run
-/// rather than that nothing did: the first time, and again once what ran last has an outcome.
-/// When that can't be recorded for sure, nothing may run.
-pub fn started(core: &Core, id: &str) -> Result<(), String> {
-    let mut book = core.person_calls().book.locked();
-    let since = |kept: &Kept| match kept.started {
-        None => true,
-        Some(started) => (kept.call.outcome.as_ref()).is_some_and(|came| came.at > started),
-    };
-    match kept(&book, id) {
-        Some(kept) if since(kept) => {
-            let at = epoch_ms();
-            let started = Entry::Started {
-                id: id.to_owned(),
-                at,
-            };
-            core.person_calls().write_sure(&mut book, started)
-        }
-        _ => Ok(()),
-    }
-}
-
 impl PersonCalls {
     /// Marks the call `id` started when its answer is the yes that runs what it holds now, as an
-    /// approval's plugin call runs with the answer. A held action runs later, and says so itself.
-    fn starting_on_yes(&self, id: &str) -> Result<(), String> {
+    /// approval's plugin call runs with the answer.
+    pub(super) fn starting_on_yes(&self, id: &str) -> Result<(), String> {
+        let pending = {
+            let book = self.book.locked();
+            let Some(kept) = kept(&book, id) else {
+                return Ok(());
+            };
+            let picked = (kept.call.answer.as_ref()).and_then(|answer| answer.option.as_deref());
+            let now = kept.yes.is_some() && picked.is_some() && kept.yes.as_deref() == picked;
+            if !now || kept.started.is_some() {
+                return Ok(());
+            }
+            let project = kept.call.project.clone();
+            let open_entries = still_open(&book, &project);
+            let started = Entry::Started {
+                id: id.to_owned(),
+                at: epoch_ms(),
+            };
+            (project, started, open_entries)
+        };
+        self.append_sure_off_lock(pending.0, pending.1.clone(), pending.2)?;
         let mut book = self.book.locked();
-        let Some(kept) = kept(&book, id) else {
-            return Ok(());
-        };
-        let picked = (kept.call.answer.as_ref()).and_then(|answer| answer.option.as_deref());
-        let gate = matches!(kept.source, Source::Raised)
-            && kept.call.place.is_some()
-            && kept.key.is_some();
-        let now = !matches!(kept.source, Source::Hold(_))
-            && !gate
-            && picked.is_some_and(|option| allows(kept, option));
-        if !now || kept.started.is_some() {
-            return Ok(());
-        }
-        let started = Entry::Started {
-            id: id.to_owned(),
-            at: epoch_ms(),
-        };
-        self.write_sure(&mut book, started)
+        self.apply_recorded(&mut book, pending.1);
+        Ok(())
     }
 
     /// Takes back an answer whose yes could not be recorded as starting, so nothing ran on it.
-    fn unanswer(&self, core: &Core, id: &str, error: String) -> CoreError {
+    pub(super) fn unanswer(&self, core: &Core, id: &str, error: String) -> CoreError {
         self.reopen(id);
         self.changed(core);
         CoreError::from(error)
@@ -999,7 +969,7 @@ impl PersonCalls {
             .flat_map(Kept::sources)
             .filter_map(|source| match source {
                 Source::Question(id) => Some(id.clone()),
-                Source::Hold(_) | Source::Raised => None,
+                Source::Raised => None,
             })
             .collect()
     }
@@ -1028,492 +998,84 @@ pub fn close_left(core: &Core, gone: impl Fn(&str) -> bool) {
     core.person_calls().changed(core);
 }
 
-/// A client drew the call.
-pub fn seen(core: &Core, peer: &Peer, params: CallParams) -> CoreResult<()> {
-    let by = client_of(peer).ok_or(NOT_A_CLIENT)?;
-    let mut book = core.person_calls().book.locked();
-    let kept = kept(&book, &params.id).ok_or(GONE)?;
-    if !kept.seen.iter().any(|(seer, _)| *seer == by) {
-        let shown = Entry::Shown {
-            id: params.id,
-            by,
-            at: epoch_ms(),
-        };
-        core.person_calls().write(&mut book, shown);
+fn snoozed_until_at(call: &PersonCall, now: u64) -> Option<u64> {
+    (call.state == CallState::Open)
+        .then_some(call.snoozed_until)
+        .flatten()
+        .filter(|&until| until > now)
+}
+
+fn is_snoozed(call: &PersonCall, now: u64) -> bool {
+    snoozed_until_at(call, now).is_some()
+}
+
+/// Snoozes the open call `params.id` until `params.until`, or unsnoozes it when `until` is none.
+pub fn snooze(core: &Core, peer: &Peer, params: SnoozeCallParams) -> CoreResult<()> {
+    let _ = client_of(peer).ok_or(NOT_A_CLIENT)?;
+    let now = epoch_ms();
+    if params.until.is_some_and(|until| until <= now) {
+        return Err("that time has already passed".into());
     }
+    let calls = core.person_calls();
+    let (project, entry, open_entries) = {
+        let book = calls.book.locked();
+        let kept = open(&book, &params.id)?;
+        let project = kept.call.project.clone();
+        let open_entries = still_open(&book, &project);
+        let entry = Entry::Snoozed {
+            id: params.id,
+            until: params.until,
+            at: now,
+        };
+        (project, entry, open_entries)
+    };
+    calls.append_sure_off_lock(project, entry.clone(), open_entries)?;
+    {
+        let mut book = calls.book.locked();
+        calls.apply_recorded(&mut book, entry);
+    }
+    calls.changed(core);
     Ok(())
 }
 
-/// Whether a production place may open on this answer. The gates by place decide it.
-fn may_pass(core: &Core, call: &PersonCall, peer: &Peer, picked: bool) -> Result<(), String> {
-    super::places::may_pass(core, call, peer, picked)
+/// Clears expired snoozes on open calls, returning whether any resurfaced and the earliest
+/// remaining `snoozed_until` timestamp across open calls.
+pub fn sweep_snoozes(core: &Core) -> (bool, Option<u64>) {
+    sweep_snoozes_at(core, epoch_ms())
 }
 
-/// A yes to a production call as the person reads it before it counts: who asks, for what,
-/// and what they picked. None for a no.
-fn yes_in_words(call: &PersonCall, answer: &CallAnswer) -> Option<String> {
-    let picked: Vec<&str> = (answer.option.iter().chain(&answer.options))
-        .filter(|id| *id != HOLD_REFUSE)
-        .filter_map(|id| call.options.iter().find(|option| option.id == *id))
-        .map(|option| option.label.as_str())
-        .collect();
-    if picked.is_empty() {
-        return None;
-    }
-    let mut words = format!("@{} asks: {}", call.asker.name, call.question);
-    if let Some(action) = &call.action {
-        words.push_str(&format!("\n\n{action}"));
-    }
-    words.push_str(&format!("\n\nYour answer: {}", picked.join(", ")));
-    Some(words)
-}
-
-/// What the person's answer is, as the call keeps it, and what they typed with it. A secret is
-/// never kept.
-fn answer_of(
-    call: &PersonCall,
-    client: CallClient,
-    params: &AnswerCallParams,
-) -> CoreResult<(CallAnswer, Option<String>)> {
-    let text = |text: &Option<String>| {
-        text.as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .map(str::to_owned)
-    };
-    let (note, words) = (text(&params.note), text(&params.words));
-    let known = |id: &String| call.options.iter().any(|option| option.id == *id);
-    if params.option.as_ref().is_some_and(|id| !known(id)) {
-        return Err("that is not one of the call's options".into());
-    }
-    let picked = params.option.is_some();
-    if picked && words.is_some() {
-        return Err("answer with an option and a note, or in your own words".into());
-    }
-    if !picked && words.is_none() {
-        return Err("pick an option or answer in your own words".into());
-    }
-    if params.option.as_deref() == Some(DO_NOT_DOING) && note.is_none() {
-        return Err("say why you're not doing it".into());
-    }
-    let typed = note.clone().or(words.clone());
-    let refused = call.kind == CallKind::Production
-        && !picked
-        && call.options.iter().any(|option| option.id == HOLD_REFUSE);
-    let (option, note, words) = match refused {
-        true => (Some(HOLD_REFUSE.to_owned()), words, None),
-        false => (params.option.clone(), note, words),
-    };
-    let answer = CallAnswer {
-        option,
-        options: Vec::new(),
-        note: note.filter(|_| !call.secret),
-        words: words.filter(|_| !call.secret),
-        none: false,
-        by: client,
-        at: epoch_ms(),
-        waited_ms: epoch_ms().saturating_sub(call.raised_at),
-    };
-    Ok((answer, typed))
-}
-
-fn call_of(core: &Core, id: &str) -> CoreResult<PersonCall> {
-    Ok(open(&core.person_calls().book.locked(), id)?.call.clone())
-}
-
-/// The person answers a call from the app, the notch or a phone. A production call is answered
-/// only on a client that drew it, and only an option picked there can pass its place: words say
-/// no, or what to do instead. The reply comes once the answer is on disk and has reached the
-/// asker, or has gone on trying for a while; the call opens again if it cannot reach it.
-pub async fn answer(core: &Arc<Core>, peer: &Peer, params: AnswerCallParams) -> CoreResult<()> {
-    let client = client_of(peer).ok_or(NOT_A_CLIENT)?;
-    let call = call_of(core, &params.id)?;
-    let (answer, typed) = answer_of(&call, client.clone(), &params)?;
-    if call.secret && !params.paths.is_empty() {
-        return Err("a secret is typed into the call, never attached".into());
-    }
-    crate::server::chat::prompt::check_attachments(&params.paths)?;
-    if matches!(call.kind, CallKind::Production | CallKind::Money) {
-        core.remote().may_sign(peer)?;
-    }
-    if call.kind == CallKind::Production {
-        if !core.person_calls().seen_by(&call.id, &client) {
-            return Err(
-                "open the call to answer it: a production call is answered where it was seen"
-                    .into(),
+pub fn sweep_snoozes_at(core: &Core, now: u64) -> (bool, Option<u64>) {
+    let (resurfaced, next) = {
+        let mut book = core.person_calls().book.locked();
+        let due: Vec<String> = (book.iter())
+            .filter(|kept| {
+                kept.call.state == CallState::Open
+                    && kept.call.snoozed_until.is_some_and(|until| until <= now)
+            })
+            .map(|kept| kept.call.id.clone())
+            .collect();
+        let resurfaced = !due.is_empty();
+        for id in due {
+            core.person_calls().write(
+                &mut book,
+                Entry::Snoozed {
+                    id,
+                    until: None,
+                    at: now,
+                },
             );
         }
-        may_pass(
-            core,
-            &call,
-            peer,
-            answer.option.is_some() || !answer.options.is_empty(),
-        )?;
-        if let Some(words) = yes_in_words(&call, &answer) {
-            core.remote().sign(peer, &words).await?;
-        }
-    }
-    let (call, source) = core.person_calls().take_answer(&call.id, answer)?;
-    if let Err(error) = core.person_calls().starting_on_yes(&call.id) {
-        return Err(core.person_calls().unanswer(core, &call.id, error));
-    }
-    core.person_calls().changed(core);
-    let core = core.clone();
-    let mut delivering = tokio::spawn(async move {
-        let reached = Box::pin(deliver(&core, &call, &source, typed, params.paths)).await;
-        if reached.is_err() {
-            core.person_calls().reopen(&call.id);
-            core.person_calls().changed(&core);
-        }
-        reached
-    });
-    match tokio::time::timeout(REPLY_WAITS_FOR_DELIVERY, &mut delivering).await {
-        Ok(reached) => reached.unwrap_or(Ok(())),
-        Err(_) => {
-            tokio::spawn(async move {
-                if let Ok(Err(error)) = delivering.await {
-                    eprintln!(
-                        "sikemux core: an answered call did not reach its asker, so it is open again: {error}"
-                    );
-                }
-            });
-            Ok(())
-        }
-    }
-}
-
-/// How long answering a call waits for the answer to reach the asker, so a quick failure still
-/// says why in the reply.
-const REPLY_WAITS_FOR_DELIVERY: Duration = Duration::from_secs(2);
-
-/// Takes the answer to whatever raised the call.
-async fn deliver(
-    core: &Arc<Core>,
-    call: &PersonCall,
-    source: &Source,
-    typed: Option<String>,
-    paths: Vec<String>,
-) -> CoreResult<()> {
-    let answer = call.answer.as_ref().ok_or(GONE)?;
-    let listed = || match (&typed, paths.is_empty()) {
-        (_, true) => typed.clone(),
-        (Some(typed), false) => Some(format!("{typed}\n\n{}", attached(&paths))),
-        (None, false) => Some(attached(&paths)),
+        let next = (book.iter())
+            .filter(|kept| kept.call.state == CallState::Open)
+            .filter_map(|kept| kept.call.snoozed_until)
+            .filter(|&until| until > now)
+            .min();
+        (resurfaced, next)
     };
-    match source {
-        Source::Question(_) => {
-            let index = |option: &String| call.options.iter().position(|known| known.id == *option);
-            let mut reached = false;
-            let mut failed = None;
-            for id in core.person_calls().questions_of(&call.id) {
-                let params = AnswerParams {
-                    id,
-                    answer: typed.clone(),
-                    paths: paths.clone(),
-                    choice: answer.option.as_ref().and_then(index),
-                    ..AnswerParams::default()
-                };
-                match (core.repo_above().questions_answer)(core, params).await {
-                    Ok(()) => reached = true,
-                    Err(error) => failed = failed.or(Some(error)),
-                }
-            }
-            if !reached {
-                return Err(failed.unwrap_or_else(|| GONE.to_owned()).into());
-            }
-            core.person_calls().settle(&call.id, CallResult::Heard);
-        }
-        Source::Hold(hold) => {
-            let params = ship::HoldParams { hold: hold.clone() };
-            match answer.option.as_deref() {
-                Some(HOLD_ALLOW) => ship::allow(core, params).await?,
-                Some(HOLD_ALWAYS) => ship::let_go(core, params).await?,
-                _ => {
-                    ship::refuse(core, params).await?;
-                    core.person_calls().settle(&call.id, CallResult::NotShipped);
-                }
-            }
-            if let Some(typed) = listed() {
-                let text = format!("The person added: {typed}");
-                let _ = (core.repo_above().messages_for_person)(
-                    core,
-                    call.asker.agent_id.clone(),
-                    text,
-                )
-                .await;
-            }
-        }
-        Source::Raised if call.place.is_some() => call_answered(core, call, listed()).await,
-        Source::Raised
-            if key_of(core, &call.id).is_some_and(|key| key.starts_with(ACCOUNT_REFUSED)) =>
-        {
-            let key = key_of(core, &call.id).unwrap_or_default();
-            (core.repo_above().accounts_call_answered)(core, call, &key).await;
-        }
-        Source::Raised
-            if key_of(core, &call.id).is_some_and(|key| key.starts_with(ORG_WAITING)) =>
-        {
-            let key = key_of(core, &call.id).unwrap_or_default();
-            (core.repo_above().memory_call_answered)(core, call, &key);
-        }
-        Source::Raised if key_of(core, &call.id).is_some_and(|key| workflows::is_key(&key)) => {
-            let key = key_of(core, &call.id).unwrap_or_default();
-            Box::pin(workflows::answered(core, call, &key, listed())).await;
-        }
-        Source::Raised => {
-            tell_askers(core, call, listed()).await;
-            core.person_calls().settle(&call.id, CallResult::Heard);
-        }
-    }
-    Ok(())
-}
-
-/// A production call the gates by place raised was answered.
-async fn call_answered(core: &Arc<Core>, call: &PersonCall, typed: Option<String>) {
-    super::places::call_answered(core, call);
-    ship::gate_answered(core, call, typed).await;
-}
-
-/// Tells every agent waiting on the call what the person answered.
-async fn tell_askers(core: &Arc<Core>, call: &PersonCall, typed: Option<String>) {
-    let Some(said) = said(call, typed) else {
-        return;
-    };
-    let text = format!("The person answered \"{}\":\n{said}", call.question);
-    tell(core, call, &text).await;
-}
-
-/// What the person answered, in words: the option they picked and what they typed with it.
-fn said(call: &PersonCall, typed: Option<String>) -> Option<String> {
-    let answer = call.answer.as_ref()?;
-    let picked = (answer.option.iter().chain(&answer.options))
-        .filter_map(|id| call.options.iter().find(|option| option.id == *id))
-        .map(|option| option.label.clone());
-    let said: Vec<String> = picked.chain(typed).collect();
-    (!said.is_empty()).then(|| said.join("\n\n"))
-}
-
-/// The option of a held action that lets it run once.
-pub const HOLD_ALLOW: &str = "allow";
-pub const HOLD_REFUSE: &str = "refuse";
-/// The option that always lets what it lands in go, where that reads as no production.
-pub const HOLD_ALWAYS: &str = "always";
-
-/// An answer from a released client that names the question, the hold or the action: it counts as
-/// the call's, and drawing the call is taken as given, since only a client that drew it has its id.
-fn answered_before(
-    core: &Core,
-    (peer, client): (&Peer, CallClient),
-    source: &Source,
-    answer: impl FnOnce(&PersonCall, CallClient) -> CallAnswer,
-) -> CoreResult<Option<String>> {
-    let Some(id) = core.person_calls().id_of(source) else {
-        let settled =
-            (core.person_calls().book.locked().iter()).any(|kept| raised_by(kept, source));
-        return match settled {
-            true => Err(gone()),
-            false => Ok(None),
-        };
-    };
-    let call = call_of(core, &id)?;
-    if call.kind == CallKind::Money {
-        core.remote().may_sign(peer)?;
-    }
-    let given = answer(&call, client);
-    if call.kind == CallKind::Production {
-        may_pass(
-            core,
-            &call,
-            peer,
-            given.option.is_some() || !given.options.is_empty(),
-        )?;
-    }
-    core.person_calls().take_answer(&id, given)?;
-    if let Err(error) = core.person_calls().starting_on_yes(&id) {
-        return Err(core.person_calls().unanswer(core, &id, error));
-    }
-    core.person_calls().changed(core);
-    Ok(Some(id))
-}
-
-const PRODUCTION_ONLY_ON_ITS_CALL: &str = "This asks for a change to production, which is answered only by a tap on its call. Open the call to answer it; on a phone that shows no calls, answer it on the Mac or update the app";
-
-/// `answerQuestion` and `answerQuestions`, from clients released before calls: each answer is its
-/// call's.
-pub async fn answer_questions(
-    core: &Arc<Core>,
-    peer: &Peer,
-    given: AnswersParams,
-) -> CoreResult<()> {
-    let client = client_of(peer).ok_or(NOT_A_CLIENT)?;
-    answer_questions_by(core, (peer, client), given).await
-}
-
-async fn answer_questions_by(
-    core: &Arc<Core>,
-    by: (&Peer, CallClient),
-    given: AnswersParams,
-) -> CoreResult<()> {
-    if (given.answers.iter())
-        .any(|params| (core.repo_above().questions_asks_production)(core, &params.id))
-    {
-        return Err(PRODUCTION_ONLY_ON_ITS_CALL.into());
-    }
-    if !(given.answers.iter()).all(|params| (core.repo_above().questions_is_open)(core, &params.id))
-    {
-        return Err(gone());
-    }
-    let answered: Vec<&str> = given
-        .answers
-        .iter()
-        .map(|params| params.id.as_str())
-        .collect();
-    let mut joined = Vec::new();
-    for params in &given.answers {
-        let Some(call) = core
-            .person_calls()
-            .id_of(&Source::Question(params.id.clone()))
-        else {
-            continue;
-        };
-        let waiting = core.person_calls().questions_of(&call);
-        for id in waiting
-            .into_iter()
-            .filter(|id| !answered.contains(&id.as_str()))
-        {
-            joined.push(AnswerParams {
-                id,
-                answer: params.answer.clone(),
-                paths: params.paths.clone(),
-                choice: params.choice,
-                ..AnswerParams::default()
-            });
-        }
-    }
-    let mut taken = Vec::new();
-    for params in &given.answers {
-        let taken_now = answered_before(
-            core,
-            by.clone(),
-            &Source::Question(params.id.clone()),
-            |call, by| {
-                let option = |index: usize| call.options.get(index).map(|option| option.id.clone());
-                let typed =
-                    (params.answer.clone()).filter(|text| !text.trim().is_empty() && !call.secret);
-                let picked = params.choice.is_some();
-                CallAnswer {
-                    option: params.choice.and_then(option),
-                    options: Vec::new(),
-                    note: typed.clone().filter(|_| picked),
-                    words: typed.filter(|_| !picked),
-                    none: false,
-                    by,
-                    at: epoch_ms(),
-                    waited_ms: epoch_ms().saturating_sub(call.raised_at),
-                }
-            },
-        );
-        match taken_now {
-            Ok(id) => taken.extend(id),
-            Err(error) => {
-                taken
-                    .iter()
-                    .for_each(|id: &String| core.person_calls().reopen(id));
-                return Err(error);
-            }
-        }
-    }
-    match (core.repo_above().questions_answer_all)(core, given).await {
-        Ok(()) => {
-            for params in joined {
-                let _ = (core.repo_above().questions_answer)(core, params).await;
-            }
-            for id in &taken {
-                core.person_calls().settle(id, CallResult::Heard);
-            }
-            core.person_calls().changed(core);
-            Ok(())
-        }
-        Err(error) => {
-            taken.iter().for_each(|id| core.person_calls().reopen(id));
-            core.person_calls().changed(core);
-            Err(error.into())
-        }
-    }
-}
-
-fn raised_by_gate(core: &Core, id: &str) -> bool {
-    (kept(&core.person_calls().book.locked(), id))
-        .is_some_and(|kept| kept.source == Source::Raised && kept.call.place.is_some())
-}
-
-/// A released client answers a production call a gate raised by its hold's id, which it
-/// could only have from drawing it.
-async fn answer_gate(core: &Arc<Core>, peer: &Peer, id: &str, option: &str) -> CoreResult<()> {
-    let client = client_of(peer).ok_or(NOT_A_CLIENT)?;
-    let call = call_of(core, id)?;
-    if !call.options.iter().any(|known| known.id == option) {
-        return Err("that is not one of the call's options".into());
-    }
-    may_pass(core, &call, peer, true)?;
-    let given = CallAnswer {
-        option: Some(option.to_owned()),
-        options: Vec::new(),
-        note: None,
-        words: None,
-        none: false,
-        by: client,
-        at: epoch_ms(),
-        waited_ms: epoch_ms().saturating_sub(call.raised_at),
-    };
-    let (call, source) = core.person_calls().take_answer(id, given)?;
-    core.person_calls().changed(core);
-    deliver(core, &call, &source, None, Vec::new()).await
-}
-
-/// `allowShip`, `refuseShip` and `letShipGo`, from clients released before calls.
-pub async fn answer_hold(
-    core: &Arc<Core>,
-    peer: &Peer,
-    params: ship::HoldParams,
-    option: &str,
-) -> CoreResult<()> {
-    if raised_by_gate(core, &params.hold) {
-        return answer_gate(core, peer, &params.hold, option).await;
-    }
-    let source = Source::Hold(params.hold.clone());
-    let client = client_of(peer).ok_or(NOT_A_CLIENT)?;
-    let taken = answered_before(core, (peer, client), &source, |call, by| CallAnswer {
-        option: Some(option.to_owned()),
-        options: Vec::new(),
-        note: None,
-        words: None,
-        none: false,
-        by,
-        at: epoch_ms(),
-        waited_ms: epoch_ms().saturating_sub(call.raised_at),
-    })?;
-    let ran = match option {
-        HOLD_ALLOW => ship::allow(core, params).await,
-        HOLD_ALWAYS => ship::let_go(core, params).await,
-        _ => ship::refuse(core, params).await,
-    };
-    if let Some(id) = &taken {
-        match &ran {
-            Ok(()) if option == HOLD_REFUSE => {
-                core.person_calls().settle(id, CallResult::NotShipped)
-            }
-            Ok(()) => {}
-            Err(_) => core.person_calls().reopen(id),
-        }
+    if resurfaced {
         core.person_calls().changed(core);
     }
-    ran
-}
-
-/// What an earlier release's Not mine sends. Nothing is handed back now: the person answers.
-pub async fn not_mine(_core: &Arc<Core>, _peer: &Peer, _params: CallParams) -> CoreResult<()> {
-    Err("Nothing is handed back: answer it, or tell the agent in its chat".into())
+    (resurfaced, next)
 }
 
 /// The call `id` while it waits on the person.
@@ -1531,8 +1093,13 @@ pub fn asked_by(core: &Core, id: &str) -> Option<PersonCall> {
 /// The open calls only this module tells the person of: those not raised by a question or a
 /// held action, which are told of as they always were.
 pub fn raised_open(core: &Core) -> Vec<PersonCall> {
+    let now = epoch_ms();
     (core.person_calls().book.locked().iter())
-        .filter(|kept| kept.source == Source::Raised && kept.call.state == CallState::Open)
+        .filter(|kept| {
+            kept.source == Source::Raised
+                && kept.call.state == CallState::Open
+                && !is_snoozed(&kept.call, now)
+        })
         .map(|kept| kept.call.clone())
         .collect()
 }
@@ -1540,10 +1107,8 @@ pub fn raised_open(core: &Core) -> Vec<PersonCall> {
 impl super::part::Part for PersonCalls {
     fn start(&self, core: &Arc<Core>) -> Vec<tokio::task::JoinHandle<()>> {
         let left = std::mem::take(&mut *self.after_start.locked());
-        let nothing = left.lapsed.is_empty()
-            && left.interrupted.is_empty()
-            && left.dropped.is_empty()
-            && left.undelivered.is_empty();
+        let nothing =
+            left.lapsed.is_empty() && left.interrupted.is_empty() && left.undelivered.is_empty();
         if nothing {
             return Vec::new();
         }
@@ -1554,118 +1119,25 @@ impl super::part::Part for PersonCalls {
     }
 }
 
-/// Finishes what a restart cut short. The agents waiting on a yes hear whether what it let run
-/// never started, or started and may have run; an agent whose action was held hears to run it
-/// again; and each other answer reaches its askers if it had not. A stopped agent hears when it
-/// starts again.
-async fn after_restart(core: &Arc<Core>, left: AfterStart) {
-    let said = [
-        (
-            left.lapsed,
-            "Sikemux restarted before your action ran, so the person's yes to \"{}\" lapsed. Nothing ran. Try it again when you need it; that asks them again.",
-        ),
-        (
-            left.interrupted,
-            "Sikemux restarted while your action ran after the person's yes to \"{}\", so it may have run. Check what happened before you try it again.",
-        ),
-        (
-            left.dropped,
-            "Sikemux restarted, so your action held for the person's answer to \"{}\" no longer waits. Run it again when you need it; that asks them again.",
-        ),
-    ];
-    for (ids, words) in said {
-        for id in ids {
-            if let Some(call) = call_any(core, &id) {
-                let text = words.replace("{}", &call.question);
-                tell(core, &call, &text).await;
-            }
-        }
-    }
-    for id in left.undelivered {
-        redeliver(core, &id).await;
-    }
-    core.person_calls().changed(core);
-}
-
-fn call_any(core: &Core, id: &str) -> Option<PersonCall> {
-    kept(&core.person_calls().book.locked(), id).map(|kept| kept.call.clone())
-}
-
-/// Tells every agent waiting on the call, waiting for any that has stopped.
-async fn tell(core: &Arc<Core>, call: &PersonCall, text: &str) {
-    for asker in std::iter::once(&call.asker).chain(&call.joined) {
-        let to = asker.agent_id.clone();
-        let _ = (core.repo_above().messages_for_person_waiting)(core, to, text.to_owned()).await;
-    }
-}
-
-/// Gives an answer a restart may have kept from its askers. An answer whose question is no longer
-/// open may have been lost between being taken and being sent, so it is sent as a plain message;
-/// one whose words were never kept, as an access call's, waits on the person again.
-async fn redeliver(core: &Arc<Core>, id: &str) {
-    let Some((call, source)) = kept(&core.person_calls().book.locked(), id)
-        .map(|kept| (kept.call.clone(), kept.source.clone()))
-    else {
-        return;
-    };
-    let Some(answer) = &call.answer else {
-        return;
-    };
-    let typed = answer.note.clone().or(answer.words.clone());
-    let picked = answer.option.is_some() || !answer.options.is_empty();
-    if let Source::Hold(_) = source {
-        if let Some(said) = said(&call, typed) {
-            let text = format!(
-                "Sikemux restarted as the person answered \"{}\", so the action it held no longer waits. They said:\n{said}",
-                call.question
-            );
-            tell(core, &call, &text).await;
-        }
-        core.person_calls().settle(id, CallResult::NotShipped);
-        return;
-    }
-    if let Source::Question(_) = source {
-        let questions = core.person_calls().questions_of(id);
-        let open = (questions.iter())
-            .any(|question| (core.repo_above().questions_is_open)(core, question));
-        if !open {
-            let text = match said(&call, typed.clone()) {
-                Some(said) => format!(
-                    "The person answered \"{}\" as Sikemux restarted, and the answer may not have reached you:\n{said}",
-                    call.question
-                ),
-                None => format!(
-                    "The person answered \"{}\" as Sikemux restarted, and the answer was not kept. Ask them again if you still need it.",
-                    call.question
-                ),
-            };
-            tell(core, &call, &text).await;
-            core.person_calls().settle(id, CallResult::Heard);
-            return;
-        }
-        if !picked && typed.is_none() {
-            core.person_calls().reopen(id);
-            return;
-        }
-    }
-    if deliver(core, &call, &source, typed, Vec::new())
-        .await
-        .is_err()
-    {
-        core.person_calls().reopen(id);
-    }
-}
-
 /// Every call `project` has had, as its file keeps them, newest first, or `None` when its file
 /// could not be read. Reads the disk, so it blocks.
 pub fn history(core: &Core, project: &str) -> Option<Vec<PersonCall>> {
+    let calls = core.person_calls();
+    if let Some(cached) = calls.history_cache.locked().get(project).cloned() {
+        return Some(cached);
+    }
+    calls.writer.flush();
     let mut book = Book::new();
-    for entry in core.person_calls().log.read_project(project)? {
+    for entry in calls.log.read_project(project)? {
         apply_with(&mut book, entry, false);
     }
-    let mut calls: Vec<PersonCall> = book.into_iter().map(|kept| kept.call).collect();
-    calls.sort_by_key(|call| std::cmp::Reverse(call.raised_at));
-    Some(calls)
+    let mut listed: Vec<PersonCall> = book.into_values().map(|kept| kept.call).collect();
+    listed.sort_by_key(|call| std::cmp::Reverse(call.raised_at));
+    calls
+        .history_cache
+        .locked()
+        .insert(project.to_owned(), listed.clone());
+    Some(listed)
 }
 
 /// The calls of `project` the person answered from `from` to `to`, read from its whole record:
@@ -1683,11 +1155,13 @@ pub fn answered_since(core: &Core, project: &str, from: u64, to: u64) -> Vec<boo
         .collect()
 }
 
-/// Every call the device view shows, each asker marked when it is a project's chief.
+/// Every call the device view shows, with its headline, each asker marked when it is a project's
+/// chief.
 pub fn shown(core: &Core) -> Vec<PersonCall> {
     let chiefs = (core.repo_above().chief_all)(core);
     let mut calls = core.person_calls().shown();
     for call in &mut calls {
+        call.headline = sikemux_fold::first_words(&call.question);
         for asker in std::iter::once(&mut call.asker).chain(call.joined.iter_mut()) {
             asker.chief = chiefs.contains(&asker.agent_id);
         }

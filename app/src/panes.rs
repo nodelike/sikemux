@@ -308,7 +308,7 @@ pub fn find_view<'a>(pane: &'a Pane, id: &str) -> Option<View<'a>> {
     views(pane).find(|view| view.id == id)
 }
 
-fn view_in<'a>(pane: &'a Pane, view: &str) -> Option<&'a Pane> {
+pub(crate) fn view_in<'a>(pane: &'a Pane, view: &str) -> Option<&'a Pane> {
     nodes(pane).find(|node| matches!(node, Pane::View { id, .. } if id == view))
 }
 
@@ -805,8 +805,16 @@ impl Workbench {
     }
 
     /// A text size key that no chat, editor or terminal in focus took sizes the text of the
-    /// view in front, as on the Mac, and the terminals' when that is neither a chat nor an editor.
-    pub(crate) fn resize_front_text(&self, grow: Option<bool>) {
+    /// view in front, or zooms a focused desk page/artifact.
+    pub(crate) fn resize_front_text(
+        &mut self,
+        grow: Option<bool>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.zoom_focused_desk_page(grow, window, cx) {
+            return;
+        }
         match self.focused_kind() {
             Some(PaneKind::Agent) => Surface::Chat.step(self, grow),
             Some(PaneKind::Files) => Surface::Editor.step(self, grow),

@@ -22,6 +22,7 @@ use sikemux_fold::ChatEventKind;
 use sikemux_wire::protocol::ChatLaunch;
 
 use super::super::Core;
+use super::feed::Feed;
 use super::kept;
 use super::rebind::Replay;
 use super::{Chat, ChatCommand};
@@ -123,18 +124,33 @@ impl LimitResumes {
         }
     }
 
+    /// Whether the chat waits for its usage limit to reset, or for when that is.
+    pub fn waits(&self, agent_id: &str) -> bool {
+        self.slots.locked().contains_key(agent_id)
+    }
+
     /// Stops the chat waiting, saying whether it was.
     pub fn cancel(&self, agent_id: &str) -> bool {
         let mut slots = self.slots.locked();
         let Some(slot) = slots.remove(agent_id) else {
             return false;
         };
-        let Slot::Waiting { timer, .. } = slot else {
+        if let Slot::Waiting { timer, .. } = slot {
+            if let Some(timer) = timer {
+                timer.abort();
+            }
+            self.save(&slots);
+        }
+        true
+    }
+
+    /// Makes a waiting chat due at once, saying whether it waited.
+    fn due(&self, agent_id: &str) -> bool {
+        let mut slots = self.slots.locked();
+        let Some(Slot::Waiting { waiting, timer }) = slots.get_mut(agent_id) else {
             return false;
         };
-        if let Some(timer) = timer {
-            timer.abort();
-        }
+        make_due(waiting, timer, epoch_ms());
         self.save(&slots);
         true
     }
@@ -164,10 +180,7 @@ impl LimitResumes {
         let due: Vec<String> = (roomy.into_iter())
             .filter(|agent_id| match slots.get_mut(agent_id) {
                 Some(Slot::Waiting { waiting, timer }) => {
-                    waiting.at = now;
-                    if let Some(timer) = timer.take() {
-                        timer.abort();
-                    }
+                    make_due(waiting, timer, now);
                     true
                 }
                 _ => false,
@@ -195,6 +208,13 @@ impl LimitResumes {
         };
         self.save(&slots);
         Some(waiting.prompt)
+    }
+}
+
+fn make_due(waiting: &mut Waiting, timer: &mut Option<tokio::task::AbortHandle>, now: u64) {
+    waiting.at = now;
+    if let Some(timer) = timer.take() {
+        timer.abort();
     }
 }
 
@@ -296,7 +316,7 @@ pub fn schedule(chat: &Arc<Chat>, launch: &ChatLaunch, prompt: Replay, resets_at
         slots.insert(chat.agent_id().to_owned(), Slot::Waiting { waiting, timer });
         resets.save(&slots);
         drop(slots);
-        say(&chat, resume_notice(&launch.provider, at));
+        say(&chat.feed, resume_notice(&launch.provider, at));
     });
 }
 
@@ -322,21 +342,25 @@ pub fn take_due(chat: &Chat) -> Option<Replay> {
         .take_due(chat.agent_id())
 }
 
-/// Stops the chat waiting at the person's word, and says so in it.
-pub fn cancel_by_person(core: &Core, agent_id: &str) {
-    if core.chats().resets.cancel(agent_id) {
-        if let Some(chat) = core.chats().get(agent_id) {
-            let mut update = notice(
-                "info",
-                "This chat will not resume when the limit resets",
-                None,
-            );
-            if let Some(fields) = update.as_object_mut() {
-                fields.insert("resumesAt".to_owned(), Value::Null);
-            }
-            say(&chat, update);
-        }
+/// Stops the chat waiting at the word of the person or its lead, and says so in it, asleep or
+/// not. Answers whether it waited.
+pub fn stop(core: &Core, agent_id: &str) -> bool {
+    if !core.chats().resets.cancel(agent_id) {
+        return false;
     }
+    if let Some(feed) = core.chats().heard(agent_id) {
+        let mut update = notice(
+            "info",
+            "This chat will not resume when the limit resets",
+            None,
+        );
+        if let Some(fields) = update.as_object_mut() {
+            fields.insert("resumesAt".to_owned(), Value::Null);
+        }
+        say(&feed, update);
+    }
+    core.changed(What::View);
+    true
 }
 
 /// Resumes each waiting chat as soon as a reading shows room on an account it may run on, rather
@@ -371,10 +395,10 @@ fn has_room(core: &Core, agent_id: &str, since: u64, now: u64) -> bool {
     let roomy = |env: &BTreeMap<String, String>| {
         let folder = crate::launch::named_account(&agent.provider, env);
         usage::last_reading(&agent.provider, folder).is_some_and(|reading| {
-            let windows = &reading.usage.windows;
+            let mut windows = reading.usage.deciding().peekable();
             reading.read_at > since
-                && !windows.is_empty()
-                && windows.iter().all(|window| window.used_at(now) < 100.0)
+                && windows.peek().is_some()
+                && windows.all(|window| window.used_at(now) < 100.0)
         })
     };
     let own = takers
@@ -382,7 +406,7 @@ fn has_room(core: &Core, agent_id: &str, since: u64, now: u64) -> bool {
         .as_ref()
         .map_or_else(BTreeMap::new, |account| account.env.clone());
     roomy(&own)
-        || (book.smart
+        || (book.auto_switches(&agent.provider)
             && (takers.others.iter())
                 .filter(|other| book.allowed_in(&agent.cwd, &other.id))
                 .any(|other| roomy(&other.env)))
@@ -420,6 +444,15 @@ async fn resume(core: &Arc<Core>, agent_id: String) {
     }
 }
 
+/// Resumes a chat not running that waits for its limit, as it moved to another account.
+pub fn resume_now(core: &Arc<Core>, agent_id: &str) {
+    if !core.chats().resets.due(agent_id) {
+        return;
+    }
+    let (core, agent_id) = (core.clone(), agent_id.to_owned());
+    tokio::spawn(async move { resume(&core, agent_id).await });
+}
+
 /// When the account the chat runs on can be used again, from its usage.
 async fn reset_from_usage(core: &Core, launch: &ChatLaunch) -> Option<u64> {
     let provider = launch.provider.as_str();
@@ -440,10 +473,10 @@ async fn reset_from_usage(core: &Core, launch: &ChatLaunch) -> Option<u64> {
 /// whose own account resets later carries on there instead.
 fn reset_elsewhere(core: &Core, launch: &ChatLaunch) -> Option<u64> {
     let book = core.workspaces().accounts().unwrap_or_default();
-    if !book.smart {
+    let provider = launch.provider.as_str();
+    if !book.auto_switches(provider) {
         return None;
     }
-    let provider = launch.provider.as_str();
     (launch.fallbacks.iter())
         .filter(|other| book.allowed_in(&launch.cwd, &other.id))
         .filter_map(|other| {
@@ -454,21 +487,18 @@ fn reset_elsewhere(core: &Core, launch: &ChatLaunch) -> Option<u64> {
         .min()
 }
 
-fn say(chat: &Chat, update: Value) {
-    let Some(start) = chat.feed.start() else {
+fn say(feed: &Arc<Feed>, update: Value) {
+    let Some(start) = feed.start() else {
         return;
     };
-    chat.emit(
+    feed.emit(
         ChatEventKind::SessionUpdate,
         json!({ "sessionId": start.session_id, "update": update }),
     );
 }
 
 fn resume_notice(provider: &str, at: u64) -> Value {
-    let agent = crate::agent_catalog::AGENTS
-        .iter()
-        .find(|agent| agent.kind == provider)
-        .map_or(provider, |agent| agent.label);
+    let agent = crate::agent_catalog::agent(provider).map_or(provider, |agent| agent.label);
     let mut update = notice(
         "info",
         &format!("Resumes {} when your {agent} limit resets", when(at)),

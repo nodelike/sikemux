@@ -136,7 +136,7 @@ enum HostLook {
 }
 
 /// A host's screens: drawn in its theme and over its backdrop, with its agents' faces, while this phone keeps it
-/// paired; once it is forgotten they go back to Devices.
+/// paired; once it is forgotten they return to Home.
 struct HostScoped<Content: View>: View {
     let core: String
     @ViewBuilder var content: Content
@@ -175,9 +175,41 @@ private struct Watching: ViewModifier {
     }
 }
 
+/// Holds connections for a set of hosts while the view shows, diffing cleanly as the list changes.
+private struct WatchingHosts: ViewModifier {
+    let cores: [String]
+    @State private var watches: [String: HostWatch] = [:]
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear { sync(cores) }
+            .onChange(of: cores) { _, next in sync(next) }
+            .onDisappear {
+                for watch in watches.values { watch.cancel() }
+                watches.removeAll()
+            }
+    }
+
+    private func sync(_ next: [String]) {
+        let wanted = Set(next)
+        for (core, watch) in watches where !wanted.contains(core) {
+            watch.cancel()
+            watches[core] = nil
+        }
+        for core in next where watches[core] == nil {
+            watches[core] = Hub.shared.watch(core)
+        }
+    }
+}
+
 extension View {
     /// Keeps the host connected while this shows, as every screen of a host does.
     func watching(_ core: String) -> some View {
         modifier(Watching(core: core))
+    }
+
+    /// Keeps every listed host connected while this shows, without churning unchanged watches.
+    func watchingHosts(_ cores: [String]) -> some View {
+        modifier(WatchingHosts(cores: cores))
     }
 }

@@ -8,10 +8,16 @@ final class Identity {
 
     private static let keyItem = "sikemux.device-key"
     /// Coming online takes a second; one that has not by now never will, and the next call starts again.
-    private static let onlineWait: Duration = .seconds(15)
+    private static let onlineWait: Duration = .seconds(12)
+    /// Cap endpoint close so a wedged socket after sleep never holds up the next bind.
+    private static let closeWait: Duration = .milliseconds(200)
 
     private var identity: DeviceIdentity?
     private var online: Task<Device, Error>?
+    private var ready: Device?
+    private var closing: Task<Void, Never>?
+    private var refreshing: Task<Void, Never>?
+    private var generation: UInt64 = 0
     private var joining = 0
 
     /// This phone's key, for proving who it is to the accounts server; it never goes on the network.
@@ -29,27 +35,47 @@ final class Identity {
 
     /// This phone on the network. A failure is not kept, so the next call tries again.
     func device() async throws -> Device {
-        if let online { return try await online.value }
+        if let online {
+            await refreshing?.value
+            return try await online.value
+        }
         let me = try deviceIdentity()
+        let gen = generation
+        let previousClose = closing
         let ended = Ending()
         let coming = Task { () throws -> Device in
             defer { ended.set = true }
+            await previousClose?.value
+            if self.generation != gen {
+                throw MobileError.Connection(message: String(localized: "The network changed."))
+            }
             if Network.shared.updateRequired != nil {
                 throw MobileError.Outdated(macIsOlder: false)
             }
-            return try await Device.create(identity: me, relays: await Network.shared.relaySettings())
+            let made = try await Device.create(identity: me, relays: await Network.shared.relaySettings())
+            if self.generation != gen {
+                Task { await made.close() }
+                throw MobileError.Connection(message: String(localized: "The network changed."))
+            }
+            return made
         }
         online = coming
         Task { [weak self] in
             try? await Task.sleep(for: Self.onlineWait)
             guard let self, online == coming, !ended.set else { return }
             online = nil
+            ready = nil
             Task { await (try? coming.value)?.close() }
         }
         do {
-            return try await coming.value
+            let made = try await coming.value
+            if online == coming { ready = made }
+            return made
         } catch {
-            if online == coming { online = nil }
+            if online == coming {
+                online = nil
+                ready = nil
+            }
             throw error
         }
     }
@@ -61,12 +87,51 @@ final class Identity {
         return try await work(try await device())
     }
 
-    /// Takes the phone off the network while the app is away; the next call to `device` brings it back.
+    /// Takes the phone off the network while the app is away; the next call to `device` waits for close (bounded)
+    /// and brings it back.
     @discardableResult
     func goOffline() -> Task<Void, Never>? {
-        guard let going = online, joining == 0 else { return nil }
+        guard joining == 0 else { return closing }
+        generation &+= 1
+        let going = online
         online = nil
-        return Task { await (try? going.value)?.close() }
+        ready = nil
+        guard let going else { return closing }
+        let prior = closing
+        let next = Task {
+            await prior?.value
+            _ = await raceTimeout(for: Self.closeWait) {
+                guard let device = try? await going.value else { return }
+                await device.close()
+            }
+        }
+        closing = next
+        return next
+    }
+
+    /// Tells a live endpoint that the OS network changed so iroh re-probes routes and relay links.
+    func notifyNetworkChange() {
+        Network.shared.askAgain()
+        guard let device = ready else { return }
+        Task { await device.networkChanged() }
+    }
+
+    /// Refreshes the underlying endpoint in place on the same key using current relays while keeping remembered direct host addresses.
+    @discardableResult
+    func refreshDevice() -> Task<Void, Never>? {
+        Network.shared.askAgain()
+        guard joining == 0 else { return closing }
+        if let device = ready {
+            let prior = refreshing
+            let next = Task {
+                await prior?.value
+                let relays = await Network.shared.relaySettings()
+                _ = await raceTimeout(for: .seconds(3)) { await device.refresh(relays: relays) }
+            }
+            refreshing = next
+            return next
+        }
+        return goOffline()
     }
 
     /// Makes this phone a new device: the account may still hold the old key, and anything it signed for that

@@ -81,6 +81,93 @@ export function chooseFactor(
 /** Why an emailed code is asked for: a device new to the account, a new account, or a new password. */
 export type CodePurpose = "trust" | "verify" | "reset";
 
+/** What an SSO callback needs next when Clerk did not finish signing the person in on its own. */
+export type SsoNext = { kind: "code"; purpose: "verify" | "trust"; email: string; send: boolean } | { kind: "fail"; message: string };
+
+type ErrorBag = {
+    raw?: readonly unknown[] | null;
+    global?: readonly unknown[] | null;
+    fields?: object;
+};
+
+function firstBagError(bag?: ErrorBag): unknown {
+    if (!bag) return undefined;
+    if (bag.raw?.[0]) return bag.raw[0];
+    if (bag.global?.[0]) return bag.global[0];
+    if (bag.fields) for (const error of Object.values(bag.fields)) if (error) return error;
+    return undefined;
+}
+
+/**
+ * Decides what to show after Clerk's SSO callback hands off to sign-up or sign-in: an email code
+ * when a provider returned an unverified address or the account needs a second factor, or the
+ * reason the attempt stopped.
+ */
+export function ssoNext(
+    kind: "signIn" | "signUp",
+    state: {
+        signIn: {
+            status: string | null;
+            identifier: string | null;
+            firstFactorVerification?: { error?: unknown } | null;
+            supportedSecondFactors?: readonly { strategy: string; safeIdentifier?: string }[] | null;
+        };
+        signUp: {
+            status: string | null;
+            emailAddress: string | null;
+            missingFields: readonly string[];
+            unverifiedFields: readonly string[];
+            verifications?: {
+                emailAddress?: { status?: string | null; strategy?: string | null } | null;
+            };
+        };
+        signInErrors?: ErrorBag;
+        signUpErrors?: ErrorBag;
+    },
+    unsupported: { signIn: string; signUp: string },
+): SsoNext {
+    if (kind === "signUp") {
+        const { signUp } = state;
+        if (
+            signUp.status === "missing_requirements" &&
+            signUp.missingFields.length === 0 &&
+            signUp.unverifiedFields.length === 1 &&
+            signUp.unverifiedFields[0] === "email_address"
+        ) {
+            const verification = signUp.verifications?.emailAddress;
+            const alreadySent = verification?.strategy === "email_code" && verification.status === "unverified";
+            return {
+                kind: "code",
+                purpose: "verify",
+                email: signUp.emailAddress ?? "",
+                send: !alreadySent,
+            };
+        }
+        const error = firstBagError(state.signUpErrors);
+        if (error) return { kind: "fail", message: explain(error) };
+        if (signUp.status === "missing_requirements") return { kind: "fail", message: unsupported.signUp };
+        return { kind: "fail", message: TRY_AGAIN };
+    }
+
+    const { signIn } = state;
+    if (signIn.status === "needs_second_factor" || signIn.status === "needs_client_trust") {
+        const emailFactor = signIn.supportedSecondFactors?.find((factor) => factor.strategy === "email_code");
+        if (emailFactor) {
+            return {
+                kind: "code",
+                purpose: "trust",
+                email: emailFactor.safeIdentifier ?? signIn.identifier ?? "",
+                send: true,
+            };
+        }
+        return { kind: "fail", message: unsupported.signIn };
+    }
+    const error = signIn.firstFactorVerification?.error ?? firstBagError(state.signInErrors);
+    if (error) return { kind: "fail", message: explain(error) };
+    if (signIn.status === "needs_new_password") return { kind: "fail", message: unsupported.signIn };
+    return { kind: "fail", message: TRY_AGAIN };
+}
+
 /** Where signing in with an email address has got to. */
 export type SignInStep =
     { kind: "email" } | { kind: "password" } | { kind: "create" } | { kind: "code"; purpose: CodePurpose } | { kind: "new-password" };

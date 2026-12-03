@@ -85,6 +85,12 @@ impl AgentNow<'_> {
         self.in_terminal(|agent| !agent.idle()).unwrap_or(false)
     }
 
+    /// Mid-turn, or a chat still starting that may write within seconds. A chat that ended
+    /// before it was ready, or is asleep, is neither.
+    pub fn working_or_starting(&self) -> bool {
+        self.maybe_mid_turn() || self.chat().is_some_and(|chat| chat.is_starting())
+    }
+
     /// At rest and ready for more.
     pub fn resting(&self) -> bool {
         match self.chat() {
@@ -115,13 +121,17 @@ impl AgentNow<'_> {
         })
     }
 
-    /// Something of its is moving: its turn, a subagent, a background task its CLI wakes it from
-    /// once it ends, mail on the way or a worker.
+    /// A subagent or a background task of its runs, which its CLI wakes it from once it ends.
+    pub fn in_background(&self) -> bool {
+        self.chat()
+            .is_some_and(|chat| chat.feed.running_subagents() > 0 || chat.feed.running_tasks() > 0)
+    }
+
+    /// Something of its is moving: its turn, a subagent, a background task, mail on the way or a
+    /// worker.
     pub fn at_work(&self) -> bool {
         self.mid_turn()
-            || self.chat().is_some_and(|chat| {
-                chat.feed.running_subagents() > 0 || chat.feed.running_tasks() > 0
-            })
+            || self.in_background()
             || (self.core.repo_above().mail_waiting)(self.core, self.id)
             || self.workers_busy(self.id)
     }

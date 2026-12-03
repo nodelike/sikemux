@@ -155,10 +155,17 @@ impl HostPicker {
         let row = match choice {
             Choice::Has(copy) => {
                 let current = copy.place == self.here.place;
-                let glyph = ui::icon(Icon::Laptop, 12.).text_color(match copy.place {
-                    Place::This => t.text_tertiary,
-                    Place::Account(_) => t.host,
-                });
+                let kind = self
+                    .bench
+                    .upgrade()
+                    .map_or(sikemux_view::device::HostKind::default(), |bench| {
+                        bench.read(cx).host_kind_at(&copy.place)
+                    });
+                let glyph =
+                    ui::icon(crate::hosts::host_icon(kind), 12.).text_color(match copy.place {
+                        Place::This => t.text_tertiary,
+                        Place::Account(_) => t.host,
+                    });
                 row.when(copy.away, |row| row.opacity(0.45))
                     .child(glyph)
                     .child(list_picker::label(copy.host.clone(), current, cx))
@@ -207,8 +214,14 @@ impl HostPicker {
                     None => (t!("from {host}", host = self.here.host), t!("Copy")),
                 };
                 let lit = at == self.chosen;
+                let kind = self
+                    .bench
+                    .upgrade()
+                    .map_or(sikemux_view::device::HostKind::default(), |bench| {
+                        bench.read(cx).host_kind_by_key(host)
+                    });
                 row.when(!reached, |row| row.opacity(0.45))
-                    .child(ui::icon(Icon::Laptop, 12.).text_color(t.host))
+                    .child(ui::icon(crate::hosts::host_icon(kind), 12.).text_color(t.host))
                     .child(list_picker::label(name.clone(), false, cx))
                     .child(list_picker::detail(from, cx))
                     .child(match reached {
@@ -274,14 +287,7 @@ impl Render for HostPicker {
             }))
             .on_action(cx.listener(|picker, _: &Close, window, cx| (picker.close)(window, cx)))
             .gap_0()
-            .child(
-                list_picker::heading(&t!("Has {name}", name = name), cx).when_some(
-                    self.bench
-                        .upgrade()
-                        .and_then(|bench| bench.read(cx).pro_free()),
-                    |heading, words| heading.child(ui::caps(&words, cx).flex_none()),
-                ),
-            )
+            .child(list_picker::heading(&t!("Has {name}", name = name), cx))
             .children(held)
             .when(copies < choices.len(), |popup| {
                 popup
@@ -308,7 +314,7 @@ pub fn around(
         .content(move |_, window, cx| {
             let close = list_picker::dismiss(cx.entity());
             let (agent, here, bench) = (agent.clone(), here.clone(), this.clone());
-            window.use_keyed_state(key, cx, move |window, cx| {
+            list_picker::view(key, window, cx, move |window, cx| {
                 let folded = (bench.read(cx).folded().into_iter()).find(|folded| {
                     (folded.copies.iter())
                         .any(|copy| copy.place == here.place && copy.project == here.project)

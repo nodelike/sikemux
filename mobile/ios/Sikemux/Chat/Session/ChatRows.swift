@@ -46,10 +46,31 @@ struct ChatRows: Codable, Equatable {
 
     mutating func mergeHead(_ set: JSONValue) {
         guard case .object(let changed) = set else { return }
+        var candidate = headFields
         for (key, value) in changed {
-            if value == .null { headFields[key] = nil } else { headFields[key] = value }
+            Self.applyHeadField(&candidate, key: key, value: value)
         }
-        if let read: ChatHead = decodeJSON(.object(headFields)) { head = read }
+        if let read: ChatHead = decodeJSON(.object(candidate)) {
+            headFields = candidate
+            head = read
+            return
+        }
+        for (key, value) in changed {
+            var step = headFields
+            Self.applyHeadField(&step, key: key, value: value)
+            if let read: ChatHead = decodeJSON(.object(step)) {
+                headFields = step
+                head = read
+            }
+        }
+    }
+
+    private static func applyHeadField(_ fields: inout [String: JSONValue], key: String, value: JSONValue) {
+        if value == .null && key != "setup" {
+            fields[key] = nil
+        } else {
+            fields[key] = value
+        }
     }
 
     mutating func setHead(_ edit: (inout ChatHead) -> Void) {

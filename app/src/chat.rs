@@ -32,7 +32,8 @@ use sikemux_view::catalog::ChatDriver;
 use sikemux_view::chat::{
     AgentLetter, AgentNotice, ChatConnection, ChatHead, ChatMessage, ChatPage, ChatPart, ChatRole,
     ChatView, FiredRequest, LetterKind, MoveReason, NoticeSeverity, NoticeState, PartTree,
-    PermissionAsk, SubagentCard, SubagentState, TeamLine, TeamNeedKind, ToolDetail, WorkFold,
+    PermissionAsk, RestoredPart, SubagentCard, SubagentState, TeamFold, TeamLine, ToolDetail,
+    WorkFold,
 };
 use sikemux_view::layout::PaneKind;
 use sikemux_view::questions::{AgentQuestion, QuestionState};
@@ -42,6 +43,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::agents::rows::AgentRow;
 use crate::agents::setup::Installing;
+use crate::calls::reply::About;
 use crate::chat::composer::{Act, Composer, Notice, Strip};
 use crate::core::{Ask, ChatAsk, ChatNews, Target};
 use crate::icons::Icon;
@@ -58,6 +60,7 @@ mod app;
 mod attach;
 mod cards;
 pub mod changes;
+pub(crate) mod clip;
 pub mod column;
 pub mod composer;
 mod composing;
@@ -78,10 +81,12 @@ mod math;
 mod mention;
 mod mermaid;
 mod moving;
+mod passage;
+mod pills;
 mod rotation;
 pub(crate) use attach::{
     agent_pill, agent_pill_of, context_chip, file_chip, named, named_agents, pill, site_icon,
-    unknown_agent_pill, Made, Mention, SNIP_NAME,
+    unknown_agent_pill, with_agent_chips, Made, Mention, SNIP_NAME,
 };
 pub use mention::Tray;
 mod meta;
@@ -92,10 +97,12 @@ mod questions;
 mod rows;
 mod schema;
 mod shown;
+mod sign_in_card;
 pub(crate) use shown::{turn_picture, turn_picture_held};
 pub(crate) mod status;
 mod team;
 mod tools;
+pub(crate) mod vault_cards;
 pub(crate) use installing::installs_moved;
 
 mod worktree;
@@ -103,7 +110,7 @@ mod worktree;
 pub use attach::lasting;
 pub(crate) use attach::{drop_hint, takes_drops};
 pub use composing::{dictate, ComposeStage, ComposerView, Composing, Sent};
-pub(crate) use composing::{drafting, mounted};
+pub(crate) use composing::{drafting, mounted, snapshot, with_stash};
 pub(crate) use mention::{AGENT, FILE, TRACKED};
 pub(crate) use meta::clock;
 pub use questions::{question_keys, Answering, Question};
@@ -136,6 +143,18 @@ pub struct ChatRow {
     /// The reader asked to see what was left out, so the row is drawn, and selected and copied
     /// from, with `restored` in place of those parts.
     left_out_shown: std::cell::Cell<bool>,
+    /// The parts that left the row, or lost their card, and are drawn until the transcript lets
+    /// them go.
+    leaving: Vec<String>,
+    /// The folds as the core sent them, which count none of the parts that left, while some are
+    /// `leaving`.
+    folds: Option<Folds>,
+}
+
+#[derive(Clone)]
+struct Folds {
+    work: Option<WorkFold>,
+    team: Option<TeamFold>,
 }
 
 /// A text part's markdown, and its text's length in UTF-16 units, which the core's patches count.
@@ -174,6 +193,14 @@ impl Doc {
             units,
         }
     }
+
+    fn from_markdown(part: &str, text: &str) -> Doc {
+        Doc {
+            part: part.to_owned(),
+            markdown: crate::reading::render(text),
+            units: text.encode_utf16().count(),
+        }
+    }
 }
 
 fn units_of(n: u64) -> usize {
@@ -209,6 +236,16 @@ fn text_of(part: &ChatPart) -> Option<(&str, Option<&PartTree>)> {
     }
 }
 
+fn doc_of(part: &ChatPart) -> Option<Doc> {
+    if let ChatPart::Tool {
+        sent: Some(sent), ..
+    } = part
+    {
+        return Some(Doc::of_tree(part.id(), sent));
+    }
+    text_of(part).map(|(text, md)| Doc::new(part.id(), text, md))
+}
+
 impl ChatRow {
     /// The chat event that opened the row, which pages are asked from.
     fn first_event(&self) -> Option<u64> {
@@ -225,25 +262,32 @@ impl ChatRow {
             docs: Vec::new(),
             restored: Vec::new(),
             left_out_shown: std::cell::Cell::new(false),
+            leaving: Vec::new(),
+            folds: None,
         };
         row.read_docs();
-        row.read_restored();
         row
     }
 
-    /// The markdown of each text part, and of each message another agent sent, which the row draws in place of its text.
+    /// The markdown of each text part, and of each message the agent or another one sent, which the row draws in place of its text.
     fn read_docs(&mut self) {
-        let parts = self
-            .message
-            .parts
-            .iter()
-            .filter_map(|part| text_of(part).map(|(text, md)| Doc::new(part.id(), text, md)));
+        let parts = self.message.parts.iter().filter_map(doc_of);
         let letters = self
             .message
             .letters
             .iter()
             .enumerate()
             .filter(|(_, letter)| letter.kind != LetterKind::Answer);
+        let questions = self
+            .message
+            .letters
+            .iter()
+            .enumerate()
+            .filter(|(_, letter)| letter.kind == LetterKind::Answer && !letter.question.is_empty())
+            .map(|(ix, letter)| match &letter.question_tree {
+                Some(tree) => Doc::of_tree(&question_doc(ix), tree),
+                None => Doc::from_markdown(&question_doc(ix), &letter.question),
+            });
         let bodies = self
             .message
             .letters
@@ -262,6 +306,7 @@ impl ChatRow {
                 .chain(letters.map(|(ix, letter)| {
                     Doc::new(&letter_doc(ix), &letter.text, letter.tree.as_ref())
                 }))
+                .chain(questions)
                 .chain(bodies)
                 .collect();
     }
@@ -284,29 +329,37 @@ impl ChatRow {
         self.restored.iter().find(|doc| doc.part == part)
     }
 
-    fn read_restored(&mut self) {
-        self.restored = (sikemux_fold::restored_parts(&self.message).iter())
+    fn set_restored(&mut self, parts: &[RestoredPart]) {
+        self.restored = parts
+            .iter()
             .map(|part| Doc::of_tree(&part.part, &part.md))
             .collect();
     }
 
-    fn put_part(&mut self, part: ChatPart) {
-        if let Some((text, md)) = text_of(&part) {
-            let doc = Doc::new(part.id(), text, md);
+    fn put_part(&mut self, mut part: ChatPart) {
+        if let Some(doc) = doc_of(&part) {
             match self.docs.iter_mut().find(|held| held.part == doc.part) {
                 Some(held) => *held = doc,
                 None => self.docs.push(doc),
             }
         }
+        self.sent_folds();
         match self
             .message
             .parts
             .iter_mut()
             .find(|held| held.id() == part.id())
         {
-            Some(held) => *held = part,
+            Some(held) => {
+                self.leaving.retain(|left| left != part.id());
+                if keeps_card(held, &mut part) {
+                    self.leaving.push(part.id().to_owned());
+                }
+                *held = part;
+            }
             None => self.message.parts.push(part),
         }
+        self.keep_folds();
     }
 
     fn write(&mut self, part: &str, more: &str, md: Option<&Value>) {
@@ -324,16 +377,97 @@ impl ChatRow {
         }
     }
 
+    /// Puts back the parts of `was` that left, and the cards of those that lost one, until the
+    /// transcript says they can go.
+    fn keep_leaving(&mut self, was: Vec<ChatPart>) {
+        self.leaving.clear();
+        let mut before: Option<String> = None;
+        for mut part in was {
+            let id = part.id().to_owned();
+            let parts = &mut self.message.parts;
+            match parts.iter_mut().find(|held| held.id() == id) {
+                Some(held) => {
+                    if keeps_card(&mut part, held) {
+                        self.leaving.push(id.clone());
+                    }
+                }
+                None => {
+                    let at = (before.as_ref())
+                        .and_then(|before| parts.iter().position(|held| held.id() == before));
+                    parts.insert(at.map_or(0, |at| at + 1), part);
+                    self.leaving.push(id.clone());
+                }
+            }
+            before = Some(id);
+        }
+    }
+
+    /// Puts the folds back as the core sent them.
+    fn sent_folds(&mut self) {
+        if let Some(folds) = self.folds.take() {
+            self.message.fold = folds.work;
+            self.message.team = folds.team;
+        }
+    }
+
+    /// Counts the parts still `leaving` in the folds, as parts that stay in view.
+    fn keep_folds(&mut self) {
+        if self.leaving.is_empty() {
+            return;
+        }
+        let ChatMessage {
+            parts, fold, team, ..
+        } = &mut self.message;
+        self.folds = Some(Folds {
+            work: fold.clone(),
+            team: team.clone(),
+        });
+        let leaves = |part: &ChatPart| self.leaving.iter().any(|left| left == part.id());
+        let sent: Vec<u64> = (0..)
+            .zip(&*parts)
+            .filter(|(_, part)| !leaves(part) || matches!(part, ChatPart::Tool { .. }))
+            .map(|(at, _)| at)
+            .collect();
+        let place = |at: u64| {
+            let held = usize::try_from(at).ok().and_then(|at| sent.get(at));
+            held.copied().unwrap_or(parts.len() as u64)
+        };
+        let in_view = |shown: &[u64]| -> Vec<u64> {
+            let shown: Vec<u64> = shown.iter().map(|at| place(*at)).collect();
+            (0..)
+                .zip(&*parts)
+                .filter(|(at, part)| shown.contains(at) || leaves(part))
+                .map(|(at, _)| at)
+                .collect()
+        };
+        if let Some(fold) = fold {
+            fold.from = place(fold.from);
+            fold.shown = in_view(&fold.shown);
+        }
+        if let Some(team) = team {
+            team.shown = in_view(&team.shown);
+        }
+    }
+
     fn set(&mut self, fields: changes::Fields<ChatMessage>, docs: bool) {
+        self.sent_folds();
+        let was = docs.then(|| self.message.parts.clone());
+        let had_left_out = self.message.left_out.clone();
         for field in fields {
             field(&mut self.message);
         }
+        if let Some(was) = was {
+            self.keep_leaving(was);
+        }
+        self.keep_folds();
         // A part's own tree is the one it arrived with; its text's later patches live only
         // in its doc, so the docs are read again only when the parts themselves changed.
         if docs {
             self.read_docs();
         }
-        self.read_restored();
+        if docs || self.message.left_out != had_left_out {
+            self.restored.clear();
+        }
     }
 }
 
@@ -345,7 +479,10 @@ impl Row for ChatRow {
     fn docs(&self) -> Vec<&Markdown> {
         if !self.message.letters.is_empty() {
             return (0..self.message.letters.len())
-                .filter_map(|ix| self.doc(&letter_doc(ix)))
+                .filter_map(|ix| {
+                    self.doc(&letter_doc(ix))
+                        .or_else(|| self.doc(&question_doc(ix)))
+                })
                 .map(|doc| &doc.markdown)
                 .collect();
         }
@@ -377,6 +514,40 @@ impl Row for ChatRow {
     fn doc_named(&self, name: &str) -> Option<usize> {
         self.doc_parts().position(|part| part == name)
     }
+
+    fn letting_go(&self) -> bool {
+        !self.leaving.is_empty()
+    }
+
+    fn let_go(&mut self) {
+        self.sent_folds();
+        let leaving = std::mem::take(&mut self.leaving);
+        self.message.parts.retain_mut(|part| {
+            if !leaving.iter().any(|left| left == part.id()) {
+                return true;
+            }
+            match part {
+                ChatPart::Tool { page, .. } => {
+                    *page = None;
+                    true
+                }
+                _ => false,
+            }
+        });
+        self.read_docs();
+    }
+}
+
+/// Keeps the card `held` draws on `part`, which comes without it. Answers whether it had one.
+fn keeps_card(held: &mut ChatPart, part: &mut ChatPart) -> bool {
+    let (ChatPart::Tool { page: held, .. }, ChatPart::Tool { page, .. }) = (held, part) else {
+        return false;
+    };
+    let leaves = held.is_some() && page.is_none();
+    if leaves {
+        *page = held.take();
+    }
+    leaves
 }
 
 impl ChatRow {
@@ -396,6 +567,10 @@ impl ChatRow {
 
 fn letter_doc(ix: usize) -> String {
     format!("letter-{ix}")
+}
+
+fn question_doc(ix: usize) -> String {
+    format!("letter-{ix}-question")
 }
 
 /// The doc of the body of the webhook request that fired letter `ix`'s trigger.
@@ -497,6 +672,52 @@ pub enum Press {
     Pick,
 }
 
+#[derive(Default)]
+pub(super) struct RowIndex {
+    subagent_cards: HashMap<String, (usize, usize)>,
+    prev_ended_at: Vec<u64>,
+    dirty: bool,
+}
+
+impl RowIndex {
+    fn sync(&mut self, rows: &[ChatRow]) {
+        if !self.dirty && self.prev_ended_at.len() == rows.len() {
+            return;
+        }
+        self.dirty = false;
+        self.subagent_cards.clear();
+        self.prev_ended_at.clear();
+        self.prev_ended_at.reserve(rows.len());
+        let mut prev_ended = 0u64;
+        for (row_ix, row) in rows.iter().enumerate() {
+            self.prev_ended_at.push(prev_ended);
+            if let Some(end) = row.message.ended_at {
+                prev_ended = end;
+            }
+            for (part_ix, part) in row.message.parts.iter().enumerate() {
+                if let ChatPart::Subagent { subagent, .. } = part {
+                    if !self
+                        .subagent_cards
+                        .get(&subagent.session_id)
+                        .is_some_and(|&(prev_row, _)| prev_row == row_ix)
+                    {
+                        self.subagent_cards
+                            .insert(subagent.session_id.clone(), (row_ix, part_ix));
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn subagent_card(&self, session: &str) -> Option<(usize, usize)> {
+        self.subagent_cards.get(session).copied()
+    }
+
+    pub(super) fn prev_ended_at(&self) -> &[u64] {
+        &self.prev_ended_at
+    }
+}
+
 /// What the rows of a chat are drawn with beside their own content: what the reader
 /// opened, each subagent's rows, and whether a turn is running.
 #[derive(Default)]
@@ -523,15 +744,16 @@ struct Reading {
     /// The runs of messages between agents the reader opened, and whether all of each shows,
     /// by the run.
     teams: HashMap<String, bool>,
-    /// The pages the chat's turns changed, as the core took them.
+    /// The pages the chat's turns changed, as the core took them, kept ordered by turn.
     shown: Vec<sikemux_view::shown::TurnShown>,
+    row_index: RowIndex,
     /// The whole briefs fresh sessions started from that the reader asked to read, by when
     /// each started, or why it could not be read.
     briefs: HashMap<u64, Result<sikemux_view::chat::RotationBrief, String>>,
     /// The paragraph or list item the pointer is over, by its text and its place in the text.
     quoting: Option<(SharedString, usize)>,
-    /// The pointer is on that part's reply button.
-    quoting_button: bool,
+    /// The reply button the pointer is over, by its text and its place in the text.
+    quoting_button: Option<(SharedString, usize)>,
 }
 
 impl Reading {
@@ -545,37 +767,95 @@ impl Reading {
         }
     }
 
+    fn toggle_team(&mut self, id: &str) {
+        if self.teams.remove(id).is_none() {
+            self.teams.insert(id.to_owned(), false);
+        }
+    }
+
     fn team_open(&self, id: &str) -> bool {
-        self.finding || self.teams.contains_key(id)
+        self.teams.contains_key(id)
     }
 
     fn team_all(&self, id: &str) -> bool {
-        self.finding || self.teams.get(id).copied().unwrap_or(false)
+        self.teams.get(id).copied().unwrap_or(false)
     }
 }
 
 /// What the transcript draws after its last row.
 struct Footer {
-    calls: AnyView,
+    bench: WeakEntity<Workbench>,
+    agent: String,
+    calls: Entity<crate::calls::InChat>,
     activity: AnyView,
+    _calls: Subscription,
+    _vault: Subscription,
+}
+
+impl Footer {
+    fn new(
+        bench: WeakEntity<Workbench>,
+        agent: String,
+        calls: Entity<crate::calls::InChat>,
+        activity: AnyView,
+        vault: &Entity<()>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let _calls = cx.observe(&calls, |_, _, cx| cx.notify());
+        let _vault = cx.observe(vault, |_, _, cx| cx.notify());
+        Self {
+            bench,
+            agent,
+            calls,
+            activity,
+            _calls,
+            _vault,
+        }
+    }
 }
 
 impl Render for Footer {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (settled, open) = {
+            let calls = self.calls.read(cx);
+            (calls.settled(cx), calls.open(self.calls.downgrade(), cx))
+        };
+        let vault = self.bench.upgrade().and_then(|bench| {
+            let cards = vault_cards::cards_for(bench.read(cx), &self.agent, bench.downgrade(), cx);
+            (!cards.is_empty()).then(|| {
+                div()
+                    .w_full()
+                    .pt(crate::theme::SPACE_3)
+                    .flex()
+                    .flex_col()
+                    .gap(crate::theme::SPACE_3)
+                    .children(cards)
+            })
+        });
         div()
             .w_full()
             .flex()
             .flex_col()
-            .child(self.calls.clone())
+            .pb(px(status::END_SPACE))
+            .children(settled)
             .child(self.activity.clone())
+            .children(open)
+            .children(vault)
     }
 }
+
+/// How much news of a new chat is kept while its tab has not come. A chat with more is attached
+/// to again once it has a tab.
+const MOST_ARRIVING: usize = 64;
 
 /// The chats the window holds and what waits on them.
 #[derive(Default)]
 pub struct Chats {
     /// The chats of the agents with a tab open, by agent id.
     pub open: HashMap<String, Chat>,
+    /// A new chat whose tab has not come yet, and what the core has said of it since it was
+    /// attached to.
+    pub(crate) arriving: Option<(String, Vec<ChatNews>)>,
     /// The chat in front and whether its session was ready when its draft last took the keys.
     pub(crate) focused: Option<(String, bool)>,
     /// The chat that was in front when the window last settled, so one coming forward takes
@@ -618,7 +898,7 @@ pub struct Chat {
     activity_line: Entity<status::Activity>,
     /// What a screen reader hears of the turn as it runs.
     announcer: Entity<announce::Announcer>,
-    /// The calls the agent asks, over the activity line.
+    /// The calls the agent asks: settled notices above the activity line, open calls below it.
     calls: Entity<crate::calls::InChat>,
     /// The core of the host the agent runs on, which every ask of the chat goes to.
     pub target: Target,
@@ -702,6 +982,7 @@ impl Chat {
         bench: WeakEntity<Workbench>,
         target: Target,
         cards: Entity<crate::calls::Cards>,
+        vault_signal: &Entity<()>,
         cx: &mut App,
     ) -> Chat {
         let reader = cx.new(|_| Reading::default());
@@ -727,6 +1008,7 @@ impl Chat {
                 move |rows, ix, pen, window, cx| {
                     let looks = looks.borrow().clone();
                     looks.reader.clone().update(cx, |reading, cx| {
+                        reading.row_index.sync(rows);
                         row(
                             rows,
                             ix,
@@ -774,7 +1056,10 @@ impl Chat {
         ];
         let rows_changed = {
             let stage = stage.clone();
+            let chat = chat.clone();
+            let reader = reader.clone();
             cx.subscribe(&transcript, move |_, _: &RowsChanged, cx| {
+                reader.update(cx, |reading, _| reading.row_index.dirty = true);
                 stage
                     .update(cx, |bench, cx| {
                         if let Some(chat) = bench.chats.open.get_mut(&chat) {
@@ -785,17 +1070,20 @@ impl Chat {
                     .ok();
             })
         };
-        let emptied = cx.subscribe(&transcript, move |_, _: &EmptyChanged, cx| {
-            stage
-                .update(cx, |bench, cx| bench.parts.redraw_stage(cx))
-                .ok();
-        });
+        let emptied = {
+            let stage = stage.clone();
+            cx.subscribe(&transcript, move |_, _: &EmptyChanged, cx| {
+                stage
+                    .update(cx, |bench, cx| bench.parts.redraw_stage(cx))
+                    .ok();
+            })
+        };
         let theming = cx.observe_global::<Tokens>({
             let (looks, transcript) = (kept_looks.clone(), transcript.downgrade());
             let (provider, asks) = (provider.to_owned(), target.asks().clone());
             move |cx| {
                 let old = looks.borrow().clone();
-                let new = Looks::new(
+                let mut new = Looks::new(
                     Tokens::get(cx),
                     &provider,
                     (old.reader.clone(), old.running.clone()),
@@ -803,7 +1091,7 @@ impl Chat {
                     old.agent.clone(),
                     old.files.clone(),
                 );
-                new.pictures.replace(old.pictures.take());
+                new.pictures = old.pictures.clone();
                 let style = new.rescale(old.scale.get());
                 *looks.borrow_mut() = Rc::new(new);
                 transcript
@@ -812,13 +1100,17 @@ impl Chat {
             }
         });
         let activity_line = cx.new(|_| status::Activity::new(provider, target.clone()));
-        let footer = cx.new(|_| Footer {
-            calls: calls.clone().into(),
-            activity: activity_line.clone().into(),
+        let footer = cx.new(|cx| {
+            Footer::new(
+                stage.clone(),
+                chat.clone(),
+                calls.clone(),
+                activity_line.clone().into(),
+                vault_signal,
+                cx,
+            )
         });
-        transcript.update(cx, |transcript, cx| {
-            transcript.set_footer(footer.into(), cx)
-        });
+        transcript.update(cx, |transcript, cx| transcript.set_footer(footer, cx));
         Chat {
             transcript,
             looks: kept_looks,
@@ -864,6 +1156,10 @@ impl Chat {
             outside: false,
             ask_rows: 0,
         }
+    }
+
+    pub(crate) fn resume_mark(&self) -> Option<ChatMark> {
+        (!self.detached).then(|| self.mark.clone()).flatten()
     }
 
     /// What the core answered an attach with. A chat that can't be attached to while it holds
@@ -967,12 +1263,45 @@ impl Chat {
         });
     }
 
+    /// What the core sent of a message whose left-out sentences the reader asked to see.
+    fn left_out(&mut self, message: String, parts: Vec<RestoredPart>, cx: &mut App) {
+        self.transcript.update(cx, |transcript, cx| {
+            transcript.push(
+                Change::Update(
+                    message.into(),
+                    Box::new(move |row| row.set_restored(&parts)),
+                ),
+                cx,
+            );
+            transcript.list().remeasure();
+        });
+    }
+
+    /// Open left-out rows whose restored text has not been fetched from the core yet.
+    fn wanted_left_out(&self, cx: &App) -> Vec<String> {
+        let opened = &self.reader.read(cx).opened;
+        if opened.is_empty() {
+            return Vec::new();
+        }
+        self.transcript
+            .read(cx)
+            .rows()
+            .iter()
+            .filter(|row| {
+                !row.message.left_out.is_empty()
+                    && row.restored.is_empty()
+                    && opened.contains(&rows::left_out_key(row))
+            })
+            .map(|row| row.id().to_owned())
+            .collect()
+    }
+
     /// Takes what the core sent about this chat, other than what a find found, and asks it
     /// for what that leaves missing.
     pub fn hear(&mut self, agent: &str, news: ChatNews, cx: &mut App) {
         let ask = |chat: &Self, ask: ChatAsk| chat.target.ask(Ask::Chat(ask));
         match news {
-            ChatNews::Attached(attachment) => {
+            ChatNews::Attached(attachment) | ChatNews::Arrived(attachment) => {
                 if let Some(next) = self.attached(agent, attachment, cx) {
                     ask(self, next);
                 }
@@ -1007,6 +1336,15 @@ impl Chat {
                         },
                     );
                 }
+                for message in self.wanted_left_out(cx) {
+                    ask(
+                        self,
+                        ChatAsk::LeftOut {
+                            agent: agent.to_owned(),
+                            message,
+                        },
+                    );
+                }
             }
             ChatNews::Page(page) => {
                 self.page(page, cx);
@@ -1028,6 +1366,7 @@ impl Chat {
             }
             ChatNews::Found { .. } => {}
             ChatNews::Detail { tool, detail } => self.detail(tool, detail, cx),
+            ChatNews::LeftOut { message, parts } => self.left_out(message, parts, cx),
             ChatNews::Replied { request, error } => self.replied(&request, error),
             ChatNews::TaskStopped { task, error } => self.task_stopped(&task, error),
             ChatNews::Refused { error, text } => {
@@ -1066,7 +1405,8 @@ impl Chat {
             head.capabilities.editing && head.connection == ChatConnection::Ready && !head.running
         });
         let earlier_lost = self.state.as_ref().is_some_and(|head| head.earlier_lost);
-        let shown = (self.state.as_ref()).map_or_else(Vec::new, |head| head.shown.clone());
+        let mut shown = (self.state.as_ref()).map_or_else(Vec::new, |head| head.shown.clone());
+        shown.sort_by_key(|turn| turn.turn);
         self.reader.update(cx, |reading, cx| {
             if reading.shown != shown {
                 reading.shown = shown;
@@ -1152,14 +1492,14 @@ impl Chat {
         })
     }
 
-    /// While the find bar looks for something, long texts show all of themselves so every
-    /// place it finds can be seen.
     /// Keeps what the reader sees where it is while a fold opens or closes below its top.
     pub(crate) fn hold_place(&self, cx: &mut App) {
         self.transcript
             .update(cx, |transcript, cx| transcript.hold_place(cx));
     }
 
+    /// While the find bar looks for something, long texts show all of themselves so every
+    /// place it finds can be seen.
     pub fn unfold_for_find(&self, on: bool, cx: &mut App) {
         if self.reader.read(cx).finding == on {
             return;
@@ -1265,6 +1605,14 @@ impl Chat {
 
     pub fn running(&self) -> bool {
         self.state.as_ref().is_some_and(|head| head.running)
+    }
+
+    /// When the chat sends its stopped message again, as its usage limit resets then.
+    pub fn resumes_at(&self) -> Option<u64> {
+        let failure = self.state.as_ref()?.failure.as_ref()?;
+        failure
+            .resumes_at
+            .filter(|at| *at > crate::ui::time::now_ms())
     }
 
     /// Notes that the person is sending this new chat its first message, which starts its
@@ -1463,6 +1811,7 @@ impl Chat {
         let held: HashSet<&str> = (rows.get(kept).unwrap_or_default().iter())
             .map(|row| row.id())
             .collect();
+        self.looks.borrow().pictures.borrow_mut().retain_rows(&held);
         let streamed: Vec<String> = (self.reader.read(cx).streamed.iter())
             .filter(|row| held.contains(row.as_str()))
             .cloned()
@@ -1616,13 +1965,6 @@ pub fn pane(
         )
         .with_priority(1)
     });
-    let bench_handle = cx.weak_entity();
-    chat.activity_line
-        .update(cx, |line, cx| line.wear(agent, bench_handle, cx));
-    let level = bench.preferences().screen_reader;
-    chat.announcer.update(cx, |announcer, _| {
-        announcer.wear(level, agent.name.as_deref())
-    });
     let list = chat.transcript.read(cx).list().clone();
     // The scrollbar shows whenever its list moves, and a list following the latest rows moves
     // with every streamed line; only a reader who scrolled up has a thumb, as on the Mac, unless
@@ -1663,7 +2005,8 @@ pub fn pane(
                 let agent = agent.id.clone();
                 move |bench, _, _, cx| bench.show_latest(&agent, cx)
             });
-            let (line, ground) = (Tokens::get(cx).line, Tokens::get(cx).surface_composer);
+            let t = Tokens::get(cx);
+            let (line, ground) = (t.line, crate::see_through::overlay(t.surface_composer, t));
             motion::animated(
                 "chat-latest-shown",
                 if away { 1. } else { 0. },
@@ -1710,8 +2053,6 @@ pub fn pane(
         .questions_outside_calls()
         .filter(|question| question.asks(&agent.id))
         .collect();
-    let calls = bench.calls_of(chat.target.place(), &agent.id, chat.last_said(cx));
-    chat.calls.update(cx, |shown, cx| shown.show(calls, cx));
     let permissions = chat
         .state
         .as_ref()
@@ -1790,7 +2131,7 @@ pub fn pane(
     }
     drop(seen);
     let asks: Vec<AnyElement> = asking.into_iter().chain(sending).collect();
-    let dock = live::dock(agent, chat, asks, cx);
+    let dock = live::dock(bench, agent, chat, asks, cx);
     let notice = composing::notice(bench, &agent.id, cx).map(|notice| {
         div()
             .w_full()
@@ -1832,12 +2173,11 @@ pub fn pane(
         .children(permissions)
         .children(notice)
         .children(dock)
-        .children(chat.composer.as_ref().map(|composing| {
-            composing.view.update(cx, |view, _| {
-                view.agent = Some(agent.clone());
-            });
-            composing.view.clone().into_element().isolated()
-        }))
+        .children(
+            chat.composer
+                .as_ref()
+                .map(|composing| composing.view.clone().into_element().isolated()),
+        )
         .child({
             let gone = chat.welcome_gone(cx);
             crate::motion::replay(
@@ -1921,7 +2261,10 @@ fn pressed<A: gpui::Action, F: Fn(&A) -> Press + 'static>(
             if let Some(ask) = ask {
                 bench.ask_answering(&agent, ask, cx);
             }
-            taken.then(|| cx.notify())
+            taken.then(|| {
+                bench.redraw_composer(&agent, cx);
+                bench.parts.redraw(&bench.parts.stage, cx);
+            })
         });
         if !matches!(taken, Ok(Some(()))) {
             cx.propagate();
@@ -2007,13 +2350,52 @@ impl Workbench {
         if let Some(chat) = self.chats.open.get(agent) {
             return chat.target.clone();
         }
-        let place = crate::calls::reply::call_of(agent)
-            .and_then(|call| self.call_at(call))
-            .map_or_else(|| self.place(), |(place, _)| place);
+        if let Some(key) = self.rooms.key_of(agent) {
+            return Target::new(&self.asks, key.place.clone());
+        }
+        let place = match About::of(agent) {
+            Some(About::Page { agent, .. }) => return self.chat_target(agent),
+            Some(About::Call(call)) => self.call_at(call).map(|(place, _)| place),
+            None => None,
+        };
+        let place = place.unwrap_or_else(|| self.place());
         Target::new(&self.asks, place)
     }
 
     /// Holds the chat of the agent the tab in front shows, attaching to it the first time.
+    pub(crate) fn sync_chat_view(&self, agent_id: &str, cx: &mut Context<Self>) {
+        let Some(chat) = self.chats.open.get(agent_id) else {
+            return;
+        };
+        let Some(agent) = self.agent_by_id(agent_id) else {
+            return;
+        };
+        let bench_handle = cx.weak_entity();
+        chat.activity_line
+            .update(cx, |line, cx| line.wear(&agent, bench_handle, cx));
+        let level = self.preferences().screen_reader;
+        chat.announcer.update(cx, |announcer, _| {
+            announcer.wear(level, agent.name.as_deref())
+        });
+        let calls = self.calls_of(chat.target.place(), &agent.id, chat.last_said(cx));
+        chat.calls.update(cx, |shown, cx| shown.show(calls, cx));
+        if let Some(composing) = &chat.composer {
+            composing.view.update(cx, |view, cx| {
+                if view.agent.as_ref() != Some(&agent) {
+                    view.agent = Some(agent);
+                    cx.notify();
+                }
+            });
+        }
+    }
+
+    pub(crate) fn sync_chat_views(&self, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self.chats.open.keys().cloned().collect();
+        for id in ids {
+            self.sync_chat_view(&id, cx);
+        }
+    }
+
     pub(crate) fn open_chat(&mut self, cx: &mut Context<Self>) {
         let Some(AgentRow {
             id: agent,
@@ -2025,7 +2407,7 @@ impl Workbench {
         };
         if let Some(chat) = self.chats.open.get_mut(&agent) {
             if std::mem::take(&mut chat.resting) {
-                let since = chat.mark.clone();
+                let since = chat.resume_mark();
                 self.ask_chat(ChatAsk::Attach { agent, since });
             }
             return;
@@ -2036,6 +2418,7 @@ impl Workbench {
             cx.weak_entity(),
             Target::new(&self.asks, self.place()),
             self.calls.clone(),
+            self.vault_cards.signal(),
             cx,
         );
         chat.rescale(self.preferences().chat_text_scale as f32, cx);
@@ -2043,8 +2426,35 @@ impl Workbench {
             (view.workspace.agents.iter())
                 .any(|saved| saved.id == agent && saved.resume_id.is_some())
         });
-        self.chats.open.insert(agent.clone(), chat);
-        self.ask_chat(ChatAsk::Attach { agent, since: None });
+        match self.chats.arriving.take_if(|(new, _)| *new == agent) {
+            Some((_, said)) => {
+                for news in said {
+                    chat.hear(&agent, news, cx);
+                }
+                self.chats.open.insert(agent, chat);
+            }
+            None => {
+                self.chats.open.insert(agent.clone(), chat);
+                self.ask_chat(ChatAsk::Attach { agent, since: None });
+            }
+        }
+    }
+
+    /// Keeps what the core says of a new chat until its tab comes.
+    pub(crate) fn chat_arrives(&mut self, agent: String, news: ChatNews) {
+        match (&mut self.chats.arriving, news) {
+            (arriving, news @ ChatNews::Arrived(ChatAttachment::Live { .. })) => {
+                *arriving = Some((agent, vec![news]));
+            }
+            (Some((new, said)), news @ ChatNews::Changes { .. }) if *new == agent => {
+                said.push(news);
+                if said.len() > MOST_ARRIVING {
+                    self.chats.arriving = None;
+                    self.ask_chat(ChatAsk::Detach { agent });
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Lets go of the chats out of sight once they have stayed so for `CHAT_RESTS_AFTER`.

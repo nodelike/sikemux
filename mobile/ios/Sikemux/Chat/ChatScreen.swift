@@ -82,7 +82,7 @@ private struct ChatPane: View {
             Nav(back: nil, onBack: nil) {
                 ChatTitle(
                     agentId: agentId, turn: rows.head.turn, provider: provider, name: info?.name, title: title,
-                    chief: rows.head.chief == true,
+                    chief: rows.head.chief == true || listed?.chief == true,
                     crumbs: Crew.crumbs(of: agentId, project: listed?.project, in: live.view))
             } end: {
                 Button {
@@ -150,6 +150,9 @@ private struct ChatPane: View {
                 onStop: watchOnly || session.attached != .live ? nil : { await session.stopChat() })
         }
         .onChange(of: provider) { _, provider in context.provider = provider }
+        .onChange(of: listed?.project, initial: true) { _, project in
+            ShareExtension.noteOpenProject(core: core, project: project)
+        }
         .onChange(of: session.rows.head.chief, initial: true) { _, chief in context.chief = chief == true }
         .onChange(of: rows.subagentRows) { _, rows in context.subagentRows = rows }
         .onChange(of: rows.running, initial: true) { was, running in
@@ -271,7 +274,9 @@ private struct ChatPane: View {
         return Transcript(
             rows: rows, drawn: session.drawn, touched: { session.takeTouched() }, context: context, scroll: scroll,
             hasEarlier: session.hasEarlier, earlier: session.earlier, loadEarlier: { session.loadEarlier() },
-            worktree: live.view?.workspace.agents?.first { $0.id == agentId }?.worktree,
+            footerKey: AnyHashable([
+                AnyHashable(provider), AnyHashable(hostName), AnyHashable(!watchOnly), AnyHashable(full),
+            ]),
             look: { [open, editing] message, look in
                 look.unsent = unsent[message.id]
                 if message.id == open { look.strip = Strip.of(messages, message.id) }
@@ -304,14 +309,13 @@ private struct ChatPane: View {
                     ?? String(localized: "This chat is no longer running on the host."),
                 action: "Try again"
             ) { session.retry() }
-        } else if session.attached == .attaching {
+        } else if session.attached == .attaching && !session.restoringCache {
             HStack(spacing: 10) {
                 Working()
                 Text(
                     isConnecting
                         ? String(localized: "Reaching \(hostName)…")
-                        : info?.state == .asleep
-                            ? String(localized: "Waking the chat…") : String(localized: "Opening the chat…")
+                        : String(localized: "Opening the chat…")
                 )
                 .metaStyle(palette)
             }
@@ -330,6 +334,10 @@ private struct ChatPane: View {
         return false
     }
 
+    private var showOffline: Bool {
+        !live.isOpen && !live.quietReconnect
+    }
+
     private var closedProblem: String {
         if case .closed(let problem, _) = live.status { return problem }
         return ""
@@ -338,7 +346,7 @@ private struct ChatPane: View {
     @ViewBuilder private func bottom(_ rows: ChatRows) -> some View {
         if session.attached == .live {
             VStack(spacing: 0) {
-                if !live.isOpen {
+                if showOffline {
                     Reconnecting(closed: isClosed, problem: closedProblem, hostName: hostName) {
                         Hub.shared.retry(core)
                     }
@@ -364,7 +372,7 @@ private struct ChatPane: View {
             ? AnyView(LiveStrip(work: work, provider: provider) { showLive = true }) : nil
         return ChatBottomContext(
             core: core, agentId: agentId, provider: provider, hostName: hostName, watchOnly: watchOnly,
-            offline: !live.isOpen, steers: steerable(rows), strip: strip, onSent: { scroll.toEnd() },
+            offline: showOffline, steers: steerable(rows), strip: strip, onSent: { scroll.toEnd() },
             focus: focus, place: place(rows))
     }
 
@@ -376,6 +384,7 @@ private struct ChatPane: View {
         let branch = saved?.worktree?.branch.nilIfEmpty ?? project?.git?.branch
         return ChatPlaceInfo(
             host: Hub.shared.devices.count > 1 ? hostName : nil,
+            hostKind: resolveHostKind(viewKind: live.view?.hostKind, savedKind: device?.hostKind),
             project: project?.name,
             branch: branch,
             account: accounts.count > 1
@@ -399,6 +408,15 @@ private struct TranscriptFooter: View {
     let full: Bool
     let focus: ComposerFocus
 
+    /// Opens the call the turn waits on, else the composer, which answers what is docked there.
+    private func look(_ turn: TurnState) {
+        if let call = HostCalls.of(core).open(in: nil).first(where: { $0.id == turn.call?.id }) {
+            Router.shared.push(.call(core: core, call: call.id))
+        } else {
+            focus.request()
+        }
+    }
+
     var body: some View {
         let rows = session.rows
         let namedStep = rows.head.turn?.on != nil
@@ -417,7 +435,7 @@ private struct TranscriptFooter: View {
                 TurnLine(
                     core: core, agentId: agentId, provider: provider, chief: rows.head.chief == true, turn: turn,
                     canAct: reachable,
-                    docked: !HostCalls.of(core).queue(for: agentId).isEmpty, onLook: { focus.request() })
+                    docked: !HostCalls.of(core).queue(for: agentId).isEmpty, onLook: { look(turn) })
             }
             Trouble(session: session, provider: provider, hostName: hostName, canAct: reachable)
         }

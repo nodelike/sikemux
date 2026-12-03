@@ -24,7 +24,7 @@ use crate::cli::protocol::{
     validate_harness, HarnessRequest, COMMIT_FOOTER_METHOD, COMMIT_MADE_METHOD, CORE_REPLY_TIMEOUT,
     GH_MERGE_METHOD, GH_RUN_METHOD, GIT_CREDENTIAL_METHOD, GIT_GUARD_METHOD, GIT_OUTBOX_METHOD,
     OUTSIDE_CALL_METHOD, OUTSIDE_SIGN_IN_METHOD, OUTSIDE_SIGN_IN_WAIT_METHOD,
-    PLUGINS_CHANGED_METHOD, SHIP_CHECK_METHOD, SHIP_RAN_METHOD, TOOLS_MANIFEST_METHOD,
+    PLUGINS_CHANGED_METHOD, TOOLS_MANIFEST_METHOD,
 };
 use crate::harness::command::{command_cwd, command_label, command_task_id, COMMAND_TASK_PREFIX};
 #[cfg(unix)]
@@ -42,6 +42,7 @@ use super::questions::{self, Questions};
 use super::window::Call;
 use super::{board, follow, saved, spawn};
 use super::{session, Core};
+use crate::launch::PermissionMode;
 use crate::skills;
 
 mod inspect;
@@ -56,8 +57,10 @@ mod waits;
 
 use inspect::*;
 use methods::tool_word;
-pub(crate) use pages::read_page;
 use pages::*;
+pub(crate) use pages::{
+    keep_page, library, pin_page, read_page, read_page_asset, share_page, stop_page_share,
+};
 pub use processes::RunSelector;
 use processes::*;
 pub(crate) use processes::{
@@ -170,6 +173,7 @@ impl State {
 pub(crate) struct Harness {
     state: Mutex<State>,
     changes: watch::Sender<u64>,
+    output_wake: watch::Sender<u64>,
     tool_calls: Option<PathBuf>,
     plugins: watch::Sender<u64>,
     /// Messages between agents waiting for their turn to end.
@@ -177,6 +181,8 @@ pub(crate) struct Harness {
     /// Questions agents asked that wait on an answer.
     pub(crate) questions: Questions,
     pub(crate) spawning: spawn::Spawning,
+    pub(crate) page_index: Arc<page_index::PageIndex>,
+    pub(crate) page_shares: pages::PageShares,
 }
 
 impl Harness {
@@ -191,11 +197,14 @@ impl Harness {
                 output_pending: HashSet::new(),
             }),
             changes: watch::channel(0).0,
+            output_wake: watch::channel(0).0,
             tool_calls: data_dir.map(|dir| dir.join(TOOL_CALLS_FILE)),
             plugins: watch::channel(0).0,
             mailbox: Mailbox::new(data_dir, &known),
             questions: Questions::new(data_dir, &known),
             spawning: spawn::Spawning::default(),
+            page_index: Arc::new(page_index::PageIndex::new(data_dir)),
+            page_shares: pages::PageShares::default(),
         }
     }
 
@@ -352,6 +361,25 @@ impl Harness {
         self.read(|state| state.runs.by_pty(pty_id).cloned())
     }
 
+    /// The run still going whose working folder is `folder` or inside it, by `label` and command.
+    pub(crate) fn running_in(&self, folder: &Path) -> Option<String> {
+        let real = sikemux_process::files::real_path(folder).unwrap_or_else(|_| folder.to_owned());
+        self.read(|state| {
+            let run = state.runs.all().iter().find(|run| {
+                run.status.is_active()
+                    && run.cwd.as_deref().is_some_and(|cwd| {
+                        let cwd = Path::new(cwd);
+                        cwd.starts_with(folder) || cwd.starts_with(&real)
+                    })
+            })?;
+            let command = run.command.as_deref().unwrap_or_default();
+            Some(match &run.label {
+                Some(label) => format!("{label} ({command})"),
+                None => command.to_owned(),
+            })
+        })
+    }
+
     pub(crate) fn all_runs(&self) -> Vec<Run> {
         self.read(|state| state.runs.all().to_vec())
     }
@@ -386,15 +414,23 @@ impl Harness {
 /// New output from a task session. Several arrivals close together make one
 /// event.
 pub(crate) fn note_output(core: &Arc<Core>, id: SessionId) {
-    let pending = core.harness().read(|state| {
-        let run = state.runs.by_pty_mut(id)?;
+    let (known, pending) = core.harness().read(|state| {
+        let Some(run) = state.runs.by_pty_mut(id) else {
+            return (false, None);
+        };
         let execution_id = run.execution_id.clone();
         let project = run.project.clone();
-        state
+        let pending = state
             .output_pending
             .insert(execution_id.clone())
-            .then_some((execution_id, project))
+            .then_some((execution_id, project));
+        (true, pending)
     });
+    if known {
+        core.harness()
+            .output_wake
+            .send_modify(|version| *version += 1);
+    }
     let Some((execution_id, project)) = pending else {
         return;
     };
@@ -570,6 +606,15 @@ pub(crate) async fn record_write(
     }
 }
 
+/// Whether a tool keeps or sends on the text it is given, so that a cut one loses data.
+fn keeps_text(method: &str) -> bool {
+    let family = method.split_once('.').map_or(method, |(family, _)| family);
+    matches!(
+        family,
+        "plugins" | "mod" | "theme" | "memory" | "task" | "decision" | "skills"
+    )
+}
+
 async fn dispatch(
     core: &Arc<Core>,
     mut request: HarnessRequest,
@@ -589,6 +634,12 @@ async fn dispatch(
     if let Some(agent_id) = &request.agent_id {
         messages::used_tool(core, agent_id, &tool_word(&request.method));
     }
+    if keeps_text(&request.method) && crate::cut::marked(&request.params) {
+        return Err(format!(
+            "Nothing was done: the call holds {}, which is where an earlier answer was cut, so sending it would lose the rest. Read the whole answer from the file its omitted names, or change only a part where the tool can.",
+            crate::cut::MARK
+        ));
+    }
     if let Some(answered) = super::hosts::record::tool_write(core, &request).await {
         return answered;
     }
@@ -605,7 +656,7 @@ async fn dispatch(
                 .map(|run| with_fields(&run, json!({})))
         }
         "events.wait" if super::wait_for::asked(&request.params) => {
-            super::wait_for::call(&request).await
+            super::wait_for::call(core.watch_hub(), &request).await
         }
         "events.wait" => events_wait(core, &request).await,
         "agent.list" => super::roster::list(core, &request).await,
@@ -616,6 +667,7 @@ async fn dispatch(
         "agent.read" => follow::read(core, &request).await,
         "agent.wait" => follow::wait(core, &request).await,
         "agent.close" => super::roster::close(core, &request).await,
+        "agent.stop" => super::agent_stop::stop(core, &request).await,
         "agent.account" => super::roster::move_account(core, &request).await,
         "agent.hire" => super::hire::tool(core, &request).await,
         "agent.wrote" => super::who_wrote::tool(core, &request).await,
@@ -641,22 +693,32 @@ async fn dispatch(
         COMMIT_FOOTER_METHOD => super::edits::footer::call(core, &request, grant).await,
         COMMIT_MADE_METHOD => super::edits::footer::made(core, &request).await,
         GIT_GUARD_METHOD => super::edits::guard::call(core, &request).await,
-        SHIP_CHECK_METHOD => super::ship::call(core, &request).await,
-        SHIP_RAN_METHOD => super::ship::ran_call(core, &request),
         OUTSIDE_SIGN_IN_METHOD => super::outside::cli::sign_in(core, &request).await,
         OUTSIDE_SIGN_IN_WAIT_METHOD => super::outside::cli::sign_in_wait(core, &request).await,
         OUTSIDE_CALL_METHOD => super::outside::cli::call(core, &request).await,
-        "browser.evaluate" => {
-            let project = request.project.clone();
-            let knowing = core.clone();
-            let sites = tokio::task::spawn_blocking(move || {
-                let project = knowing.workspaces().project_of(Path::new(&project));
-                super::places::allowed_sites(&knowing, &project)
-            })
-            .await
-            .map_err(|error| error.to_string())?;
+        "browser.drive" => {
+            let agent = (request.agent_id.as_deref())
+                .and_then(|agent_id| core.workspaces().agent(agent_id));
+            let upload_from = match &agent {
+                Some(agent) if agent.permission_mode == PermissionMode::Bypass => Value::Null,
+                Some(agent) => json!([agent.project, agent.cwd, core.config().attachment_dir]),
+                None => json!([request.project]),
+            };
             if let Value::Object(params) = &mut request.params {
-                params.insert("allowedSites".to_owned(), json!(sites));
+                params.insert("uploadFrom".to_owned(), upload_from);
+            }
+            forward(core, request).await
+        }
+        "browser.upload" => {
+            let agent = (request.agent_id.as_deref())
+                .and_then(|agent_id| core.workspaces().agent(agent_id));
+            let from = match &agent {
+                Some(agent) if agent.permission_mode == PermissionMode::Bypass => Value::Null,
+                Some(agent) => json!([agent.project, agent.cwd, core.config().attachment_dir]),
+                None => json!([request.project]),
+            };
+            if let Value::Object(params) = &mut request.params {
+                params.insert("uploadFrom".to_owned(), from);
             }
             forward(core, request).await
         }
@@ -671,6 +733,7 @@ async fn dispatch(
         PLUGINS_CHANGED_METHOD => plugins_wait(core.harness(), &request.params).await,
         "plugins.tools" => super::plugins::agent_tools(core, &request.project).await,
         "plugins.call" => super::plugins::call_agent_tool(core, &request).await,
+        "plugins.signin" => super::sign_in_asks::tool(core, &request).await,
         "skills.manage" => skills_call(core, &request).await,
         "process.start" => process_start(core, &request, false).await,
         "process.restart" => process_start(core, &request, true).await,
@@ -684,6 +747,7 @@ async fn dispatch(
         }
         "page.show" => show_page(core, request).await,
         "page.list" => list_pages(core, &request).await,
+        "page.share" => share_page_tool(core, &request).await,
         "theme.read" => super::themes::tools::read(core, &request),
         "theme.set" => super::themes::tools::set(core, request).await,
         "ui.open" => ui_open(core, request).await,
@@ -696,13 +760,17 @@ async fn dispatch(
                 .await
                 .map_err(|error| error.to_string())
         }
+        "vault.list" => super::agent_vault::tool_list(core, &request),
+        "vault.request" => super::agent_vault::tool_request(core, &request).await,
+        "vault.fill" => super::agent_vault::tool_fill(core, request).await,
+        "room.call" => super::rooms::tool(core, &request).await,
         _ => forward(core, request).await,
     }
 }
 
 /// The agents a start or a message reached take the asks it names, and those of the caller's turn
 /// when it hands them on as work.
-fn handing(
+pub(super) fn handing(
     core: &Core,
     request: &HarnessRequest,
     answer: Result<Value, String>,
@@ -712,14 +780,38 @@ fn handing(
     };
     let reached: Vec<String> = std::iter::once(value)
         .chain(value["sent"].as_array().into_iter().flatten())
+        .filter(|entry| {
+            !matches!(
+                entry.get("delivery").and_then(Value::as_str),
+                Some("repeat" | "held" | "dropped")
+            )
+        })
         .filter_map(|reached| reached["agentId"].as_str().map(str::to_owned))
         .collect();
+    if reached.is_empty() {
+        return answer;
+    }
     let named: Vec<u64> = (request.params.get("task").and_then(Value::as_u64))
         .into_iter()
         .collect();
     let title = request.params.get("title").and_then(Value::as_str);
-    let work = request.params.get("work").and_then(Value::as_bool) == Some(true);
-    super::now::asks::handed(core, from, &reached, &named, title, work);
+    let work = request.params.get("work").and_then(Value::as_bool);
+    let spawn = request.method == "agent.spawn";
+    super::now::asks::handed(
+        core,
+        from,
+        &reached,
+        &named,
+        title,
+        work == Some(true),
+        spawn && work != Some(false),
+    );
+    let mark = work.or_else(|| (spawn && core.names().for_person(from)).then_some(true));
+    if let Some(mark) = mark {
+        for agent in &reached {
+            core.names().mark_for_person(agent, mark);
+        }
+    }
     answer
 }
 
@@ -837,8 +929,7 @@ async fn ui_open(core: &Arc<Core>, request: HarnessRequest) -> Result<Value, Str
     }
     if kind.as_deref() == Some("mod") {
         let id = required_text(&request.params, "mod")?.to_owned();
-        let title = super::mods::title(core, &id).await?;
-        set_param(&mut request.params, "title", title.into());
+        super::mods::check_shows(core, &id).await?;
     }
     if kind.as_deref() == Some("preview") {
         if request.agent_id.is_none() {

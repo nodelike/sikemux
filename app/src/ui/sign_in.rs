@@ -19,12 +19,6 @@ use crate::theme::{
     TEXT_2XS, TEXT_LG, TEXT_SM, TEXT_XS,
 };
 
-/// Where a service's sign-in says the token it takes is kept.
-#[cfg(target_os = "macos")]
-pub const KEPT: &str = n!("Sikemux keeps your sign-in in the macOS Keychain.");
-#[cfg(not(target_os = "macos"))]
-pub const KEPT: &str = n!("Sikemux keeps your sign-in where only Sikemux can read it.");
-
 const COLUMN: f32 = 340.;
 const TILE: f32 = 56.;
 /// The height of the form's buttons and of the waiting row that stands in for one.
@@ -42,7 +36,6 @@ pub struct Screen {
     mark: AnyElement,
     title: SharedString,
     lede: Option<SharedString>,
-    foot: Option<SharedString>,
     children: Vec<AnyElement>,
 }
 
@@ -57,7 +50,6 @@ impl Screen {
             mark: mark.into_any_element(),
             title: title.into(),
             lede: None,
-            foot: None,
             children: Vec::new(),
         }
     }
@@ -65,12 +57,6 @@ impl Screen {
     /// What signing in gives, under the title.
     pub fn lede(mut self, lede: impl Into<SharedString>) -> Self {
         self.lede = Some(lede.into());
-        self
-    }
-
-    /// A last quiet line, such as where the sign-in is kept.
-    pub fn foot(mut self, foot: impl Into<SharedString>) -> Self {
-        self.foot = Some(foot.into());
         self
     }
 }
@@ -128,15 +114,7 @@ impl RenderOnce for Screen {
                     .text_color(t.text_secondary)
                     .child(lede)
             }))
-            .children(self.children)
-            .children(self.foot.map(|foot| {
-                div()
-                    .mt(SPACE_2)
-                    .text_size(theme::ui_text(TEXT_2XS))
-                    .line_height(theme::ui_text(16.5))
-                    .text_color(t.text_disabled)
-                    .child(foot)
-            }));
+            .children(self.children);
         div()
             .id(self.id)
             .size_full()
@@ -212,6 +190,19 @@ impl RenderOnce for Field {
                     ),
             )
     }
+}
+
+/// One of `picks` chosen across the column, `shown` while closed.
+pub fn pick(
+    id: &'static str,
+    shown: impl Into<SharedString>,
+    picks: Vec<super::Pick>,
+    chosen: Option<SharedString>,
+    disabled: bool,
+    on_pick: impl Fn(&SharedString, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    super::select_across(id, px(COLUMN), shown, picks, chosen, disabled, on_pick, cx)
 }
 
 /// What a box in the form is for, over it.

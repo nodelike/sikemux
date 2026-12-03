@@ -4,9 +4,17 @@ use crate::server::remote_state::RemoteParts;
 use std::sync::OnceLock;
 
 use crate::accounts::protocol::Platform;
-use sikemux_view::device::HostInfo;
+use sikemux_view::device::{HostInfo, HostKind};
 use sikemux_wire::accounts::protocol::{ChannelVersions, MinimumVersions};
 use sikemux_wire::protocol::BuildChannel;
+
+pub fn kind() -> HostKind {
+    if sikemux_process::machine::is_laptop() {
+        HostKind::Laptop
+    } else {
+        HostKind::Server
+    }
+}
 
 pub fn info() -> HostInfo {
     static MODEL: OnceLock<String> = OnceLock::new();
@@ -15,6 +23,7 @@ pub fn info() -> HostInfo {
         model: MODEL
             .get_or_init(|| os::model().unwrap_or_else(|| "Host".into()))
             .clone(),
+        kind: kind(),
         version: VERSION.into(),
         channel: channel(cfg!(debug_assertions), VERSION),
         home: sikemux_process::paths::home().unwrap_or_default(),

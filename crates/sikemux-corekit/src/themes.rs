@@ -148,7 +148,7 @@ fn tokens(theme: &Theme, contrast: Contrast) -> UiTokens {
         raised: show(gray(7.)),
         overlay: show(gray(4.)),
         composer: show(gray(5.)),
-        surface_composer: show(mix_srgb(gray(7.), bg_dim, 0.55)),
+        surface_composer: show(gray(5.)),
         hover: show(with_alpha(ink, step(0.06, 0.1))),
         chosen: show(with_alpha(ink, 0.09)),
         active: show(with_alpha(ink, 0.10)),
@@ -185,7 +185,7 @@ fn tokens(theme: &Theme, contrast: Contrast) -> UiTokens {
         tool_run: show(mix_oklab(cmd, ink_dim, 0.70)),
         tool_mcp: toward_dim(&live, 0.66),
         shader_dot: if theme.dark {
-            show(rgba(&c.bg_raised))
+            show(gray(11.))
         } else {
             show(mix_srgb(line, rgba(&muted), 0.9))
         },

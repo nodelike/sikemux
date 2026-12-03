@@ -6,7 +6,7 @@ use sikemux_calls::drafts::DraftsParams;
 use sikemux_calls::git::call as git_call;
 use sikemux_calls::ports::PortsParams;
 use sikemux_calls::tasks::ProjectParams;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui_kit::Context;
 use sikemux_view::changed::Topic;
@@ -19,8 +19,13 @@ use crate::core::{utc_offset_minutes, ChatAsk, ChatNews, Target, Update};
 use crate::hosts::Place;
 use crate::reads::Read;
 use crate::toast;
+use crate::workbench::PartSet;
 use crate::workbench::{Strip, Workbench};
 use sikemux_calls::layout::HostParams;
+
+fn shown_agent<'a>(view: &'a DeviceView, id: &str) -> Option<&'a sikemux_view::inbox::AgentShown> {
+    crate::agents::rows::rows_of(view).find(|row| row.agent_id == id)
+}
 
 /// What the watches that follow the front were last made for.
 #[derive(Default)]
@@ -64,31 +69,36 @@ impl Workbench {
             Update::Connected(version) => {
                 // The app opens on this host, as the Mac's does, whichever host was last in front.
                 if self.connection.connected(version) {
-                    Target::here(&self.asks).call_typed::<call::ChooseHost>(HostParams {
+                    Target::here(&self.asks).call_quietly::<call::ChooseHost>(HostParams {
                         host: "this".to_owned(),
                     });
                     self.usage_wanted = true;
                 }
+                crate::updates::check_stale_window(self, cx);
                 self.on_screen = None;
                 self.desk_news.sent = None;
                 self.desks_moved(cx);
                 for (agent, chat) in self.chats.open.iter().filter(|(_, chat)| !chat.resting) {
                     self.ask_chat(ChatAsk::Attach {
                         agent: agent.clone(),
-                        since: chat.mark.clone(),
+                        since: chat.resume_mark(),
                     });
                 }
                 self.terminals.reattach(&self.asks);
                 self.files.relist_shown(&self.target());
+                self.pages_moved(&Place::This, cx);
                 crate::editor::reconnected(self, cx);
+                self.redraw_all(cx);
             }
-            Update::View(place, view) => return self.view_arrived(place, *view, cx),
+            Update::View(place, view) => self.view_arrived(place, *view, cx),
             Update::HostReach(host, reached) => {
                 if reached {
                     let feed = self.feeds.host_mut(&host);
                     feed.reached = true;
                     feed.away_since = None;
-                    crate::editor::host_reached(self, &Place::Account(host.clone()), cx);
+                    let place = Place::Account(host.clone());
+                    self.pages_moved(&place, cx);
+                    crate::editor::host_reached(self, &place, cx);
                     self.read_approval(Some(host.clone()), cx);
                 } else {
                     let feed = self.feeds.host_mut(&host);
@@ -98,11 +108,21 @@ impl Workbench {
                     feed.reached = false;
                 }
                 self.watch_hosts_page();
-                self.parts.redraw_stage(cx);
+                self.parts
+                    .redraw_set(PartSet::SIDE | PartSet::AGENTS | PartSet::STAGE, cx);
             }
-            Update::HostsUnavailable(reason) => self.feeds.unavailable = reason,
+            Update::HostsUnavailable(reason) => {
+                self.feeds.unavailable = Some(reason);
+                self.parts.redraw_set(PartSet::SIDE | PartSet::STAGE, cx);
+            }
+            Update::OnNetwork(key) => {
+                self.feeds.unavailable = None;
+                self.feeds.app_key = key;
+                self.parts.redraw_set(PartSet::SIDE | PartSet::STAGE, cx);
+            }
             Update::HostHome(host, home) => {
                 self.feeds.host_mut(&host).home = Some(home);
+                self.parts.redraw_set(PartSet::AGENTS | PartSet::STAGE, cx);
             }
             Update::Chat(agent, news) => {
                 match news {
@@ -115,52 +135,67 @@ impl Workbench {
                                 crate::star::turn_finished(self, cx);
                             }
                         }
-                        None => return,
+                        None => return self.chat_arrives(agent, news),
                     },
                 }
                 if self.chats.finds.contains_key(&agent) {
                     self.find_once_attached(agent.clone(), None, cx);
                 }
-                let restage = self
+                self.sync_chat_view(&agent, cx);
+                let head_moved = self
                     .chats
                     .open
                     .get_mut(&agent)
                     .is_some_and(Chat::take_head_moved);
-                if restage && self.agent().is_some_and(|front| front.id == agent) {
-                    self.parts.redraw_stage(cx);
+                if head_moved {
+                    self.redraw_composer(&agent, cx);
+                    if self.agent().is_some_and(|front| front.id == agent) {
+                        self.parts.redraw_stage(cx);
+                    }
                 }
-                return;
             }
             Update::Failed(error) => {
-                return self.notify(toast::error(error).autohide(false), cx);
+                self.notify(toast::error(error).autohide(false), cx);
             }
-            Update::Read(place, read, value) => return self.read_answered(place, read, value, cx),
+            Update::Read(place, read, value) => self.read_answered(place, read, value, cx),
             Update::Refused(place, read, error) => self.read_refused(place, read, error, cx),
             Update::Terminal(place, session, screenful) => {
                 let key = self.terminals.key(&place, session);
                 self.terminals.apply(key, screenful, cx);
-                return self.terminals.redraw(key, cx);
+                self.terminals.redraw(key, cx);
             }
-            Update::Lost(reason) => self.connection.lose(reason),
-            Update::Stopped => self.connection.stop(),
-            Update::Stuck(pid) => self.connection.hang(pid),
-            Update::ShutDown => return cx.quit(),
+            Update::Lost(reason) => {
+                self.connection.lose(reason);
+                cx.notify();
+            }
+            Update::Stopped => {
+                self.connection.stop();
+                cx.notify();
+            }
+            Update::Stuck(pid) => {
+                self.connection.hang(pid);
+                cx.notify();
+            }
+            Update::ShutDown => cx.quit(),
             Update::Notice {
                 title,
                 body,
                 agent,
                 goal,
             } => {
-                return crate::notifications::notice(self, title, body, agent, goal, cx);
+                crate::notifications::notice(self, title, body, agent, goal, cx);
             }
             Update::FocusAgent(agent) => {
                 cx.activate(true);
-                return self.open_agent(&agent, cx);
+                self.open_agent(&agent, cx);
             }
-            Update::AccountDevice { key, name } => return self.new_account_device(key, name, cx),
+            Update::AccountDevice { key, name } => {
+                if key != self.feeds.app_key {
+                    self.new_account_device(key, name, cx);
+                }
+            }
             Update::Network(change) => {
-                return self
-                    .voice
+                self.voice
                     .update(cx, |voice, cx| voice.network_changed(change, cx));
             }
             Update::TerminalExited(session, code) => {
@@ -173,7 +208,7 @@ impl Workbench {
                 }
                 self.remote = Some(*status);
                 crate::pairing::remote_moved(self, cx);
-                return self.parts.redraw_stage(cx);
+                self.parts.redraw_stage(cx);
             }
             Update::WindowCall(call_id, call) => self.answer_window_call(call_id, call, cx),
             Update::Changed {
@@ -181,30 +216,173 @@ impl Workbench {
                 topic,
                 project,
                 paths,
-            } => return self.core_changed(place, topic, project, paths, cx),
+            } => self.core_changed(place, topic, project, paths, cx),
         }
-        cx.notify();
+    }
+
+    fn hosts_in_front(&self) -> bool {
+        self.tab().is_some_and(|tab| {
+            crate::panes::views(&tab.pane).any(|view| view.kind == PaneKind::Hosts)
+        })
+    }
+
+    fn strip_agents_changed(&self, prev: &DeviceView, next: &DeviceView) -> bool {
+        let Some(strip) = self.strip() else {
+            return false;
+        };
+        self.tabs(&strip).iter().any(|tab| {
+            crate::panes::views(&tab.pane)
+                .filter(|view| view.kind == PaneKind::Agent)
+                .any(|view| shown_agent(prev, view.target) != shown_agent(next, view.target))
+        })
+    }
+
+    fn stage_reads_inbox(&self, prev: &DeviceView, next: &DeviceView, cx: &gpui_kit::App) -> bool {
+        if self.settings.read(cx).is_open() {
+            return true;
+        }
+        let Some(tab) = self.tab() else {
+            return false;
+        };
+        crate::panes::views(&tab.pane).any(|view| match view.kind {
+            PaneKind::Hosts => true,
+            PaneKind::Agent => shown_agent(prev, view.target) != shown_agent(next, view.target),
+            _ => false,
+        })
+    }
+
+    fn diff_view(&self, place: &Place, next: &DeviceView, cx: &gpui_kit::App) -> (PartSet, bool) {
+        let here = *place == Place::This;
+        let Some(prev) = self.view_at(place) else {
+            let mut dirty = PartSet::ALL_PARTS;
+            if here {
+                dirty |= PartSet::SHELL;
+            }
+            return (dirty, true);
+        };
+        let mut dirty = PartSet::NONE;
+        let mut agents_dirty = false;
+        let finder_open = self.overlays.in_layer(crate::overlays::Layer::Finder);
+        let over_shown = self.over_shown();
+        let in_front = here || self.place() == *place;
+
+        if prev.workspace != next.workspace {
+            dirty |= PartSet::BAR | PartSet::SIDE | PartSet::AGENTS | PartSet::STAGE;
+            if finder_open {
+                dirty |= PartSet::FINDER;
+            }
+            if over_shown {
+                dirty |= PartSet::OVER;
+            }
+            agents_dirty = true;
+        }
+        if prev.layout != next.layout {
+            if in_front {
+                dirty |= PartSet::BAR | PartSet::SIDE | PartSet::AGENTS | PartSet::STAGE;
+                if finder_open {
+                    dirty |= PartSet::FINDER;
+                }
+                if !self.feeds.this.questions.is_empty()
+                    || !self.feeds.in_front().questions.is_empty()
+                {
+                    dirty |= PartSet::SHELL;
+                }
+            }
+            agents_dirty = true;
+        }
+        if prev.sessions != next.sessions && in_front {
+            dirty |= PartSet::BAR | PartSet::AGENTS | PartSet::STAGE;
+            if over_shown {
+                dirty |= PartSet::OVER;
+            }
+        }
+        if prev.chats != next.chats && in_front {
+            dirty |= PartSet::BAR | PartSet::AGENTS | PartSet::STAGE;
+        }
+        if prev.attentions != next.attentions {
+            dirty |= PartSet::BAR | PartSet::SIDE | PartSet::AGENTS;
+        }
+        if prev.recent != next.recent && in_front {
+            dirty |= PartSet::AGENTS;
+            if finder_open {
+                dirty |= PartSet::FINDER;
+            }
+            agents_dirty = true;
+        }
+        if prev.inbox != next.inbox {
+            dirty |= PartSet::AGENTS;
+            agents_dirty = true;
+            if prev.inbox.projects != next.inbox.projects || prev.inbox.rooms != next.inbox.rooms {
+                dirty |= PartSet::SIDE;
+            }
+            if finder_open {
+                dirty |= PartSet::FINDER;
+            }
+            if over_shown {
+                dirty |= PartSet::OVER;
+            }
+            if self.strip_agents_changed(prev, next) {
+                dirty |= PartSet::BAR;
+            }
+            if self.stage_reads_inbox(prev, next, cx) {
+                dirty |= PartSet::STAGE;
+            }
+        }
+        if prev.calls != next.calls {
+            dirty |= PartSet::BAR | PartSet::STAGE;
+        }
+        if prev.now != next.now && in_front {
+            dirty |= PartSet::STAGE;
+        }
+        if prev.account != next.account && here {
+            dirty |= PartSet::SIDE | PartSet::AGENTS | PartSet::STAGE;
+            if over_shown {
+                dirty |= PartSet::OVER;
+            }
+        }
+        if prev.face_style != next.face_style && here {
+            dirty |= PartSet::BAR | PartSet::AGENTS | PartSet::STAGE;
+            agents_dirty = true;
+        }
+        if prev.load != next.load && here {
+            dirty |= PartSet::BAR;
+        }
+        if prev.alerts != next.alerts {
+            dirty |= PartSet::SIDE;
+            if self.hosts_in_front() {
+                dirty |= PartSet::STAGE;
+            }
+        }
+        if prev.updates != next.updates {
+            dirty |= PartSet::SIDE | PartSet::STAGE;
+            if over_shown {
+                dirty |= PartSet::OVER;
+            }
+        }
+        if prev.chief_targets != next.chief_targets {
+            dirty |= PartSet::STAGE;
+        }
+        (dirty, agents_dirty)
     }
 
     /// Takes in the view of the core at `place`.
     pub(crate) fn view_arrived(&mut self, place: Place, view: DeviceView, cx: &mut Context<Self>) {
         let here = place == Place::This;
-        if !here && self.view_at(&place) == Some(&view) {
+        if self.view_at(&place) == Some(&view) {
             return;
         }
         self.mods_follow(&place, crate::mod_pane::Moved::View, cx);
         let calls_moved = self
             .view_at(&place)
             .is_none_or(|shown| shown.calls != view.calls);
+        let (dirty, agents_dirty) = self.diff_view(&place, &view, cx);
+        if agents_dirty {
+            self.view_rev = self.view_rev.wrapping_add(1);
+        }
         match &place {
             Place::This => {
                 crate::ui::moving_face::set_on(view.face_style.motion, cx);
-                let account_moved =
-                    self.this_view().map(|shown| &shown.account) != Some(&view.account);
                 self.feeds.this.view = Some(view);
-                if account_moved {
-                    self.parts.redraw(&self.parts.side, cx);
-                }
                 self.forget_departed(cx);
                 self.show_pins(cx);
             }
@@ -214,7 +392,7 @@ impl Workbench {
         }
         let agents: Vec<_> = (self.shown().into_iter())
             .flat_map(|view| &view.inbox.agents)
-            .map(|agent| (agent.agent_id.clone(), agent.group))
+            .map(|agent| (agent.agent_id.as_str(), agent.group))
             .collect();
         let any = self.shown().is_some_and(|view| view.inbox.working > 0);
         crate::ui::grain::working(any, &agents, cx);
@@ -223,27 +401,21 @@ impl Workbench {
             .as_ref()
             .and_then(|moment| self.celebrated_in(moment));
         crate::ui::grain::celebrate(moment.as_ref(), in_pane.as_deref(), cx);
+        self.keep_desk_mods(&place, cx);
+        self.fulfill_new_page(cx);
         self.keep_cards(cx);
-        // The chat's call cards draw inside the cached stage, which a new view alone leaves as it was.
-        if calls_moved {
-            self.parts.redraw_stage(cx);
-        }
         self.settle_closing();
         self.keep_terminals();
         crate::editor::keep(self, cx);
         if here {
-            // The core finds its agents a moment after it starts, so the plan limits are
-            // read once it lists them.
-            if self.usage_wanted && !self.launchers().is_empty() {
-                self.usage_wanted = false;
-                self.read_usage();
-            }
+            self.read_usage_at_start();
             crate::agents::setup::settle(self, cx);
             self.settle_open_waits();
             crate::notifications::badge(self);
             crate::notifications::kept_running(self, cx);
             self.note_place();
             self.watch_picture();
+            self.settle_add_account(cx);
         }
         // This host's view says which host is in front, so it can move what the front shows.
         if here || self.place() == place {
@@ -263,11 +435,14 @@ impl Workbench {
             self.files.reveal(self.front_file(), &self.target());
             crate::settings::front_moved(self, cx);
         }
+        self.sync_chat_views(cx);
         self.note_visit();
         self.note_front_copy();
         self.watch_hosts_page();
         self.publish_on_screen();
-        cx.notify();
+        if !dirty.is_empty() {
+            self.redraw(dirty, cx);
+        }
     }
 
     /// Ends the terminals their core no longer lists.
@@ -311,6 +486,24 @@ impl Workbench {
         if topic == Topic::Git {
             crate::editor::git_changed(self, &place, project.as_deref(), paths.as_deref(), cx);
         }
+        if topic == Topic::Pages {
+            self.pages_moved(&place, cx);
+        }
+        if topic == Topic::Rooms {
+            self.rooms_moved(&place, project.as_deref(), cx);
+        }
+        if topic == Topic::AgentSignIn {
+            crate::accounts::pages_moved_on(self, &place, cx);
+        }
+        if topic == Topic::AgentAccounts {
+            crate::accounts::book_moved_on(self, &place, cx);
+        }
+        if topic == Topic::AgentStatus {
+            crate::accounts::statuses_moved_on(self, &place, cx);
+            if self.agent_setup.found.is_some() {
+                crate::agents::setup::read(self, cx);
+            }
+        }
         if place != Place::This {
             return;
         }
@@ -320,21 +513,12 @@ impl Workbench {
         if topic == Topic::Lsp {
             crate::editor::diagnostics_changed(self, paths.as_deref().unwrap_or_default(), cx);
         }
-        if topic == Topic::AgentSignIn {
-            crate::accounts::pages_moved(self, cx);
-        }
-        if topic == Topic::AgentAccounts {
-            crate::accounts::book_moved(self, cx);
-        }
-        if topic == Topic::AgentStatus {
-            crate::accounts::statuses_moved(self, cx);
-            if self.agent_setup.found.is_some() {
-                crate::agents::setup::read(self, cx);
-            }
+        if topic == Topic::Vault {
+            crate::settings::agent_vault_changed(self, cx);
         }
     }
 
-    /// Reads the file tree, the finder's list and search again when `topic` moved on
+    /// Reads the file tree and the finder's list again when `topic` moved on
     /// `place`, while the project in front is on that host.
     pub(crate) fn project_changed(
         &mut self,
@@ -355,6 +539,25 @@ impl Workbench {
                 (Some(_), false) => self.git.behind = true,
                 (None, _) => {}
             }
+            if self.git_repo().is_none() && self.git_repos().is_some() {
+                let affects = match (self.watched.project.as_deref(), project, paths) {
+                    (Some(folder), Some(changed), Some(paths)) => {
+                        crate::core::paths_affect_folder(folder, changed, paths, false)
+                    }
+                    (Some(folder), Some(changed), None) => {
+                        Path::new(folder).starts_with(changed)
+                            || Path::new(changed).starts_with(folder)
+                    }
+                    _ => true,
+                };
+                if affects {
+                    if self.git_in_front() {
+                        self.refresh_git_repos(cx);
+                    } else {
+                        self.git.repos_behind = true;
+                    }
+                }
+            }
         }
         if topic == Topic::Git {
             let root = (self.files.root.as_ref()).map(|root| root.to_string_lossy().into_owned());
@@ -365,11 +568,6 @@ impl Workbench {
                 if self.overlays.finder.is_some() {
                     self.project_files.read(root.as_deref(), &self.target());
                 }
-            }
-        }
-        if topic == Topic::Files {
-            if let Some(search) = &self.search {
-                search.update(cx, |search, cx| search.changed(cx));
             }
         }
     }
@@ -423,8 +621,8 @@ impl Workbench {
         target.watch_plain(Read::Mods);
         let feed = self.feeds.at_mut(&place);
         feed.git_project_repo = None;
-        feed.git_draft = None;
         self.git.listing = false;
+        self.git.repos_behind = false;
         match &path {
             Some(path) => {
                 let of_project = || ProjectParams {
@@ -432,6 +630,12 @@ impl Workbench {
                 };
                 target.watch::<call::Tasks>(Read::Tasks, of_project());
                 crate::task_list::watch(&target, path);
+                target.watch::<call::RoomList>(
+                    Read::Rooms,
+                    sikemux_calls::rooms::RoomListParams {
+                        project: path.clone(),
+                    },
+                );
                 target.watch_plain(Read::Runs);
                 target.watch::<call::ProjectConfig>(Read::ProjectConfig, of_project());
                 target.watch::<call::Ports>(
@@ -453,6 +657,7 @@ impl Workbench {
                     Read::Tasks,
                     Read::TaskList,
                     Read::Sharing,
+                    Read::Rooms,
                     Read::Runs,
                     Read::ProjectConfig,
                     Read::Ports,
@@ -464,6 +669,7 @@ impl Workbench {
                 feed.tasks = None;
                 feed.task_list = None;
                 feed.sharing = None;
+                feed.rooms.clear();
                 feed.runs.clear();
                 feed.ports.clear();
             }
@@ -493,6 +699,9 @@ impl Workbench {
                 let target = Target::new(&self.asks, place.clone());
                 target.watch_plain(Read::Trust);
                 target.watch_plain(Read::Questions);
+                target.watch_plain(Read::VaultRequests);
+                target.watch_plain(Read::VaultApprovals);
+                target.watch_plain(Read::Skills);
             }
             Place::This => self.feeds.set_front(None),
         }
@@ -507,6 +716,7 @@ impl Workbench {
                     chat.composer.is_some() && crate::chat::draft::is_elsewhere(chat) == elsewhere
                 })
                 .map(|(agent, _)| agent.as_str())
+                .chain(self.rooms.owner_ids_at(elsewhere))
                 .map(sikemux_view::chat::chat_draft_key)
                 .collect()
         };

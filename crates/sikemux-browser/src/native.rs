@@ -4,21 +4,23 @@
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
-use crate::linux::dialogs::answer as answer_on_page;
+use crate::linux::dialogs::{answer as answer_on_page, answer_auth as answer_auth_on_page};
 #[cfg(target_os = "linux")]
 use crate::linux::input;
 #[cfg(target_os = "linux")]
 use crate::linux::page::{call_async, World};
 #[cfg(target_os = "macos")]
-use crate::macos::{answer_dialog as answer_on_page, call_async, World};
+use crate::macos::{
+    answer_auth as answer_auth_on_page, answer_dialog as answer_on_page, call_async, World,
+};
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 use crate::no_engine::{
-    answer as answer_on_page, input,
+    answer as answer_on_page, answer_auth as answer_auth_on_page, input,
     page::{call_async, World},
 };
 #[cfg(windows)]
 use crate::windows::{
-    dialogs::answer as answer_on_page,
+    dialogs::{answer as answer_on_page, answer_auth as answer_auth_on_page},
     input,
     page::{call_async, World},
 };
@@ -30,8 +32,37 @@ use crate::input;
 pub use input::Mouse;
 
 pub(crate) const EVAL_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const DOWNLOAD_ASSET_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const EVAL_NAVIGATED: &str = "the page navigated while the script ran";
 /// How long a page may take to answer before WebKit is asked whether it hangs.
 const SLOW_ANSWER: Duration = Duration::from_secs(1);
+
+pub(crate) fn is_navigated_error(error: &str) -> bool {
+    error == EVAL_NAVIGATED
+        || error.contains("no longer reachable")
+        || error.contains("Execution context was destroyed")
+}
+
+pub(crate) fn dialog_blocked_error(dialog: &crate::PageDialog) -> String {
+    if let Some(auth) = &dialog.auth {
+        let realm = auth
+            .realm
+            .as_deref()
+            .filter(|r| !r.is_empty())
+            .map(|r| format!(" (realm \"{r}\")"))
+            .unwrap_or_default();
+        return format!(
+            "blocked by HTTP {} auth challenge on {}{} — answer with vault_fill (ref: \"vault:<id>\") or browser_dialog (text: \"vault:<id>\" or username/password), or cancel with accept: false",
+            auth.scheme,
+            auth.display_host(),
+            realm
+        );
+    }
+    format!(
+        "blocked by {} dialog: \"{}\" — handle with browser_dialog or tab.dialog",
+        dialog.kind, dialog.message
+    )
+}
 
 #[cfg(target_os = "macos")]
 type PageView = objc2_web_kit::WKWebView;
@@ -132,6 +163,21 @@ pub async fn answer_dialog(
     .await
 }
 
+pub async fn answer_auth(
+    view: &Tab,
+    tab_id: &str,
+    credentials: Option<(String, String)>,
+) -> Result<(), String> {
+    let tab_id = tab_id.to_owned();
+    on_tab(view, move |_| {
+        let creds = credentials
+            .as_ref()
+            .map(|(user, pass)| (user.as_str(), pass.as_str()));
+        answer_auth_on_page(&tab_id, creds)
+    })
+    .await
+}
+
 /// An empty error means the script ran out of time.
 pub async fn run_script(view: &Tab, body: &str, limit: Duration) -> Result<String, String> {
     run_in(view, body, World::Page, limit)
@@ -159,6 +205,68 @@ pub(crate) async fn wait_helper(
         Ok(answer) => Ok(Some(answer)),
         Err(None) => Ok(None),
         Err(Some(error)) => Err(error),
+    }
+}
+
+pub(crate) async fn download_asset(
+    view: &Tab,
+    url: &str,
+    dir: std::path::PathBuf,
+    filename: Option<String>,
+    max_bytes: u64,
+) -> Option<Result<crate::downloads::DownloadedAsset, String>> {
+    #[cfg(target_os = "macos")]
+    {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let url = url.to_owned();
+        view.run(move |webview| {
+            crate::macos::download_asset(
+                webview,
+                &url,
+                dir,
+                filename,
+                max_bytes,
+                Box::new(move |result| {
+                    let _ = sender.send(result);
+                }),
+            );
+        });
+        Some(
+            match tokio::time::timeout(DOWNLOAD_ASSET_TIMEOUT, receiver).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) => Err("download was abandoned".into()),
+                Err(_) => Err("download timed out after 30 s".into()),
+            },
+        )
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let url = url.to_owned();
+        view.run(move |webview| {
+            crate::linux::page::download_asset(
+                webview,
+                &url,
+                dir,
+                filename,
+                max_bytes,
+                Box::new(move |result| {
+                    let _ = sender.send(result);
+                }),
+            );
+        });
+        Some(
+            match tokio::time::timeout(DOWNLOAD_ASSET_TIMEOUT, receiver).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) => Err("download was abandoned".into()),
+                Err(_) => Err("download timed out after 30 s".into()),
+            },
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (view, url, dir, filename, max_bytes);
+        None
     }
 }
 

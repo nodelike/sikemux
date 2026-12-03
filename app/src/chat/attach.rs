@@ -1,12 +1,12 @@
 //! The files a message carries: picked, dropped on the chat or pasted, shown as tiles over
-//! the draft, each picture also named in the draft where it belongs, as `[Image #n]`.
+//! the draft, each also named by a pill in the draft where it belongs.
 
 use crate::ui::Clicks;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use gpui_kit::base::input::{InlineToken, InlineTokenContext};
+use gpui_kit::base::input::{InlineToken, InlineTokenContext, InputContent};
 use gpui_kit::component::attachment::{
     Attachment, AttachmentContent, AttachmentMedia, AttachmentTitle,
 };
@@ -14,21 +14,24 @@ use gpui_kit::component::{Sizable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, AnimationExt, App, AppContext, Axis, ClipboardEntry, ClipboardItem, Context, Div,
-    ExternalPaths, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    PathPromptOptions, SharedString, Styled, StyledImage, WeakEntity, Window,
+    ExternalPaths, FontStyle, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, PathPromptOptions, Pixels, SharedString, Styled, StyledImage, WeakEntity,
+    Window,
 };
 use gpui_transcript::FilePress;
-use sikemux_calls::chat::MAX_ATTACHMENTS;
 use sikemux_view::chat::{
     tracked_at, tracked_title, SentChip, SentChipKind, SentSpan, TrackedKind, AGENT_URI,
-    EARLIER_URI, REPLY_URI, SIDE_URI, STASH_URI, WOKEN_URI,
+    ARTIFACT_URI, CALL_URI, EARLIER_URI, ELEMENT_URI, REPLY_URI, SIDE_URI, SKILL_URI, STASH_URI,
+    WOKEN_URI,
 };
 use sikemux_view::chat::{ChatMessage, SentContext, WhyChip, WhyKind, WhyOpen, WHY_URI};
 use sikemux_wire::protocol::ChatContext;
 use sikemux_wire::protocol::{FOR_AGENT_URI, MAX_ATTACHMENT_BYTES};
 use tokio::sync::oneshot;
 
-use super::mention::{AGENT, COMMAND, EARLIER, FILE, FOLDER, TRACKED};
+use super::clip::Field;
+use super::mention::{AGENT, COMMAND, EARLIER, FILE, FOLDER, SKILL, TRACKED};
+use super::pills::{self, IMAGE};
 use super::Composing;
 use crate::agents::rows::AgentRow;
 use crate::core::ChatAsk;
@@ -76,10 +79,15 @@ pub fn lasting(path: &Path) -> PathBuf {
     kept().unwrap_or_else(|| path.to_owned())
 }
 
-const IMAGE: &str = "image:";
-
 /// The largest file a chat's core keeps for it.
-const MAX_KEPT: u64 = MAX_ATTACHMENT_BYTES as u64;
+pub(super) const MAX_KEPT: u64 = MAX_ATTACHMENT_BYTES as u64;
+
+pub(super) fn mime_of(path: &Path) -> &'static str {
+    match is_screenshot_thumbnail(path) || is_image(path) {
+        true => "image/png",
+        false => "application/octet-stream",
+    }
+}
 
 /// The glyph a tag in the draft wears: the picture itself, a named agent's face or mark, or a
 /// file's or folder's.
@@ -111,6 +119,11 @@ fn mark_of(id: &str, tint: Hsla, named: Option<AgentRow>, cx: &App) -> gpui_kit:
     }
     if id.starts_with(COMMAND) {
         return ui::icon(Icon::Bolt, 13.)
+            .text_color(tint)
+            .into_any_element();
+    }
+    if id.starts_with(SKILL) {
+        return ui::icon(Icon::Book, 13.)
             .text_color(tint)
             .into_any_element();
     }
@@ -165,7 +178,7 @@ pub struct Made {
 pub type About = Box<dyn FnOnce(&Path) -> (String, String)>;
 
 /// Where the note the agent alone gets about picture `path` is filed, so it goes with the picture.
-fn about_uri(path: &Path) -> String {
+pub(super) fn about_uri(path: &Path) -> String {
     format!("{FOR_AGENT_URI}picture{}", path.to_string_lossy())
 }
 
@@ -179,49 +192,34 @@ fn is_snip(path: &Path) -> bool {
 
 /// What the draft calls picture `number`. The message itself still says `[Image #n]`, which is
 /// where the core puts the picture.
-fn picture_label(number: usize, path: &Path) -> String {
+pub(super) fn picture_label(number: usize, path: &Path) -> String {
     match is_snip(path) {
         true => t!("Selection {number}", number = number),
         false => t!("Image {number}", number = number),
     }
 }
 
-fn image_tag(number: usize, path: &Path) -> InlineToken {
-    InlineToken::new(
-        format!("{IMAGE}{}", path.to_string_lossy()),
-        format!("[Image #{number}]"),
-    )
-    .with_label(picture_label(number, path))
-}
-
 impl Composing {
-    /// Adds the files not already going, up to as many as a message carries, and names each
-    /// picture at the caret, one already going again under its own number.
+    /// Adds the files not already going, up to as many as a message carries, and names each at
+    /// the caret, one already going again under its own name.
     fn attach(
         &mut self,
         paths: impl IntoIterator<Item = PathBuf>,
         window: &mut Window,
         cx: &mut App,
     ) {
-        let mut tags = Vec::new();
+        let mut added = Vec::new();
         for path in paths {
             if path.as_os_str().is_empty() {
                 continue;
             }
-            let number = match self.attachments.iter().position(|going| *going == path) {
-                Some(index) => index + 1,
-                None if self.attachments.len() == MAX_ATTACHMENTS => break,
-                None => {
-                    self.attachments.push(path.clone());
-                    self.attachments.len()
-                }
+            let Some(number) = self.attachments.add(&path) else {
+                break;
             };
-            if is_image(&path) {
-                tags.push(image_tag(number, &path));
-            }
-            self.fresh = Some((path, std::time::Instant::now()));
+            self.fresh = Some((path.clone(), std::time::Instant::now()));
+            added.push((path, number));
         }
-        if tags.is_empty() {
+        if added.is_empty() {
             return;
         }
         self.draft.update(cx, |draft, cx| {
@@ -238,78 +236,44 @@ impl Composing {
             if !spaced_before {
                 draft.replace(" ", window, cx);
             }
-            for (index, tag) in tags.into_iter().enumerate() {
+            for (index, (path, number)) in added.into_iter().enumerate() {
                 if index > 0 {
                     draft.replace(" ", window, cx);
                 }
-                if let Err(error) = draft.replace_with_token(tag, window, cx) {
-                    eprintln!("sikemux: a picture's tag did not go into the draft: {error}");
+                let pill = pills::pill_of(&path, number, draft.tokens());
+                if let Err(error) = draft.replace_with_token(pill, window, cx) {
+                    eprintln!("sikemux: a file's pill did not go into the draft: {error}");
                 }
             }
             if !spaced_after {
                 draft.replace(" ", window, cx);
             }
         });
+        self.settle(cx);
     }
 
-    /// Takes off the pictures whose tag the person deleted from the draft.
-    pub fn drop_untagged(&mut self, window: &mut Window, cx: &mut App) {
-        loop {
-            let draft = self.draft.read(cx);
-            let untagged = self.attachments.iter().position(|path| {
-                let id = format!("{IMAGE}{}", path.to_string_lossy());
-                is_image(path) && !draft.tokens().iter().any(|span| *span.token().id() == id)
-            });
-            let Some(index) = untagged else {
-                return;
-            };
-            self.detach(index, window, cx);
-        }
+    /// Follows what the person did to the draft's pills.
+    pub fn settle(&mut self, cx: &App) {
+        let draft = self.draft.read(cx);
+        self.attachments.settle(draft.tokens(), &mut self.context);
     }
 
-    /// Takes attachment `index` off the message with its tags, and counts the later pictures
-    /// down so their tags still name them.
+    /// The draft's text with its pills, as it goes out of the composer.
+    pub fn content(&self, cx: &App) -> InputContent {
+        pills::numbered(self.draft.read(cx).content(), &self.attachments)
+    }
+
+    /// Takes attachment `index` off the message, and its pills out of the draft.
     fn detach(&mut self, index: usize, window: &mut Window, cx: &mut App) {
-        if index >= self.attachments.len() {
+        let Some(path) = self.attachments.get(index).cloned() else {
             return;
-        }
-        let gone = self
-            .attachments
-            .remove(index)
-            .to_string_lossy()
-            .into_owned();
-        let note = about_uri(Path::new(&gone));
-        self.context.retain(|item| item.uri != note);
-        let attachments = &self.attachments;
+        };
+        self.attachments.let_go(&path, &mut self.context);
         self.draft.update(cx, |draft, cx| {
-            let spans = draft.tokens().to_vec();
-            for span in spans.iter().rev() {
-                let Some(id) = span.token().id().strip_prefix(IMAGE) else {
-                    continue;
-                };
-                if id == gone {
-                    let range = span.range();
-                    let value = draft.value();
-                    let start = if value.get(..range.start).unwrap_or_default().ends_with(' ') {
-                        range.start - 1
-                    } else {
-                        range.start
-                    };
-                    draft.set_selected_range(start..range.end, cx);
-                    draft.replace("", window, cx);
-                } else if let Some((at, path)) = (attachments.iter().enumerate())
-                    .find(|(_, path)| path.to_string_lossy() == id)
-                    .filter(|(at, _)| *at >= index)
-                {
-                    if let Err(error) = draft.replace_range_with_token(
-                        span.range(),
-                        image_tag(at + 1, path),
-                        window,
-                        cx,
-                    ) {
-                        eprintln!("sikemux: a picture's tag was not renumbered: {error}");
-                    }
-                }
+            let places = pills::places(&path, draft.tokens(), &draft.value());
+            for place in places.into_iter().rev() {
+                draft.set_selected_range(place, cx);
+                draft.replace("", window, cx);
             }
         });
     }
@@ -331,7 +295,8 @@ impl Workbench {
         let (mut keep, mut there): (Vec<PathBuf>, Vec<PathBuf>) = (Vec::new(), Vec::new());
         for path in paths {
             let going = composing.and_then(|composing| {
-                (composing.kept_from.get(&path)).filter(|kept| composing.attachments.contains(kept))
+                (composing.kept_from.get(&path))
+                    .filter(|kept| composing.attachments.contains(*kept))
             });
             match going {
                 Some(kept) => there.push(kept.clone()),
@@ -356,7 +321,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if paths.is_empty() {
+        if paths.is_empty() && notes.is_empty() {
             return;
         }
         let Some(composing) = self.composing_mut(agent) else {
@@ -365,7 +330,9 @@ impl Workbench {
             held.1.extend(notes);
             return;
         };
-        composing.attach(paths, window, cx);
+        if !paths.is_empty() {
+            composing.attach(paths, window, cx);
+        }
         let attached: Vec<String> = composing
             .attachments
             .iter()
@@ -374,10 +341,37 @@ impl Workbench {
         composing.context.extend(
             notes
                 .into_iter()
-                .filter(|note| attached.contains(&note.uri)),
+                .filter(|note| !note.for_agent_only() || attached.contains(&note.uri)),
         );
         self.typed_draft(agent, cx);
-        cx.notify();
+        self.redraw_composer(agent, cx);
+    }
+
+    /// Attaches a visible context chip (such as a picked artifact DOM element) to `agent`'s composer.
+    pub(crate) fn attach_context(
+        &mut self,
+        agent: &str,
+        item: ChatContext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(composing) = self.composing_mut(agent) else {
+            let held = self.chats.held_files.entry(agent.to_owned()).or_default();
+            held.1.push(item);
+            return;
+        };
+        if !composing
+            .context
+            .iter()
+            .any(|held| held.title == item.title && held.text == item.text)
+        {
+            composing.context.push(item);
+        }
+        composing
+            .draft
+            .update(cx, |draft, cx| draft.focus(window, cx));
+        self.typed_draft(agent, cx);
+        self.redraw_composer(agent, cx);
     }
 
     /// Hands `agent`'s next message a picture made in the app, named at its draft's caret, with
@@ -488,11 +482,7 @@ impl Workbench {
                 );
                 match bytes {
                     Some(Ok(bytes)) => {
-                        let mime = if is_screenshot_thumbnail(&path) || is_image(&path) {
-                            "image/png"
-                        } else {
-                            "application/octet-stream"
-                        };
+                        let mime = mime_of(&path);
                         let (owner, from) = (agent.clone(), path.clone());
                         let kept =
                             move |bench: &mut Self,
@@ -510,7 +500,19 @@ impl Workbench {
                         .ok();
                     }
                     Some(Err(error)) => {
-                        eprintln!("sikemux: {} does not read: {error}", path.display())
+                        let note = match path.is_dir() {
+                            true => t!(
+                                "{name} is a folder, which can't go to another host",
+                                name = name
+                            ),
+                            false => {
+                                t!("{name} does not read: {error}", name = name, error = error)
+                            }
+                        };
+                        this.update(cx, |bench, cx| {
+                            bench.notify(crate::toast::error(note), cx);
+                        })
+                        .ok();
                     }
                     None => {
                         let note = t!(
@@ -528,7 +530,7 @@ impl Workbench {
     }
 
     /// Asks the core to keep a file that lives nowhere the agent can read, and hands where it
-    /// went to `kept`. A file for a call's reply is kept for the agent that asked.
+    /// went to `kept`. It is kept for the agent it is written to.
     #[allow(clippy::too_many_arguments)]
     fn keep(
         &self,
@@ -540,18 +542,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (stored, answer) = oneshot::channel();
-        let keeper = (crate::calls::reply::call_of(agent))
-            .and_then(|call| self.call_at(call))
-            .map_or(agent, |(_, call)| call.asker.agent_id.as_str());
-        let ask = ChatAsk::Keep {
-            agent: keeper.to_owned(),
-            name,
-            mime: mime.to_owned(),
-            bytes,
-            kept: stored,
-        };
-        self.chat_target(agent).ask(crate::core::Ask::Chat(ask));
+        let answer = self.store(agent, name, mime, bytes);
         cx.spawn_in(window, async move |this, cx| match answer.await {
             Ok(Ok(path)) => {
                 this.update_in(cx, |bench, window, cx| kept(bench, path, window, cx))
@@ -570,13 +561,33 @@ impl Workbench {
         .detach();
     }
 
+    /// Asks the core to keep a file for the agent it is written to, and answers where it went.
+    pub(super) fn store(
+        &self,
+        agent: &str,
+        name: String,
+        mime: &str,
+        bytes: Vec<u8>,
+    ) -> oneshot::Receiver<Result<PathBuf, String>> {
+        let (stored, answer) = oneshot::channel();
+        let ask = ChatAsk::Keep {
+            agent: self.written_to(agent).to_owned(),
+            name,
+            mime: mime.to_owned(),
+            bytes,
+            kept: stored,
+        };
+        self.chat_target(agent).ask(crate::core::Ask::Chat(ask));
+        answer
+    }
+
     /// Takes context item `index`, an earlier chat or an issue, off the message.
     pub fn forget(&mut self, agent: &str, index: usize, cx: &mut Context<Self>) {
         if let Some(composing) = self.composing_mut(agent) {
             if index < composing.context.len() {
                 composing.context.remove(index);
                 self.typed_draft(agent, cx);
-                cx.notify();
+                self.redraw_composer(agent, cx);
             }
         }
     }
@@ -591,11 +602,12 @@ impl Workbench {
         if let Some(composing) = self.composing_mut(agent) {
             composing.detach(index, window, cx);
             self.typed_draft(agent, cx);
-            cx.notify();
+            self.redraw_composer(agent, cx);
         }
     }
 
-    /// The pictures and files pasted into the draft of `agent`'s chat; whether there were any.
+    /// The pictures, files and part of a draft pasted into that of `agent`'s chat; whether there
+    /// were any.
     fn pasted(
         &mut self,
         agent: &str,
@@ -603,6 +615,9 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.paste_clip(&Field::Composer(agent.to_owned()), item, window, cx) {
+            return true;
+        }
         let mut taken = false;
         for entry in item.entries() {
             match entry {
@@ -711,9 +726,12 @@ pub fn takes_drops(pane: Div, agent: &str, this: WeakEntity<Workbench>) -> Div {
 }
 
 /// Whether `agent`'s composer takes `chat` as context: any chat but its own that names an
-/// agent or a saved chat. A call's reply takes none, since its answer carries no context.
+/// agent or a saved chat. A composer outside a chat takes none.
 fn takes_chat(chat: &DraggedChat, agent: &str) -> bool {
-    crate::calls::reply::call_of(agent).is_none()
+    if sikemux_view::chat::is_room_composer(agent) {
+        return chat.agent.is_some();
+    }
+    crate::calls::reply::About::of(agent).is_none()
         && (chat.agent.is_some() || chat.recent.is_some())
         && chat.agent.as_ref().is_none_or(|(id, _)| id != agent)
 }
@@ -728,6 +746,9 @@ pub fn drop_hint(words: &'static str, agent: &str, bench: &Workbench, cx: &App) 
         let named = chat.agent.as_ref().map(|(_, name)| format!("@{name}"));
         let title = chat.label.clone();
         match named {
+            Some(named) if sikemux_view::chat::is_room_composer(agent) => {
+                (t!("Mention {named}", named = named), Some(title))
+            }
             Some(named) => (t!("Add {named} as context", named = named), Some(title)),
             None => (t!("Add \"{title}\" as context", title = title), None),
         }
@@ -767,19 +788,40 @@ pub fn drop_hint(words: &'static str, agent: &str, bench: &Workbench, cx: &App) 
         }))
 }
 
-/// A tag in the draft as a chip, with the glyph `mark` gives it.
+/// A tag in the draft as a chip, with the glyph `mark` gives it. `number` is where a picture
+/// stands among the files going.
 pub fn chip(
     bench: WeakEntity<Workbench>,
+    number: impl Fn(&Path, &App) -> Option<usize> + 'static,
 ) -> impl Fn(&InlineTokenContext, &mut Window, &mut App) -> gpui_kit::AnyElement {
-    move |token, _, cx| drawn_chip(token, &bench, cx).into_any_element()
+    move |token, _, cx| {
+        let picture = token.token().id().strip_prefix(IMAGE).map(Path::new);
+        let label = picture
+            .and_then(|path| Some(picture_label(number(path, cx)?, path).into()))
+            .unwrap_or_else(|| token.token().label().clone());
+        drawn_chip(token, &label, &bench, cx).into_any_element()
+    }
+}
+
+/// Where a picture stands among the files going with what `owner`'s composer holds.
+pub fn numbers(
+    owner: &str,
+    bench: WeakEntity<Workbench>,
+) -> impl Fn(&Path, &App) -> Option<usize> + 'static {
+    let owner = owner.to_owned();
+    move |path, cx| {
+        let bench = bench.upgrade()?;
+        bench.read(cx).composing(&owner)?.attachments.number(path)
+    }
 }
 
 fn drawn_chip(
     token: &InlineTokenContext,
+    label: &SharedString,
     bench: &WeakEntity<Workbench>,
     cx: &mut App,
 ) -> impl IntoElement {
-    let (key, title) = chip_words(token.token().id(), token.token().label());
+    let (key, title) = chip_words(token.token().id(), label);
     div().h(token.line_height()).flex().items_center().child(
         chip_face(
             key,
@@ -811,7 +853,13 @@ fn chip_face(
     cx: &App,
 ) -> Div {
     let t = Tokens::get(cx).clone();
+    let key_cell = match title.is_some() {
+        true => div().flex_none().child(key),
+        false => div().min_w_0().overflow_hidden().text_ellipsis().child(key),
+    };
     div()
+        .min_w_0()
+        .overflow_hidden()
         .pl(SPACE_1)
         .pr(SPACE_1H)
         .flex()
@@ -819,7 +867,7 @@ fn chip_face(
         .gap(px(5.))
         .rounded(theme::radius_2())
         .bg(if selected {
-            theme::over(
+            crate::see_through::over_tier(
                 Hsla {
                     a: 0.2,
                     ..t.text_primary
@@ -830,6 +878,9 @@ fn chip_face(
             t.surface_raised
         })
         .text_color(t.text_primary)
+        .font_weight(FontWeight::NORMAL)
+        .not_italic()
+        .letter_spacing(0.)
         .whitespace_nowrap()
         .child(
             div()
@@ -839,7 +890,7 @@ fn chip_face(
                 .justify_center()
                 .child(mark),
         )
-        .child(div().flex_none().child(key))
+        .child(key_cell)
         .when_some(title, |chip, title| {
             chip.child(
                 div()
@@ -885,7 +936,13 @@ pub(crate) fn agent_pill(
     let face = chip_face(key, title, false, agent.mark(size + 1., cx), cx)
         .flex_none()
         .text_size(theme::ui_text(size));
-    opens_agent(face, &agent.id, None, bench, cx)
+    opens_agent(
+        face,
+        &agent.id,
+        None,
+        lifted(Tokens::get(cx).surface_raised, cx),
+        bench,
+    )
 }
 
 /// The chip of the agent `id` named `name`: [`agent_pill`] while the window knows the agent,
@@ -919,20 +976,30 @@ pub(crate) fn unknown_agent_pill(
     let face = chip_face(format!("@{name}").into(), None, false, mark, cx)
         .flex_none()
         .text_size(theme::ui_text(size));
-    opens_agent(face, id, Some(from), bench, cx).into_any_element()
+    opens_agent(
+        face,
+        id,
+        Some(from),
+        lifted(Tokens::get(cx).surface_raised, cx),
+        bench,
+    )
+    .into_any_element()
 }
 
-/// A chip that opens `agent`'s chat, through `from` when given, lifting a step on hover.
+/// A step over `ground`.
+fn lifted(ground: Hsla, cx: &App) -> Hsla {
+    crate::see_through::over_tier(Tokens::get(cx).surface_active, ground)
+}
+
+/// A chip that opens `agent`'s chat, through `from` when given, with `hover` as its ground under the pointer.
 fn opens_agent(
     face: Div,
     agent: &str,
     from: Option<crate::core::Target>,
+    hover: Hsla,
     bench: &WeakEntity<Workbench>,
-    cx: &App,
 ) -> gpui_kit::Stateful<Div> {
     let (agent, bench) = (agent.to_owned(), bench.clone());
-    let t = Tokens::get(cx);
-    let hover = theme::over(t.surface_active, t.surface_raised);
     face.id(SharedString::from(format!("mention:{agent}")))
         .hover(move |chip| chip.bg(hover))
         .clicks(move |_, _, cx| {
@@ -946,10 +1013,30 @@ fn opens_agent(
         })
 }
 
-/// A sent message's look with the chips it wrote drawn in its text as the draft drew them.
+fn presses_file(face: Div, path: &str, file: &super::files::FilePressed) -> Div {
+    let (path, menu_path) = (path.to_owned(), path.to_owned());
+    let (file, menu) = (file.clone(), file.clone());
+    face.cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+            let press = match event.click_count > 1 {
+                true => FilePress::OpenTwice,
+                false => FilePress::Open,
+            };
+            file(&path, press, window, cx);
+        })
+        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+            menu(&menu_path, FilePress::Menu(event.position), window, cx);
+        })
+}
+
+/// A sent message's look with the chips it wrote drawn in its text as the draft drew them; one
+/// for a file opens it, and one for a reply shows what it quotes.
 pub fn with_chips(
     look: Rc<gpui_transcript::Style>,
     message: &ChatMessage,
+    agent: &str,
+    file: super::files::FilePressed,
+    bubble: Hsla,
     bench: &WeakEntity<Workbench>,
     window: &mut Window,
 ) -> Rc<gpui_transcript::Style> {
@@ -957,12 +1044,28 @@ pub fn with_chips(
     if mentions.is_empty() {
         return look;
     }
+    let reply: ReplyPressed = {
+        let (bench, agent, message) = (bench.clone(), agent.to_owned(), message.id.clone());
+        Rc::new(move |uri: &str, cx: &mut App| {
+            bench
+                .update(cx, |bench, cx| {
+                    bench.open_passage(&agent, &message, uri, cx)
+                })
+                .ok();
+        })
+    };
+    let site = ChipSite {
+        bubble: Some(bubble),
+        file: Some(file),
+        reply: Some(reply),
+    };
     let chips = (mentions.into_iter())
         .map(|mention| {
             mention_chip(
                 mention.written,
                 mention.id,
                 mention.label,
+                site.clone(),
                 &look,
                 bench,
                 window,
@@ -975,8 +1078,8 @@ pub fn with_chips(
     })
 }
 
-/// An agent's answer with each `@name` of an agent the app knows drawn as the chip the draft
-/// draws for it.
+/// An agent's answer with each `@name` of an agent the app knows — open or closed — drawn as the
+/// chip the draft draws for it.
 fn with_named_agents(
     look: Rc<gpui_transcript::Style>,
     message: &ChatMessage,
@@ -990,27 +1093,65 @@ fn with_named_agents(
             sikemux_view::chat::ChatPart::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
+        .collect();
+    with_agent_chips(look, &texts, &message.named, writer, bench, window, cx)
+}
+
+/// `look` with each `@name` in `texts` that matches an open agent (or a closed one in `named`)
+/// drawn as its clickable chip.
+pub(crate) fn with_agent_chips(
+    look: Rc<gpui_transcript::Style>,
+    texts: &[&str],
+    named: &[sikemux_view::chat::NamedAgent],
+    writer: &str,
+    bench: &WeakEntity<Workbench>,
+    window: &mut Window,
+    cx: &App,
+) -> Rc<gpui_transcript::Style> {
+    let texts: Vec<&str> = texts
+        .iter()
+        .copied()
         .filter(|text| text.contains('@'))
         .collect();
     let Some(strong) = bench.upgrade().filter(|_| !texts.is_empty()) else {
         return look;
     };
-    let chips: Vec<gpui_transcript::Chip> = named_agents(strong.read(cx), writer)
-        .into_iter()
-        .map(|(name, id)| (format!("@{name}"), id))
-        .filter(|(written, _)| texts.iter().any(|text| text.contains(written.as_str())))
-        .map(|(written, id)| {
-            mention_chip(
+    let read = strong.read(cx);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut chips: Vec<gpui_transcript::Chip> = look.chips.iter().cloned().collect();
+    for (name, id) in named_agents(read, writer) {
+        let written = format!("@{name}");
+        if texts.iter().any(|text| text.contains(written.as_str())) && seen.insert(written.clone())
+        {
+            chips.push(mention_chip(
                 written.clone(),
                 format!("{AGENT}{id}"),
                 written,
+                ChipSite::default(),
                 &look,
                 bench,
                 window,
-            )
-        })
-        .collect();
-    if chips.is_empty() {
+            ));
+        }
+    }
+    let from = read.chat_target(writer);
+    for agent in named {
+        let written = format!("@{}", agent.name);
+        if !texts.iter().any(|text| text.contains(written.as_str()))
+            || !seen.insert(written.clone())
+        {
+            continue;
+        }
+        chips.push(closed_agent_chip(
+            written,
+            agent.clone(),
+            from.clone(),
+            &look,
+            bench,
+            window,
+        ));
+    }
+    if chips.len() == look.chips.len() {
         return look;
     }
     Rc::new(gpui_transcript::Style {
@@ -1019,50 +1160,150 @@ fn with_named_agents(
     })
 }
 
-/// The chip drawn in a message's text in place of `written`, as the draft drew it; an agent's
-/// chip opens its chat.
-fn mention_chip(
+fn measure_chip_text(text: &str, size: Pixels, font: &SharedString, window: &mut Window) -> Pixels {
+    let mut style = window.text_style();
+    style.font_family = font.clone();
+    style.font_weight = FontWeight::NORMAL;
+    style.font_style = FontStyle::Normal;
+    style.letter_spacing = gpui::LetterSpacing::default();
+    let run = style.to_run(text.len());
+    window
+        .text_system()
+        .shape_line(text.to_owned().into(), size, &[run], None)
+        .width
+}
+
+/// The chip drawn in an answer's text for an agent resolved by the core that is no longer open;
+/// clicking it reopens that agent's chat.
+fn closed_agent_chip(
     written: String,
-    id: String,
-    label: String,
+    agent: sikemux_view::chat::NamedAgent,
+    from: crate::core::Target,
     look: &gpui_transcript::Style,
     bench: &WeakEntity<Workbench>,
     window: &mut Window,
 ) -> gpui_transcript::Chip {
     let (size, font) = (look.text_size, look.font.clone());
     let height = (size * look.line_height).floor() - px(4.);
-    let measure = |text: &str| {
-        let mut style = window.text_style();
-        style.font_family = font.clone();
-        let run = style.to_run(text.len());
-        window
-            .text_system()
-            .shape_line(text.to_owned().into(), size, &[run], None)
-            .width
-    };
+    let words = measure_chip_text(&written, size, &font, window);
+    let width = (words + px(CHIP_FRAME + 1.)).min(px(CHIP_WIDEST)).ceil();
+    let label: SharedString = written.clone().into();
+    let bench = bench.clone();
+    gpui_transcript::Chip {
+        written: written.into(),
+        width,
+        draw: Rc::new(move |_, cx| {
+            let tint = Tokens::get(cx).text_tertiary;
+            let glyph = if let Some(open) = bench
+                .upgrade()
+                .and_then(|strong| strong.read(cx).agent_by_id(&agent.agent_id))
+            {
+                open.mark(14., cx)
+            } else if agent.name == "Chief" {
+                crate::ui::chief_mark(14.)
+            } else if agent.face.is_some() || agent.cli.is_some() {
+                let cli = agent.cli.as_deref().unwrap_or_default();
+                crate::ui::still_mark(
+                    cli,
+                    agent.face.as_ref(),
+                    sikemux_wire::protocol::AgentGroup::Idle,
+                    14.,
+                    cx,
+                )
+            } else {
+                ui::icon(Icon::Agent, 13.)
+                    .text_color(tint)
+                    .into_any_element()
+            };
+            let face = chip_face(label.clone(), None, false, glyph, cx)
+                .w_full()
+                .h(height);
+            let face = opens_agent(
+                face,
+                &agent.agent_id,
+                Some(from.clone()),
+                lifted(Tokens::get(cx).surface_raised, cx),
+                &bench,
+            );
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .text_size(size)
+                .font_family(font.clone())
+                .child(face)
+                .into_any_element()
+        }),
+    }
+}
+
+type ReplyPressed = Rc<dyn Fn(&str, &mut App)>;
+
+/// The bubble a message's chips sit in, if any, and what they open.
+#[derive(Clone, Default)]
+struct ChipSite {
+    bubble: Option<Hsla>,
+    file: Option<super::files::FilePressed>,
+    reply: Option<ReplyPressed>,
+}
+
+/// The chip drawn in a message's text in place of `written`, as the draft drew it; an agent's
+/// chip opens its chat. In a `bubble` it's drawn a step over the bubble's own ground.
+fn mention_chip(
+    written: String,
+    id: String,
+    label: String,
+    site: ChipSite,
+    look: &gpui_transcript::Style,
+    bench: &WeakEntity<Workbench>,
+    window: &mut Window,
+) -> gpui_transcript::Chip {
+    let (size, font) = (look.text_size, look.font.clone());
+    let height = (size * look.line_height).floor() - px(4.);
     let (key, title) = chip_words(&id, &label.into());
-    let words = measure(&key)
-        + title
-            .as_ref()
-            .map_or(px(0.), |title| px(CHIP_TITLE_GAP) + measure(title));
+    let words = measure_chip_text(&key, size, &font, window)
+        + title.as_ref().map_or(px(0.), |title| {
+            px(CHIP_TITLE_GAP) + measure_chip_text(title, size, &font, window)
+        });
     let width = (words + px(CHIP_FRAME + 1.)).min(px(CHIP_WIDEST)).ceil();
     let bench = bench.clone();
     gpui_transcript::Chip {
         written: written.into(),
         width,
         draw: Rc::new(move |_, cx| {
+            let t = Tokens::get(cx);
+            let ground = site
+                .bubble
+                .map_or(t.surface_raised, |bubble| lifted(bubble, cx));
+            let hover = lifted(ground, cx);
             let face = chip_face(
                 key.clone(),
                 title.clone(),
                 false,
-                mark(&id, Tokens::get(cx).text_tertiary, &bench, cx),
+                mark(&id, t.text_tertiary, &bench, cx),
                 cx,
             )
             .w_full()
-            .h(height);
-            let face = match id.strip_prefix(AGENT) {
-                Some(agent) => opens_agent(face, agent, None, &bench, cx).into_any_element(),
-                None => face.into_any_element(),
+            .h(height)
+            .bg(ground);
+            let agent = id.strip_prefix(AGENT);
+            let file = id.strip_prefix(FILE).zip(site.file.as_ref());
+            let reply = (site.reply.clone()).filter(|_| id.starts_with(REPLY_URI));
+            let face = if let Some(agent) = agent {
+                opens_agent(face, agent, None, hover, &bench).into_any_element()
+            } else if let Some((path, file)) = file {
+                presses_file(face.hover(move |chip| chip.bg(hover)), path, file).into_any_element()
+            } else if let Some(reply) = reply {
+                let uri = id.clone();
+                face.id(SharedString::from(format!("mention:{id}")))
+                    .hover(move |chip| chip.bg(hover))
+                    .clicks(move |_, _, cx| {
+                        cx.stop_propagation();
+                        reply(&uri, cx);
+                    })
+                    .into_any_element()
+            } else {
+                face.into_any_element()
             };
             div()
                 .size_full()
@@ -1096,19 +1337,12 @@ pub fn with_why(
     }
     let (size, font) = (look.text_size, look.font.clone());
     let height = (size * look.line_height).floor() - px(4.);
-    let measure = |text: &str| {
-        let mut style = window.text_style();
-        style.font_family = look.font.clone();
-        let run = style.to_run(text.len());
-        window
-            .text_system()
-            .shape_line(text.to_owned().into(), size, &[run], None)
-            .width
-    };
     let chips: Vec<(String, gpui_transcript::Chip)> = (message.chips.iter())
         .map(|chip| {
             let (icon, key, title) = why_words(chip);
-            let words = measure(&key) + px(CHIP_TITLE_GAP) + measure(&title);
+            let words = measure_chip_text(&key, size, &font, window)
+                + px(CHIP_TITLE_GAP)
+                + measure_chip_text(&title, size, &font, window);
             let width = (words + px(CHIP_FRAME + 1.)).min(px(CHIP_WIDEST)).ceil();
             let (bench, font, open) = (bench.clone(), font.clone(), chip.open.clone());
             let id = SharedString::from(format!("why:{}", chip.href));
@@ -1206,7 +1440,7 @@ fn said_at(at: u64, time: bool) -> String {
 }
 
 /// Opens what a `why` chip names: the chat at the moment, the commit in Git, the Playbook's
-/// rules, or the chat of the agent that asked the call.
+/// rules, or the chat that shows the call.
 fn open_why(bench: &mut Workbench, open: WhyOpen, cx: &mut Context<Workbench>) {
     match open {
         WhyOpen::Chat { agent, feed, index } => {
@@ -1216,11 +1450,9 @@ fn open_why(bench: &mut Workbench, open: WhyOpen, cx: &mut Context<Workbench>) {
         WhyOpen::Commit { sha } => bench.open_commit(sha, cx),
         WhyOpen::Rule { .. } => bench.open_rules(),
         WhyOpen::Call { id } => {
-            let asker = bench
-                .call_at(&id)
-                .map(|(_, call)| call.asker.agent_id.clone());
-            if let Some(asker) = asker {
-                bench.bring_agent(&asker, cx).detach();
+            let desk = bench.call_at(&id).map(|(_, call)| call.desk().to_owned());
+            if let Some(desk) = desk {
+                bench.bring_agent(&desk, cx).detach();
             }
         }
         WhyOpen::Unknown => {}
@@ -1249,6 +1481,26 @@ fn mentions(message: &ChatMessage) -> Vec<Mention> {
     mentions_in(&message.spans)
 }
 
+/// What the person wrote in a message, with what it names as a draft's pills.
+pub(super) fn written_with_pills(message: &ChatMessage) -> InputContent {
+    let text = super::edit::written(message);
+    let mut at = 0;
+    let mut tokens = Vec::new();
+    for span in &message.spans {
+        let Some(found) = text.get(at..).and_then(|rest| rest.find(&span.text)) else {
+            continue;
+        };
+        let range = at + found..at + found + span.text.len();
+        at = range.end;
+        let mention = (span.chip.as_ref()).and_then(|chip| mention_of(&span.text, chip));
+        if let Some(mention) = mention {
+            let pill = InlineToken::new(mention.id, span.text.clone()).with_label(mention.label);
+            tokens.push((range, pill));
+        }
+    }
+    pills::with_tokens(text, tokens)
+}
+
 /// What `written` names of the files and context it went with, and of `agents`. A stash item is
 /// read here as the core reads a sent message.
 pub(crate) fn named(
@@ -1257,9 +1509,9 @@ pub(crate) fn named(
     context: &[SentContext],
     agents: &[(String, String)],
 ) -> Vec<Mention> {
-    mentions_in(&sikemux_fold::sent_spans(
+    mentions_in(&sikemux_view::sent::sent_spans(
         written,
-        sikemux_fold::SentNames {
+        sikemux_view::sent::SentNames {
             attachments,
             context,
             agents,
@@ -1302,6 +1554,11 @@ fn mention_of(written: &str, chip: &SentChip) -> Option<Mention> {
             "{TRACKED}pull:{}:{carried}",
             written.get(1..).unwrap_or_default()
         ),
+        SentChipKind::Reply => carried.clone(),
+        SentChipKind::Skill => format!(
+            "{SKILL}{}",
+            carried.strip_prefix(SKILL_URI).unwrap_or(&carried)
+        ),
         SentChipKind::Other => return None,
     };
     let label = match chip.kind {
@@ -1333,7 +1590,7 @@ fn chip_words(id: &str, label: &SharedString) -> (SharedString, Option<SharedStr
         return (label.clone(), None);
     }
     let bare = label
-        .strip_prefix(['@', '+', '/'])
+        .strip_prefix(['@', '+', '/', '$'])
         .map_or_else(|| label.clone(), |bare| bare.to_owned().into());
     (bare, None)
 }
@@ -1496,8 +1753,15 @@ pub(crate) fn context_chip(
                 .to_owned(),
         ),
         None if uri.starts_with(EARLIER_URI) => (Icon::Message, title.to_owned()),
+        None if uri.starts_with(ARTIFACT_URI) => (Icon::Presentation, title.to_owned()),
+        None if uri.starts_with(ELEMENT_URI) => (Icon::Focus, title.to_owned()),
+        None if uri.starts_with(CALL_URI) => (Icon::Bell, title.to_owned()),
         None if uri.starts_with(STASH_URI) => (Icon::Text, title.to_owned()),
         None if uri.starts_with(SIDE_URI) => (Icon::Message, title.to_owned()),
+        None if uri.starts_with(SKILL_URI) => (
+            Icon::Book,
+            uri.strip_prefix(SKILL_URI).unwrap_or(title).to_owned(),
+        ),
         None if web => (
             Icon::Globe,
             if title.is_empty() { uri } else { title }.to_owned(),
@@ -1505,10 +1769,17 @@ pub(crate) fn context_chip(
         None if title.is_empty() => (Icon::File, uri.to_owned()),
         None => (Icon::File, title.to_owned()),
     };
+    let tooltip = match uri.starts_with(ARTIFACT_URI)
+        || uri.starts_with(CALL_URI)
+        || uri.starts_with(ELEMENT_URI)
+    {
+        true => title.clone(),
+        false => uri.to_owned(),
+    };
     Attachment::new()
         .id(SharedString::from(id))
         .with_size(gpui_kit::component::Size::Small)
-        .tooltip(uri.to_owned())
+        .tooltip(tooltip)
         .media(AttachmentMedia::new().child(site_icon(uri, web, icon, asks, t)))
         .content(AttachmentContent::new().title(AttachmentTitle::new(title)))
 }
@@ -1558,6 +1829,8 @@ pub fn sent(
     message: &ChatMessage,
     open: impl Fn(PathBuf, &mut Window, &mut App) + Clone + 'static,
     file: super::files::FilePressed,
+    page: impl Fn(&str) -> super::page::Opens,
+    call: impl Fn(&str) -> Option<super::page::Opens>,
     cx: &App,
 ) -> Option<Div> {
     if message.attachments.is_empty() && message.context.is_empty() {
@@ -1565,11 +1838,12 @@ pub fn sent(
     }
     let t = Tokens::get(cx).clone();
     let written = super::edit::written(message);
-    let inline = mentions(message);
     let in_text = |carried: &str| {
-        inline
-            .iter()
-            .any(|mention| mention.carried == carried && !mention.id.starts_with(IMAGE))
+        let mut chips = message.spans.iter().filter_map(|span| span.chip.as_ref());
+        !is_image(Path::new(carried))
+            && chips.any(|chip| {
+                chip.carried.as_deref() == Some(carried) && chip.kind != SentChipKind::Other
+            })
     };
     let files = message
         .attachments
@@ -1596,13 +1870,24 @@ pub fn sent(
         .map(|(index, item)| {
             let quote = (item.quote.as_deref())
                 .map(|quote| quote.split_whitespace().collect::<Vec<_>>().join(" "));
-            context_chip(
+            let chip = context_chip(
                 format!("sent-context-{}-{index}", message.id),
                 &item.uri,
                 quote.as_deref().unwrap_or(&item.title),
                 None,
                 &t,
-            )
+            );
+            if let Some(id) = item.uri.strip_prefix(ARTIFACT_URI) {
+                let open = page(id);
+                chip.on_click(move |_, window, cx| open(window, cx))
+            } else if let Some(id) = item.uri.strip_prefix(CALL_URI) {
+                match call(id) {
+                    Some(open) => chip.on_click(move |_, window, cx| open(window, cx)),
+                    None => chip,
+                }
+            } else {
+                chip
+            }
         })
         .collect();
     let files: Vec<_> = files.collect();
@@ -1635,24 +1920,7 @@ fn carried(
 ) -> gpui_kit::AnyElement {
     let name = crate::ui::path::file_name(&path);
     if !is_image(&path) {
-        let (full, menu_full) = (
-            path.to_string_lossy().into_owned(),
-            path.to_string_lossy().into_owned(),
-        );
-        let menu_file = file.clone();
-        return div()
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-                let press = if event.click_count > 1 {
-                    FilePress::OpenTwice
-                } else {
-                    FilePress::Open
-                };
-                file(&full, press, window, cx);
-            })
-            .on_mouse_down(MouseButton::Right, move |event, window, cx| {
-                menu_file(&menu_full, FilePress::Menu(event.position), window, cx);
-            })
+        return presses_file(div(), &path.to_string_lossy(), &file)
             .child(framed(id, &path, None, name, t, cx))
             .into_any_element();
     }
@@ -1756,4 +2024,200 @@ pub fn file_pill(
         .child(icon)
         .child(name)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Bounds, Pixels, Render, TestAppContext};
+    use std::cell::RefCell;
+
+    const LONG_FILE: &str = "Kishore Gunalan - Yenvee Residency Rental Agreement.pdf";
+
+    struct ChipProbe {
+        width: Option<Pixels>,
+        label: SharedString,
+        pill: Rc<RefCell<Option<Bounds<Pixels>>>>,
+        children: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+    }
+
+    impl Render for ChipProbe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let pill_slot = self.pill.clone();
+            let children_slot = self.children.clone();
+            let face = chip_face(
+                self.label.clone(),
+                None,
+                false,
+                div().size(px(13.)).into_any_element(),
+                cx,
+            )
+            .when_some(self.width, |face, _| face.w_full())
+            .h(px(20.))
+            .on_children_prepainted(move |bounds, _, _| {
+                *children_slot.borrow_mut() = bounds;
+            });
+            div()
+                .when_some(self.width, |wrap, width| wrap.w(width))
+                .flex()
+                .items_center()
+                .on_children_prepainted(move |bounds, _, _| {
+                    *pill_slot.borrow_mut() = bounds.first().copied();
+                })
+                .child(face)
+        }
+    }
+
+    #[gpui::test]
+    fn long_filename_chip_stays_inside_its_pill(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(cx);
+        });
+        for limit in [px(CHIP_WIDEST), px(160.)] {
+            let pill = Rc::new(RefCell::new(None));
+            let children = Rc::new(RefCell::new(Vec::new()));
+            let probe = ChipProbe {
+                width: Some(limit),
+                label: LONG_FILE.into(),
+                pill: pill.clone(),
+                children: children.clone(),
+            };
+            let (_, cx) = cx.add_window_view(|_, _| probe);
+            cx.refresh().ok();
+            let pill = pill.borrow().expect("pill bounds");
+            let children = children.borrow();
+            assert_eq!(children.len(), 2, "mark and filename cell");
+            assert!(
+                pill.size.width <= limit,
+                "pill width {:?} exceeded limit {limit:?}",
+                pill.size.width
+            );
+            assert!(
+                children[1].right() <= pill.right(),
+                "filename cell right {:?} spilled past pill right {:?}",
+                children[1].right(),
+                pill.right()
+            );
+            assert!(
+                children[1].size.width > px(0.),
+                "filename cell should keep visible width"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn short_chip_keeps_its_natural_width_without_collapsing(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(cx);
+        });
+        let pill = Rc::new(RefCell::new(None));
+        let children = Rc::new(RefCell::new(Vec::new()));
+        let probe = ChipProbe {
+            width: None,
+            label: "main.rs".into(),
+            pill: pill.clone(),
+            children: children.clone(),
+        };
+        let (_, cx) = cx.add_window_view(|_, _| probe);
+        cx.refresh().ok();
+        let pill = pill.borrow().expect("pill bounds");
+        let children = children.borrow();
+        assert_eq!(children.len(), 2);
+        assert!(
+            children[1].size.width > px(20.),
+            "short label should keep its natural width, got {:?}",
+            children[1].size.width
+        );
+        assert!(pill.size.width > children[1].size.width);
+    }
+
+    #[gpui::test]
+    fn chip_inside_tracked_heading_matches_measured_width_without_clipping(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(cx);
+        });
+
+        struct HeadingChipProbe {
+            tracked: bool,
+            pill: Rc<RefCell<Option<Bounds<Pixels>>>>,
+            measured: Rc<RefCell<Option<Pixels>>>,
+        }
+
+        impl Render for HeadingChipProbe {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let font = SharedString::from(".SystemUIFont");
+                let size = px(14.5);
+                let words = measure_chip_text("@Chiaotzu", size, &font, window);
+                *self.measured.borrow_mut() = Some((words + px(CHIP_FRAME + 1.)).ceil());
+                let pill_slot = self.pill.clone();
+                let face = chip_face(
+                    "@Chiaotzu".into(),
+                    None,
+                    false,
+                    div().size(px(14.)).into_any_element(),
+                    cx,
+                )
+                .h(px(20.));
+                div()
+                    .when(self.tracked, |heading| {
+                        heading
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .letter_spacing(0.16)
+                            .italic()
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .text_size(size)
+                            .font_family(font)
+                            .on_children_prepainted(move |bounds, _, _| {
+                                *pill_slot.borrow_mut() = bounds.first().copied();
+                            })
+                            .child(face),
+                    )
+            }
+        }
+
+        let plain_pill = Rc::new(RefCell::new(None));
+        let plain_measured = Rc::new(RefCell::new(None));
+        let (_, plain_cx) = cx.add_window_view({
+            let (pill, measured) = (plain_pill.clone(), plain_measured.clone());
+            move |_, _| HeadingChipProbe {
+                tracked: false,
+                pill,
+                measured,
+            }
+        });
+        plain_cx.refresh().ok();
+
+        let heading_pill = Rc::new(RefCell::new(None));
+        let heading_measured = Rc::new(RefCell::new(None));
+        let (_, heading_cx) = cx.add_window_view({
+            let (pill, measured) = (heading_pill.clone(), heading_measured.clone());
+            move |_, _| HeadingChipProbe {
+                tracked: true,
+                pill,
+                measured,
+            }
+        });
+        heading_cx.refresh().ok();
+
+        let plain_w = plain_pill.borrow().expect("plain pill").size.width;
+        let heading_w = heading_pill.borrow().expect("heading pill").size.width;
+        let measured_w = heading_measured.borrow().expect("measured width");
+        assert!(
+            (heading_w - plain_w).abs() < px(0.5),
+            "chip width inside tracked heading ({heading_w:?}) should match plain chip ({plain_w:?})"
+        );
+        assert!(
+            heading_w <= measured_w,
+            "chip width ({heading_w:?}) should fit measured box ({measured_w:?}) without clipping"
+        );
+    }
 }

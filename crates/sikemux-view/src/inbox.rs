@@ -88,6 +88,8 @@ pub enum InboxKind {
     Question,
     /// An agent in a terminal waits for the person to type.
     Input,
+    /// The agent's chat holds a card with the connectors the person signs in to.
+    SignIn,
     /// Auto handed the card back, Sikemux holds the messages two agents
     /// keep sending each other, two agents keep changing the same lines, the
     /// project's check keeps failing, a rule or knowledge Sikemux keeps no
@@ -248,6 +250,8 @@ pub struct Inbox {
     /// When each project last logged a message between its agents, so a client
     /// showing that log reads it again.
     pub agent_messages: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rooms: BTreeMap<String, u64>,
     /// Agents on linked hosts working with agents here, each shown under its
     /// lead.
     pub remote_agents: Vec<RemoteAgent>,
@@ -272,6 +276,9 @@ pub struct Inbox {
     /// The latest moment of an agent's work a pane celebrates, as the theme sizes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moment: Option<Celebration>,
+    /// Projects whose non-chief open team has an agent needing the person, by project id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub team_needs_you: Vec<String>,
 }
 
 /// One moment of an agent's work worth a burst of sparks near the top right of its pane, or a
@@ -395,6 +402,8 @@ pub struct InLine {
 pub struct AgentRollup {
     pub group: AgentGroup,
     pub label: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub working: bool,
     pub subagents: u32,
     pub tasks: u32,
 }
@@ -413,6 +422,12 @@ pub struct RemoteAgent {
     pub host_id: String,
     /// Its host answers now.
     pub reachable: bool,
+    /// When this host last heard from it or its host, in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_heard: Option<u64>,
+    /// Elevated or severe host pressure summary and heaviest agent culprit, when hot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_hint: Option<String>,
 }
 
 /// What happened while the person was away.

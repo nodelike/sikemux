@@ -29,10 +29,10 @@ use crate::workbench::{Strip, Workbench};
 
 mod index;
 mod pages;
-pub(crate) use pages::session_sent;
+pub(crate) use pages::{account_dialog, session_sent};
 pub(crate) mod rows;
 
-pub use index::Page;
+pub use index::{Page, Sub};
 
 actions!(
     settings,
@@ -90,6 +90,8 @@ fn change<R>(
 /// page keeps between frames.
 pub struct Open {
     pub page: Page,
+    /// The view a row of the page opened in its place.
+    pub sub: Option<Sub>,
     search: Entity<InputState>,
     query: SharedString,
     chosen: usize,
@@ -122,6 +124,7 @@ fn behind(bench: &Workbench) -> Behind {
 pub fn open(bench: &mut Workbench, page: Page, window: &mut Window, cx: &mut Context<Workbench>) {
     let shown = change(bench, cx, |settings, _| {
         settings.page = page;
+        settings.sub = None;
         settings.query = SharedString::default();
         reveal(settings);
     });
@@ -141,6 +144,7 @@ pub fn open(bench: &mut Workbench, page: Page, window: &mut Window, cx: &mut Con
     search.update(cx, |search, cx| search.focus(window, cx));
     let open = Open {
         page,
+        sub: None,
         search,
         query: SharedString::default(),
         chosen: 0,
@@ -164,6 +168,26 @@ pub fn open(bench: &mut Workbench, page: Page, window: &mut Window, cx: &mut Con
         settings.update(cx, |_, cx| cx.notify())
     });
     cx.notify();
+}
+
+/// Shows `sub` in its page's place, or the page itself again when there is none.
+pub fn open_sub(bench: &Workbench, sub: Option<Sub>, cx: &mut App) {
+    change(bench, cx, |settings, _| {
+        if let Some(sub) = sub {
+            settings.page = sub.page();
+        }
+        settings.sub = sub;
+        settings.scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
+    });
+}
+
+/// Selects and expands a browser profile row if Settings → Browser profiles is open.
+pub fn select_browser_profile(
+    bench: &mut Workbench,
+    profile_id: String,
+    cx: &mut Context<Workbench>,
+) {
+    pages::select_browser_profile(bench, profile_id, cx);
 }
 
 /// Scrolls the list of pages so the page shown is in it: to its end for a page in the
@@ -194,12 +218,6 @@ pub fn close(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbe
 
 /// Closes Settings, leaving the keyboard to whatever the stage gives it next.
 fn leave(bench: &mut Workbench, cx: &mut Context<Workbench>) {
-    let editing = (bench.settings.read(cx).open.as_ref())
-        .and_then(|settings| settings.pages.appearance.as_ref())
-        .is_some_and(|appearance| appearance.editor.is_some());
-    if editing {
-        pages::theme_editor::wear_picked(bench);
-    }
     bench
         .settings
         .update(cx, |settings, _| settings.open = None);
@@ -249,7 +267,10 @@ pub fn before_shortcut(
     }
 }
 
-pub use pages::{devices_changed, plugins_changed, providers_changed, week_read};
+pub use pages::{
+    agent_vault_changed, devices_changed, plugins_changed, providers_changed, vault_changed,
+    week_read,
+};
 
 pub(crate) fn set(bench: &Workbench, change: PreferenceChange) {
     Target::here(&bench.asks).call_typed::<call::SetPreference>(change);
@@ -266,6 +287,7 @@ pub fn open_at(
     open(bench, page, window, cx);
     let entry = index::Entry {
         page,
+        sub: None,
         section,
         label: section,
         keywords: "",
@@ -283,6 +305,10 @@ fn go_to(
 ) {
     let shown = change(bench, cx, |settings, cx| {
         settings.page = entry.page;
+        settings.sub = entry.sub;
+        if entry.page == Page::Vault {
+            pages::vault::show_section(&mut settings.pages, entry.section);
+        }
         settings.query = SharedString::default();
         reveal(settings);
         if entry.shortcut.is_some() {
@@ -290,7 +316,6 @@ fn go_to(
             settings.pages.keybindings = None;
         }
         settings.flash = Some((entry.section, Instant::now()));
-        settings.pages.advanced |= pages::folded(entry.section);
         settings
             .search
             .update(cx, |search, cx| search.set_value("", window, cx));
@@ -328,13 +353,13 @@ pub fn view(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> 
         cx.set_global(rows::Shown(page.name()));
         cx.set_global(rows::Reveal(wanted));
         pages::prepare(bench, page, window, cx);
-        dialogs = pages::dialogs(bench, &this, window, cx);
+        dialogs = pages::dialogs(bench, &this, cx);
     }
     let Some(settings) = bench.settings.read(cx).open.as_ref() else {
         return div().into_any_element();
     };
     let t = Tokens::get(cx).clone();
-    let found = index::search(&settings.query, cx);
+    let found = index::search(&settings.query, bench, cx);
     let searching = !settings.query.trim().is_empty();
     let close_keys = crate::keymap::hint(actions::ToggleSettings::ID, cx)
         .map_or_else(|| "Esc".to_owned(), |keys| t!("Esc / {keys}", keys = keys));
@@ -375,7 +400,6 @@ pub fn view(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> 
     };
     let nav = index::GROUPS
         .iter()
-        .filter(|(_, pages)| pages.iter().any(|page| page.here()))
         .enumerate()
         .map(|(at, (group, pages))| {
             div()
@@ -393,13 +417,7 @@ pub fn view(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> 
                         .child(ui::caps(crate::i18n::tr(group), cx))
                         .child(div().flex_1().h(px(1.)).bg(t.border)),
                 )
-                .children(
-                    pages
-                        .iter()
-                        .copied()
-                        .filter(|page| page.here())
-                        .map(page_row),
-                )
+                .children(pages.iter().copied().map(page_row))
         });
 
     let account = bench.this_view().and_then(|view| view.account.as_deref());
@@ -491,14 +509,14 @@ pub fn view(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> 
                 }))
                 .on_action(window.listener_for(&this, |bench, _: &ResultDown, _, cx| {
                     change(bench, cx, |settings, cx| {
-                        let found = index::search(&settings.query, cx).len();
+                        let found = index::search(&settings.query, bench, cx).len();
                         settings.chosen = (settings.chosen + 1).min(found.saturating_sub(1));
                     });
                 }))
                 .on_action(
                     window.listener_for(&this, |bench, _: &OpenResult, window, cx| {
                         let chosen = bench.settings.read(cx).open.as_ref().and_then(|settings| {
-                            index::search(&settings.query, cx)
+                            index::search(&settings.query, bench, cx)
                                 .get(settings.chosen)
                                 .copied()
                         });
@@ -547,26 +565,60 @@ pub fn view(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> 
                 count => t!("{count} places match", count = count).into(),
             },
         ),
-        false => (
-            crate::i18n::tr(settings.page.name()).into(),
-            crate::i18n::tr(settings.page.about()).into(),
-        ),
-    };
-    let header = div().flex().items_start().gap(SPACE_3).pb(SPACE_0).child(
-        div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(SPACE_1)
-            .child(ui::text(title, TEXT_XL, FontWeight::SEMIBOLD).text_color(t.text_primary))
-            .child(
-                div()
-                    .text_size(crate::theme::ui_text(TEXT_XS_H))
-                    .text_color(t.text_secondary)
-                    .child(about),
+        false => match settings.sub {
+            Some(sub) => (crate::i18n::tr(sub.name()).into(), SharedString::default()),
+            None => (
+                crate::i18n::tr(settings.page.name()).into(),
+                crate::i18n::tr(settings.page.about()).into(),
             ),
-    );
+        },
+    };
+    let back = (!searching).then_some(settings.sub).flatten().map(|_| {
+        let this = this.clone();
+        div()
+            .id("settings-back")
+            .flex()
+            .items_center()
+            .gap(SPACE_1)
+            .mb(SPACE_1)
+            .cursor_pointer()
+            .text_size(crate::theme::ui_text(TEXT_XS_H))
+            .text_color(t.text_secondary)
+            .hover(|style| style.text_color(t.text_primary))
+            .clicks(move |_, _, cx| this.update(cx, |bench, cx| open_sub(bench, None, cx)))
+            .child(ui::icon(Icon::Chevron, 12.).with_transformation(
+                gpui_kit::Transformation::rotate(gpui_kit::radians(std::f32::consts::PI)),
+            ))
+            .child(crate::i18n::tr(settings.page.name()))
+    });
+    let header_action = (!searching)
+        .then(|| pages::header_action(bench, settings.page, settings.sub, &this, cx))
+        .flatten();
+    let header = div()
+        .flex()
+        .items_start()
+        .justify_between()
+        .gap(SPACE_3)
+        .pb(SPACE_0)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(SPACE_1)
+                .children(back)
+                .child(ui::text(title, TEXT_XL, FontWeight::SEMIBOLD).text_color(t.text_primary))
+                .when(!about.is_empty(), |header| {
+                    header.child(
+                        div()
+                            .text_size(crate::theme::ui_text(TEXT_XS_H))
+                            .text_color(t.text_secondary)
+                            .child(about),
+                    )
+                }),
+        )
+        .children(header_action.map(|action| div().flex_none().pt(px(2.)).child(action)));
     let close_button = {
         let this = this.clone();
         ui::IconButton::new(
@@ -617,7 +669,7 @@ pub fn view(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> 
                             .child(format!(
                                 "{} › {}",
                                 crate::i18n::tr(entry.page.name()),
-                                crate::i18n::tr(entry.section)
+                                crate::i18n::tr(entry.sub.map_or(entry.section, Sub::name))
                             )),
                     )
             }))

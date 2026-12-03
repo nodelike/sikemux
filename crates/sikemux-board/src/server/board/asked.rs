@@ -28,6 +28,8 @@ pub struct Asked {
     pub in_turn: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub owners: Vec<Holder>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_owners: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nobody_since: Option<u64>,
     /// The `nobody_since` its project's chief was last told of.
@@ -36,6 +38,9 @@ pub struct Asked {
     /// The commit its holder made for it, on the project's branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
+    /// The holder that let go of it once its own commit for it landed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landed_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

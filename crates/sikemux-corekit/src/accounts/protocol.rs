@@ -18,6 +18,8 @@ pub struct Account {
     pub staff: Staff,
     /// The plan the account holds, its own or through a seat; plan.changed says when it changes.
     pub plan: PlanId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team: Option<TeamAccess>,
 }
 
 /// Every device is revoked and every token refused from the moment this is answered, except to read or restore the account. Signing in again before deletesAt can restore it.
@@ -138,9 +140,6 @@ pub struct Allowance {
     /// For a person: the orgs whose paid Team plan they hold a seat in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seat_orgs: Option<Vec<OrgId>>,
-    /// For a person holding the plan as a gift, with nothing paid: when it ends.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gift_ends: Option<String>,
 }
 
 /// The body of every response that is not a success.
@@ -221,11 +220,9 @@ pub struct BillingOverview {
     pub card: Option<PaymentCard>,
 }
 
-/// Who a product may be bought by: a person, an org, or either.
+/// Who a product may be bought by: an org, or either a person or an org.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BillingPayer {
-    #[serde(rename = "person")]
-    Person,
     #[serde(rename = "org")]
     Org,
     #[serde(rename = "either")]
@@ -270,8 +267,6 @@ pub struct BillingProduct {
 /// What can be bought: a plan, or one of the Shed's boxes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BillingProductId {
-    #[serde(rename = "pro")]
-    Pro,
     #[serde(rename = "team")]
     Team,
     #[serde(rename = "shed")]
@@ -297,11 +292,9 @@ pub enum BillingProductKind {
     Unknown,
 }
 
-/// What the quantity counts: the one account, a seat in an org, or a box.
+/// What the quantity counts: a seat in an org, or a box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BillingUnit {
-    #[serde(rename = "account")]
-    Account,
     #[serde(rename = "seat")]
     Seat,
     #[serde(rename = "box")]
@@ -618,6 +611,27 @@ pub enum FoldWhy {
     Unknown,
 }
 
+/// Which releases a host follows, as chosen on it. Staff follows every build of main.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FollowedChannel {
+    #[serde(rename = "stable")]
+    Stable,
+    #[serde(rename = "nightly")]
+    Nightly,
+    #[serde(rename = "staff")]
+    Staff,
+    /// A value added after this build, which it cannot act on.
+    #[serde(other)]
+    Unknown,
+}
+
+/// What a host says about the releases it follows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FollowedReleases {
+    pub channel: FollowedChannel,
+}
+
 /// Whether the API can serve requests, and which build is answering.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -653,9 +667,6 @@ pub struct Invoice {
     /// A refund was asked of the provider, which has not made it yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refund_requested_at: Option<String>,
-    /// What the provider paid back of a payment it did not refund in full, such as the unused days of a Pro paused for a seat.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub partly_refunded: Option<Money>,
     /// Only on a plan's first payment, while the plan may still be refunded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refundable_until: Option<String>,
@@ -663,7 +674,7 @@ pub struct Invoice {
 
 pub type InvoiceId = String;
 
-/// One product a payment was for, and how many accounts, seats or boxes of it the subscription held after it.
+/// One product a payment was for, and how many seats or boxes of it the subscription held after it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InvoiceLine {
@@ -1027,6 +1038,12 @@ pub struct Org {
     pub role: OrgRole,
     pub seats: OrgSeats,
     pub created_at: String,
+    /// Only true: the org has its seats free while Team is in preview.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<bool>,
+    /// Only when the org has a logo, which GET /v1/orgs/{orgId}/logo answers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logo: Option<OrgLogoId>,
 }
 
 /// What happened. ownership is handed over when role_changed has to: owner.
@@ -1034,6 +1051,12 @@ pub struct Org {
 pub enum OrgAuditAction {
     #[serde(rename = "created")]
     Created,
+    #[serde(rename = "renamed")]
+    Renamed,
+    #[serde(rename = "logo_changed")]
+    LogoChanged,
+    #[serde(rename = "logo_removed")]
+    LogoRemoved,
     #[serde(rename = "joined")]
     Joined,
     #[serde(rename = "left")]
@@ -1119,7 +1142,10 @@ pub struct OrgAuditEntry {
     /// The team's name at the time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub team: Option<OrgTeamName>,
-    /// A renamed team's old name.
+    /// What the org was renamed to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<OrgName>,
+    /// A renamed org or team's old name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_name: Option<OrgTeamName>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1267,6 +1293,12 @@ pub struct OrgInvite {
     pub id: OrgInviteId,
     /// The role whoever accepts it joins with.
     pub role: OrgRole,
+    /// The address the invite was emailed to; omitted for a link-only invite.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    /// When the invite email was last sent; omitted for a link-only invite.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sent_at: Option<String>,
     /// The name of who sent it, from their sign-in; null when it has none or cannot be read right now.
     pub invited_by: Option<String>,
     pub created_at: String,
@@ -1277,9 +1309,12 @@ pub struct OrgInvite {
 #[serde(rename_all = "camelCase")]
 pub struct OrgInviteCreate {
     pub role: OrgRole,
+    /// Email the invite to this address. Omit to make a shareable link without sending mail.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
 }
 
-/// A new invite. Nothing is sent: the inviter copies the link and passes it on. The link is shown only now; it works once, for 7 days.
+/// A new or resent invite. When created with an email, Sikemux emails the link as well; the link is shown only now and works once, for 7 days.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrgInviteCreated {
@@ -1334,6 +1369,9 @@ pub struct OrgList {
     pub orgs: Vec<Org>,
 }
 
+/// A logo's id, a UUID in lowercase: a new picture has a new one.
+pub type OrgLogoId = String;
+
 /// Someone in the org. name and imageUrl come from their sign-in, and are null when it has none or cannot be read right now.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1342,6 +1380,8 @@ pub struct OrgMember {
     pub role: OrgRole,
     pub name: Option<String>,
     pub image_url: Option<String>,
+    /// What their picture is drawn from when they have no imageUrl: a short hash of their account, the same in every org and for everyone who sees them.
+    pub avatar_seed: String,
     pub joined_at: String,
     /// True on the row of the person asking.
     pub you: bool,
@@ -1367,6 +1407,12 @@ pub struct OrgMembership {
     pub role: OrgRole,
     pub plan: OrgPlan,
     pub policy: OrgPolicy,
+    /// Only true: the org has its seats free while Team is in preview.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<bool>,
+    /// Only true: the host keeps what it holds of the org and shows nothing of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<bool>,
 }
 
 /// The orgs the account is in, oldest first. orgs.changed says when to read it again.
@@ -1533,6 +1579,102 @@ pub enum PaddleEnvironment {
     Unknown,
 }
 
+/// An opaque asset identifier inside a chunked shared page.
+pub type PageAssetId = String;
+
+/// A short-lived presigned R2 GET URL for a chunked-AEAD asset.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageAssetUrl {
+    pub url: String,
+    /// When the presigned URL expires, in Unix milliseconds.
+    pub expires_at: i64,
+}
+
+/// A shared page's id: 16 random bytes the host picks, in unpadded base64url.
+pub type PageId = String;
+
+/// A page the host shared. Its HTML is sealed with the key in the link, so the server cannot read it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageShare {
+    pub id: PageId,
+    /// When the link stops working, in Unix milliseconds.
+    pub expires_at: i64,
+    /// How many times a viewer has opened the page.
+    pub views: i64,
+}
+
+/// A shared page as it stands, and whether the host stopped it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageShareState {
+    pub id: PageId,
+    /// When the link stops or stopped working, in Unix milliseconds.
+    pub expires_at: i64,
+    pub views: i64,
+    /// The host stopped sharing it. An expired page is not ended; its expiresAt is past.
+    pub ended: bool,
+}
+
+/// A chunked-AEAD asset to upload directly to R2 for a shared page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageUploadAssetInput {
+    pub id: PageAssetId,
+    /// Encrypted ciphertext byte length of the asset.
+    pub size: i64,
+}
+
+/// A presigned R2 PUT URL for one chunked-AEAD asset.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageUploadAssetTarget {
+    pub id: PageAssetId,
+    pub url: String,
+    pub content_type: String,
+}
+
+/// Presigned R2 PUT targets for a shared page manifest and its encrypted assets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageUploadSession {
+    pub revision: PageId,
+    /// When the presigned upload session expires, in Unix milliseconds.
+    pub expires_at: i64,
+    pub manifest: PageUploadTarget,
+    pub assets: Vec<PageUploadAssetTarget>,
+}
+
+/// Starts a direct-to-R2 upload session for a shared page and its chunked assets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageUploadStartRequest {
+    /// SHA-256 hex of the viewer proof derived from the link key.
+    pub viewer_check: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anyone: Option<bool>,
+    /// When the share link stops working, in Unix milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_by: Option<String>,
+    /// Byte length of the sealed manifest text to upload directly to R2.
+    pub manifest_size: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assets: Option<Vec<PageUploadAssetInput>>,
+}
+
+/// A presigned R2 PUT URL for uploading a sealed object.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageUploadTarget {
+    pub url: String,
+    pub content_type: String,
+}
+
 /// The card a payer pays with, as the provider shows it. Nothing more of a card is ever sent or kept.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1571,7 +1713,7 @@ pub struct PeerTicketRequest {
     pub host: DeviceKey,
 }
 
-/// Something a paid plan includes. Free's are everyone's and are not listed.
+/// Something a plan includes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PlanFeature {
     #[serde(rename = "sync")]
@@ -1608,8 +1750,6 @@ pub enum PlanFeature {
 pub enum PlanId {
     #[serde(rename = "free")]
     Free,
-    #[serde(rename = "pro")]
-    Pro,
     #[serde(rename = "team")]
     Team,
     /// A value added after this build, which it cannot act on.
@@ -1774,17 +1914,6 @@ pub struct ScheduledChange {
     pub product: BillingProductId,
     pub interval: BillingInterval,
     pub quantity: i64,
-}
-
-/// A person's own Pro, paused at the provider while a seat in an org includes Pro, so it is never paid twice. Its status stays active: the paid time it had left is kept and counts as Pro once no seat does.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SeatPause {
-    /// The names of the orgs whose seat includes Pro now. Empty once the last seat ended and the kept time is running.
-    pub orgs: Vec<String>,
-    /// Once no seat includes Pro: when the kept time runs out and the provider bills a new period.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub resumes_at: Option<String>,
 }
 
 /// A project a teammate shares with the org, and the host to ask for its record.
@@ -2112,8 +2241,6 @@ pub struct Subscription {
     /// What the refund returns, or returns once paid: every payment on the plan in its first refundDays.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refund_amount: Option<Money>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub seat_pause: Option<SeatPause>,
 }
 
 /// A new quantity, product or interval, now with the rest of the period charged or credited, or from the next renewal. Plans change only to another of the same kind: a Shed box to another Shed box.
@@ -2142,6 +2269,22 @@ pub enum SubscriptionStatus {
     Lapsed,
     #[serde(rename = "ended")]
     Ended,
+    /// A value added after this build, which it cannot act on.
+    #[serde(other)]
+    Unknown,
+}
+
+/// How far Team is open to the account. sold: to start by paying; preview: to start free; kept: not open, but the account is in an org it can read, hand over and leave; shut: not open, and nothing of it is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TeamAccess {
+    #[serde(rename = "sold")]
+    Sold,
+    #[serde(rename = "preview")]
+    Preview,
+    #[serde(rename = "kept")]
+    Kept,
+    #[serde(rename = "shut")]
+    Shut,
     /// A value added after this build, which it cannot act on.
     #[serde(other)]
     Unknown,
@@ -2246,6 +2389,8 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "FoldSecret" => through::<FoldSecret>(json),
         "FoldStart" => through::<FoldStart>(json),
         "FoldWhy" => through::<FoldWhy>(json),
+        "FollowedChannel" => through::<FollowedChannel>(json),
+        "FollowedReleases" => through::<FollowedReleases>(json),
         "Health" => through::<Health>(json),
         "HealthStatus" => through::<HealthStatus>(json),
         "Invoice" => through::<Invoice>(json),
@@ -2307,6 +2452,7 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "OrgJoin" => through::<OrgJoin>(json),
         "OrgJoinedVia" => through::<OrgJoinedVia>(json),
         "OrgList" => through::<OrgList>(json),
+        "OrgLogoId" => through::<OrgLogoId>(json),
         "OrgMember" => through::<OrgMember>(json),
         "OrgMemberId" => through::<OrgMemberId>(json),
         "OrgMemberList" => through::<OrgMemberList>(json),
@@ -2331,6 +2477,16 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "OrgTeamRename" => through::<OrgTeamRename>(json),
         "PaddleCheckout" => through::<PaddleCheckout>(json),
         "PaddleEnvironment" => through::<PaddleEnvironment>(json),
+        "PageAssetId" => through::<PageAssetId>(json),
+        "PageAssetUrl" => through::<PageAssetUrl>(json),
+        "PageId" => through::<PageId>(json),
+        "PageShare" => through::<PageShare>(json),
+        "PageShareState" => through::<PageShareState>(json),
+        "PageUploadAssetInput" => through::<PageUploadAssetInput>(json),
+        "PageUploadAssetTarget" => through::<PageUploadAssetTarget>(json),
+        "PageUploadSession" => through::<PageUploadSession>(json),
+        "PageUploadStartRequest" => through::<PageUploadStartRequest>(json),
+        "PageUploadTarget" => through::<PageUploadTarget>(json),
         "PaymentCard" => through::<PaymentCard>(json),
         "PeerTicket" => through::<PeerTicket>(json),
         "PeerTicketRequest" => through::<PeerTicketRequest>(json),
@@ -2351,7 +2507,6 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "ReviewSignIn" => through::<ReviewSignIn>(json),
         "ReviewSignInRequest" => through::<ReviewSignInRequest>(json),
         "ScheduledChange" => through::<ScheduledChange>(json),
-        "SeatPause" => through::<SeatPause>(json),
         "SharedProject" => through::<SharedProject>(json),
         "ShareMember" => through::<ShareMember>(json),
         "ShareMove" => through::<ShareMove>(json),
@@ -2384,6 +2539,7 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "SubscriptionChange" => through::<SubscriptionChange>(json),
         "SubscriptionId" => through::<SubscriptionId>(json),
         "SubscriptionStatus" => through::<SubscriptionStatus>(json),
+        "TeamAccess" => through::<TeamAccess>(json),
         "WorkAddress" => through::<WorkAddress>(json),
         "WorkAddressList" => through::<WorkAddressList>(json),
         "WorkAddressProven" => through::<WorkAddressProven>(json),

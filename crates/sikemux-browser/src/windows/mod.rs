@@ -37,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
 };
 
-use crate::tab::{ParentView, TabSpec};
+use crate::tab::{ParentView, ProfileStore, TabSpec};
 use crate::{DocumentEvent, PageLoad, TabEvents, TabStall, PARKED_ORIGIN};
 pub use ui::run_pages_on_this_thread;
 use ui::{on_ui, OnUi};
@@ -155,15 +155,19 @@ impl Drop for Held {
 /// A tab's page: its WebView2 and the clip window it sits in.
 #[derive(Clone)]
 pub struct Page {
+    pub(crate) tab_id: String,
     pub(crate) controller: ICoreWebView2Controller,
     pub(crate) webview: ICoreWebView2,
     clip: Clip,
     /// The page's helper world, and the document it was made for.
     pub(crate) helper: Arc<Mutex<Option<(String, i64)>>>,
+    pub(crate) pending_evals: Arc<page::PendingEvals>,
 }
 
 impl Page {
     fn close(&self) {
+        dialogs::forget(&self.tab_id);
+        self.pending_evals.abort("the tab went away");
         // SAFETY: on the window's thread, with the page's own live objects.
         unsafe {
             let _ = self.controller.Close();
@@ -384,7 +388,19 @@ struct Opening {
     user_agent: String,
     size: (f64, f64),
     private: bool,
+    store: ProfileStore,
     events: Arc<dyn TabEvents>,
+}
+
+pub fn clear_data(profile: ProfileStore) {
+    if let (ProfileStore::Named(uuid), Some(root)) = (profile, profile_folder()) {
+        let dir = root.join("EBWebView").join(format!("p-{}", uuid.simple()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+pub fn remove_data_store(profile: ProfileStore) {
+    clear_data(profile);
 }
 
 impl Tab {
@@ -413,6 +429,7 @@ impl Tab {
             user_agent: spec.user_agent.to_owned(),
             size: spec.size,
             private: spec.private,
+            store: spec.store,
             events,
         });
         on_ui(move || {
@@ -549,6 +566,10 @@ fn make_controller(
             .CreateCoreWebView2ControllerOptions()
             .map_err(|error| error.message())?;
         let _ = options.SetIsInPrivateModeEnabled(opening.private);
+        if let ProfileStore::Named(uuid) = opening.store {
+            let name = HSTRING::from(format!("p-{}", uuid.simple()));
+            let _ = options.SetProfileName(&name);
+        }
         if let (Some([r, g, b]), Ok(colored)) = (
             opening.parent.ground,
             options.cast::<ICoreWebView2ControllerOptions3>(),
@@ -593,10 +614,12 @@ fn set_up(
     // SAFETY: on the window's thread, with the controller just made.
     let webview = unsafe { controller.CoreWebView2() }.map_err(|error| error.message())?;
     let page = Page {
+        tab_id: opening.tab_id.clone(),
         controller,
         webview,
         clip,
         helper: Arc::default(),
+        pending_evals: Arc::default(),
     };
     // SAFETY: on the window's thread, with the page's live objects.
     unsafe {
@@ -653,6 +676,8 @@ fn listen(
     // SAFETY: registers handlers on the live webview, on the window's thread; each runs there.
     unsafe {
         let starting = events.clone();
+        let nav_evals = page.pending_evals.clone();
+        let nav_helper = page.helper.clone();
         webview
             .add_NavigationStarting(
                 &NavigationStartingEventHandler::create(Box::new(move |webview, args| {
@@ -665,6 +690,8 @@ fn listen(
                     if !starting.may_load(&url) {
                         return args.SetCancel(true);
                     }
+                    *nav_helper.locked() = None;
+                    nav_evals.abort(crate::native::EVAL_NAVIGATED);
                     let mut navigation = 0;
                     args.NavigationId(&mut navigation)?;
                     starting.document(DocumentEvent::Started {
@@ -712,7 +739,9 @@ fn listen(
                         args.WebErrorStatus(&mut error)?;
                         completed.document(DocumentEvent::Failed {
                             navigation,
+                            url: (!url.is_empty()).then_some(url.clone()),
                             error: format!("the page did not load (WebView2 error {})", error.0),
+                            provisional: true,
                         });
                     }
                     let (can_go_back, can_go_forward) = history(&webview);
@@ -785,6 +814,7 @@ fn listen(
             )
             .map_err(|error| error.message())?;
         let failing = events.clone();
+        let crash_evals = page.pending_evals.clone();
         webview
             .add_ProcessFailed(
                 &ProcessFailedEventHandler::create(Box::new(move |_, args| {
@@ -796,6 +826,7 @@ fn listen(
                         } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
                             || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED
                         {
+                            crash_evals.abort("the tab's page crashed while the script ran");
                             failing.health(Some(TabStall::Crashed));
                         }
                     }
@@ -818,7 +849,7 @@ fn listen(
                 )
                 .map_err(|error| error.message())?;
         }
-        page::listen_for_shortcuts(page, agent_id, tab_id)?;
+        page::listen_for_shortcuts(page, agent_id, tab_id, events.clone())?;
         dialogs::listen(page, tab_id, events)?;
     }
     Ok(())

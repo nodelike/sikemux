@@ -328,6 +328,7 @@ pub(super) fn lead_moved_here(
         status: AgentStatus::Working,
         said: None,
         active_at: None,
+        last_heard: None,
         repo: Some(project.path),
         landed: None,
         landed_head: None,

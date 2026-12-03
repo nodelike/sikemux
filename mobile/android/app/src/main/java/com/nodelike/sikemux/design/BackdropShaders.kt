@@ -1,0 +1,99 @@
+package com.nodelike.sikemux.design
+
+internal const val BACKDROP_PICTURE_AGSL = """
+uniform shader uAtlas;
+uniform float2 uSize;
+uniform float uDensity;
+uniform float2 uAtlasSize;
+uniform float uAspect;
+uniform float uDotSize;
+uniform float uPattern;
+uniform float uContrast;
+uniform float uBrightness;
+uniform float uGlow;
+uniform float uOwnColours;
+uniform float uFull;
+uniform float uStrength;
+uniform half4 uDark;
+uniform half4 uMiddle;
+uniform half4 uLight;
+
+float bayer2(float2 cell) {
+    float2 p = floor(fract(floor(cell) * 0.5) * 2.0);
+    return (abs(p.x - p.y) * 2.0 + p.y) * 0.25;
+}
+
+float bayer4(float2 cell) {
+    float2 c = floor(cell);
+    return bayer2(c) + bayer2(floor(c * 0.5)) * 0.25;
+}
+
+float bayer8(float2 cell) {
+    float2 c = floor(cell);
+    return bayer4(c) + bayer2(floor(c * 0.25)) * 0.0625;
+}
+
+float thresholdAt(float2 cell, float pattern) {
+    if (pattern > 6.0) return bayer8(cell);
+    if (pattern > 3.0) return bayer4(cell);
+    if (pattern > 1.0) return bayer2(cell);
+    return fract(sin(dot(floor(cell), float2(12.9898, 78.233))) * 43758.547);
+}
+
+float2 pictureCover(float2 point, float2 size, float aspect) {
+    float2 covered = max(size.x / aspect, size.y) * float2(aspect, 1.0);
+    float2 at = (point / covered) + 0.5;
+    return float2(at.x, 1.0 - at.y);
+}
+
+float2 inHalf(float2 at) {
+    return clamp(at, 0.002, 0.998);
+}
+
+float pictureFade(float down) {
+    if (down < 0.4) return mix(1.0, 0.45, down / 0.4);
+    if (down < 0.76) return mix(0.45, 0.08, (down - 0.4) / 0.36);
+    return mix(0.08, 0.0, min((down - 0.76) / 0.24, 1.0));
+}
+
+half4 main(float2 fragCoord) {
+    float2 dp = fragCoord / max(uDensity, 1.0);
+    float2 point = float2(dp.x, uSize.y - dp.y) - 0.5 * uSize;
+    float2 dotted = (floor(point / uDotSize) + 0.5) * uDotSize;
+    float2 uv = inHalf(pictureCover(dotted, uSize, uAspect));
+    float2 picCoord = float2(uv.x * uAtlasSize.x, (uv.y * 0.5) * uAtlasSize.y);
+    float3 texel = float3(uAtlas.eval(picCoord).rgb);
+
+    float2 glowUv = inHalf(pictureCover(point, uSize, uAspect));
+    float2 glowCoord = float2(glowUv.x * uAtlasSize.x, (0.5 + glowUv.y * 0.5) * uAtlasSize.y);
+    float glowing = float(uAtlas.eval(glowCoord).r);
+
+    float shown = (uFull > 0.5 ? 1.0 : pictureFade(dp.y / max(uSize.y, 1.0))) * uStrength;
+    float2 cell = point / max(uDotSize, 1.0);
+    float raw = dot(float3(0.2126, 0.7152, 0.0722), texel);
+    float lum = clamp(((raw - 0.5) * (1.0 + uContrast) + 0.5) + 0.5 * uBrightness, 0.0, 1.0);
+    float t = thresholdAt(cell, uPattern);
+    float3 own = texel / max(raw, 0.04);
+
+    float3 colour;
+    float opacity;
+    if (uOwnColours > 0.5) {
+        float steps = floor(clamp(lum + (t - 0.5) / 4.0, 0.0, 1.0) * 4.0 + 0.5) / 4.0;
+        colour = own * steps;
+        opacity = steps;
+    } else {
+        float along = lum * 2.0;
+        float lower = min(floor(along), 1.0);
+        float chosen = lower + step(t, along - lower);
+        half4 picked = chosen < 0.5 ? uDark : (chosen < 1.5 ? uMiddle : uLight);
+        colour = float3(picked.rgb);
+        opacity = picked.a > 0.0 ? 1.0 : 0.0;
+    }
+
+    float3 tint = uOwnColours > 0.5 ? own : float3(uMiddle.rgb);
+    float glowed = glowing * uGlow;
+    float3 lit = colour * opacity + tint * glowed;
+    float alpha = clamp(opacity + glowed, 0.0, 1.0) * shown;
+    return half4(min(lit * shown, float3(alpha)), alpha);
+}
+"""

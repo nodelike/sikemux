@@ -2,19 +2,21 @@
 //! agent's own chat a prompt, or adds a card to its project's board, which Auto carries when it
 //! is on, and stays until it is removed. A webhook trigger fires on each request to its address
 //! instead of at a time, and one on a mod's collection when a document there is added or changed.
-//! A chat's triggers pause while it is closed and go on when it is taken up
-//! again. The core also watches CI after each push an agent makes, with no trigger_add.
+//! A closed chat's timed and webhook triggers wait for it, and a time of theirs takes it up
+//! again; its waits on CI, runs and polls end with it. The core also watches CI after each push
+//! an agent makes, with no trigger_add.
 
 use crate::server::changed::ChangedCore;
 use crate::server::changed::What;
 use crate::server::chat_state::ChatParts;
 use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
+use crate::server::tasks::command_allowed;
 use crate::server::workspace_state::WorkspaceParts;
 pub use sikemux_calls::triggers::{
     AddTriggerParams, HoldTriggerParams, TriggerOn, TriggerParams, TriggerWakes,
 };
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -152,6 +154,27 @@ impl Trigger {
         self.board.is_none() && self.paused.is_none() && !self.after_push()
     }
 
+    /// Whether it outlives its chat's closing: a set time or a request from outside. A wait on
+    /// CI, a run, a check or a repeating poll was for work the chat had going, so it ends with it.
+    fn outlives_chat(&self) -> bool {
+        let waits_on_work = self.ci.is_some()
+            || self.park.is_some()
+            || self.rundeck.is_some()
+            || self.check.is_some();
+        !waits_on_work && !matches!(self.when, TriggerWhen::Every { .. })
+    }
+
+    /// Whether its time coming takes its closed chat up again, to fire there. A time that came
+    /// while the host was off passes without it.
+    fn reopens_chat(&self) -> bool {
+        self.paused.is_some()
+            && self.stopped.is_none()
+            && matches!(
+                self.when,
+                TriggerWhen::Once { .. } | TriggerWhen::Daily { .. }
+            )
+    }
+
     fn shown(&self) -> ChatTrigger {
         ChatTrigger {
             id: self.id,
@@ -198,11 +221,50 @@ struct Due {
     next: Option<u64>,
 }
 
+struct InFlight {
+    token: u64,
+    trigger: Trigger,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Saved {
     next_id: u64,
     triggers: Vec<Trigger>,
+    #[serde(skip)]
+    firing: Vec<InFlight>,
+    #[serde(skip)]
+    next_firing: u64,
+}
+
+impl Saved {
+    fn start_firing(&mut self, core: &Arc<Core>, trigger: &Trigger) -> Option<FiringGuard> {
+        if trigger.board.is_some() || trigger.after_push() {
+            return None;
+        }
+        self.next_firing += 1;
+        let token = self.next_firing;
+        self.firing.push(InFlight {
+            token,
+            trigger: trigger.clone(),
+        });
+        Some(FiringGuard {
+            core: core.clone(),
+            token,
+        })
+    }
+}
+
+pub(crate) struct FiringGuard {
+    core: Arc<Core>,
+    token: u64,
+}
+
+impl Drop for FiringGuard {
+    fn drop(&mut self) {
+        self.core.triggers().finish_firing(self.token);
+        super::finished::moved(&self.core);
+    }
 }
 
 pub(crate) struct Triggers {
@@ -213,6 +275,9 @@ pub(crate) struct Triggers {
     watched: Mutex<HashSet<String>>,
     /// Mod triggers gathering a burst of changes before they fire.
     gathering: Mutex<HashSet<u64>>,
+    parked: Mutex<park::ParkIndex>,
+    ci_looking: Mutex<HashMap<u64, bool>>,
+    ci_recently_fired: Mutex<VecDeque<(String, String, u64)>>,
 }
 
 /// A trigger whose time came, and whether it was due long before the core could send it.
@@ -222,6 +287,8 @@ struct Firing {
     last: bool,
     /// The webhook request that fired it.
     request: Option<FiredRequest>,
+    /// Keeps this firing trigger visible as a wait until delivery finishes.
+    in_flight: Option<FiringGuard>,
 }
 
 /// Why a trigger fires after its time, and when that was.
@@ -238,6 +305,7 @@ impl Triggers {
         let kept = Kept::new(data_dir, FILE);
         let saved: Saved = kept.load();
         let watched = Mutex::new(on_mod::watched(&saved));
+        let parked = Mutex::new(park::index(&saved));
         Self {
             kept,
             state: Mutex::new(saved),
@@ -245,6 +313,9 @@ impl Triggers {
             seen: Mutex::default(),
             watched,
             gathering: Mutex::default(),
+            parked,
+            ci_looking: Mutex::default(),
+            ci_recently_fired: Mutex::default(),
         }
     }
 
@@ -303,9 +374,9 @@ impl Triggers {
 
     /// What the agent's chat waits on of the wakes it set itself to carry its work on: CI first,
     /// else its soonest one-time timer, which it has waited on since `rested_at`, else a
-    /// repeating trigger with a check that has not fired yet. A repeating trigger without one,
-    /// or whose check has fired, is automation and a paused one waits on nothing, so neither is
-    /// a wait.
+    /// repeating trigger with a check that has not fired, or whose firing left it still waiting.
+    /// A repeating trigger without one, or whose check has fired, is automation and a paused one
+    /// waits on nothing, so neither is a wait.
     pub(crate) fn wait_of(
         &self,
         agent_id: &str,
@@ -314,7 +385,17 @@ impl Triggers {
     ) -> Option<TurnWait> {
         let state = self.state.locked();
         let mine = || {
-            (state.triggers.iter()).filter(|trigger| trigger.prompts(agent_id) && !trigger.rests())
+            state
+                .triggers
+                .iter()
+                .filter(|trigger| trigger.prompts(agent_id) && !trigger.rests())
+                .chain(
+                    state
+                        .firing
+                        .iter()
+                        .map(|in_flight| &in_flight.trigger)
+                        .filter(|trigger| trigger.agent_id == agent_id && trigger.board.is_none()),
+                )
         };
         if let Some(trigger) = mine().find(|trigger| trigger.ci.is_some()) {
             return trigger.ci.as_ref().map(|ci| TurnWait {
@@ -349,13 +430,34 @@ impl Triggers {
             .filter_map(|trigger| Some((trigger, trigger.next_at?)))
             .min_by_key(|(_, at)| *at);
         let Some((trigger, at)) = soonest else {
-            let trigger = mine()
+            if let Some(trigger) = mine()
                 .filter(|trigger| trigger.check.as_ref().is_some_and(|check| !check.fired()))
-                .min_by_key(|trigger| trigger.set.as_ref().map(|set| set.at))?;
+                .min_by_key(|trigger| trigger.set.as_ref().map(|set| set.at))
+            {
+                return Some(TurnWait {
+                    kind: TurnWaitKind::Watch,
+                    what: trigger.title.clone(),
+                    started_at: trigger.set.as_ref().map_or(rested_at, |set| set.at),
+                    expected_ms: None,
+                    until: None,
+                    place: None,
+                    by: None,
+                    agent: None,
+                    agents: Vec::new(),
+                });
+            }
+            let trigger = state
+                .firing
+                .iter()
+                .map(|in_flight| &in_flight.trigger)
+                .find(|trigger| trigger.agent_id == agent_id && trigger.board.is_none())?;
             return Some(TurnWait {
-                kind: TurnWaitKind::Watch,
+                kind: match trigger.check.is_some() {
+                    true => TurnWaitKind::Watch,
+                    false => TurnWaitKind::Timer,
+                },
                 what: trigger.title.clone(),
-                started_at: trigger.set.as_ref().map_or(rested_at, |set| set.at),
+                started_at: rested_at,
                 expected_ms: None,
                 until: None,
                 place: None,
@@ -377,14 +479,54 @@ impl Triggers {
         })
     }
 
+    /// A turn of the agent's ended, saying it waits or not: whether the repeating checks that
+    /// prompted it are still a wait.
+    pub(crate) fn turn_ended(&self, agent_id: &str, waits: bool) {
+        let prompted = |trigger: &Trigger| {
+            trigger.prompts(agent_id) && trigger.check.as_ref().is_some_and(check::Check::prompted)
+        };
+        if !self.state.locked().triggers.iter().any(prompted) {
+            return;
+        }
+        self.change(|state| {
+            let checks = (state.triggers.iter_mut())
+                .filter(|trigger| prompted(trigger))
+                .filter_map(|trigger| trigger.check.as_mut());
+            for check in checks {
+                check.turn_ended(waits);
+            }
+        });
+    }
+
     /// How many triggers prompt the open chat `agent_id`.
     pub(crate) fn count(&self, agent_id: &str) -> u32 {
         let state = self.state.locked();
         let mine = state
             .triggers
             .iter()
-            .filter(|trigger| trigger.prompts(agent_id) && !trigger.waits_in_line());
-        mine.count() as u32
+            .filter(|trigger| trigger.prompts(agent_id) && !trigger.waits_in_line())
+            .count();
+        let firing = state
+            .firing
+            .iter()
+            .filter(|in_flight| {
+                in_flight.trigger.agent_id == agent_id
+                    && in_flight.trigger.board.is_none()
+                    && !in_flight.trigger.waits_in_line()
+            })
+            .count();
+        (mine + firing) as u32
+    }
+
+    fn begin_firing(&self, core: &Arc<Core>, trigger: &Trigger) -> Option<FiringGuard> {
+        self.state.locked().start_firing(core, trigger)
+    }
+
+    fn finish_firing(&self, token: u64) {
+        self.state
+            .locked()
+            .firing
+            .retain(|in_flight| in_flight.token != token);
     }
 
     /// The titles of the triggers that prompt the open chat `agent_id`.
@@ -428,6 +570,7 @@ impl Triggers {
         let out = change(&mut state);
         self.kept.save(&*state);
         *self.watched.locked() = on_mod::watched(&state);
+        *self.parked.locked() = park::index(&state);
         drop(state);
         self.wake.now();
         out
@@ -435,7 +578,7 @@ impl Triggers {
 
     /// Takes out the triggers whose time has come, moving repeating ones on
     /// to their next time.
-    fn take_due(&self, now: u64) -> Due {
+    fn take_due(&self, core: Option<&Arc<Core>>, now: u64) -> Due {
         let mut state = self.state.locked();
         let mut firing = Vec::new();
         let mut looking = Vec::new();
@@ -445,7 +588,7 @@ impl Triggers {
             let Some(due) = trigger.next_at.filter(|due| *due <= now) else {
                 return true;
             };
-            if trigger.rests() {
+            if trigger.rests() && !trigger.reopens_chat() {
                 return true;
             }
             changed = true;
@@ -467,6 +610,7 @@ impl Triggers {
                     late: None,
                     last: true,
                     request: None,
+                    in_flight: None,
                 });
                 return false;
             }
@@ -478,6 +622,7 @@ impl Triggers {
                     late: None,
                     last: true,
                     request: None,
+                    in_flight: None,
                 });
                 return false;
             }
@@ -487,12 +632,13 @@ impl Triggers {
             if trigger.check.is_some() {
                 looking.push(trigger.id);
                 moved.push(trigger.clone());
-            } else if !late || last {
+            } else if !late || (last && trigger.paused.is_none()) {
                 firing.push(Firing {
                     trigger: trigger.clone(),
                     late: late.then_some(Late::HostOff(due)),
                     last,
                     request: None,
+                    in_flight: None,
                 });
             } else {
                 moved.push(trigger.clone());
@@ -500,13 +646,20 @@ impl Triggers {
             trigger.next_at = next;
             next.is_some()
         });
+        if let Some(core) = core {
+            for item in &mut firing {
+                item.in_flight = state.start_firing(core, &item.trigger);
+            }
+        }
         if changed {
             self.kept.save(&*state);
+            *self.watched.locked() = on_mod::watched(&state);
+            *self.parked.locked() = park::index(&state);
         }
         let next = state
             .triggers
             .iter()
-            .filter(|trigger| !trigger.rests())
+            .filter(|trigger| !trigger.rests() || trigger.reopens_chat())
             .filter_map(|trigger| trigger.next_at)
             .min();
         Due {
@@ -515,6 +668,43 @@ impl Triggers {
             moved,
             next,
         }
+    }
+
+    /// Pauses the triggers of the closing chat `agent_id` for `chat`, or takes them out when it
+    /// has no session to take up again.
+    fn close(&self, agent_id: &str, chat: Option<HeldChat>) -> Vec<Trigger> {
+        self.change(|state| {
+            let mine = |trigger: &Trigger| trigger.prompts(agent_id);
+            if let Some(chat) = &chat {
+                for trigger in state.triggers.iter_mut().filter(|trigger| mine(trigger)) {
+                    trigger.paused = Some(chat.clone());
+                }
+                return Vec::new();
+            }
+            let (gone, kept) = std::mem::take(&mut state.triggers)
+                .into_iter()
+                .partition(|trigger| mine(trigger));
+            state.triggers = kept;
+            gone
+        })
+    }
+
+    /// Takes out the triggers of the closed chats `gone`, and those a closed chat does not keep.
+    fn end(&self, gone: &[String]) -> Vec<Trigger> {
+        let ends = |trigger: &Trigger| {
+            (trigger.ends_with_chat() && gone.contains(&trigger.agent_id))
+                || (trigger.paused.is_some() && !trigger.outlives_chat())
+        };
+        if !self.state.locked().triggers.iter().any(ends) {
+            return Vec::new();
+        }
+        self.change(|state| {
+            let (ended, kept) = std::mem::take(&mut state.triggers)
+                .into_iter()
+                .partition(ends);
+            state.triggers = kept;
+            ended
+        })
     }
 
     fn agents(&self) -> Vec<String> {
@@ -568,26 +758,14 @@ fn next_daily(minute: u32, weekdays: &[u8], now: u64) -> Option<u64> {
         })
 }
 
-/// Pauses the triggers of a chat that is closing, until it is taken up again. A chat with no
-/// session to take up never comes back, so its triggers go.
+/// Pauses the triggers of a chat that is closing, until it is taken up again or a time of theirs
+/// comes; `settle` ends those that do not outlive it. A chat with no session to take up never
+/// comes back, so its triggers go.
 pub(crate) fn pause(core: &Core, agent_id: &str, chat: Option<HeldChat>) {
     if core.triggers().count(agent_id) == 0 {
         return;
     }
-    let gone = core.triggers().change(|state| {
-        let mine = |trigger: &Trigger| trigger.prompts(agent_id);
-        if let Some(chat) = &chat {
-            for trigger in state.triggers.iter_mut().filter(|trigger| mine(trigger)) {
-                trigger.paused = Some(chat.clone());
-            }
-            return Vec::new();
-        }
-        let (gone, kept) = std::mem::take(&mut state.triggers)
-            .into_iter()
-            .partition(|trigger| mine(trigger));
-        state.triggers = kept;
-        gone
-    });
+    let gone = core.triggers().close(agent_id, chat);
     gone.iter().for_each(|trigger| unhook(core, trigger));
     core.changed(What::View);
 }
@@ -621,6 +799,7 @@ pub(crate) fn resume(core: &Arc<Core>) {
                         late: Some(Late::Held(if index == 0 { dropped } else { 0 })),
                         last: false,
                         request: Some(request),
+                        in_flight: None,
                     }),
             );
             resumed.push(trigger.clone());
@@ -646,9 +825,13 @@ pub(crate) fn resume(core: &Arc<Core>) {
                 late: Some(Late::ChatClosed(due)),
                 last: true,
                 request: None,
+                in_flight: None,
             });
             false
         });
+        for item in missed.iter_mut().chain(&mut held) {
+            item.in_flight = state.start_firing(core, &item.trigger);
+        }
         (resumed, missed, held)
     });
     for trigger in &resumed {
@@ -683,22 +866,17 @@ pub(crate) fn settle(core: &Arc<Core>) {
         .into_iter()
         .filter(|agent_id| core.workspaces().closed(agent_id))
         .collect();
-    if !gone.is_empty() {
-        let closed = core.triggers().change(|state| {
-            let (closed, kept) = std::mem::take(&mut state.triggers)
-                .into_iter()
-                .partition(|trigger| trigger.ends_with_chat() && gone.contains(&trigger.agent_id));
-            state.triggers = kept;
-            closed
-        });
-        closed.iter().for_each(|trigger| unhook(core, trigger));
+    let ended = core.triggers().end(&gone);
+    for trigger in &ended {
+        unhook(core, trigger);
+        show(core, trigger);
     }
     let Due {
         firing,
         looking,
         moved,
         next,
-    } = core.triggers().take_due(epoch_ms());
+    } = core.triggers().take_due(Some(core), epoch_ms());
     if let Some(next) = next {
         core.triggers().wake.at(next);
     }
@@ -738,7 +916,21 @@ async fn on_board(
     }
 }
 
-async fn fire(core: Arc<Core>, firing: Firing) {
+async fn fire(core: Arc<Core>, mut firing: Firing) {
+    let _in_flight = firing.in_flight.take();
+    if firing.trigger.paused.is_some() {
+        let closed = firing.trigger.agent_id.clone();
+        match super::launching::reopen_agent(&core, closed.clone()).await {
+            Ok(taken) => firing.trigger.agent_id = taken.agent_id,
+            Err(error) => {
+                eprintln!(
+                    "sikemux core: trigger {} could not take up its closed chat {closed}: {error}",
+                    firing.trigger.id
+                );
+                return;
+            }
+        }
+    }
     let trigger = &firing.trigger;
     if let Some(project) = &trigger.board {
         on_board(
@@ -936,7 +1128,11 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
                 return Err("A check runs each time a repeating trigger comes due, so give it every or daily".into());
             }
             let dir = board.clone().unwrap_or_else(|| request.project.clone());
-            Some(check::Check::first(command.trim().to_owned(), dir).await?)
+            let command = command.trim();
+            if !command_allowed(core, &agent_id, &request.project, &dir, command).await {
+                return Err("The person did not approve the check's command".into());
+            }
+            Some(check::Check::first(command.to_owned(), dir).await?)
         }
         Some(_) => return Err("check must be a shell command".into()),
     };
@@ -1474,7 +1670,7 @@ pub(crate) fn in_use_freed(
         trigger.agent_id == agent_id
             && (trigger.park.as_ref()).is_some_and(|park| park.is_thing(project, name))
     };
-    let Some(mut trigger) = remove_where(core, parked) else {
+    let Some((mut trigger, in_flight)) = take_for_firing(core, parked) else {
         return;
     };
     trigger.prompt = format!(
@@ -1488,6 +1684,7 @@ pub(crate) fn in_use_freed(
             late: None,
             last: true,
             request: None,
+            in_flight,
         },
     ));
 }
@@ -1498,7 +1695,7 @@ pub(crate) fn line_turn_came(core: &Arc<Core>, agent_id: &str, cwd: &str, comman
         trigger.agent_id == agent_id
             && (trigger.park.as_ref()).is_some_and(|park| park.is_line(cwd, command))
     };
-    let Some(mut trigger) = remove_where(core, parked) else {
+    let Some((mut trigger, in_flight)) = take_for_firing(core, parked) else {
         return;
     };
     trigger.prompt = format!(
@@ -1512,6 +1709,7 @@ pub(crate) fn line_turn_came(core: &Arc<Core>, agent_id: &str, cwd: &str, comman
             late: None,
             last: true,
             request: None,
+            in_flight,
         },
     ));
 }
@@ -1634,6 +1832,28 @@ fn remove_where(core: &Arc<Core>, matches: impl Fn(&Trigger) -> bool) -> Option<
     unhook(core, &removed);
     show(core, &removed);
     Some(removed)
+}
+
+/// Atomically takes a trigger out of the saved list and marks it firing until delivery ends,
+/// so the agent never looks unwaited while its chat wakes up.
+fn take_for_firing(
+    core: &Arc<Core>,
+    matches: impl Fn(&Trigger) -> bool,
+) -> Option<(Trigger, Option<FiringGuard>)> {
+    let (removed, in_flight) = core.triggers().change(|state| {
+        let at = state.triggers.iter().position(&matches)?;
+        let trigger = state.triggers.remove(at);
+        let in_flight = state.start_firing(core, &trigger);
+        Some((trigger, in_flight))
+    })?;
+    unhook(core, &removed);
+    show(core, &removed);
+    Some((removed, in_flight))
+}
+
+#[cfg(test)]
+pub(crate) fn take_first_for_firing(core: &Arc<Core>, agent_id: &str) -> Option<FiringGuard> {
+    take_for_firing(core, |trigger| trigger.prompts(agent_id)).and_then(|(_, guard)| guard)
 }
 
 /// Puts the chat's triggers in its feed, as it starts or wakes.
@@ -1822,11 +2042,13 @@ pub(crate) fn delivered(core: &Arc<Core>, delivery: HookDelivery) -> Result<(), 
         );
         return Ok(());
     }
+    let in_flight = core.triggers().begin_firing(core, &trigger);
     let firing = Firing {
         trigger,
         late: None,
         last: false,
         request: Some(fired_request(delivery)),
+        in_flight,
     };
     tokio::spawn(fire(core.clone(), firing));
     Ok(())
@@ -1867,5 +2089,84 @@ impl super::part::Part for Triggers {
             super::part::on_wake(core, |core| &core.triggers().wake, settle),
             tokio::spawn(park::serve(core.clone())),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AGENT: &str = "agent-closing";
+
+    fn trigger(id: u64, when: Value, extra: Value) -> Trigger {
+        let mut trigger = json!({
+            "id": id,
+            "agentId": AGENT,
+            "title": format!("trigger {id}"),
+            "prompt": "",
+            "when": when,
+            "nextAt": 1_000,
+        });
+        if let (Some(trigger), Some(extra)) = (trigger.as_object_mut(), extra.as_object()) {
+            trigger.extend(extra.clone());
+        }
+        serde_json::from_value(trigger).expect("a saved trigger")
+    }
+
+    fn chat() -> HeldChat {
+        HeldChat {
+            provider: "claude".to_owned(),
+            session_id: "session".to_owned(),
+            title: "Closed chat".to_owned(),
+            project: "/project".into(),
+            cwd: "/project".into(),
+            closed_at: 500,
+        }
+    }
+
+    /// The person saw ⏱ counts on closed chats: CI triggers whose runs were cancelled after the
+    /// chat closed, and polls on finished work, kept for chats nobody took up again.
+    #[test]
+    fn a_closed_chat_keeps_only_its_timed_triggers() {
+        let triggers = Triggers::new(None);
+        let ci = json!({
+            "ci": {
+                "dir": "/project",
+                "repo": { "provider": "github", "owner": "o", "name": "r", "account": "a", "host": null },
+                "on": { "commit": "67ec94a19f604fc7882a0f8f1654a49f73337fd8" },
+                "since": 400,
+            }
+        });
+        let now = 2 * LATE_GRACE_MS;
+        triggers.state.locked().triggers = vec![
+            trigger(1, json!({ "kind": "ci", "on": "67ec94a19" }), ci),
+            trigger(2, json!({ "kind": "every", "seconds": 60 }), json!({})),
+            trigger(
+                3,
+                json!({ "kind": "once", "at": now - 1 }),
+                json!({ "nextAt": now - 1 }),
+            ),
+            trigger(
+                4,
+                json!({ "kind": "daily", "minute": 600, "weekdays": [] }),
+                json!({}),
+            ),
+            trigger(5, json!({ "kind": "once", "at": 1_000 }), json!({})),
+        ];
+
+        assert!(triggers.close(AGENT, Some(chat())).is_empty());
+        let ended: Vec<u64> = (triggers.end(&[]).iter())
+            .map(|trigger| trigger.id)
+            .collect();
+        assert_eq!(ended, [1, 2]);
+
+        let due = triggers.take_due(None, now);
+        let fired: Vec<u64> = due.firing.iter().map(|firing| firing.trigger.id).collect();
+        assert_eq!(fired, [3]);
+        assert!(due.firing[0].trigger.paused.is_some());
+        let left: Vec<u64> = (triggers.state.locked().triggers.iter())
+            .map(|trigger| trigger.id)
+            .collect();
+        assert_eq!(left, [4]);
     }
 }

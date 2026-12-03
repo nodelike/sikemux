@@ -5,10 +5,11 @@
 (() => {
     if (window.__sikemux) return;
     const INTERACTIVE =
-        'a[href], button, input, select, textarea, summary, label, [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="checkbox"], [role="radio"], [role="option"], [role="switch"], [role="textbox"], [role="combobox"], [contenteditable="true"], [onclick], [tabindex]:not([tabindex="-1"])';
+        'a[href], button, input, select, textarea, summary, label, [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="checkbox"], [role="radio"], [role="option"], [role="switch"], [role="textbox"], [role="combobox"], [contenteditable]:not([contenteditable="false"]), [onclick], [tabindex]:not([tabindex="-1"])';
     // Controls in their own right. Anything else in INTERACTIVE, such as a
     // label or a div with a click handler, may just be part of a control.
-    const CONTROL = 'a[href], button, input, select, textarea, summary, iframe, frame, [role], [contenteditable="true"]';
+    const CONTROL = 'a[href], button, input, select, textarea, summary, iframe, frame, [role], [contenteditable]:not([contenteditable="false"])';
+    const NON_TEXT_INPUTS = new Set(["checkbox", "radio", "button", "submit", "reset", "image", "file", "hidden"]);
     const TEXT_CAP = 2000;
     const FULL_TEXT_CAP = 40000;
     const MAX_FOUND = 30;
@@ -28,24 +29,30 @@
         const type = (control.getAttribute("type") || (control.tagName === "BUTTON" ? "submit" : "text")).toLowerCase();
         return type === "submit" || type === "image" ? control : null;
     };
-    const localHost = (host) => host === "localhost" || host === "[::1]" || host.endsWith(".local") || host.startsWith("127.");
-    // A form read by its attributes, since a field named "action" or "method" hides the properties.
-    const writeOfForm = (form, control) => {
-        const method = ((control && control.getAttribute("formmethod")) || form.getAttribute("method") || "get").toUpperCase();
-        if (method === "GET" || method === "DIALOG") return null;
-        let url;
-        try {
-            url = new URL((control && control.getAttribute("formaction")) || form.getAttribute("action") || location.href, document.baseURI);
-        } catch {
-            return null;
+    let passStyles = null;
+    let passRects = null;
+    const styleOf = (element) => {
+        if (!passStyles) return getComputedStyle(element);
+        let style = passStyles.get(element);
+        if (!style) {
+            style = getComputedStyle(element);
+            passStyles.set(element, style);
         }
-        if (!/^https?:$/.test(url.protocol) || localHost(url.hostname)) return null;
-        return { method, origin: url.origin, path: url.pathname };
+        return style;
+    };
+    const rawRectOf = (element) => {
+        if (!passRects) return element.getBoundingClientRect();
+        let rect = passRects.get(element);
+        if (!rect) {
+            rect = element.getBoundingClientRect();
+            passRects.set(element, rect);
+        }
+        return rect;
     };
     const shown = (element) => {
-        const rect = element.getBoundingClientRect();
+        const rect = rawRectOf(element);
         if (rect.width < 1 || rect.height < 1) return false;
-        const style = getComputedStyle(element);
+        const style = styleOf(element);
         return style.visibility !== "hidden" && style.display !== "none" && style.opacity !== "0";
     };
     const inViewport = (rect) => rect.bottom > 0 && rect.right > 0 && rect.top < innerHeight && rect.left < innerWidth;
@@ -72,8 +79,8 @@
         for (let view = element.ownerDocument.defaultView; view && view !== window; ) {
             const frame = view.frameElement;
             if (!frame) break;
-            const rect = frame.getBoundingClientRect();
-            const style = getComputedStyle(frame);
+            const rect = rawRectOf(frame);
+            const style = styleOf(frame);
             x += rect.left + frame.clientLeft + parseFloat(style.paddingLeft);
             y += rect.top + frame.clientTop + parseFloat(style.paddingTop);
             view = frame.ownerDocument.defaultView;
@@ -81,7 +88,7 @@
         return { x, y };
     };
     const rectOf = (element) => {
-        const rect = element.getBoundingClientRect();
+        const rect = rawRectOf(element);
         const offset = frameOffset(element);
         return { left: rect.left + offset.x, top: rect.top + offset.y, right: rect.right + offset.x, bottom: rect.bottom + offset.y, width: rect.width, height: rect.height };
     };
@@ -118,9 +125,9 @@
     // or clipping container around it, and by the viewport.
     const visibleRect = (element) => {
         let { left, top, right, bottom } = rectOf(element);
-        let fixed = getComputedStyle(element).position === "fixed";
+        let fixed = styleOf(element).position === "fixed";
         for (let node = parentAcross(element); node && left < right && top < bottom; node = parentAcross(node)) {
-            const style = getComputedStyle(node);
+            const style = styleOf(node);
             const root = node === node.ownerDocument.documentElement || node === node.ownerDocument.body;
             const clips = isFrame(node) || (!fixed && !root && (style.overflowX !== "visible" || style.overflowY !== "visible"));
             if (isFrame(node)) fixed = false;
@@ -139,12 +146,101 @@
         bottom = Math.min(bottom, innerHeight);
         return right - left >= 1 && bottom - top >= 1 ? { left, top, right, bottom, width: right - left, height: bottom - top } : null;
     };
-    const reaches = (element, x, y) => {
-        const top = elementAt(x, y);
+    const sameControl = (element, top) => {
         if (!top) return false;
         const root = top === top.ownerDocument.documentElement || top === top.ownerDocument.body;
-        return within(top, element) || (!root && within(element, top));
+        if (within(top, element) || (!root && within(element, top))) return true;
+        const topLabel = top.tagName === "LABEL" ? top : top.closest && top.closest("label");
+        if (topLabel && topLabel.control === element) return true;
+        const elLabel = element.tagName === "LABEL" ? element : element.closest && element.closest("label");
+        if (elLabel && elLabel.control && within(top, elLabel.control)) return true;
+        return false;
     };
+    const CLICK_PROBES = [
+        [0.5, 0.5],
+        [0.5, 0.25],
+        [0.5, 0.75],
+        [0.25, 0.5],
+        [0.75, 0.5],
+        [0.2, 0.2],
+        [0.8, 0.2],
+        [0.2, 0.8],
+        [0.8, 0.8],
+    ];
+    const probeUncovered = (element) => {
+        const rect = visibleRect(element);
+        if (!rect) return null;
+        const clamp = (v, lo, hi) => (hi > lo ? Math.min(Math.max(v, lo), hi) : (lo + hi) / 2);
+        const minX = Math.max(0, rect.left + (rect.width >= 2 ? 1 : 0));
+        const maxX = Math.min(innerWidth - 1, rect.right - (rect.width >= 2 ? 1 : 0));
+        const minY = Math.max(0, rect.top + (rect.height >= 2 ? 1 : 0));
+        const maxY = Math.min(innerHeight - 1, rect.bottom - (rect.height >= 2 ? 1 : 0));
+        for (const [across, down] of CLICK_PROBES) {
+            const x = clamp(rect.left + rect.width * across, minX, maxX);
+            const y = clamp(rect.top + rect.height * down, minY, maxY);
+            if (sameControl(element, elementAt(x, y))) return { x, y };
+        }
+        return null;
+    };
+    const coverLayerRect = (top) => {
+        for (let node = top; node && node !== document.body && node !== document.documentElement; node = parentAcross(node)) {
+            const pos = styleOf(node).position;
+            if (pos === "fixed" || pos === "sticky") {
+                const r = rectOf(node);
+                if (r.width < innerWidth * 0.9 || r.height < innerHeight * 0.9) return r;
+            }
+        }
+        return rectOf(top);
+    };
+    const scrollClearOfCover = (element, coverRect) => {
+        const scroller = scrollerOf(element);
+        const elRect = rectOf(element);
+        if (coverRect && scroller) {
+            const vMoves = [];
+            if (coverRect.top <= 4 && coverRect.bottom < innerHeight * 0.75) {
+                vMoves.push(-(coverRect.bottom - elRect.top + 16));
+            }
+            if (coverRect.bottom >= innerHeight - 4 && coverRect.top > innerHeight * 0.25) {
+                vMoves.push(elRect.bottom - coverRect.top + 16);
+            }
+            for (const dy of vMoves) {
+                const prev = scroller.scrollTop;
+                scroller.scrollTop = prev + dy;
+                const hit = probeUncovered(element);
+                if (hit) return hit;
+                scroller.scrollTop = prev;
+            }
+            if (scroller.scrollWidth > scroller.clientWidth) {
+                const hMoves = [];
+                if (coverRect.right >= innerWidth - 4 && coverRect.left > innerWidth * 0.25) {
+                    hMoves.push(elRect.right - coverRect.left + 16);
+                }
+                if (coverRect.left <= 4 && coverRect.right < innerWidth * 0.75) {
+                    hMoves.push(-(coverRect.right - elRect.left + 16));
+                }
+                for (const dx of hMoves) {
+                    const prev = scroller.scrollLeft;
+                    scroller.scrollLeft = prev + dx;
+                    const hit = probeUncovered(element);
+                    if (hit) return hit;
+                    scroller.scrollLeft = prev;
+                }
+            }
+        }
+        for (const block of ["start", "end"]) {
+            element.scrollIntoView({ block, inline: "nearest", behavior: "instant" });
+            const hit = probeUncovered(element);
+            if (hit) return hit;
+        }
+        return null;
+    };
+    const coveringControl = (top) => {
+        for (let node = top; node && node !== document.body && node !== document.documentElement; node = parentAcross(node)) {
+            if (node.matches && node.matches(INTERACTIVE)) return node;
+        }
+        return top;
+    };
+    const reaches = (element, x, y) => sameControl(element, elementAt(x, y));
     const PROBES = [
         [0.5, 0.5],
         [0.2, 0.2],
@@ -187,13 +283,14 @@
         const inner = element.querySelectorAll('input[type="checkbox"], input[type="radio"], [role="switch"], [role="checkbox"]');
         return inner.length === 1 ? inner[0] : element;
     };
-    // What a field holds now, cut short; passwords never leave the page.
+    const blindElements = new WeakSet();
+    // What a field holds now, cut short; passwords and blind-filled fields never leave the page.
     const currentValue = (element) => {
         if (element.tagName === "SELECT") return compact(element.selectedOptions && element.selectedOptions[0] ? element.selectedOptions[0].textContent : element.value).slice(0, 80) || null;
         if (element.tagName !== "INPUT" && element.tagName !== "TEXTAREA") return null;
         if (["checkbox", "radio", "button", "submit", "reset", "image", "file", "hidden"].includes(element.type)) return null;
         if (!element.value) return null;
-        if (element.type === "password") return "•".repeat(Math.min(element.value.length, 12));
+        if (element.type === "password" || blindElements.has(element)) return "•".repeat(Math.min(element.value.length, 12));
         return compact(element.value).slice(0, 80);
     };
     const label = (element) =>
@@ -203,7 +300,7 @@
                 (element.labels && element.labels[0] && element.labels[0].innerText) ||
                 element.placeholder ||
                 element.innerText ||
-                element.value ||
+                (!blindElements.has(element) && element.type !== "password" && element.value) ||
                 element.title ||
                 element.alt ||
                 (isFrame(element) && element.src ? `frame from ${new URL(element.src, location.href).host}` : "") ||
@@ -241,12 +338,34 @@
         if (element.tagName === "INPUT") return INPUT_ROLES[element.type] || "textbox";
         return IMPLICIT_ROLES[element.tagName] || (element.isContentEditable ? "textbox" : element.tagName.toLowerCase());
     };
+    const nestedRoots = (root) => {
+        const extra = [];
+        const doc = root.ownerDocument || root;
+        const start = root === doc ? doc.documentElement : root;
+        if (!start) return extra;
+        const walker = doc.createTreeWalker(start, NodeFilter.SHOW_ELEMENT);
+        if (start.shadowRoot || isFrame(start)) extra.push(start);
+        for (let el = walker.nextNode(); el; el = walker.nextNode()) {
+            if (el.shadowRoot || isFrame(el)) extra.push(el);
+        }
+        return extra;
+    };
     // Open shadow roots and same-site frames hold the controls on many sites;
     // querySelectorAll on the document alone would miss every one of them.
     // Another site's frame is listed whole, to be clicked into.
     const interactive = (root, out) => {
-        for (const element of root.querySelectorAll("*")) {
-            if (element.matches(INTERACTIVE)) out.push(element);
+        const controls = [...root.querySelectorAll(INTERACTIVE)];
+        const extras = nestedRoots(root);
+        if (!extras.length) {
+            out.push(...controls);
+            return out;
+        }
+        const merged = [...new Set([...controls, ...extras])].sort((a, b) =>
+            a === b ? 0 : a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1,
+        );
+        const controlSet = new Set(controls);
+        for (const element of merged) {
+            if (controlSet.has(element)) out.push(element);
             if (element.shadowRoot) interactive(element.shadowRoot, out);
             if (isFrame(element)) {
                 const inner = frameDocument(element);
@@ -321,7 +440,7 @@
             } catch {
                 throw new Error(`"${selector}" is not a valid CSS selector`);
             }
-            for (const element of root.querySelectorAll("*")) {
+            for (const element of nestedRoots(root)) {
                 if (element.shadowRoot) search(element.shadowRoot);
                 if (isFrame(element)) {
                     const inner = frameDocument(element);
@@ -388,10 +507,41 @@
             })
             .join("\n");
     };
+    const OVERLAY_CANDIDATES =
+        'dialog[open], [aria-modal="true"], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [role="tooltip"], [style*="fixed"], [style*="sticky"], [style*="z-index"], header, nav, aside, footer';
+    const rectsOverlap = (a, b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+    // Fixed, sticky, modal or popover layers currently visible in the viewport.
+    const activeOverlays = () => {
+        const overlays = [];
+        const candidates = new Set(document.querySelectorAll(OVERLAY_CANDIDATES));
+        try {
+            for (const el of document.querySelectorAll(":popover-open")) candidates.add(el);
+        } catch {}
+        if (document.body) {
+            for (const child of document.body.children) {
+                if (child.tagName !== "SIKEMUX-OVERLAY") candidates.add(child);
+            }
+        }
+        for (const el of candidates) {
+            if (el.tagName === "SIKEMUX-OVERLAY") continue;
+            const style = styleOf(el);
+            if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0" || style.pointerEvents === "none") continue;
+            const pos = style.position;
+            const isLayer = pos === "fixed" || pos === "sticky" || el.matches('dialog[open], [aria-modal="true"], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]') || (pos === "absolute" && Number(style.zIndex) > 0);
+            if (!isLayer) continue;
+            const rect = rawRectOf(el);
+            if (rect.width >= 1 && rect.height >= 1 && inViewport(rect)) overlays.push({ el, rect });
+        }
+        return overlays;
+    };
     // Lying under a modal, a banner or a menu, or shut off by the page.
-    const covered = (element) => {
+    const covered = (element, modal, overlays) => {
         if (element.closest("[inert], [aria-hidden='true']")) return true;
-        if (!inViewport(rectOf(element))) return false;
+        if (modal && !within(element, modal)) return true;
+        const own = rectOf(element);
+        if (!inViewport(own)) return false;
+        const hitsOverlay = overlays.some(({ el, rect }) => el !== element && !within(element, el) && !within(el, element) && rectsOverlap(own, rect));
+        if (!hitsOverlay) return false;
         const rect = visibleRect(element);
         return Boolean(rect) && !PROBES.some(([across, down]) => reaches(element, rect.left + rect.width * across, rect.top + rect.height * down));
     };
@@ -400,23 +550,32 @@
     // Covered elements and the parts of a listed control keep a number but are
     // left out of the list.
     const listing = () => {
-        const listed = new Map();
-        const current = new Map();
-        const present = interactive(document, []).filter(shown);
-        const reachable = new Set(present.filter((element) => !covered(element)));
-        const insideReachable = (element) => {
-            for (let node = parentAcross(element); node; node = parentAcross(node)) if (reachable.has(node)) return true;
-            return false;
-        };
-        const partOfAnother = (element) =>
-            (!element.matches(CONTROL) && insideReachable(element)) || (element.tagName === "LABEL" && reachable.has(element.control));
-        for (const element of present) {
-            const id = numberOf(element);
-            current.set(id, element);
-            if (reachable.has(element) && !partOfAnother(element)) listed.set(id, entry(id, element));
+        passStyles = new WeakMap();
+        passRects = new WeakMap();
+        try {
+            const listed = new Map();
+            const current = new Map();
+            const present = interactive(document, []).filter(shown);
+            const modal = openModal();
+            const overlays = activeOverlays();
+            const reachable = new Set(present.filter((element) => !covered(element, modal, overlays)));
+            const insideReachable = (element) => {
+                for (let node = parentAcross(element); node; node = parentAcross(node)) if (reachable.has(node)) return true;
+                return false;
+            };
+            const partOfAnother = (element) =>
+                (!element.matches(CONTROL) && insideReachable(element)) || (element.tagName === "LABEL" && reachable.has(element.control));
+            for (const element of present) {
+                const id = numberOf(element);
+                current.set(id, element);
+                if (reachable.has(element) && !partOfAnother(element)) listed.set(id, entry(id, element));
+            }
+            window.__sikemuxRefs = current;
+            return listed;
+        } finally {
+            passStyles = null;
+            passRects = null;
         }
-        window.__sikemuxRefs = current;
-        return listed;
     };
     const pageLines = () =>
         String((document.body && document.body.innerText) || "")
@@ -511,9 +670,38 @@
         const exact = deepest.filter((holder) => compact(holder.innerText).toLowerCase() === wanted);
         return (exact.length ? exact : deepest).map((holder) => [numberFor(holder), holder]);
     };
+    const isFillable = (element) => {
+        if (!element) return false;
+        if (element.tagName === "TEXTAREA" || element.tagName === "SELECT") return true;
+        if (element.tagName === "INPUT") return !NON_TEXT_INPUTS.has((element.type || "text").toLowerCase());
+        if (element.isContentEditable) return true;
+        const role = roleOf(element);
+        return role === "textbox" || role === "searchbox" || role === "combobox" || role === "spinbutton";
+    };
+    const controlOfLabel = (element) => {
+        if (!element) return null;
+        const lbl = element.tagName === "LABEL" ? element : element.closest && element.closest("label");
+        if (!lbl) return null;
+        if (lbl.control && isFillable(lbl.control)) return lbl.control;
+        const inner = [...lbl.querySelectorAll('input, textarea, select, [contenteditable]:not([contenteditable="false"])')].filter(isFillable);
+        return inner.length === 1 ? inner[0] : null;
+    };
+    const unwrapForType = (element) => (isFillable(element) ? element : controlOfLabel(element) || element);
+    const CSS_PSEUDO = /:(?:first|last|nth|only|not|is|where|has|checked|disabled|enabled|focus|hover|active|empty|root|target|visited|link|placeholder-shown|required|optional|valid|invalid)/i;
+    const looksLikeSelector = (text) => {
+        if (typeof text !== "string") return false;
+        const s = text.trim();
+        if (!s || s.length > 512) return false;
+        if (/^(?:[#\.][a-zA-Z_-]|\[[^\]]+\])/.test(s)) return true;
+        if (/^[a-zA-Z*][\w-]*(?:[#\.][a-zA-Z_-][\w-]*|\[[^\]]+\])/.test(s)) return true;
+        if (/[>+~]/.test(s) && /^[a-zA-Z0-9_*#.\[\]="':()\-,\s>+~]+$/.test(s)) return true;
+        if (CSS_PSEUDO.test(s) || s.includes("::")) return true;
+        if (/\s+(?:[#\.][a-zA-Z_-]|\[[^\]]+\]|[a-zA-Z][\w-]*(?:[#\.][a-zA-Z_-]|\[[^\]]+\]))/.test(s)) return true;
+        return false;
+    };
     // The numbered elements a call names by `selector` or `text`, and what to
     // say when that is not exactly one.
-    const named = (target) => {
+    const named = (target, fillable = false) => {
         if (target.selector != null) {
             const found = selected(target.selector)
                 .filter(shown)
@@ -521,12 +709,42 @@
             return { found, none: `nothing shown matches "${target.selector}"`, many: `${found.length} shown elements match "${target.selector}"`, narrower: "a narrower selector" };
         }
         if (target.text == null) return null;
+        const selectorLike = !target.role && looksLikeSelector(target.text);
+        if (selectorLike) {
+            try {
+                const bySel = selected(target.text).filter(shown);
+                if (bySel.length) {
+                    const found = bySel.map((element) => [numberFor(element), element]);
+                    return { found, none: `nothing shown matches "${target.text}"`, many: `${found.length} shown elements match "${target.text}"`, narrower: "a narrower selector" };
+                }
+            } catch {}
+        }
         const scope = target.role ? ` with role ${target.role}` : "";
         const labelled = matching(target.text, target.role);
         const found = labelled.length || target.role ? labelled : textHolders(target.text);
         const otherRoles = target.role && !found.length ? matching(target.text, null) : [];
-        const hint = otherRoles.length ? `; these have that text with another role:\n${lines(otherRoles.slice(0, 10))}` : "; try browser_find with part of the words";
-        return { found, none: `nothing${scope} shows or is labelled "${target.text}"${hint}`, many: `${found.length} elements${scope} match "${target.text}"`, narrower: "a role or fuller text" };
+        const hint = otherRoles.length
+            ? `; these have that text with another role:\n${lines(otherRoles.slice(0, 10))}`
+            : selectorLike
+              ? "; try browser_find or browser_state"
+              : "; try browser_find with part of the words";
+        const none = selectorLike
+            ? `nothing shown matches selector or text "${target.text}"${hint}`
+            : `nothing${scope} shows or is labelled "${target.text}"${hint}`;
+        return { found, none, many: `${found.length} elements${scope} match "${target.text}"`, narrower: "a role or fuller text" };
+    };
+    const narrowFillable = (found) => {
+        const deduped = [];
+        const seen = new Set();
+        for (const [, raw] of found) {
+            const element = unwrapForType(raw);
+            if (!element || seen.has(element)) continue;
+            seen.add(element);
+            deduped.push([numberFor(element), element]);
+        }
+        if (deduped.length <= 1) return deduped;
+        const onlyFillable = deduped.filter(([, element]) => isFillable(element));
+        return onlyFillable.length ? onlyFillable : deduped;
     };
     const centre = (element) => {
         const rect = rectOf(element);
@@ -544,6 +762,103 @@
         selection.addRange(range);
         return compact(element.textContent).length > 0;
     };
+    const setNativeValue = (element, value) => {
+        const proto =
+            element.tagName === "TEXTAREA"
+                ? HTMLTextAreaElement.prototype
+                : element.tagName === "SELECT"
+                  ? HTMLSelectElement.prototype
+                  : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+        if (setter) setter.call(element, value);
+        else element.value = value;
+    };
+    let typingSession = null;
+    const typingContainer = (element) => {
+        let best = element.parentElement || element;
+        for (let node = element.parentElement, hops = 0; node && hops < 3; node = node.parentElement, hops++) {
+            if (node === node.ownerDocument.body || node === node.ownerDocument.documentElement) break;
+            best = node;
+            if (node.matches("form, tr, ul, ol, fieldset, [role='combobox'], [role='listbox']")) break;
+        }
+        return best;
+    };
+    const startTypingSession = (element) => {
+        if (typingSession) typingSession.cleanup();
+        typingSession = null;
+        if (!element || isFrame(element)) return;
+        const doc = element.ownerDocument;
+        const container = typingContainer(element);
+        const onInput = (event) => {
+            if (event.target === element || within(event.target, element)) session.sawInput = true;
+        };
+        const session = {
+            element,
+            container,
+            textBefore: container ? compact(container.innerText || container.textContent || "").toLowerCase() : "",
+            sawInput: false,
+            mutated: false,
+            observer: null,
+            cleanup() {
+                doc.removeEventListener("beforeinput", onInput, true);
+                doc.removeEventListener("input", onInput, true);
+                if (this.observer) {
+                    this.observer.disconnect();
+                    this.observer = null;
+                }
+            },
+        };
+        doc.addEventListener("beforeinput", onInput, true);
+        doc.addEventListener("input", onInput, true);
+        if (container && typeof MutationObserver === "function") {
+            session.observer = new MutationObserver(() => {
+                session.mutated = true;
+            });
+            session.observer.observe(container, { childList: true, subtree: true, characterData: true });
+        }
+        typingSession = session;
+    };
+    const describeOption = (option) => {
+        const text = compact(option.textContent || option.label || "");
+        return text && text !== option.value ? `"${text}" (${option.value})` : `"${option.value}"`;
+    };
+    const matchOption = (select, wanted) => {
+        const raw = String(wanted ?? "");
+        const trimmed = compact(raw);
+        const lower = trimmed.toLowerCase();
+        const options = [...select.options];
+        const exact =
+            options.find((opt) => opt.value === raw) ||
+            options.find((opt) => compact(opt.textContent) === trimmed || compact(opt.label) === trimmed);
+        if (exact) return exact;
+        const ciMatches = options.filter(
+            (opt) =>
+                opt.value.trim().toLowerCase() === lower ||
+                compact(opt.textContent).toLowerCase() === lower ||
+                compact(opt.label).toLowerCase() === lower,
+        );
+        const ciEnabled = ciMatches.filter((opt) => !opt.disabled);
+        if (ciEnabled.length === 1) return ciEnabled[0];
+        if (ciMatches.length === 1) return ciMatches[0];
+        if (lower) {
+            const partial = options.filter(
+                (opt) =>
+                    !opt.disabled &&
+                    (compact(opt.textContent).toLowerCase().includes(lower) ||
+                        compact(opt.label).toLowerCase().includes(lower) ||
+                        opt.value.toLowerCase().includes(lower)),
+            );
+            if (partial.length === 1) return partial[0];
+            if (partial.length > 1) {
+                throw new Error(
+                    `multiple options match "${raw}": ${partial.slice(0, 10).map(describeOption).join(", ")}`,
+                );
+            }
+        }
+        throw new Error(
+            `no option matching "${raw}"; the options are: ${options.slice(0, 30).map(describeOption).join(", ")}`,
+        );
+    };
 
     // What the agent draws over the page: a pointer that follows its actions,
     // a ripple where it clicks, boxes and captions it places. The layer ignores
@@ -552,7 +867,7 @@
         ":host { all: initial; }",
         ":host([aside]) .layer * { pointer-events: none !important; }",
         ".layer { position: fixed; inset: 0; pointer-events: none; z-index: 2147483647; font: 600 12px/1.3 -apple-system, system-ui, sans-serif; }",
-        ".layer.quiet .pointer, .layer.quiet .ripple { visibility: hidden; }",
+        ".layer.quiet .pointer, .layer.quiet .ripple, .layer.quiet .hover, .layer.quiet .hover-tag { visibility: hidden; }",
         ".pointer { position: absolute; left: 0; top: 0; width: 18px; height: 18px; margin: -2.1px 0 0 -2.1px; transition: transform 220ms cubic-bezier(.2,.7,.3,1), opacity 400ms; opacity: 0; }",
         ".pointer.shown { opacity: 1; }",
         // The shadow falls along the arrow's own diagonal; a straight-down one makes it look lopsided.
@@ -568,26 +883,38 @@
         ".snip-box.taken { box-shadow: none; animation: taken 520ms ease-out forwards; }",
         "@keyframes taken { from { background: color-mix(in srgb, var(--snip) 40%, transparent); } to { background: transparent; border-color: transparent; } }",
         ".hover { position: absolute; border: 1.5px solid var(--snip); border-radius: 4px; background: color-mix(in srgb, var(--snip) 10%, transparent); pointer-events: none; }",
+        ".hover-tag { position: absolute; padding: 2px 7px; border-radius: 5px; background: var(--pin-ground, #1c1b21); border: 1px solid var(--pin-line, #2c2b33); color: var(--pin-ink, #e7e5ef); font: 500 11px/1.35 Figtree, -apple-system, system-ui, sans-serif; white-space: nowrap; max-width: 340px; overflow: hidden; text-overflow: ellipsis; box-shadow: 0 4px 12px rgba(0, 0, 0, .3); pointer-events: none; }",
+        ".hover-tag .dim { color: var(--pin-quiet, #8b8898); margin-left: 5px; }",
+        ".draft-ring { position: absolute; border: 1.5px solid var(--pin-accent); border-radius: 6px; background: color-mix(in srgb, var(--pin-accent) 7%, transparent); pointer-events: auto; cursor: pointer; }",
+        ".draft-badge { position: absolute; min-width: 20px; height: 20px; padding: 0 5px; margin: -10px 0 0 -10px; box-sizing: border-box; border-radius: 10px; background: var(--pin-accent); color: #fff; font: 600 11px/20px Figtree, -apple-system, system-ui, sans-serif; text-align: center; box-shadow: 0 0 0 2px var(--pin-ground, #1c1b21), 0 2px 8px rgba(0, 0, 0, .35); pointer-events: auto; cursor: pointer; }",
+        ".unanchored-tray { position: fixed; top: 10px; right: 10px; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; max-width: 260px; pointer-events: none; z-index: 2; }",
+        ".unanchored-pill { position: static !important; max-width: 240px; overflow: hidden; text-overflow: ellipsis; }",
         ".ring { position: absolute; border: 1.5px dashed var(--pin-accent); border-radius: 6px; pointer-events: auto; cursor: pointer; }",
         ".pill, .float { font: 500 12px/1.4 Figtree, -apple-system, system-ui, sans-serif; color: var(--pin-ink); background: var(--pin-ground); border: 1px solid var(--pin-line); box-shadow: 0 8px 24px rgba(0, 0, 0, .35); }",
         ".pill { position: absolute; display: flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border-radius: 11px; white-space: nowrap; pointer-events: auto; cursor: pointer; }",
         ".pill .quiet, .float .quiet { color: var(--pin-quiet); }",
         ".done { position: absolute; width: 16px; height: 16px; margin: -8px 0 0 -8px; border-radius: 50%; background: var(--pin-accent); box-shadow: 0 0 0 2px #fff, 0 2px 6px rgba(0, 0, 0, .3); display: grid; place-items: center; pointer-events: auto; cursor: pointer; }",
         ".done svg { width: 9px; height: 9px; }",
-        ".float { position: absolute; width: 300px; border-radius: 12px; padding: 10px 12px; box-sizing: border-box; pointer-events: auto; }",
+        ".float { position: absolute; width: 310px; border-radius: 12px; padding: 10px 12px; box-sizing: border-box; pointer-events: auto; }",
         ".float.wide { width: 340px; }",
         ".float input { all: unset; display: block; width: 100%; font: 500 13px/1.4 Figtree, -apple-system, system-ui, sans-serif; color: var(--pin-ink); caret-color: var(--pin-accent); }",
         ".float input::placeholder { color: var(--pin-quiet); }",
-        ".float .what { margin-top: 6px; color: var(--pin-quiet); font-size: 11.5px; }",
-        ".float .foot { display: flex; align-items: center; gap: 8px; margin: 9px -12px -10px; padding: 8px 12px; border-top: 1px solid var(--pin-line); color: var(--pin-quiet); font-size: 11.5px; }",
-        ".float .foot .grow { flex: 1; }",
+        ".float .what { margin-top: 6px; color: var(--pin-quiet); font-size: 11.5px; display: flex; align-items: center; gap: 5px; }",
+        ".float .what span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }",
+        ".float .foot { display: flex; align-items: center; gap: 6px; margin: 9px -12px -10px; padding: 7px 10px; border-top: 1px solid var(--pin-line); color: var(--pin-quiet); font-size: 11.5px; }",
+        ".float .foot .grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }",
         ".float .said { margin-top: 4px; }",
         ".float .shots { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }",
         ".float .shots b { display: block; font-size: 10px; letter-spacing: .14em; color: var(--pin-quiet); margin-bottom: 4px; }",
         ".float .shots img { display: block; width: 100%; border-radius: 5px; background: #fff; }",
         ".float .thread div { display: flex; gap: 10px; margin: 3px 0; }",
         ".float .thread .who { flex: none; width: 46px; color: var(--pin-quiet); overflow: hidden; text-overflow: ellipsis; }",
-        ".float button { all: unset; height: 24px; padding: 0 10px; border-radius: 5px; border: 1px solid var(--pin-line); color: var(--pin-ink); cursor: pointer; }",
+        ".float button { all: unset; height: 22px; padding: 0 8px; border-radius: 5px; border: 1px solid var(--pin-line); color: var(--pin-ink); font: 500 11px/22px Figtree, -apple-system, system-ui, sans-serif; cursor: pointer; white-space: nowrap; }",
+        ".float button:hover { background: rgba(255, 255, 255, .07); }",
+        ".float button.primary { border-color: color-mix(in srgb, var(--pin-accent) 45%, transparent); background: color-mix(in srgb, var(--pin-accent) 18%, transparent); color: var(--pin-accent); }",
+        ".float button.ghost { border-color: transparent; color: var(--pin-quiet); }",
+        ".float button.ghost:hover { color: var(--pin-ink); }",
+        ".float button.danger { border-color: transparent; color: #ff6b7a; }",
         ".caption { position: absolute; left: 50%; bottom: 28px; transform: translateX(-50%); max-width: 80%; padding: 10px 16px; border-radius: 8px; background: rgba(17, 17, 20, .86); color: #fff; font-size: 15px; font-weight: 500; text-align: center; }",
     ].join("\n");
     const POINTER_SVG =
@@ -642,13 +969,13 @@
         return note;
     };
 
-    // Snip mode: the person drags a box over the page, and the app takes a picture of what it
-    // covers. The box is gone before the answer goes, so that picture never shows it.
+    // Snip, Pin, and Direct-Edit modes on a desk's page.
     const SNIP_ELEMENTS = 6;
     const SNIP_HTML = 600;
     const SNIP_SMALLEST = 4;
     let snipWaiter = null;
     let snipMissed = null;
+    let snipMode = null;
     const answerSnip = (value) => {
         if (!snipWaiter) return (snipMissed = value);
         const waiter = snipWaiter;
@@ -672,6 +999,21 @@
         return steps.join(" > ");
     };
     const snipEntry = (element) => ({ selector: selectorOf(element), tag: element.tagName.toLowerCase(), text: describe(element), html: clip(compact(element.outerHTML), SNIP_HTML) });
+    const elementPayload = (element) => {
+        const rect = rectOf(element);
+        return {
+            tag: element.tagName.toLowerCase(),
+            label: pinLabel(element),
+            text: clip(compact(describe(element)), 120),
+            selector: selectorOf(element),
+            html: clip(compact(element.outerHTML), SNIP_HTML),
+            url: location.href,
+            page: pageName(),
+            title: document.title,
+            viewport: { width: innerWidth, height: innerHeight },
+            rect: { left: Math.round(rect.left), top: Math.round(rect.top), width: Math.round(rect.width), height: Math.round(rect.height) },
+        };
+    };
     // The outermost elements lying mostly inside `area`, or the smallest one holding all of it.
     const snipped = (area) => {
         const overlap = (rect) =>
@@ -699,6 +1041,16 @@
         }
         return holder ? { ...found, holder: snipEntry(holder) } : found;
     };
+    const snippedElement = (element, rect) => ({
+        left: rect.left,
+        top: rect.top,
+        width: rect.width,
+        height: rect.height,
+        viewport: { width: innerWidth, height: innerHeight },
+        url: location.href,
+        title: document.title,
+        elements: [snipEntry(element)],
+    });
     // A thin crosshair in the app's accent, outlined in white so it shows on any page.
     const snipCursor = (accent) => {
         const arms = "M12 2v7M12 15v7M2 12h7M15 12h7";
@@ -711,21 +1063,35 @@
     };
     const endOnEscape = (event) => {
         if (event.key !== "Escape") return;
+        if (overlay && overlay.layer.querySelector(".float")) {
+            event.preventDefault();
+            event.stopPropagation();
+            closeFloat();
+            return;
+        }
         event.preventDefault();
         event.stopPropagation();
         stopSnipping();
         answerSnip({ ended: true });
     };
     const stopSnipping = () => {
-        if (overlay) overlay.layer.querySelectorAll(".snip, .snip-box, .hover, .float.asking").forEach((node) => node.remove());
+        snipMode = null;
+        if (overlay) overlay.layer.querySelectorAll(".snip, .snip-box, .hover, .hover-tag, .float.asking").forEach((node) => node.remove());
         hovered = null;
+        hoverTag = null;
         removeEventListener("keydown", endOnEscape, true);
     };
-    const snipLayer = () => {
+    const snipLayer = (mode) => {
         const { layer: root } = layer();
-        if (root.querySelector(".snip")) return;
-        const catcher = document.createElement("div");
+        snipMode = mode;
+        let catcher = root.querySelector(".snip");
+        if (catcher) {
+            catcher.dataset.mode = mode;
+            return;
+        }
+        catcher = document.createElement("div");
         catcher.className = "snip";
+        catcher.dataset.mode = mode;
         let start = null;
         let drawn = null;
         const corner = (event) => ({ x: Math.min(Math.max(event.clientX, 0), innerWidth), y: Math.min(Math.max(event.clientY, 0), innerHeight) });
@@ -733,25 +1099,51 @@
         const draw = (rect) => Object.assign(drawn.style, { left: `${rect.left}px`, top: `${rect.top}px`, width: `${rect.right - rect.left}px`, height: `${rect.bottom - rect.top}px` });
         catcher.addEventListener("pointerdown", (event) => {
             if (event.button !== 0) return;
+            if (panState.space) return;
             event.preventDefault();
-            catcher.setPointerCapture(event.pointerId);
-            start = corner(event);
-            drawn = document.createElement("div");
-            drawn.className = "snip-box";
-            draw(between(start, start));
-            root.append(drawn);
+            if (snipMode === "snip") {
+                outlineOn(null);
+                catcher.setPointerCapture(event.pointerId);
+                start = corner(event);
+                drawn = document.createElement("div");
+                drawn.className = "snip-box";
+                draw(between(start, start));
+                root.append(drawn);
+                return;
+            }
+            const element = hitUnder(catcher, event);
+            if (!element) return;
+            if (event.shiftKey) {
+                closeFloat();
+                const payload = elementPayload(element);
+                flashTaken(payload.rect);
+                return answerSnip({ element: payload });
+            }
+            askPin(element);
         });
-        catcher.addEventListener("pointermove", (event) => (start ? draw(between(start, corner(event))) : outline(catcher, event)));
+        catcher.addEventListener("pointermove", (event) => {
+            if (panState.space) return;
+            if (start) draw(between(start, corner(event)));
+            else outline(catcher, event);
+        });
         catcher.addEventListener("pointerleave", () => outline(catcher, null));
         catcher.addEventListener("pointerup", (event) => {
             if (!start) return;
             const area = between(start, corner(event));
             start = null;
             drawn.remove();
-            if (area.right - area.left < SNIP_SMALLEST || area.bottom - area.top < SNIP_SMALLEST) return askPin(catcher, event);
-            catcher.style.pointerEvents = "none";
-            const found = snipped(area);
-            catcher.style.pointerEvents = "";
+            outlineOn(null);
+            let found = null;
+            if (area.right - area.left < SNIP_SMALLEST || area.bottom - area.top < SNIP_SMALLEST) {
+                const element = hitUnder(catcher, event);
+                const rect = element && visibleRect(element);
+                if (!rect) return;
+                found = snippedElement(element, rect);
+            } else {
+                catcher.style.pointerEvents = "none";
+                found = snipped(area);
+                catcher.style.pointerEvents = "";
+            }
             root.classList.add("quiet");
             requestAnimationFrame(() => requestAnimationFrame(() => answerSnip(found)));
         });
@@ -766,8 +1158,9 @@
         setTimeout(() => node.remove(), 600);
     };
 
-    // Pins: a click in snip mode puts a note on the element under it. Placed pins draw a ring on
-    // their element while open, a done mark once answered, and a float to read or answer them.
+    // Pins: a click in pin mode puts a note on the element under it, either queued in a
+    // numbered review batch or sent immediately. Placed pins draw a ring while open, a done mark
+    // once answered, and fall back to a corner tray if v2 restructured the DOM selector.
     const CHECK_SVG = '<svg viewBox="0 0 10 10"><path d="M2 5.2 4.1 7.2 8 2.8" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
     const PIN_SVG = '<svg viewBox="0 0 12 12" width="10" height="10"><path d="M4.5 1.5h3M5 1.5v3.2L3 7h6L7 4.7V1.5M6 7v3.5" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/></svg>';
     let pinWaiter = null;
@@ -778,16 +1171,21 @@
         pinWaiter = null;
         waiter(value);
     };
-    const pinState = { list: [], marks: [], open: null, look: null };
+    const pinState = { list: [], drafts: [], marks: [], open: null, look: null };
     let hovered = null;
+    let hoverTag = null;
     const hitUnder = (catcher, event) => {
         catcher.style.pointerEvents = "none";
         const found = elementAt(event.clientX, event.clientY);
         catcher.style.pointerEvents = "";
         return found && found !== document.documentElement && found !== document.body ? found : null;
     };
-    const outlineOn = (element) => {
-        if (!element) return hovered && (hovered.node.remove(), (hovered = null));
+    const outlineOn = (element, showTag = true) => {
+        if (!element) {
+            if (hovered) (hovered.node.remove(), (hovered = null));
+            if (hoverTag) (hoverTag.remove(), (hoverTag = null));
+            return;
+        }
         if (!hovered) {
             const node = document.createElement("div");
             node.className = "hover";
@@ -796,10 +1194,29 @@
         }
         hovered.element = element;
         place(hovered);
+        if (!showTag) {
+            if (hoverTag) (hoverTag.remove(), (hoverTag = null));
+            return;
+        }
+        if (!hoverTag) {
+            hoverTag = document.createElement("div");
+            hoverTag.className = "hover-tag";
+            layer().layer.append(hoverTag);
+        }
+        const rect = visibleRect(element) || rectOf(element);
+        const tag = element.tagName.toLowerCase();
+        const name = clip(pinLabel(element), 34);
+        const hint = "Click to pin · ⇧Click attach";
+        hoverTag.innerHTML = `<span></span><span class="dim"></span>`;
+        hoverTag.firstChild.textContent = name && name !== tag ? `<${tag}> ${name}` : `<${tag}>`;
+        hoverTag.lastChild.textContent = hint;
+        const top = rect.top > 28 ? rect.top - 26 : Math.min(rect.bottom + 6, innerHeight - 28);
+        const left = Math.min(Math.max(rect.left, 8), Math.max(8, innerWidth - 260));
+        Object.assign(hoverTag.style, { left: `${left}px`, top: `${top}px` });
     };
     const outline = (catcher, event) => {
         if (layer().layer.querySelector(".float.asking")) return;
-        outlineOn(event ? hitUnder(catcher, event) : null);
+        outlineOn(event ? hitUnder(catcher, event) : null, snipMode !== "snip");
     };
     const kindOf = (element) => {
         const tag = element.tagName.toLowerCase();
@@ -819,10 +1236,11 @@
     };
     const pageName = () => clip(compact(document.title.split(/\s[·|–—-]\s/)[0] || location.pathname), 40);
     const floatNear = (node, rect) => {
-        const width = node.offsetWidth || 300;
-        const left = Math.min(Math.max(rect.left, 8), innerWidth - width - 8);
+        const width = node.offsetWidth || 310;
+        const left = Math.min(Math.max(rect.left, 8), Math.max(8, innerWidth - width - 8));
         const below = rect.bottom + 8;
-        const top = below + (node.offsetHeight || 90) > innerHeight - 8 ? Math.max(rect.top - (node.offsetHeight || 90) - 8, 8) : below;
+        const height = node.offsetHeight || 96;
+        const top = below + height > innerHeight - 8 ? Math.max(rect.top - height - 8, 8) : below;
         Object.assign(node.style, { left: `${left}px`, top: `${top}px` });
     };
     const closeFloat = () => {
@@ -831,44 +1249,115 @@
         pinState.open = null;
         pinState.marks.forEach(placePinMark);
     };
-    const askPin = (catcher, event) => {
-        const element = hitUnder(catcher, event);
-        if (!element) return;
+    const askPin = (element) => {
         closeFloat();
-        const look = pinState.look || {};
         const float = document.createElement("div");
         float.className = "float asking";
-        float.innerHTML = `<input placeholder="Say what to change…"><div class="what">${PIN_SVG} <span></span></div><div class="foot"><span class="grow"></span><span>↵</span></div>`;
-        float.querySelector(".what span").textContent = `${pinLabel(element)} · ${pageName()} · this width`;
-        float.querySelector(".foot .grow").textContent = look.to ? `Goes to ${look.to}` : "Goes to the agent on this desk";
+        float.innerHTML = `<input placeholder="Say what to change…"><div class="what">${PIN_SVG} <span></span></div><div class="foot"><button class="ghost" data-act="attach">Attach chip</button><span class="grow"></span><button data-act="send">Send ⌘↵</button><button class="primary" data-act="add">Add pin ↵</button></div>`;
+        float.querySelector(".what span").textContent = `${pinLabel(element)} · ${pageName()}`;
         layer().layer.append(float);
         floatNear(float, rectOf(element));
-        outlineOn(element);
+        outlineOn(element, false);
         const input = float.querySelector("input");
+        const buildPin = (note) => {
+            const rect = rectOf(element);
+            return {
+                note,
+                label: pinLabel(element),
+                page: pageName(),
+                selector: selectorOf(element),
+                html: clip(compact(element.outerHTML), SNIP_HTML),
+                url: location.href,
+                title: document.title,
+                viewport: { width: innerWidth, height: innerHeight },
+                rect: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
+            };
+        };
+        const submit = (immediate) => {
+            const note = compact(input.value);
+            if (!note) return;
+            const payload = buildPin(note);
+            closeFloat();
+            answerSnip(immediate ? { pin: payload } : { draftPin: payload });
+        };
         input.addEventListener("keydown", (key) => {
             key.stopPropagation();
             if (key.key === "Escape") return closeFloat();
-            if (key.key !== "Enter" || !compact(input.value)) return;
+            if (key.key !== "Enter") return;
             key.preventDefault();
-            const rect = rectOf(element);
-            closeFloat();
-            answerSnip({ pin: { note: compact(input.value), label: pinLabel(element), page: pageName(), selector: selectorOf(element), html: clip(compact(element.outerHTML), SNIP_HTML), url: location.href, title: document.title, viewport: { width: innerWidth, height: innerHeight }, rect: { left: rect.left, top: rect.top, width: rect.width, height: rect.height } } });
+            submit(Boolean(key.metaKey || key.ctrlKey));
+        });
+        float.addEventListener("click", (ev) => {
+            const btn = ev.target && ev.target.closest && ev.target.closest("button[data-act]");
+            if (!btn) return;
+            ev.stopPropagation();
+            const act = btn.dataset.act;
+            if (act === "attach") {
+                closeFloat();
+                const payload = elementPayload(element);
+                flashTaken(payload.rect);
+                return answerSnip({ element: payload });
+            }
+            if (act === "send") return submit(true);
+            if (act === "add") return submit(false);
         });
         input.focus();
     };
     const minutes = (ms) => `about ${Math.max(1, Math.round(ms / 60000))} min`;
     const ago = (ms) => (ms < 60000 ? "just now" : `${Math.round(ms / 60000)} min ago`);
-    const openPin = (pin) => {
+    const openDraftPin = (draft, anchorRect) => {
         closeFloat();
-        const element = document.querySelector(pin.selector);
-        if (!element) return;
+        const float = document.createElement("div");
+        float.className = "float";
+        float.innerHTML = `<input placeholder="Edit note…"><div class="what">${PIN_SVG} <span></span></div><div class="foot"><button class="danger" data-act="remove">Remove</button><span class="grow"></span><button class="primary" data-act="save">Update ↵</button></div>`;
+        const input = float.querySelector("input");
+        input.value = draft.note || "";
+        float.querySelector(".what span").textContent = `#${draft.number} · ${draft.label || draft.selector}`;
+        layer().layer.append(float);
+        floatNear(float, anchorRect);
+        const save = () => {
+            const note = compact(input.value);
+            if (!note) return;
+            answerPin({ updateDraft: { id: draft.id, note } });
+            closeFloat();
+        };
+        input.addEventListener("keydown", (key) => {
+            key.stopPropagation();
+            if (key.key === "Escape") return closeFloat();
+            if (key.key === "Enter") {
+                key.preventDefault();
+                save();
+            }
+        });
+        float.addEventListener("click", (ev) => {
+            const btn = ev.target && ev.target.closest && ev.target.closest("button[data-act]");
+            if (!btn) return;
+            ev.stopPropagation();
+            if (btn.dataset.act === "remove") {
+                answerPin({ removeDraft: { id: draft.id } });
+                closeFloat();
+            } else if (btn.dataset.act === "save") {
+                save();
+            }
+        });
+        input.focus();
+        pinState.open = `draft:${draft.id}`;
+        pinState.marks.forEach(placePinMark);
+    };
+    const openPin = (pin, fallbackRect) => {
+        closeFloat();
+        let element = null;
+        try {
+            element = document.querySelector(pin.selector);
+        } catch {}
+        const anchorRect = element ? rectOf(element) : fallbackRect || { left: innerWidth - 350, top: 44, right: innerWidth - 16, bottom: 44, width: 320, height: 0 };
         const float = document.createElement("div");
         float.className = "float wide";
         const said = [...pin.notes].reverse().find((note) => note.by === "agent");
         if (pin.state === "answered" && !pin.reopened) {
             float.innerHTML = `<div><b></b> <span class="quiet"></span></div><div class="said"></div><div class="shots"></div><div class="foot"><input class="grow" placeholder="Still off? Say what…"><button>Looks right</button></div>`;
             float.querySelector("b").textContent = pin.who;
-            float.querySelector(".quiet").textContent = `answered · ${ago(Date.now() - pin.since)}`;
+            float.querySelector(".quiet").textContent = `answered · ${ago(Date.now() - pin.since)}${element ? "" : " · from earlier version"}`;
             float.querySelector(".said").textContent = said ? clip(said.words, 280) : "";
             const shots = float.querySelector(".shots");
             for (const [name, src] of [["BEFORE", pin.beforeData], ["AFTER", pin.afterData]]) {
@@ -909,17 +1398,27 @@
         const right = float.querySelector("button");
         if (right) right.addEventListener("click", () => (answerPin({ looksRight: { id: pin.id } }), closeFloat()));
         layer().layer.append(float);
-        floatNear(float, rectOf(element));
+        floatNear(float, anchorRect);
         input.focus();
         pinState.open = pin.id;
         pinState.marks.forEach(placePinMark);
     };
     const placePinMark = (mark) => {
-        if (!mark.element.isConnected) mark.element = document.querySelector(mark.pin.selector) || mark.element;
+        if (!mark.element) return;
+        if (!mark.element.isConnected) {
+            try {
+                mark.element = document.querySelector(mark.selector) || mark.element;
+            } catch {}
+        }
         const rect = mark.element.isConnected ? visibleRect(mark.element) : null;
         for (const node of mark.nodes) node.style.display = rect ? "" : "none";
         if (!rect) return;
         const [first, second] = mark.nodes;
+        if (mark.isDraft) {
+            Object.assign(first.style, { left: `${rect.left - 3}px`, top: `${rect.top - 3}px`, width: `${rect.width + 6}px`, height: `${rect.height + 6}px` });
+            if (second) Object.assign(second.style, { left: `${rect.right}px`, top: `${rect.top}px` });
+            return;
+        }
         if (mark.pin.state === "answered" && !mark.pin.reopened) {
             Object.assign(first.style, { left: `${rect.right}px`, top: `${rect.top}px` });
             return;
@@ -940,15 +1439,42 @@
         const { layer: root } = layer();
         pinState.marks.forEach((mark) => mark.nodes.forEach((node) => node.remove()));
         pinState.marks = [];
+        root.querySelectorAll(".unanchored-tray").forEach((node) => node.remove());
         const look = pinState.look || {};
         root.style.setProperty("--pin-accent", look.accent || "#a277ff");
         root.style.setProperty("--pin-ground", look.ground || "#1c1b21");
         root.style.setProperty("--pin-ink", look.ink || "#e7e5ef");
         root.style.setProperty("--pin-quiet", look.quiet || "#8b8898");
         root.style.setProperty("--pin-line", look.line || "#2c2b33");
+        let tray = null;
+        const ensureTray = () => {
+            if (!tray) {
+                tray = document.createElement("div");
+                tray.className = "unanchored-tray";
+                root.append(tray);
+            }
+            return tray;
+        };
         for (const pin of pinState.list) {
-            const element = document.querySelector(pin.selector);
-            if (!element) continue;
+            let element = null;
+            try {
+                element = document.querySelector(pin.selector);
+            } catch {}
+            if (!element) {
+                const pill = document.createElement("div");
+                pill.className = "pill unanchored-pill";
+                pill.innerHTML = `<span></span><span class="quiet"></span>`;
+                pill.firstChild.textContent = pin.label || pin.who;
+                pill.lastChild.textContent = `· ${pin.state === "answered" ? "answered" : pin.stopped ? "stopped" : "open"}`;
+                pill.addEventListener("click", (event) => {
+                    event.stopPropagation();
+                    const r = pill.getBoundingClientRect();
+                    pinState.open === pin.id ? closeFloat() : openPin(pin, r);
+                });
+                ensureTray().append(pill);
+                pinState.marks.push({ pin, selector: pin.selector, element: null, nodes: [pill] });
+                continue;
+            }
             const nodes = [];
             if (pin.state === "answered" && !pin.reopened) {
                 const done = document.createElement("div");
@@ -972,17 +1498,118 @@
                 });
                 root.append(node);
             }
-            const mark = { pin, element, nodes };
+            const mark = { pin, selector: pin.selector, element, nodes };
             placePinMark(mark);
             pinState.marks.push(mark);
         }
-        if (pinState.open && !pinState.list.some((pin) => pin.id === pinState.open)) closeFloat();
+        for (const draft of pinState.drafts) {
+            let element = null;
+            try {
+                element = document.querySelector(draft.selector);
+            } catch {}
+            if (!element) {
+                const pill = document.createElement("div");
+                pill.className = "pill unanchored-pill";
+                pill.innerHTML = `<span></span><span class="quiet"></span>`;
+                pill.firstChild.textContent = `#${draft.number} ${draft.label || "Pin"}`;
+                pill.lastChild.textContent = `· ${clip(draft.note || "", 26)}`;
+                pill.addEventListener("click", (event) => {
+                    event.stopPropagation();
+                    const r = pill.getBoundingClientRect();
+                    pinState.open === `draft:${draft.id}` ? closeFloat() : openDraftPin(draft, r);
+                });
+                ensureTray().append(pill);
+                pinState.marks.push({ isDraft: true, selector: draft.selector, element: null, nodes: [pill] });
+                continue;
+            }
+            const ring = document.createElement("div");
+            ring.className = "draft-ring";
+            const badge = document.createElement("div");
+            badge.className = "draft-badge";
+            badge.textContent = String(draft.number);
+            const nodes = [ring, badge];
+            for (const node of nodes) {
+                node.addEventListener("click", (event) => {
+                    event.stopPropagation();
+                    pinState.open === `draft:${draft.id}` ? closeFloat() : openDraftPin(draft, rectOf(element));
+                });
+                root.append(node);
+            }
+            const mark = { isDraft: true, selector: draft.selector, element, nodes };
+            placePinMark(mark);
+            pinState.marks.push(mark);
+        }
+        if (pinState.open) {
+            const stillOpen = pinState.open.startsWith("draft:")
+                ? pinState.drafts.some((d) => `draft:${d.id}` === pinState.open)
+                : pinState.list.some((pin) => pin.id === pinState.open);
+            if (!stillOpen) closeFloat();
+        }
         if (!followingPins) {
             followingPins = true;
             addEventListener("scroll", followPins, { capture: true, passive: true });
             addEventListener("resize", followPins, { passive: true });
         }
     };
+
+    // Lightweight Space+drag or middle-mouse canvas pan for zoomed / multi-artboard pages.
+    const panState = { space: false, dragging: false, lastX: 0, lastY: 0 };
+    const isTypingTarget = (target) =>
+        Boolean(target && target instanceof Element && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)));
+    addEventListener(
+        "keydown",
+        (ev) => {
+            if (ev.code === "Space" && !ev.repeat && !isTypingTarget(ev.target) && !(overlay && overlay.layer.querySelector(".float input:focus"))) {
+                panState.space = true;
+                if (document.documentElement) document.documentElement.style.cursor = "grab";
+            }
+        },
+        true,
+    );
+    addEventListener(
+        "keyup",
+        (ev) => {
+            if (ev.code === "Space" && panState.space) {
+                panState.space = false;
+                panState.dragging = false;
+                if (document.documentElement) document.documentElement.style.cursor = "";
+            }
+        },
+        true,
+    );
+    addEventListener(
+        "pointerdown",
+        (ev) => {
+            if ((panState.space && ev.button === 0) || ev.button === 1) {
+                panState.dragging = true;
+                panState.lastX = ev.clientX;
+                panState.lastY = ev.clientY;
+                if (document.documentElement) document.documentElement.style.cursor = "grabbing";
+                ev.preventDefault();
+            }
+        },
+        true,
+    );
+    addEventListener(
+        "pointermove",
+        (ev) => {
+            if (!panState.dragging) return;
+            const dx = ev.clientX - panState.lastX;
+            const dy = ev.clientY - panState.lastY;
+            panState.lastX = ev.clientX;
+            panState.lastY = ev.clientY;
+            window.scrollBy(-dx, -dy);
+            ev.preventDefault();
+        },
+        true,
+    );
+    const stopPan = () => {
+        if (!panState.dragging) return;
+        panState.dragging = false;
+        if (document.documentElement) document.documentElement.style.cursor = panState.space ? "grab" : "";
+    };
+    addEventListener("pointerup", stopPan, true);
+    addEventListener("pointercancel", stopPan, true);
 
     const scrollerOf = (element) => {
         for (let node = element; node; node = parentAcross(node)) {
@@ -1044,25 +1671,149 @@
         // given must hold at once.
         check(condition) {
             const failing = [];
-            const text = () => pageLines().join("\n").toLowerCase();
-            if (condition.text != null && !text().includes(compact(condition.text).toLowerCase())) failing.push(`text "${condition.text}" is not on the page`);
-            if (condition.textGone != null && text().includes(compact(condition.textGone).toLowerCase())) failing.push(`text "${condition.textGone}" is still on the page`);
+            let cachedText = null;
+            const rawText = () => compact((document.body && document.body.textContent) || "").toLowerCase();
+            const text = () => (cachedText ?? (cachedText = pageLines().join("\n").toLowerCase()));
+            if (condition.text != null) {
+                const needle = compact(condition.text).toLowerCase();
+                if (!rawText().includes(needle) || !text().includes(needle)) failing.push(`text "${condition.text}" is not on the page`);
+            }
+            if (condition.textGone != null) {
+                const needle = compact(condition.textGone).toLowerCase();
+                if (rawText().includes(needle) && text().includes(needle)) failing.push(`text "${condition.textGone}" is still on the page`);
+            }
             if (condition.selector != null && !selected(condition.selector).some(shown)) failing.push(`nothing shown matches "${condition.selector}"`);
             if (condition.selectorGone != null && selected(condition.selectorGone).some(shown)) failing.push(`"${condition.selectorGone}" is still shown`);
             if (condition.url != null && !location.href.includes(condition.url)) failing.push(`the url is ${location.href}, which does not contain "${condition.url}"`);
             if (condition.urlGone != null && location.href.includes(condition.urlGone)) failing.push(`the url is still ${location.href}`);
             return { met: failing.length === 0, failing };
         },
+        // Waits one animation frame and microtask turn (capped at maxMs) so React/Vue
+        // renders commit without a fixed 250ms sleep.
+        settle(maxMs = 45) {
+            return new Promise((resolve) => {
+                let done = false;
+                const finish = () => {
+                    if (done) return;
+                    done = true;
+                    resolve(true);
+                };
+                const timer = setTimeout(finish, maxMs);
+                requestAnimationFrame(() =>
+                    setTimeout(() => {
+                        clearTimeout(timer);
+                        finish();
+                    }, 0),
+                );
+            });
+        },
+        // Event-driven MutationObserver wait for text/selector/url/stable conditions.
+        watch(condition, timeoutMs) {
+            const started = performance.now();
+            const stableSelector = condition.stable || null;
+            const quietMs = typeof condition.quietMs === "number" ? condition.quietMs : 1000;
+            const readStable = () => {
+                if (!stableSelector) return { ok: true, text: null };
+                try {
+                    const read = this.extract(stableSelector, null);
+                    return { ok: true, text: JSON.stringify(read) };
+                } catch (error) {
+                    return { ok: false, error: String((error && error.message) || error) };
+                }
+            };
+            const evaluate = (stableState) => {
+                const base = this.check(condition);
+                const failing = [...base.failing];
+                if (stableSelector) {
+                    const now = readStable();
+                    if (!now.ok) {
+                        stableState.last = null;
+                        stableState.since = performance.now();
+                        failing.push(now.error);
+                    } else {
+                        if (stableState.last !== now.text) {
+                            stableState.last = now.text;
+                            stableState.since = performance.now();
+                        }
+                        const still = performance.now() - stableState.since;
+                        if (still < quietMs) {
+                            failing.push(`the text of ${stableSelector} changed ${Math.round(still)} ms ago`);
+                        }
+                    }
+                }
+                return failing;
+            };
+            const stableState = { last: null, since: started };
+            const initial = evaluate(stableState);
+            if (initial.length === 0) {
+                return Promise.resolve({ met: true, waitedMs: Math.round(performance.now() - started) });
+            }
+            if (timeoutMs <= 0) {
+                return Promise.resolve({ met: false, waitedMs: Math.round(performance.now() - started), failing: initial });
+            }
+            return new Promise((resolve) => {
+                let settled = false;
+                let debounce = 0;
+                let stableTimer = 0;
+                let urlTimer = 0;
+                let deadlineTimer = 0;
+                let observer = null;
+                const finish = (met, failing) => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(debounce);
+                    clearTimeout(stableTimer);
+                    clearInterval(urlTimer);
+                    clearTimeout(deadlineTimer);
+                    if (observer) observer.disconnect();
+                    removeEventListener("popstate", trigger);
+                    removeEventListener("hashchange", trigger);
+                    const waitedMs = Math.round(performance.now() - started);
+                    resolve(met ? { met: true, waitedMs } : { met: false, waitedMs, failing });
+                };
+                const runCheck = () => {
+                    debounce = 0;
+                    const failing = evaluate(stableState);
+                    if (failing.length === 0) return finish(true, []);
+                    if (stableSelector && stableState.last != null) {
+                        clearTimeout(stableTimer);
+                        const waitMore = Math.max(10, Math.ceil(quietMs - (performance.now() - stableState.since)));
+                        stableTimer = setTimeout(runCheck, waitMore);
+                    }
+                };
+                const trigger = () => {
+                    if (settled || debounce) return;
+                    debounce = setTimeout(runCheck, 16);
+                };
+                if (document.documentElement) {
+                    observer = new MutationObserver(trigger);
+                    observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes: true });
+                }
+                if (condition.url != null || condition.urlGone != null) {
+                    addEventListener("popstate", trigger);
+                    addEventListener("hashchange", trigger);
+                    urlTimer = setInterval(runCheck, 100);
+                }
+                if (stableSelector && stableState.last != null) {
+                    stableTimer = setTimeout(runCheck, quietMs);
+                }
+                deadlineTimer = setTimeout(() => finish(false, evaluate(stableState)), timeoutMs);
+            });
+        },
         // The number of the element a call names by `index`, `text` (with an
         // optional `role`) or `selector`. An index given beside text or a
         // selector picks one of the elements they match.
-        resolve(target) {
-            const match = named(target);
+        resolve(target, fillable = false) {
+            const match = named(target, fillable);
             if (!match) {
-                if (target.index != null) return target.index;
+                if (target.index != null) {
+                    if (!fillable) return target.index;
+                    const element = unwrapForType(pick(target.index));
+                    return numberFor(element);
+                }
                 throw new Error("pass index, text or selector");
             }
-            const { found } = match;
+            const found = fillable ? narrowFillable(match.found) : match.found;
             const listed = () => lines(found.slice(0, 10));
             if (found.length === 1 && (target.index == null || target.index === found[0][0])) return found[0][0];
             if (!found.length) throw missing(match.none);
@@ -1070,7 +1821,8 @@
                 if (found.some(([id]) => id === target.index)) return target.index;
                 throw new Error(`element [${target.index}] is not one of the ${found.length} that match; nothing was done. Pass one of these numbers as index:\n${listed()}`);
             }
-            throw new Error(`${match.many}; nothing was done. Pass ${match.narrower}, or one of these numbers as index:\n${listed()}`);
+            const countNote = found.length === match.found.length ? match.many : `${found.length} fillable elements match`;
+            throw new Error(`${countNote}; nothing was done. Pass ${match.narrower}, or one of these numbers as index:\n${listed()}`);
         },
         point(target, expectLabel) {
             const element = pick(typeof target === "number" ? target : this.resolve(target));
@@ -1078,12 +1830,30 @@
             if (expectLabel != null && !names(element).some((name) => name.includes(compact(expectLabel).toLowerCase()))) {
                 throw new Error(`element [${index}] is "${describe(element)}", not "${expectLabel}"; nothing was done`);
             }
+            const link = element.closest && element.closest("a[href]");
+            const href = link ? compact(link.getAttribute("href")) : "";
+            const mayNavigate = Boolean((link && href && !href.startsWith("#") && !/^javascript:/i.test(href)) || submitControl(element));
             element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
             standAside();
-            const point = centre(element);
+            let hit = probeUncovered(element);
+            if (!hit) {
+                const vis = visibleRect(element);
+                const probe = vis ? { x: vis.left + vis.width / 2, y: vis.top + vis.height / 2 } : centre(element);
+                const top = elementAt(probe.x, probe.y);
+                hit = scrollClearOfCover(element, top && !sameControl(element, top) ? coverLayerRect(top) : null);
+                if (!hit) element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+            }
+            if (hit) {
+                return { index, x: hit.x, y: hit.y, label: label(element), covered: null, mayNavigate };
+            }
+            const vis = visibleRect(element);
+            const point = vis ? { x: vis.left + vis.width / 2, y: vis.top + vis.height / 2 } : centre(element);
             const top = elementAt(point.x, point.y);
-            const covered = top && !within(top, element) && !within(element, top) ? describe(top) : null;
-            return { index, x: point.x, y: point.y, label: label(element), covered };
+            if (top && !sameControl(element, top)) {
+                const cover = coveringControl(top);
+                return { index, x: point.x, y: point.y, label: label(element), covered: describe(cover), coveredTag: cover.tagName.toLowerCase(), mayNavigate };
+            }
+            return { index, x: point.x, y: point.y, label: label(element), covered: "outside the visible area", mayNavigate };
         },
         // The part of an element a person can see, scrolled into view, for a
         // picture of just that element.
@@ -1123,25 +1893,144 @@
             return { x, y, hit };
         },
         focus(target, text, replace) {
-            const element = target == null ? focused() : pick(typeof target === "number" ? target : this.resolve(target));
+            const element = target == null ? focused() : unwrapForType(pick(typeof target === "number" ? target : this.resolve(target, true)));
             if (!element || (element === element.ownerDocument.body && !element.isContentEditable)) throw new Error("nothing is focused, so there is nowhere to type; pass the field's index or selector, or click into it first");
             if (element.tagName === "SELECT") {
-                const option = [...element.options].find((option) => option.value === text || compact(option.textContent) === compact(text));
-                if (!option) throw new Error(`no option matching "${text}"; the options are: ${[...element.options].map((option) => compact(option.textContent)).slice(0, 20).join(", ")}`);
-                element.value = option.value;
-                element.dispatchEvent(new Event("input", { bubbles: true }));
-                element.dispatchEvent(new Event("change", { bubbles: true }));
-                return { selected: option.value };
+                return { isSelect: true, index: numberFor(element), label: describe(element) };
             }
             const into = describe(element);
-            if (target == null) return { replacing: replace ? selectContents(element) : false, into };
+            if (target == null) {
+                startTypingSession(element);
+                return { replacing: replace ? selectContents(element) : false, into };
+            }
             element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
             if (isFrame(element)) {
                 standAside();
                 return { replacing: false, clickFirst: centre(element), into };
             }
             element.focus({ preventScroll: true });
+            startTypingSession(element);
             return { replacing: selectContents(element), into };
+        },
+        select(target, value) {
+            let element = null;
+            if (typeof target === "number") {
+                element = pick(target);
+            } else if (target && target.field != null && target.selector == null) {
+                let bySelector = [];
+                try {
+                    bySelector = selected(target.field).filter((el) => el.tagName === "SELECT" && shown(el));
+                } catch {}
+                if (bySelector.length === 1) {
+                    element = bySelector[0];
+                } else {
+                    const combos = matching(target.field, "combobox").filter(([, el]) => el.tagName === "SELECT");
+                    if (combos.length === 1) element = combos[0][1];
+                    else element = pick(this.resolve({ text: target.field, ...(target.index != null ? { index: target.index } : {}) }));
+                }
+            } else {
+                element = pick(this.resolve(target));
+            }
+            const index = numberFor(element);
+            if (element.tagName !== "SELECT") {
+                throw new Error(`element [${index}] ("${describe(element)}") is <${element.tagName.toLowerCase()}>, not a <select>`);
+            }
+            if (element.disabled) {
+                throw new Error(`select [${index}] ("${describe(element)}") is disabled`);
+            }
+            element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+            element.focus({ preventScroll: true });
+            const wanted = Array.isArray(value) ? value : [value];
+            if (!wanted.length) throw new Error("pass at least one option value or label");
+            if (!element.multiple && wanted.length > 1) {
+                throw new Error(`select [${index}] ("${describe(element)}") does not allow multiple options`);
+            }
+            const matched = wanted.map((item) => matchOption(element, item));
+            if (element.multiple) {
+                const chosen = new Set(matched);
+                for (const opt of element.options) opt.selected = chosen.has(opt);
+            } else {
+                const option = matched[0];
+                option.selected = true;
+                element.selectedIndex = option.index;
+                setNativeValue(element, option.value);
+            }
+            element.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+            element.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+            const selectedOptions = [...element.selectedOptions].map((opt) => ({
+                value: opt.value,
+                text: compact(opt.textContent || opt.label || ""),
+            }));
+            const first = selectedOptions[0] || { value: element.value, text: "" };
+            return {
+                index,
+                label: describe(element),
+                value: first.value,
+                text: first.text,
+                selected: element.multiple ? selectedOptions : first.value,
+            };
+        },
+        commitField(target, expectedValue, replace, blind) {
+            const session = typingSession;
+            typingSession = null;
+            let element = null;
+            try {
+                element = target == null ? focused() : unwrapForType(pick(typeof target === "number" ? target : this.resolve(target, true)));
+            } catch (err) {
+                if (session && session.element) element = session.element;
+                else {
+                    if (session) session.cleanup();
+                    throw err;
+                }
+            }
+            if (element && blind) {
+                blindElements.add(element);
+            }
+            const activeSession = session && (!element || session.element === element) ? session : null;
+            const sawInput = Boolean(activeSession && activeSession.sawInput);
+            const preRecords = activeSession && activeSession.observer ? activeSession.observer.takeRecords() : [];
+            const preMutated = Boolean(activeSession && (activeSession.mutated || preRecords.length > 0));
+            let hadValueBeforeChange = false;
+            if (
+                element &&
+                element.isConnected &&
+                !isFrame(element) &&
+                (element.tagName === "INPUT" || element.tagName === "TEXTAREA") &&
+                !["checkbox", "radio", "button", "submit", "reset", "image", "file", "hidden"].includes(element.type)
+            ) {
+                const special =
+                    element.tagName === "INPUT" &&
+                    ["date", "time", "datetime-local", "month", "week", "color", "range", "number"].includes(element.type);
+                const want = expectedValue == null ? null : String(expectedValue);
+                const alreadyConsumed = want != null && want.length > 0 && element.value.length === 0 && (sawInput || preMutated);
+                const missed =
+                    !alreadyConsumed &&
+                    want != null &&
+                    ((special && element.value !== want) ||
+                        (replace && element.value !== want) ||
+                        (want.length > 0 && element.value.length === 0));
+                if (missed && !element.readOnly && !element.disabled) {
+                    setNativeValue(element, want);
+                    element.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+                }
+                hadValueBeforeChange = element.value.length > 0;
+                if (!alreadyConsumed) {
+                    element.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+                }
+            }
+            const postRecords = activeSession && activeSession.observer ? activeSession.observer.takeRecords() : [];
+            const mutated = preMutated || postRecords.length > 0;
+            const container = activeSession ? activeSession.container : null;
+            const textBefore = activeSession ? activeSession.textBefore : "";
+            if (session) session.cleanup();
+            const out = element && element.isConnected ? this.valueOf(target) : { value: "" };
+            const needle = compact(String(expectedValue ?? "").replace(/[\r\n\t,;]+$/g, "")).toLowerCase();
+            if (out.value === "" && needle.length > 0 && (sawInput || hadValueBeforeChange)) {
+                const containerAfter = container && container.isConnected ? compact(container.innerText || container.textContent || "").toLowerCase() : "";
+                const gainedText = Boolean(containerAfter && containerAfter.split(needle).length > textBefore.split(needle).length);
+                if (mutated || gainedText) out.consumed = true;
+            }
+            return out;
         },
         // WebKit only acts on a bare pointer move while its page is active, so
         // when the real move left nothing hovered the page is told by hand.
@@ -1164,28 +2053,13 @@
             target.dispatchEvent(new MouseEvent("mousemove", init));
             return { hovered: describe(target), note: "Sikemux is in the background, so the page got hover events but CSS :hover styles do not apply" };
         },
-        // The write sending the form under this point would make, if any.
-        writeAt(x, y) {
-            const element = elementAt(x, y);
-            const control = element && submitControl(element);
-            return control && control.form ? writeOfForm(control.form, control) : null;
-        },
-        // The write pressing Enter in this field would make, if any.
-        writeOfField(target) {
-            const element = target == null ? focused() : pick(typeof target === "number" ? target : this.resolve(target));
-            if (!element || isFrame(element)) return null;
-            const control = submitControl(element);
-            if (control) return control.form ? writeOfForm(control.form, control) : null;
-            const entersForm = element.tagName === "INPUT" && !["button", "reset", "file", "hidden"].includes(element.type);
-            return entersForm && element.form ? writeOfForm(element.form, null) : null;
-        },
         // A long value shows its end, where typing lands, with its length.
         valueOf(target) {
-            const element = target == null ? focused() : pick(typeof target === "number" ? target : this.resolve(target));
+            const element = target == null ? focused() : unwrapForType(pick(typeof target === "number" ? target : this.resolve(target, true)));
             if (!element || isFrame(element)) return { value: null };
             const raw = "value" in element && typeof element.value === "string" ? element.value : element.innerText;
             const value = compact(raw);
-            if (element.type === "password") return { value: "•".repeat(Math.min(value.length, 12)), valueLength: value.length };
+            if (element.type === "password" || blindElements.has(element)) return { value: "•".repeat(Math.min(value.length, 12)), valueLength: value.length };
             return value.length > 400 ? { value: `…${value.slice(-400)}`, valueLength: value.length } : { value };
         },
         // A draggable element hands its drag to the system, which a synthesized
@@ -1370,22 +2244,22 @@
         contentHeight() {
             return Math.ceil(document.documentElement.getBoundingClientRect().height);
         },
-        // Turns snip mode on or off. On, it draws in `accent`, flashes `taken`, the box answered
-        // last, and waits for the next box the person drags, or Escape; a later call takes the
-        // wait over.
-        snip(on, taken, accent) {
+        // Turns snip or pin mode on or off.
+        snip(mode, taken, accent) {
             const missed = snipMissed;
             snipMissed = null;
             if (snipWaiter) answerSnip(null);
-            if (!on) {
+            if (!mode) {
                 stopSnipping();
                 return null;
             }
             if (missed && missed.ended) return missed;
-            snipLayer();
+            const resolved = mode === true ? "snip" : String(mode);
+            snipLayer(resolved);
             const color = /^#[0-9a-f]{6}$/i.test(accent || "") ? accent : "#a277ff";
             overlay.layer.style.setProperty("--snip", color);
-            overlay.layer.querySelector(".snip").style.cursor = snipCursor(color);
+            const catcher = overlay.layer.querySelector(".snip");
+            catcher.style.cursor = resolved === "snip" ? snipCursor(color) : "pointer";
             overlay.layer.classList.remove("quiet");
             if (taken) flashTaken(taken);
             if (missed) return missed;
@@ -1393,10 +2267,10 @@
                 snipWaiter = resolve;
             });
         },
-        // The pins placed on this page, drawn over it, with the app's colours and who a new pin
-        // goes to.
-        pins(list, look) {
+        // The pins and queued draft pins placed on this page, drawn over it.
+        pins(list, look, drafts) {
             pinState.list = Array.isArray(list) ? list : [];
+            pinState.drafts = Array.isArray(drafts) ? drafts : [];
             pinState.look = look || null;
             drawPins();
             return {};

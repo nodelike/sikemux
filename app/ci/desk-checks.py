@@ -772,22 +772,39 @@ def tk1(run):
 
 
 def gk1(run):
-    """A clicked Git change row has the keys: d opens its discard menu with its choices."""
+    """The Changes stream lists a changed file, folds it, switches to Split diff, and opens/cancels Ask."""
     changed = run.root / "project/b.txt"
     changed.write_text("new\n")
     try:
         run.drive("key cmd+alt+3", "wait 2")
         row = until(lambda: spot(run, "git-file-b.txt"), 15)
         if not row:
-            return run.report("GK1", False, f"no row for b.txt in the Git pane; git {(run.state() or {}).get('git')}")
+            return run.report("GK1", False, f"no row for b.txt in the Changes pane; git {(run.state() or {}).get('git')}")
         x, y = middle(row)
-        run.drive(f"click {x:.0f} {y:.0f}", "wait 0.8", "key d", "wait 0.8")
-        state = run.state() or {}
-        git = state.get("git") or {}
+        run.drive(f"click {x:.0f} {y:.0f}", "wait 0.5")
+        folded = "b.txt" in (((run.state() or {}).get("git") or {}).get("folded") or [])
+        run.drive(f"click {x:.0f} {y:.0f}", "wait 0.5")
+        unfolded = "b.txt" not in (((run.state() or {}).get("git") or {}).get("folded") or [])
+
+        split = until(lambda: spot(run, "git-mode-split"), 5)
+        if not split:
+            return run.report("GK1", False, f"no split diff toggle in the Changes bar; git {(run.state() or {}).get('git')}")
+        sx, sy = middle(split)
+        run.drive(f"click {sx:.0f} {sy:.0f}", "wait 0.5")
+        mode = ((run.state() or {}).get("git") or {}).get("mode")
+
+        ask = until(lambda: spot(run, "git-ask-b.txt"), 5)
+        if not ask:
+            return run.report("GK1", False, f"no Ask button for b.txt in the Changes pane; git {(run.state() or {}).get('git')}")
+        ax, ay = middle(ask)
+        run.drive(f"click {ax:.0f} {ay:.0f}", "wait 0.8")
+        opened = ((run.state() or {}).get("git") or {}).get("ask")
         run.capture("GK1")
         run.drive("key escape", "wait 0.5")
-        run.report("GK1", bool(git.get("menu")) and bool(git.get("choices")),
-                   f"keys in {state.get('contexts', [])[-2:]}; menu {git.get('menu')!r} with {git.get('choices')}")
+        closed = ((run.state() or {}).get("git") or {}).get("ask") is None
+
+        run.report("GK1", folded and unfolded and mode == "split" and opened == "b.txt" and closed,
+                   f"folded {folded}, unfolded {unfolded}, mode {mode!r}, ask opened {opened!r}, Escape closed {closed}")
     finally:
         changed.unlink(missing_ok=True)
 
@@ -819,7 +836,7 @@ def answered(said):
 
 
 CHECKS = [("DP5", dp5), ("DP3", dp3), ("D5", d5), ("DK3", dk3), ("D6", d6_dk4_dk5), ("DK6", dk6), ("D7", d7), ("DK8", dk8),
-          ("DK2", dk2), ("DK9", dk9), ("ONE-DESK", one_desk), ("DK7", dk7), ("DK7 Keep", dk7_keep), ("D8", d8), ("DF1", df1), ("DF3", df3), ("DF2", df2), ("DF4", df4), ("DF5", df5), ("DK1", dk1), ("RS1", rs1),
+          ("DK2", dk2), ("DK9", dk9), ("DK7", dk7), ("DK7 Keep", dk7_keep), ("ONE-DESK", one_desk), ("D8", d8), ("DF1", df1), ("DF3", df3), ("DF2", df2), ("DF4", df4), ("DF5", df5), ("DK1", dk1), ("RS1", rs1),
           ("TK1", tk1), ("GK1", gk1)]
 
 

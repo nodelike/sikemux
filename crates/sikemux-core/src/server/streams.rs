@@ -1,13 +1,9 @@
-//! Answers that arrive in parts, such as search results, sent as `Stream`
-//! events on the connection that asked. The client names each stream with a
-//! number of its own, so it is ready for the parts before the call answers.
-//! Parts go in batches, and a producer waits while its client is behind
-//! rather than anything piling up or being dropped.
+//! Answers that arrive in parts, sent as `Stream` events on the connection
+//! that asked. The client names each stream with a number of its own, so it
+//! is ready for the parts before the call answers. Parts go in batches, and a
+//! producer waits while its client is behind rather than anything piling up
+//! or being dropped.
 
-use super::Core;
-use crate::server::parts::Parts;
-use serde_json::json;
-pub use sikemux_calls::streams::SearchStreamParams;
 pub use sikemux_calls::streams::StreamParams;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -168,28 +164,4 @@ async fn flush_while_open(stream: Arc<Stream>) {
             stream.flush();
         }
     }
-}
-
-pub(crate) fn search_stream(
-    core: &Core,
-    client: &ClientConn,
-    params: SearchStreamParams,
-) -> CoreResult<Value> {
-    let stream = core.streams().open(
-        super::connection::connection_of(core, client)?,
-        params.stream,
-    )?;
-    let owner = client.id.to_string();
-    tokio::task::spawn_blocking(move || {
-        let found = crate::server::search::search(params.search, &owner, &|file| {
-            stream.push(json!(crate::server::search::SearchFound::File(file)))
-        });
-        match found {
-            Ok(summary) => stream.finish(Some(json!(crate::server::search::SearchFound::Summary(
-                summary
-            )))),
-            Err(message) => stream.fail(json!({ "category": "search", "message": message })),
-        }
-    });
-    Ok(json!({ "stream": params.stream }))
 }

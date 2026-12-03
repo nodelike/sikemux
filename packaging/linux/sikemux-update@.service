@@ -1,0 +1,24 @@
+[Unit]
+Description=Install a newer signed Sikemux core
+
+[Service]
+ExecStart=/usr/bin/sikemux-host update --install
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=60min
+MemoryMax=512M
+ProtectSystem=strict
+ReadWritePaths=/usr/local/lib/sikemux
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_CHOWN CAP_FSETID CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_FOWNER
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+SystemCallArchitectures=native

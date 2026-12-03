@@ -9,6 +9,7 @@
 //! link, who read it without signing in and may not write in it.
 
 mod link;
+pub mod page;
 mod seal;
 
 use crate::server::changed::ChangedCore;
@@ -245,7 +246,10 @@ pub fn share_chat(
     title: Option<String>,
     anyone: bool,
 ) -> CoreResult<ShareView> {
-    let title = title.as_deref().and_then(chat::feed::title);
+    let title = match core.workspaces().is_chief(agent_id) {
+        true => Some(sikemux_view::chat::CHIEF_ROLE.to_owned()),
+        false => title.as_deref().and_then(chat::feed::title),
+    };
     if core.remote().signed_in_api().is_none() {
         return Err("Sign in to Sikemux to share chats.".into());
     }
@@ -722,8 +726,8 @@ mod tests {
                 moved: false,
             }),
             decided: None,
-            worker_page: None,
             closed_card: None,
+            sign_in: None,
         };
         let chip = WhyChip {
             href: "sikemux://why/commit/c0ffee1234".into(),

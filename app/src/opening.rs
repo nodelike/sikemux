@@ -20,9 +20,10 @@ use std::sync::Arc;
 use gpui_kit::{App, AppContext, Context, Task};
 use serde_json::{json, Value};
 use sikemux_calls::call;
+use sikemux_calls::desktop::DesktopActionParams;
 use sikemux_calls::params::AgentParams;
-use sikemux_calls::ship::WebWriteParams;
 use sikemux_corekit::cli::protocol::is_browser_method;
+use sikemux_corekit::cli::protocol::is_desktop_method;
 use sikemux_corekit::cli::protocol::is_sim_method;
 use sikemux_corekit::cli::protocol::CliOpenFailure;
 use sikemux_corekit::cli::protocol::CliOpenOutcome;
@@ -305,28 +306,13 @@ impl Workbench {
                 .detach();
             }
             "mod" => {
-                let Some(project) = self.project_here(&request.project) else {
-                    return answer(Err("That project is not open in Sikemux".into()));
+                let Some(agent) = request.agent_id else {
+                    return answer(Err("only an agent opens a mod on its desk".into()));
                 };
-                let tab = OpenTab::new(
-                    At::project(&project),
-                    PaneKind::Mod,
-                    params["mod"].as_str().unwrap_or_default(),
-                );
-                let tab = OpenTab {
-                    title: params["title"].as_str().map(str::to_owned),
-                    ..tab
-                };
-                let opened = crate::core::Target::here(&self.asks)
-                    .request_typed::<call::OpenTab>(tab.behind(!focus));
-                cx.background_spawn(async move {
-                    answer(
-                        opened
-                            .await
-                            .map(|tab| json!({ "kind": kind, "windowId": tab })),
-                    );
-                })
-                .detach();
+                let id = params["mod"].as_str().unwrap_or_default().to_owned();
+                let front = focus || !self.desk_in_front(&agent);
+                self.open_mod_on(&agent, &id, front, cx);
+                answer(Ok(json!({ "kind": kind, "agentId": agent, "mod": id })));
             }
             "preview" => {
                 let (Some(agent), Some(url)) =
@@ -465,41 +451,324 @@ impl Workbench {
             "page.show" => return self.show_page(request, answer, cx),
             "ui.open" => return self.ui_open(request, answer, cx),
             "theme.set" => return self.theme_set(request, answer, cx),
+            "browser.takeover.pin" => return self.takeover_pin(request, answer, cx),
+            "browser.takeover.release" => return self.takeover_release(request, answer, cx),
             _ => {}
         }
-        let run: Box<dyn FnOnce() -> Result<Value, String> + Send> =
-            if is_sim_method(&request.method) {
-                let engine = Arc::clone(self.sims.read(cx).engine());
-                Box::new(move || sikemux_simulator::tools::execute(&engine, &request))
-            } else if let Some(engine) = self
-                .desks
-                .read(cx)
-                .engine
-                .clone()
-                .filter(|_| is_browser_method(&request.method))
-            {
-                let core = Target::here(&self.asks);
-                Box::new(move || {
-                    let agent = request.agent_id.clone().unwrap_or_default();
-                    let project = request.project.clone();
-                    let check = move |what: String, origin: String| {
-                        let asked = core.request_typed::<call::CheckWebWrite>(WebWriteParams {
-                            agent: agent.clone(),
-                            project: project.clone(),
+        let is_sim = is_sim_method(&request.method);
+        let is_desktop = is_desktop_method(&request.method);
+        let run: Box<dyn FnOnce() -> Result<Value, String> + Send> = if is_sim {
+            let engine = Arc::clone(self.sims.read(cx).engine());
+            Box::new(move || sikemux_simulator::tools::execute(&engine, &request))
+        } else if is_desktop {
+            let engine = Arc::clone(&self.desktop);
+            let core = Target::here(&self.asks);
+            let desk_told = self.desks.read(cx).told.clone();
+            Box::new(move || {
+                let agent = request.agent_id.clone().unwrap_or_default();
+                let project = request.project.clone();
+                let check_core = core.clone();
+                let check_agent = agent.clone();
+                let check_project = project.clone();
+                let check = move |what: String, origin: String, title: String| {
+                    let asked =
+                        check_core.request_typed::<call::CheckDesktopAction>(DesktopActionParams {
+                            agent: check_agent.clone(),
+                            project: check_project.clone(),
                             what,
                             origin,
+                            title,
                         });
-                        Box::pin(async move { asked.await?.map_or(Ok(()), Err) })
-                            as Pin<Box<dyn Future<Output = Result<(), String>>>>
-                    };
-                    sikemux_browser::tools::execute(&engine, &request, &check)
-                })
-            } else {
-                return answer(Err(format!(
-                    "this window cannot answer {} yet",
-                    request.method
-                )));
+                    Box::pin(async move { asked.await?.map_or(Ok(()), Err) })
+                        as Pin<Box<dyn Future<Output = Result<(), String>>>>
+                };
+                let vault = move |reference: String,
+                                  domain: String,
+                                  tool: String,
+                                  for_upload: bool| {
+                    let agent_id = agent.clone();
+                    let notify_domain = domain.clone();
+                    let told = desk_told.clone();
+                    let asked = core.request_typed::<call::VaultResolveBrowser>(
+                        sikemux_calls::vault::VaultResolveBrowserParams {
+                            agent_id: agent_id.clone(),
+                            reference,
+                            domain,
+                            tool,
+                            for_upload,
+                        },
+                    );
+                    Box::pin(async move {
+                        let resolved = asked.await?;
+                        match resolved {
+                            sikemux_calls::vault::VaultResolvedBrowser::Text {
+                                value,
+                                masked_label,
+                                redaction_tokens,
+                                sensitive,
+                                ..
+                            } => {
+                                let _ = told.send(crate::desk::Heard::BlindFill {
+                                    agent: agent_id,
+                                    domain: notify_domain,
+                                    label: masked_label.clone(),
+                                    upload: false,
+                                });
+                                Ok(sikemux_desktop::safety::VaultResolved::Text {
+                                    value,
+                                    masked_label,
+                                    redaction_tokens,
+                                    sensitive,
+                                })
+                            }
+                            sikemux_calls::vault::VaultResolvedBrowser::Credentials { .. } => Err(
+                                "Vault credential bundles are only for browser HTTP auth challenges; pass vault:<id>.<field> for desktop text fields"
+                                    .into(),
+                            ),
+                            sikemux_calls::vault::VaultResolvedBrowser::File {
+                                staged_path, ..
+                            } => {
+                                let _ = std::fs::remove_file(staged_path);
+                                Err(
+                                    "Vault document entries cannot be typed into desktop text fields"
+                                        .into(),
+                                )
+                            }
+                        }
+                    })
+                        as Pin<
+                            Box<
+                                dyn Future<
+                                    Output = Result<sikemux_desktop::safety::VaultResolved, String>,
+                                >,
+                            >,
+                        >
+                };
+                sikemux_desktop::tools::execute_with_host(&engine, &request, &check, Some(&vault))
+            })
+        } else if let Some(engine) = self
+            .desks
+            .read(cx)
+            .engine
+            .clone()
+            .filter(|_| is_browser_method(&request.method))
+        {
+            let core = Target::here(&self.asks);
+            let desk_told = self.desks.read(cx).told.clone();
+            let prefs = self.preferences();
+            let initial_profiles: Vec<sikemux_browser::tools::AgentProfileInfo> = {
+                let profiles =
+                    sikemux_view::browser_profiles::ensure_profiles(&prefs.browser_profiles);
+                let default_id = self
+                    .this_view()
+                    .and_then(|view| {
+                        view.workspace
+                            .projects
+                            .iter()
+                            .find(|project| project.path.to_string_lossy() == request.project)
+                    })
+                    .and_then(|project| project.browser_profile.as_ref())
+                    .map(|resolved| resolved.profile.id.clone())
+                    .or_else(|| {
+                        sikemux_view::browser_profiles::global_default(
+                            &profiles,
+                            prefs.default_browser_profile.as_deref(),
+                        )
+                        .map(|profile| profile.id.clone())
+                    });
+                profiles
+                    .into_iter()
+                    .map(|profile| sikemux_browser::tools::AgentProfileInfo {
+                        is_default: default_id.as_deref() == Some(profile.id.as_str()),
+                        access: match profile.access {
+                            sikemux_view::browser_profiles::ProfileAccess::Standard => "standard",
+                            sikemux_view::browser_profiles::ProfileAccess::AskOutsideProject => {
+                                "ask"
+                            }
+                            sikemux_view::browser_profiles::ProfileAccess::ManualOnly => {
+                                "manualOnly"
+                            }
+                        },
+                        id: profile.id,
+                        slug: profile.slug,
+                        name: profile.name,
+                        description: profile.description,
+                    })
+                    .collect()
             };
+            Box::new(move || {
+                let agent = request.agent_id.clone().unwrap_or_default();
+                let project = request.project.clone();
+                let profile_core = core.clone();
+                let profile_agent = agent.clone();
+                let profile_project = project.clone();
+                let resolve_profile = move |explicit: Option<String>, url: String| {
+                    let asked = profile_core.request_typed::<call::BrowserProfileResolve>(
+                        sikemux_calls::browser_profiles::BrowserProfileResolveParams {
+                            project: Some(profile_project.clone()),
+                            agent_id: (!profile_agent.is_empty()).then(|| profile_agent.clone()),
+                            explicit_profile: explicit.clone(),
+                            tab_override: None,
+                            tab_override_by: None,
+                            url: Some(url),
+                        },
+                    );
+                    Box::pin(async move {
+                        let answer = asked.await?;
+                        let resolved = answer.resolved;
+                        let is_override = matches!(
+                            resolved.source,
+                            sikemux_view::browser_profiles::ProfileSource::AgentOverride
+                                | sikemux_view::browser_profiles::ProfileSource::TabOverride
+                        );
+                        let store = sikemux_browser::ProfileStore::for_profile(
+                            &resolved.profile.id,
+                            resolved.profile.is_default_store,
+                        );
+                        let default_id = answer.inherited.profile.id;
+                        let profiles = answer
+                                .profiles
+                                .into_iter()
+                                .map(|profile| sikemux_browser::tools::AgentProfileInfo {
+                                    is_default: profile.id == default_id,
+                                    access: match profile.access {
+                                        sikemux_view::browser_profiles::ProfileAccess::Standard => {
+                                            "standard"
+                                        }
+                                        sikemux_view::browser_profiles::ProfileAccess::AskOutsideProject => {
+                                            "ask"
+                                        }
+                                        sikemux_view::browser_profiles::ProfileAccess::ManualOnly => {
+                                            "manualOnly"
+                                        }
+                                    },
+                                    id: profile.id,
+                                    slug: profile.slug,
+                                    name: profile.name,
+                                    description: profile.description,
+                                })
+                                .collect();
+                        Ok(sikemux_browser::tools::ResolvedAgentProfile {
+                            tab_profile: sikemux_browser::TabProfile {
+                                profile_id: Some(resolved.profile.id),
+                                store,
+                                is_override,
+                                override_by: resolved.source_label.filter(|_| is_override),
+                            },
+                            slug: resolved.profile.slug,
+                            profiles,
+                        })
+                    })
+                        as Pin<
+                            Box<
+                                dyn Future<
+                                    Output = Result<
+                                        sikemux_browser::tools::ResolvedAgentProfile,
+                                        String,
+                                    >,
+                                >,
+                            >,
+                        >
+                };
+                let vault = move |reference: String,
+                                  domain: String,
+                                  tool: String,
+                                  for_upload: bool| {
+                    let agent_id = agent.clone();
+                    let notify_domain = domain.clone();
+                    let told = desk_told.clone();
+                    let asked = core.request_typed::<call::VaultResolveBrowser>(
+                        sikemux_calls::vault::VaultResolveBrowserParams {
+                            agent_id: agent_id.clone(),
+                            reference,
+                            domain,
+                            tool,
+                            for_upload,
+                        },
+                    );
+                    Box::pin(async move {
+                        let resolved = asked.await?;
+                        Ok(match resolved {
+                            sikemux_calls::vault::VaultResolvedBrowser::Text {
+                                value,
+                                masked_label,
+                                redaction_tokens,
+                                sensitive,
+                                ..
+                            } => {
+                                let _ = told.send(crate::desk::Heard::BlindFill {
+                                    agent: agent_id,
+                                    domain: notify_domain,
+                                    label: masked_label.clone(),
+                                    upload: false,
+                                });
+                                sikemux_browser::tools::VaultResolved::Text {
+                                    value,
+                                    masked_label,
+                                    redaction_tokens,
+                                    sensitive,
+                                }
+                            }
+                            sikemux_calls::vault::VaultResolvedBrowser::Credentials {
+                                username,
+                                password,
+                                masked_label,
+                                redaction_tokens,
+                                ..
+                            } => {
+                                let _ = told.send(crate::desk::Heard::BlindFill {
+                                    agent: agent_id,
+                                    domain: notify_domain,
+                                    label: masked_label.clone(),
+                                    upload: false,
+                                });
+                                sikemux_browser::tools::VaultResolved::Credentials {
+                                    username,
+                                    password,
+                                    masked_label,
+                                    redaction_tokens,
+                                }
+                            }
+                            sikemux_calls::vault::VaultResolvedBrowser::File {
+                                staged_path,
+                                display_name,
+                                ..
+                            } => {
+                                let _ = told.send(crate::desk::Heard::BlindFill {
+                                    agent: agent_id,
+                                    domain: notify_domain,
+                                    label: display_name.clone(),
+                                    upload: true,
+                                });
+                                sikemux_browser::tools::VaultResolved::File {
+                                    staged_path: PathBuf::from(staged_path),
+                                    display_name,
+                                }
+                            }
+                        })
+                    })
+                        as Pin<
+                            Box<
+                                dyn Future<
+                                    Output = Result<sikemux_browser::tools::VaultResolved, String>,
+                                >,
+                            >,
+                        >
+                };
+                sikemux_browser::tools::execute_with_host(
+                    &engine,
+                    &request,
+                    Some(&vault),
+                    Some(&resolve_profile),
+                    &initial_profiles,
+                )
+            })
+        } else {
+            return answer(Err(format!(
+                "this window cannot answer {} yet",
+                request.method
+            )));
+        };
         let spawned = std::thread::Builder::new()
             .name("sikemux-window-call".into())
             .spawn(move || answer(run()));
@@ -508,8 +777,8 @@ impl Workbench {
         }
     }
 
-    /// Opens a page an agent kept in a tab on its desk. A chat's card for the page gets a
-    /// picture of the tab.
+    /// Opens a page an agent kept in a tab on its desk (reusing the preview slot), or captures
+    /// its card thumbnail offscreen without spawning a tab on quiet/shut/guarded desks.
     pub(crate) fn show_page(
         &self,
         request: HarnessRequest,
@@ -525,28 +794,143 @@ impl Workbench {
         if !sikemux_base::pages::is_page_id(&id) {
             return answer(Err("that is not a page the core keeps".into()));
         }
-        let page =
-            Target::here(&self.asks).request_typed::<call::ReadPage>(PageParams { id: id.clone() });
+        let title = request
+            .params
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let owner_agent = request
+            .params
+            .get("agent")
+            .and_then(Value::as_str)
+            .unwrap_or(&agent)
+            .to_owned();
+        let page = Target::here(&self.asks)
+            .request_typed::<call::ReadPage>(PageParams::new(&id).without_html().without_picture());
         let picture = request.params.get("picture") == Some(&Value::Bool(true));
-        let shut = request.params.get("quiet") == Some(&Value::Bool(true))
-            && !self.desk_open_anywhere(&agent);
-        let files = self.desks.read(cx).page_files.clone();
+        let quiet = request.params.get("quiet") == Some(&Value::Bool(true));
+        let desk_open = self.desk_open_anywhere(&agent);
+        let agent_in_front = self.agent_in_front(&agent);
+        let update_existing_only = picture && (quiet || (!desk_open && !agent_in_front));
+        let shut = update_existing_only && !desk_open;
+        let desks = self.desks.read(cx);
+        let files = desks.page_files.clone();
+        let told = desks.told.clone();
         crate::desk::spawn(async move {
             let shown = async {
                 let page = page.await?;
-                let url = files.kept_url(&id, &page)?;
+                let resolved_title = if !title.is_empty() {
+                    title
+                } else {
+                    page.page
+                        .as_ref()
+                        .map(|listed| listed.title.clone())
+                        .unwrap_or_default()
+                };
+                let group = (!resolved_title.is_empty())
+                    .then(|| (owner_agent.clone(), resolved_title.clone()));
+                let url = files.kept_url(&id, &page, true)?;
                 let engine = files.engine()?;
-                files.hush(&agent, &url, shut);
-                crate::desk::show_once(&engine, &agent, &url, picture).await?;
-                if !picture {
-                    return Ok(json!({ "shut": shut }));
+                let outcome = engine
+                    .open_artifact(
+                        &agent,
+                        sikemux_browser::ArtifactOpen {
+                            url: &url,
+                            title: &resolved_title,
+                            group: group.clone(),
+                            front: picture && !update_existing_only,
+                            pin: false,
+                            respect_read_guard: picture,
+                            update_existing_only,
+                        },
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let guarded = matches!(outcome, sikemux_browser::ArtifactOutcome::Guarded { .. });
+                if guarded {
+                    let _ = told.send(crate::desk::Heard::ArtifactGuarded {
+                        agent: agent.clone(),
+                        id: id.clone(),
+                        title: resolved_title,
+                        group,
+                    });
                 }
-                let taken = engine.front_picture(&agent).await.ok();
+                let shut = shut || matches!(outcome, sikemux_browser::ArtifactOutcome::Skipped);
+                if !picture {
+                    return Ok(json!({ "shut": shut, "guarded": guarded }));
+                }
+                let taken = engine.artifact_picture(&agent, &url).await.ok();
                 let picture = taken.and_then(|taken| crate::chat::page::thumbnail(&taken));
-                Ok(json!({ "picture": picture, "shut": shut }))
+                Ok(json!({ "picture": picture, "shut": shut, "guarded": guarded }))
             };
             answer(shown.await);
         });
+    }
+
+    fn takeover_pin(
+        &self,
+        request: HarnessRequest,
+        answer: impl FnOnce(Result<Value, String>) + Send + 'static,
+        cx: &App,
+    ) {
+        let Some(agent_id) = request.agent_id else {
+            return answer(Ok(json!({ "tab": null })));
+        };
+        let Some(engine) = self.desks.read(cx).engine.clone() else {
+            return answer(Ok(json!({ "tab": null })));
+        };
+        let requested = request
+            .params
+            .get("tabId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let resolved = match requested {
+            Some(tab_id) => match engine.page(&agent_id, tab_id) {
+                Some(page) => Some((tab_id.to_owned(), page)),
+                None => {
+                    return answer(Err(format!(
+                        "tab {tab_id} is not one of your open browser tabs"
+                    )));
+                }
+            },
+            None => engine.active_tab_id(&agent_id).and_then(|tab_id| {
+                let page = engine.page(&agent_id, &tab_id)?;
+                let valid = !page.url.is_empty()
+                    && page.url != sikemux_browser::BLANK_URL
+                    && !engine.shows_page(&page.url);
+                valid.then_some((tab_id, page))
+            }),
+        };
+        let tab = resolved.map(|(tab_id, page)| {
+            engine.pin_takeover(&tab_id);
+            sikemux_view::calls::CallTab {
+                agent_id,
+                tab_id,
+                profile_id: page.profile_id,
+                url: page.url,
+            }
+        });
+        answer(Ok(json!({ "tab": tab })));
+    }
+
+    fn takeover_release(
+        &self,
+        request: HarnessRequest,
+        answer: impl FnOnce(Result<Value, String>) + Send + 'static,
+        cx: &App,
+    ) {
+        let Some(tab_id) = request.params.get("tabId").and_then(Value::as_str) else {
+            return answer(Ok(json!({ "currentUrl": null })));
+        };
+        let current_url = self
+            .desks
+            .read(cx)
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.release_takeover(tab_id));
+        answer(Ok(json!({ "currentUrl": current_url })));
     }
 }
 

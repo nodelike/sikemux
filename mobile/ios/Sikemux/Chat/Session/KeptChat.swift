@@ -6,17 +6,15 @@ struct KeptChat: Sendable {
         var chat: ChatRows
         var feed: String
         var seq: UInt64
-        /// Another build of the app may draw a chat in a shape this one does not read.
-        var build = KeptChat.build
+        var version: Int = KeptChat.schemaVersion
     }
 
+    /// Bumped only when the serialized `ChatRows` or `Kept` shape changes incompatibly.
+    private static let schemaVersion = 1
     /// Past this many chats, the one written down longest ago is let go.
     private static let maxChats = 40
     /// A chat drawn bigger than this is opened from the host instead.
     private static let maxBytes = 2 * 1024 * 1024
-    private static let build =
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "")
-        + "/" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
     private static let folder = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("chats")
     private static let writing = DispatchQueue(label: "sikemux.kept-chats", qos: .utility)
@@ -28,15 +26,19 @@ struct KeptChat: Sendable {
         file = Self.folder.appendingPathComponent("\(name).json")
     }
 
+    var exists: Bool {
+        FileManager.default.fileExists(atPath: file.path)
+    }
+
     /// Off the main thread, as a kept chat can be megabytes of JSON.
     func load() async -> Kept? {
         let file = file
-        let build = Self.build
+        let schemaVersion = Self.schemaVersion
         return await Task.detached(priority: .userInitiated) { () -> Kept? in
             guard FileManager.default.fileExists(atPath: file.path) else { return nil }
             do {
                 let kept = try JSONDecoder().decode(Kept.self, from: Data(contentsOf: file))
-                return kept.build == build ? kept : nil
+                return kept.version == schemaVersion ? kept : nil
             } catch {
                 print("sikemux: could not read the chat kept on this phone: \(error)")
                 return nil

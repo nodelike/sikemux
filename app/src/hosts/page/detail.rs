@@ -70,7 +70,221 @@ pub fn detail(
             |detail, stats| detail.child(activity(host, stats, &t, cx)),
         )
         .children(agents(bench, host, listed, &t, cx))
+        .children(harnesses(bench, host, &t, cx))
         .into_any_element()
+}
+
+/// The agent harnesses on this host (installed and missing), with 1-click Install / Sign in / Update.
+fn harnesses(
+    bench: &Workbench,
+    host: &Listed,
+    t: &Tokens,
+    cx: &mut Context<Workbench>,
+) -> Option<Div> {
+    if !host.online() {
+        return None;
+    }
+    let found = bench.agent_setup.on(&host.place)?;
+    if found.is_empty() {
+        return None;
+    }
+    let ready_count = found
+        .iter()
+        .filter(|agent| {
+            matches!(
+                agent.status,
+                sikemux_agents::agent_accounts::status::AgentStatus::Ready { .. }
+                    | sikemux_agents::agent_accounts::status::AgentStatus::Unknown
+            )
+        })
+        .count();
+    let rows: Vec<AnyElement> = found
+        .iter()
+        .map(|agent| {
+            use sikemux_agents::agent_accounts::status::AgentStatus as CliStatus;
+            use sikemux_calls::agent_updates::Updating;
+
+            let tone = match agent.status {
+                CliStatus::Ready { .. } | CliStatus::Unknown => ui::Tone::Ok,
+                CliStatus::SignedOut => ui::Tone::Pending,
+                CliStatus::Missing => ui::Tone::Idle,
+                CliStatus::Broken { .. } => ui::Tone::Failed,
+            };
+            let detail_text: SharedString = match (&agent.updating, &agent.status) {
+                (Some(Updating::Queued), _) => t!("Queued…").into(),
+                (Some(Updating::Running { said }), _) => said
+                    .clone()
+                    .unwrap_or_else(|| t!("Installing…").to_owned())
+                    .into(),
+                (Some(Updating::Failed { reason }), _) => reason.clone().into(),
+                (_, CliStatus::Missing) => t!("Not installed").into(),
+                (_, CliStatus::SignedOut) => t!("Signed out").into(),
+                (_, CliStatus::Broken { .. }) => t!("Not working").into(),
+                (_, status) => match &agent.version {
+                    Some(version) => {
+                        format!("{} · {version}", crate::agents::setup::status_label(status)).into()
+                    }
+                    None => crate::agents::setup::status_label(status).into(),
+                },
+            };
+            let detail_color = match (&agent.updating, &agent.status) {
+                (Some(Updating::Failed { .. }), _) | (_, CliStatus::Broken { .. }) => t.danger,
+                (_, CliStatus::SignedOut) => t.warn,
+                _ => t.text_tertiary,
+            };
+            let action: Option<AnyElement> = if agent.updating_now() {
+                Some(ui::sign_in::spinner("host-harness-busy", cx))
+            } else {
+                match &agent.status {
+                    CliStatus::Missing | CliStatus::Broken { .. } if agent.has_install() => {
+                        let label = match agent.status {
+                            CliStatus::Missing => t!("Install"),
+                            _ => t!("Reinstall"),
+                        };
+                        let place = host.place.clone();
+                        let kind = agent.kind.clone();
+                        let sheet = crate::agents::setup::installing(agent);
+                        Some(
+                            Button::new(
+                                SharedString::from(format!(
+                                    "host-harness-install-{}-{}",
+                                    host.key, agent.kind
+                                )),
+                                label,
+                                Variant::Outline,
+                            )
+                            .sized(24., 10., 11.5)
+                            .on_click(cx.listener(move |bench, _, _, cx| match &place {
+                                Place::This => {
+                                    if let Some(sheet) = sheet.clone() {
+                                        crate::agents::setup::run(bench, sheet, cx);
+                                    }
+                                }
+                                Place::Account(_) => {
+                                    crate::agents::setup::install(
+                                        bench,
+                                        place.clone(),
+                                        kind.clone(),
+                                        cx,
+                                    );
+                                }
+                            }))
+                            .into_any_element(),
+                        )
+                    }
+                    CliStatus::SignedOut => {
+                        let place = host.place.clone();
+                        let kind = agent.kind.clone();
+                        Some(
+                            Button::new(
+                                SharedString::from(format!(
+                                    "host-harness-signin-{}-{}",
+                                    host.key, agent.kind
+                                )),
+                                t!("Sign in"),
+                                Variant::Primary,
+                            )
+                            .sized(24., 10., 11.5)
+                            .on_click(cx.listener(move |bench, _, window, cx| {
+                                crate::accounts::sign_in_harness_on(
+                                    bench, &place, &kind, true, None, window, cx,
+                                );
+                            }))
+                            .into_any_element(),
+                        )
+                    }
+                    _ => agent.update_to().map(|latest| {
+                        let place = host.place.clone();
+                        let kind = agent.kind.clone();
+                        Button::new(
+                            SharedString::from(format!(
+                                "host-harness-update-{}-{}",
+                                host.key, agent.kind
+                            )),
+                            t!("Update to {version}", version = latest),
+                            Variant::Outline,
+                        )
+                        .sized(24., 10., 11.5)
+                        .on_click(cx.listener(move |bench, _, _, cx| {
+                            crate::agents::setup::update(
+                                bench,
+                                place.clone(),
+                                vec![kind.clone()],
+                                cx,
+                            );
+                        }))
+                        .into_any_element()
+                    }),
+                }
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap(px(11.))
+                .px(SPACE_3)
+                .py(px(8.))
+                .child(
+                    div()
+                        .size(px(24.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(7.))
+                        .bg(ink(t, 0.05))
+                        .child(ui::mark(&agent.kind, 14., cx)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(SPACE_1H)
+                                .child(ui::dot(tone, cx))
+                                .child(
+                                    ui::text(agent.label.clone(), TEXT_SM, FontWeight::MEDIUM)
+                                        .truncate()
+                                        .text_color(t.text_primary),
+                                ),
+                        )
+                        .child(
+                            ui::text(detail_text, TEXT_2XS_H, FontWeight::NORMAL)
+                                .truncate()
+                                .text_color(detail_color),
+                        ),
+                )
+                .children(action)
+                .into_any_element()
+        })
+        .collect();
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .child(section(
+                Icon::Terminal,
+                t!("Harnesses"),
+                Some(format!("{ready_count}/{}", found.len())),
+                None,
+                t,
+                cx,
+            ))
+            .child(
+                list(t).children(rows.into_iter().enumerate().map(|(at, row)| {
+                    div()
+                        .when(at > 0, |row| {
+                            row.border_t(crate::theme::border()).border_color(hair(t))
+                        })
+                        .child(row)
+                })),
+            ),
+    )
 }
 
 fn head(bench: &Workbench, host: &Listed, t: &Tokens, cx: &mut Context<Workbench>) -> Div {
@@ -1206,7 +1420,7 @@ fn agents(
             .flex_col()
             .child(section(
                 if people.is_empty() {
-                    Icon::Agents
+                    Icon::Agent
                 } else {
                     Icon::User
                 },
@@ -1789,7 +2003,7 @@ fn activity(host: &Listed, stats: &HostStats, t: &Tokens, cx: &mut Context<Workb
                             .items_center()
                             .justify_center()
                             .rounded_full()
-                            .bg(crate::theme::mix(tint, t.surface_raised, 0.13))
+                            .bg(crate::see_through::mix_on_tier(tint, t.surface_raised, 0.13))
                             .child(ui::icon(icon, 12.).text_color(tint)),
                     )
                     .child(
@@ -1836,13 +2050,17 @@ fn glyph(icon: Icon, t: &Tokens) -> AnyElement {
 
 fn about(host: &Listed, stats: &HostStats, t: &Tokens, cx: &mut Context<Workbench>) -> Div {
     let about = &stats.about;
-    let (logo, tint) = model::logo(about.mark, t);
+    let (logo, tint) = model::logo(about.mark, about.kind, t);
     let system_tint = if host.online() { tint } else { t.text_tertiary };
     let rows: Vec<(AnyElement, &str, String, bool)> = [
-        about
-            .model
-            .clone()
-            .map(|model| (glyph(Icon::Laptop, t), t!("Model"), model, false)),
+        about.model.clone().map(|model| {
+            (
+                glyph(crate::hosts::host_icon(about.kind), t),
+                t!("Model"),
+                model,
+                false,
+            )
+        }),
         Some((
             ui::icon(logo, 13.)
                 .text_color(system_tint)

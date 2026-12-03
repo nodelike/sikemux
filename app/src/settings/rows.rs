@@ -36,9 +36,12 @@ pub type DrawnAt = Rc<Cell<Option<Bounds<Pixels>>>>;
 
 impl Global for Reveal {}
 
-/// The fill under the settings sheet: the theme's ground, held back enough that the
-/// pane's picture still shows through while the words stay readable over it.
+/// The fill under the settings sheet: softens a backdrop picture behind text when solid,
+/// and clears when the window is see-through so Settings and Playbook match every other pane.
 pub fn card_fill(cx: &App) -> Hsla {
+    if crate::see_through::clear(cx) {
+        return Hsla::transparent_black();
+    }
     let t = Tokens::get(cx);
     t.surface.opacity(if t.dark { 0.84 } else { 0.9 })
 }
@@ -68,11 +71,6 @@ pub fn section_with(
 ) -> AnyElement {
     let t = Tokens::get(cx);
     let title: SharedString = title.into();
-    let revealed = (cx
-        .try_global::<Reveal>()
-        .and_then(|reveal| reveal.0.clone()))
-    .filter(|(section, _)| !title.is_empty() && *section == title.as_ref())
-    .map(|(_, at)| at);
     let named = !title.is_empty()
         && cx
             .try_global::<Shown>()
@@ -135,20 +133,26 @@ pub fn section_with(
         .when(flash, |sheet| sheet.bg(t.surface_chosen))
         .when(headed, |sheet| sheet.child(heading))
         .child(div().mb(px(-1.)).flex().flex_col().child(body))
-        .when_some(revealed, |sheet, at| {
-            sheet.child(
-                canvas(
-                    move |bounds, window, _| {
-                        at.set(Some(bounds));
-                        window.refresh();
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .size_full(),
-            )
-        })
+        .children(reveal_mark(&title, cx))
         .into_any_element()
+}
+
+/// Marks where `section` is drawn when a search wants it scrolled to, for a
+/// part of a page that has no heading of its own.
+pub fn reveal_mark(section: &str, cx: &App) -> Option<AnyElement> {
+    if section.is_empty() {
+        return None;
+    }
+    let (_, at) =
+        (cx.try_global::<Reveal>()?.0.clone()).filter(|(wanted, _)| *wanted == section)?;
+    let mark = canvas(
+        move |bounds, window, _| {
+            at.set(Some(bounds));
+            window.refresh();
+        },
+        |_, _, _, _| {},
+    );
+    Some(mark.absolute().size_full().into_any_element())
 }
 
 /// A section with no heading, for one that is one picture of itself.
@@ -280,6 +284,52 @@ fn laid_out(
         .border_color(t.line_soft)
         .child(named)
         .child(div().flex_none().ml_auto().child(control))
+}
+
+/// The chevron before a row that opens in place, turned down while it is open.
+pub fn chevron(key: impl Into<SharedString>, open: bool, cx: &App) -> impl IntoElement {
+    crate::motion::turn(
+        key,
+        crate::motion::fold_angle(open),
+        crate::motion::DETAIL_FOLD,
+        ui::icon(crate::icons::Icon::Chevron, 12.).text_color(Tokens::get(cx).text_tertiary),
+    )
+}
+
+/// A row that opens `sub` in its page's place: its name, what it is set to, and a chevron.
+pub fn nav(
+    label: impl Into<SharedString>,
+    about: Option<SharedString>,
+    value: Option<SharedString>,
+    sub: crate::settings::Sub,
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> AnyElement {
+    use crate::ui::Clicks;
+    use gpui_kit::InteractiveElement;
+    let t = Tokens::get(cx);
+    let this = this.clone();
+    let control = div()
+        .flex()
+        .items_center()
+        .gap(SPACE_2)
+        .children(value.map(|value| {
+            div()
+                .text_size(crate::theme::ui_text(TEXT_XS))
+                .text_color(t.text_tertiary)
+                .child(value)
+        }))
+        .child(ui::icon(crate::icons::Icon::Chevron, 13.).text_color(t.text_tertiary));
+    row_with(None, label, about, control, cx)
+        .id(SharedString::from(format!("settings-sub-{sub:?}")))
+        .cursor_pointer()
+        .hover(|style| style.bg(t.surface_hover))
+        .clicks(move |_, _, cx| {
+            this.update(cx, |bench, cx| {
+                crate::settings::open_sub(bench, Some(sub), cx)
+            })
+        })
+        .into_any_element()
 }
 
 /// A switch that sets a boolean preference, as `change` says.

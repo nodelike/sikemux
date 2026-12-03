@@ -52,6 +52,8 @@ pub enum Topic {
     Memory,
     /// What a project's Playbook lists: its rules, places, landing or automation.
     Playbook,
+    /// The pages agents showed, or how long each is kept.
+    Pages,
     /// A goal's summary, or how writing the next one goes.
     GoalSummary,
     /// What the `goals` call answers: its agents, their desks or what waits on the person.
@@ -62,8 +64,16 @@ pub enum Topic {
     ModData,
     /// The core is stopping on purpose, so its clients do not start it again.
     Stopping,
+    /// The core is replacing itself with another build, so local clients reconnect quietly.
+    HandingOver,
     /// How busy this host is, for its page, while a client shows it.
     HostStats,
+    /// Agentic Vault entries, pending first-entry cards, fill approvals, or audit entries changed.
+    Vault,
+    /// The agents a client can pick from: the built-in catalog and the custom agents added to it.
+    Catalog,
+    /// A project's rooms, posts, artifacts, pause state or verified scoreboard changed.
+    Rooms,
     /// A topic from a newer core, which a client skips.
     #[serde(other)]
     Unknown,

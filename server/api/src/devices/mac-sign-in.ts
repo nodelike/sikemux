@@ -13,7 +13,7 @@ import { registerDevice, toDevice } from "./register.ts";
 const TIMEOUT_MS = 10_000;
 /** Longer than Clerk keeps a code good for, so a code is never traded twice through here. */
 const CODE_MEMORY_MS = 15 * 60_000;
-const SIGN_INS_PER_MINUTE = 120;
+const SIGN_INS_PER_MINUTE = 600;
 
 type Fetch = (
   input: string | URL | Request,

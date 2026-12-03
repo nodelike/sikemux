@@ -92,7 +92,7 @@ impl Workbench {
             held,
             ..Card::default()
         };
-        cx.notify();
+        self.parts.redraw(&self.parts.agents, cx);
     }
 
     /// The agents list scrolled: any card closes, and none opens until the pointer moves.
@@ -117,7 +117,7 @@ impl Workbench {
             agent: Some(agent.clone()),
             ..Card::default()
         };
-        cx.notify();
+        self.parts.redraw(&self.parts.agents, cx);
         let Some(row) = self.agent_by_id(&agent) else {
             return;
         };
@@ -153,7 +153,7 @@ impl Workbench {
                 .update(cx, |bench, cx| {
                     if bench.agent_card.agent.as_deref() == Some(agent.as_str()) {
                         bench.agent_card.pulls = pulls;
-                        cx.notify();
+                        bench.parts.redraw(&bench.parts.agents, cx);
                     }
                 })
                 .ok();
@@ -239,7 +239,8 @@ pub fn view(
     let mut facts: Vec<AnyElement> = Vec::new();
     if let Some(turn) = agent.turn.as_ref() {
         let now = ui::time::now_ms();
-        let said = crate::turn_line::said(turn, crate::turn_line::maker(&agent.provider), now);
+        let maker = crate::turn_line::maker(&agent.provider, cx);
+        let said = crate::turn_line::said(turn, &maker, now);
         let timed = crate::turn_line::short(turn, now).is_some();
         let brief = (crate::turn_line::brief(turn, now).filter(|_| timed)).map(|brief| {
             div()
@@ -304,7 +305,13 @@ pub fn view(
         );
     }
     if let Some(host) = host {
-        facts.push(fact(Some(Icon::Laptop), host.into_any_element()).into_any_element());
+        facts.push(
+            fact(
+                Some(crate::hosts::host_icon(bench.host_kind_at(&agent.place))),
+                host.into_any_element(),
+            )
+            .into_any_element(),
+        );
     }
     if let Some(folder) = folder {
         facts.push(
@@ -363,7 +370,7 @@ pub fn paused(
     let t = Tokens::get(cx).clone();
     let count = recent.triggers.len();
     let header = header(
-        ui::mark(&recent.provider, 20.).into_any_element(),
+        ui::mark(&recent.provider, 20., cx).into_any_element(),
         recent.title.clone(),
         match count {
             1 => t!("1 trigger paused until it is opened again").to_owned(),
@@ -439,6 +446,7 @@ fn frame(
         .flex_col()
         .gap(SPACE_2H)
         .bg(t.surface_overlay)
+        .backdrop_blur(px(20.))
         .border(crate::theme::border())
         .border_color(t.border)
         .rounded(crate::theme::radius_3())

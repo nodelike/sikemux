@@ -69,13 +69,12 @@ impl Render for Bench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Tokens::get(cx).clone();
         window.set_ground(Some(t.surface_sunken));
-        let ground = grain::pane_ground(None, cx);
-        let rows = self.panes.chunks(COLUMNS).map(|row| {
-            div()
-                .flex()
-                .flex_1()
-                .gap(px(6.))
-                .children(row.iter().map(|lines| {
+        let mut rows = Vec::new();
+        for row in self.panes.chunks(COLUMNS) {
+            let mut cells = Vec::new();
+            for lines in row {
+                let ground = grain::pane_ground(None, 0., cx);
+                cells.push(
                     div()
                         .relative()
                         .flex_1()
@@ -83,7 +82,7 @@ impl Render for Bench {
                         .rounded(theme::radius_3())
                         .border_1()
                         .border_color(t.border)
-                        .child(ground(0.))
+                        .child(ground)
                         .child(
                             div()
                                 .p(px(8.))
@@ -91,9 +90,11 @@ impl Render for Bench {
                                 .text_size(px(11.))
                                 .text_color(t.text_secondary)
                                 .children(lines.iter().map(|line| div().child(line.clone()))),
-                        )
-                }))
-        });
+                        ),
+                );
+            }
+            rows.push(div().flex().flex_1().gap(px(6.)).children(cells));
+        }
         div()
             .size_full()
             .flex()
@@ -184,6 +185,54 @@ impl Render for Field {
     }
 }
 
+struct WelcomeView;
+
+impl Render for WelcomeView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = Tokens::get(cx).clone();
+        window.set_ground(Some(t.surface_sunken));
+        grain::welcome_stage_begin();
+        div()
+            .relative()
+            .size_full()
+            .child(grain::pane_ground(None, 1., cx))
+            .child(
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(24.))
+                    .child(grain::welcome_mark(116.))
+                    .child(
+                        div()
+                            .relative()
+                            .text_size(px(20.))
+                            .text_color(t.text_primary)
+                            .child(
+                                gpui::canvas(
+                                    |bounds, _, _| grain::welcome_note_quiet(bounds),
+                                    |_, (), _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .child("What are we making in sikemux?"),
+                    )
+                    .child(
+                        div()
+                            .w(px(620.))
+                            .h(px(110.))
+                            .rounded(theme::radius_3())
+                            .border_1()
+                            .border_color(t.border)
+                            .bg(t.surface_composer),
+                    ),
+            )
+    }
+}
+
 /// Each kind's frames drawn offscreen, against frames with no backdrop.
 fn offscreen(frames: usize) -> anyhow::Result<()> {
     use gpui::HeadlessAppContext;
@@ -265,6 +314,126 @@ fn offscreen(frames: usize) -> anyhow::Result<()> {
             mean - empty
         );
         cx.update_window(window.into(), |_, window, _| window.remove_window())?;
+    }
+    let empty_4k = {
+        let preferences = Preferences {
+            pane_backdrop: PaneBackdrop::None,
+            ..Preferences::default()
+        };
+        cx.update(|cx| grain::set(&preferences, cx));
+        let window = cx.update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: gpui::point(px(0.), px(0.)),
+                        size: size(px(2560.), px(1440.)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| Field),
+            )
+        })?;
+        cx.run_until_parked();
+        let mut took = Vec::with_capacity(frames);
+        for frame in 0..frames + 10 {
+            let started = std::time::Instant::now();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx)
+            })?;
+            cx.capture_screenshot(window.into())?;
+            if frame >= 10 {
+                took.push(started.elapsed().as_secs_f64() * 1000.);
+            }
+        }
+        let mean = took.iter().sum::<f64>() / took.len() as f64;
+        println!(
+            "{:>10}: {mean:.3} ms a frame (baseline at 2560x1440)",
+            "none-4k"
+        );
+        cx.update_window(window.into(), |_, window, _| window.remove_window())?;
+        mean
+    };
+    let prefs = Preferences::default();
+    let pal = sikemux_corekit::themes::palette(&sikemux_corekit::themes::Shelf::default(), &prefs);
+    cx.update(|cx| {
+        theme::apply(&pal, cx);
+        grain::set(&prefs, cx);
+        grain::glow_shown(false, cx);
+        grain::glow_shown(true, cx);
+    });
+    for (label, dims, base_ms, ambient) in [
+        ("welcome-amb", WINDOW_SIZE, empty, true),
+        ("welcome", WINDOW_SIZE, empty, false),
+        ("welcome-4k-amb", (2560.0_f32, 1440.0_f32), empty_4k, true),
+        ("welcome-4k", (2560.0_f32, 1440.0_f32), empty_4k, false),
+    ] {
+        let window = cx.update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: gpui::point(px(0.), px(0.)),
+                        size: size(px(dims.0), px(dims.1)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| WelcomeView),
+            )
+        })?;
+        cx.run_until_parked();
+        if ambient {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx)
+            })?;
+        }
+        let mut took = Vec::with_capacity(frames);
+        let mut draw_took = Vec::with_capacity(frames);
+        for frame in 0..frames + 10 {
+            let started = std::time::Instant::now();
+            let draw_ms = if ambient {
+                cx.update_window(window.into(), |_, window, _| window.present_shaders())?;
+                started.elapsed().as_secs_f64() * 1000.
+            } else {
+                let angle = frame as f32 * 0.14;
+                let ptr = [
+                    dims.0 * 0.5 + angle.cos() * 140.,
+                    dims.1 * 0.38 + angle.sin() * 90.,
+                ];
+                cx.update(|cx| sikemux_gpui::ui::welcome_dots::bench_pointer_move(ptr, cx));
+                let draw_started = std::time::Instant::now();
+                cx.update_window(window.into(), |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx)
+                })?;
+                draw_started.elapsed().as_secs_f64() * 1000.
+            };
+            cx.capture_screenshot(window.into())?;
+            if frame >= 10 {
+                draw_took.push(draw_ms);
+                took.push(started.elapsed().as_secs_f64() * 1000.);
+            }
+        }
+        let (field_n, draw_n, awake, step_us, collect_us, emit_us) =
+            cx.update(|cx| sikemux_gpui::ui::welcome_dots::bench_stats(cx));
+        let packed_n = cx.update(|cx| sikemux_gpui::ui::welcome_dots::bench_packed_count(cx));
+        took.sort_by(f64::total_cmp);
+        draw_took.sort_by(f64::total_cmp);
+        let mean = took.iter().sum::<f64>() / took.len() as f64;
+        let p95 = *took
+            .get(took.len() * 95 / 100)
+            .context("no frames were timed")?;
+        let draw_mean = draw_took.iter().sum::<f64>() / draw_took.len() as f64;
+        println!(
+            "{label:>14}: {mean:.3} ms a frame (p95 {p95:.3}, draw {draw_mean:.3} ms), {:+.3} ms over no backdrop ({field_n} field, {draw_n} dots -> {packed_n} quads, awake={awake}, step={step_us}us, collect={collect_us}us, emit={emit_us}us)",
+            mean - base_ms
+        );
+        cx.update_window(window.into(), |_, window, _| window.remove_window())?;
+        cx.update(sikemux_gpui::ui::welcome_dots::clear_all);
     }
     Ok(())
 }

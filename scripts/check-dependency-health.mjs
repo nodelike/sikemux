@@ -36,11 +36,16 @@ if (rustReport.vulnerabilities?.found) {
     `cargo audit found ${rustReport.vulnerabilities.count} vulnerable package(s) in ${lockfile}`,
   );
 }
+const yankedWarnings = [];
 for (const [kind, entries] of Object.entries(rustReport.warnings ?? {})) {
   for (const entry of entries) {
     const id = entry.advisory?.id;
     const packageName = entry.package?.name;
     const packageVersion = entry.package?.version;
+    if (kind === "yanked" && packageName && packageVersion) {
+      yankedWarnings.push(`${packageName}@${packageVersion}`);
+      continue;
+    }
     if (id) observedWarnings.add(id);
     else if (packageName && packageVersion)
       observedWarnings.add(`cargo:${kind}:${packageName}@${packageVersion}`);
@@ -49,6 +54,11 @@ for (const [kind, entries] of Object.entries(rustReport.warnings ?? {})) {
         `cargo audit returned an unidentifiable ${kind} warning for ${lockfile}`,
       );
   }
+}
+if (yankedWarnings.length > 0) {
+  console.warn(
+    `advisory: yanked Rust crate(s) in ${lockfile}: ${yankedWarnings.join(", ")}`,
+  );
 }
 const allowedWarnings = new Set(Object.keys(policy.allowedRustWarnings ?? {}));
 const unexpected = [...observedWarnings].filter(

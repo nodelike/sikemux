@@ -36,6 +36,15 @@ pub struct MemoryUpdateParams {
     /// now under its number has others.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub words: Option<String>,
+    /// Pins or unpins the entry in Tier 1 briefs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
+    /// Marks or unmarks the entry as sensitive/private in the UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensitive: Option<bool>,
+    /// Marks an earlier entry as superseded by this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -75,6 +84,10 @@ pub enum NewMemory {
         sensitive: bool,
         #[serde(default)]
         store: Store,
+        #[serde(default)]
+        pinned: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supersedes: Option<u64>,
     },
     Knowledge {
         text: String,
@@ -83,6 +96,10 @@ pub enum NewMemory {
         check: Option<MemoryCheck>,
         #[serde(default)]
         store: Store,
+        #[serde(default)]
+        pinned: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supersedes: Option<u64>,
     },
 }
 
@@ -91,4 +108,29 @@ pub enum NewMemory {
 pub struct MemoryAddParams {
     pub project: String,
     pub entry: NewMemory,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DreamNowParams {
+    pub project: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DreamChangeParams {
+    pub project: String,
+    pub run_id: String,
+    pub change_id: String,
+    #[serde(default)]
+    pub redo: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryCheckStaleParams {
+    pub project: String,
+    pub id: u64,
+    #[serde(default)]
+    pub verify: bool,
 }

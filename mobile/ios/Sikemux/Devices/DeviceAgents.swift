@@ -9,10 +9,13 @@ struct DeviceAgents: View {
     let scope: ProjectInfo?
     let provider: String?
     let full: Bool
+    let stale: Bool
     let hostName: String
-    let onTab: (Route.DeviceTab) -> Void
     /// Opens an agent's snooze sheet; absent for a phone that can only watch.
     let onHold: ((String) -> Void)?
+    let revealedCloseKey: String?
+    let onRevealCloseChange: (String, Bool) -> Void
+    let onRequestClose: (CloseAgentTarget) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var still
     /// The projects' order while a finger is on the list, so a tap never lands on a row that moved under it.
@@ -20,8 +23,10 @@ struct DeviceAgents: View {
 
     var body: some View {
         let (open, snoozed) = items()
-        let teams = keptStill(teams(open))
+        let (rawTeams, multiProject) = teams(open)
+        let teams = keptStill(rawTeams)
         let folded = Folded.shared.teams
+        let needingAbove = AgentTree.above(leadsOf(open), from: open.filter { $0.agent?.group == .blocked }.map(\.id))
         let away = AgentTree.tree(snoozed, id: \.id, lead: \.lead, root: 0, folded: [])
         let recent = view.recent.contains { scope == nil || $0.project == scope?.id }
 
@@ -32,16 +37,30 @@ struct DeviceAgents: View {
                     Rows {
                         ForEach(teams, id: \.id) { team in
                             let (led, own) = byStarter(team)
-                            let placed = AgentTree.tree(led, id: \.id, lead: \.lead, root: 1, folded: folded)
-                            if let project = team.project {
+                            let chiefFoldId = team.project.map { "chief:\($0.id)" }
+                            let chiefShut = chiefFoldId.map { !led.isEmpty && folded.contains($0) } == true
+                            let ledNeedsYou = led.contains { $0.agent?.group == .blocked }
+                            let placed =
+                                chiefShut
+                                ? [] : AgentTree.tree(led, id: \.id, lead: \.lead, root: 1, folded: folded)
+                            if let project = team.project, let chiefFoldId {
                                 let shown = view.inbox.agents.first { $0.chief == true && $0.project == project.id }
-                                ChiefRow(core: core, project: project, shown: shown, mixed: scope == nil, now: now)
-                                    .modifier(TreeLines(open: !placed.isEmpty))
-                                    .needsYou("chief:\(project.id)", shown?.group == .blocked)
+                                ChiefRow(
+                                    core: core, project: project, shown: shown, mixed: multiProject, now: now,
+                                    foldId: led.isEmpty ? nil : chiefFoldId, foldCount: led.isEmpty ? nil : led.count,
+                                    teamNeedsYou: chiefShut && ledNeedsYou
+                                )
+                                .modifier(TreeLines(open: !placed.isEmpty))
                             }
-                            ForEach(placed, id: \.item.id) { row($0, folds: true, now: now) }
+                            ForEach(placed, id: \.item.id) {
+                                row($0, folds: true, needingAbove: needingAbove, showProject: false, now: now)
+                            }
                             let apart = AgentTree.tree(own, id: \.id, lead: \.lead, root: 0, folded: folded)
-                            ForEach(apart, id: \.item.id) { row($0, folds: true, now: now) }
+                            ForEach(apart, id: \.item.id) {
+                                row(
+                                    $0, folds: true, needingAbove: needingAbove,
+                                    showProject: multiProject && team.project == nil, now: now)
+                            }
                         }
                     }
                     .animation(still ? nil : .snappy(duration: 0.28), value: teams.map(\.id))
@@ -55,7 +74,9 @@ struct DeviceAgents: View {
                     .padding(.top, 10)
                 }
                 AwayGroup(label: String(localized: "Snoozed"), fold: .snoozed, count: away.count) {
-                    ForEach(away, id: \.item.id) { row($0, folds: false, now: now) }
+                    ForEach(away, id: \.item.id) {
+                        row($0, folds: false, needingAbove: [], showProject: false, now: now)
+                    }
                 }
                 Recent(
                     core: core, view: view, scope: scope, provider: provider, full: full, hostName: hostName, now: now)
@@ -74,11 +95,28 @@ struct DeviceAgents: View {
         let id: String
         let lead: String?
         let project: String?
+        let projectName: String?
         let snoozed: Bool
         let away: Bool
         let chiefLed: Bool
         var agent: AgentShown?
         var worker: RemoteAgent?
+
+        var urgencyRank: Int {
+            if let agent { return AgentTree.urgencyRank(agent) }
+            if let worker { return AgentTree.urgencyRank(worker) }
+            return 3
+        }
+
+        var activityAt: Int {
+            if let agent { return AgentTree.activityAt(agent) }
+            if let worker { return AgentTree.activityAt(worker) }
+            return 0
+        }
+
+        var spawnedAt: Int {
+            agent?.startedAt ?? worker?.startedAt ?? 0
+        }
     }
 
     /// The agents the list draws, each hung under its lead: every open agent and worker shown, a chief only where a
@@ -87,13 +125,17 @@ struct DeviceAgents: View {
     private func items() -> (main: [Item], snoozed: [Item]) {
         let flat = provider != nil
         let chiefs = Set(view.inbox.agents.filter { $0.chief == true }.map(\.agentId))
+        let projectNames = Dictionary(
+            view.workspace.projects.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
         let leadOf = { (lead: String?) in flat ? nil : lead.flatMap { chiefs.contains($0) ? nil : $0 } }
         let chiefLed = { (lead: String?) in !flat && lead.map { chiefs.contains($0) } == true }
         let here = view.inbox.agents
             .filter { listed(scope, provider, project: $0.project, type: $0.cli) && (flat || $0.chief != true) }
             .map {
                 Item(
-                    id: $0.agentId, lead: leadOf($0.lead), project: $0.project, snoozed: $0.snoozedUntil != nil,
+                    id: $0.agentId, lead: leadOf($0.lead), project: $0.project,
+                    projectName: $0.project.flatMap { projectNames[$0] } ?? $0.projectName,
+                    snoozed: $0.snoozedUntil != nil,
                     away: $0.snoozedUntil != nil || $0.settledAt != nil, chiefLed: chiefLed($0.lead), agent: $0)
             }
         let seen = Set(here.map(\.id))
@@ -101,7 +143,9 @@ struct DeviceAgents: View {
             .filter { !seen.contains($0.agentId) && listed(nil, provider, project: nil, type: $0.cli) }
             .map {
                 Item(
-                    id: $0.agentId, lead: leadOf($0.lead), project: $0.project, snoozed: $0.snoozedUntil != nil,
+                    id: $0.agentId, lead: leadOf($0.lead), project: $0.project,
+                    projectName: $0.project.flatMap { projectNames[$0] } ?? $0.projectName,
+                    snoozed: $0.snoozedUntil != nil,
                     away: $0.snoozedUntil != nil || $0.settledAt != nil, chiefLed: chiefLed($0.lead), worker: $0)
             }
         var items = here + workers
@@ -137,33 +181,91 @@ struct DeviceAgents: View {
         return (items.filter(byChief), items.filter { !byChief($0) })
     }
 
-    /// One project's chief and the agents under it; agents of no project shown go last with no chief.
     private struct Team {
+        let id: String
         let project: ProjectInfo?
         let items: [Item]
-        var id: String { project?.id ?? "" }
     }
 
-    /// The list as teams. In one project, its chief leads it. With every project shown, each project with a chief or
-    /// agents is a team, ordered by how the core says each stands: needs you, then at work, then the rest, ties in the
-    /// host's order of projects; an agent goes with the project of the agent at the top of its tree. A list filtered
-    /// to one kind of agent has no chiefs.
-    private func teams(_ open: [Item]) -> [Team] {
-        if provider != nil { return [Team(project: nil, items: open)] }
-        if let scope { return [Team(project: scope, items: open)] }
+    private func teams(_ open: [Item]) -> (teams: [Team], multiProject: Bool) {
+        if provider != nil {
+            let sorted = AgentTree.sortTree(
+                open, id: \.id, lead: \.lead, urgency: \.urgencyRank, activity: \.activityAt, startedAt: \.spawnedAt)
+            return ([Team(id: "", project: nil, items: sorted)], false)
+        }
+        if let scope {
+            let raw = Team(id: scope.id, project: scope, items: open)
+            let (led, own) = byStarter(raw)
+            let sortedLed = AgentTree.sortChildTree(led, id: \.id, lead: \.lead, startedAt: \.spawnedAt)
+            let sortedOwn = AgentTree.sortTree(
+                own, id: \.id, lead: \.lead, urgency: \.urgencyRank, activity: \.activityAt, startedAt: \.spawnedAt)
+            return ([Team(id: scope.id, project: scope, items: sortedLed + sortedOwn)], false)
+        }
         let shown = view.workspace.projects.filter { $0.chief != nil || $0.chiefHome != nil || ($0.agents ?? 0) > 0 }
-        let ranked = shown.enumerated().sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }
         let lead = leadsOf(open)
         let ids = Set(open.map(\.id))
-        let projectOf = Dictionary(open.map { ($0.id, $0.project) }, uniquingKeysWith: { first, _ in first })
-        let home = { (item: Item) in projectOf[AgentTree.top(of: item.id, lead, among: ids)] ?? nil }
-        var teams = ranked.map { project in
-            Team(project: project.element, items: open.filter { home($0) == project.element.id })
-        }
+        let itemById = Dictionary(open.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let placed = Set(shown.map(\.id))
-        let loose = open.filter { item in home(item).map { !placed.contains($0) } ?? true }
-        if !loose.isEmpty { teams.append(Team(project: nil, items: loose)) }
-        return teams
+
+        var chiefLedByProject: [String: [Item]] = [:]
+        var ownItems: [Item] = []
+        for item in open {
+            let top = itemById[AgentTree.top(of: item.id, lead, among: ids)]
+            if top?.chiefLed == true, let projectId = top?.project, placed.contains(projectId) {
+                chiefLedByProject[projectId, default: []].append(item)
+            } else {
+                ownItems.append(item)
+            }
+        }
+
+        struct RankedEntry {
+            let rank: AgentTree.TeamRank
+            let team: Team
+        }
+
+        var rankedEntries: [RankedEntry] = []
+        var seq = 0
+        for project in shown {
+            let chief = view.inbox.agents.first { $0.chief == true && $0.project == project.id }
+            let sortedLed = AgentTree.sortChildTree(
+                chiefLedByProject[project.id] ?? [],
+                id: \.id, lead: \.lead, startedAt: \.spawnedAt)
+            var urgency = chief.map(AgentTree.urgencyRank) ?? 3
+            var activity = chief.map(AgentTree.activityAt) ?? 0
+            for item in sortedLed {
+                urgency = min(urgency, item.urgencyRank)
+                activity = max(activity, item.activityAt)
+            }
+            rankedEntries.append(
+                RankedEntry(
+                    rank: AgentTree.TeamRank(
+                        activity: activity, emptyChief: chief == nil && sortedLed.isEmpty,
+                        urgency: urgency, seq: seq),
+                    team: Team(id: project.id, project: project, items: sortedLed)))
+            seq += 1
+        }
+
+        let ownSubtrees = AgentTree.splitRankedSubtrees(
+            ownItems, id: \.id, lead: \.lead, urgency: \.urgencyRank, activity: \.activityAt, startedAt: \.spawnedAt)
+        for subtree in ownSubtrees {
+            rankedEntries.append(
+                RankedEntry(
+                    rank: AgentTree.TeamRank(
+                        activity: subtree.rollup.activity, emptyChief: false,
+                        urgency: subtree.rollup.urgency, seq: seq),
+                    team: Team(id: "own:\(subtree.rootId)", project: nil, items: subtree.items)))
+            seq += 1
+        }
+
+        rankedEntries.sort { $0.rank < $1.rank }
+
+        var distinctProjects = Set(shown.map(\.id))
+        for item in open {
+            if let key = item.project ?? item.projectName, !key.isEmpty {
+                distinctProjects.insert(key)
+            }
+        }
+        return (rankedEntries.map(\.team), distinctProjects.count > 1)
     }
 
     /// The teams in the order they had when a finger came down, while it stays; new ones after them.
@@ -175,15 +277,6 @@ struct DeviceAgents: View {
             .map(\.element)
     }
 
-    /// Where a project goes in the list by how the core says it stands, as the Mac and the notch order it.
-    private func rank(_ project: ProjectInfo) -> Int {
-        switch project.standing {
-        case .needsYou: 0
-        case .atWork: 1
-        default: 2
-        }
-    }
-
     private func name(_ id: String?) -> String? {
         guard let id else { return nil }
         return view.inbox.agents.first { $0.agentId == id }?.name
@@ -191,37 +284,67 @@ struct DeviceAgents: View {
     }
 
     @ViewBuilder
-    private func row(_ placed: AgentTree.Placed<Item>, folds: Bool, now: Date) -> some View {
+    private func row(
+        _ placed: AgentTree.Placed<Item>, folds: Bool, needingAbove: Set<String>, showProject: Bool, now: Date
+    ) -> some View {
         let item = placed.item
         let lead = name(placed.leadApart)
         let fold = folds && placed.below > 0 ? placed.below : nil
-        Group {
+        let shutNeedsYou = fold != nil && Folded.shared.teams.contains(item.id) && needingAbove.contains(item.id)
+        let projectTag: String? = showProject && placed.depth == 0 ? item.projectName : nil
+        let rowKey = "\(core):\(item.id)"
+        let closeTarget: CloseAgentTarget? =
             if let worker = item.worker {
-                WorkerRow(worker: worker, now: now, lead: lead, fold: fold)
+                CloseAgentTarget.forWorker(rowKey: rowKey, displayCore: core, worker: worker)
             } else if let agent = item.agent {
-                let onHold = onHold.map { hold in { hold(agent.agentId) } }
-                if agent.session == nil {
-                    ChatRow(core: core, shown: agent, now: now, onHold: onHold, lead: lead, fold: fold)
-                } else {
-                    TerminalAgentRow(
-                        shown: agent, now: now, onOpen: { onTab(.terminals) }, onHold: onHold, lead: lead, fold: fold)
-                }
+                CloseAgentTarget.forAgent(
+                    rowKey: rowKey, core: core, hostName: hostName, full: full, stale: stale, agent: agent)
+            } else {
+                nil
             }
-        }
-        .modifier(TreeLines(depth: placed.depth, lines: placed.lines, open: placed.open))
-        .needsYou(item.id, item.agent?.group == .blocked)
+
+        SwipeToCloseRow(
+            rowKey: rowKey,
+            enabled: closeTarget != nil,
+            revealed: revealedCloseKey == rowKey,
+            onRevealChange: { isRevealed in onRevealCloseChange(rowKey, isRevealed) },
+            onRequestClose: {
+                guard let closeTarget else { return }
+                onRequestClose(closeTarget)
+            },
+            content: {
+                Group {
+                    if let worker = item.worker {
+                        WorkerRow(worker: worker, now: now, lead: lead, projectTag: projectTag, fold: fold)
+                    } else if let agent = item.agent {
+                        let onHold = onHold.map { hold in { hold(agent.agentId) } }
+                        if agent.session == nil {
+                            ChatRow(
+                                core: core, shown: agent, now: now, onHold: onHold, lead: lead, projectTag: projectTag,
+                                fold: fold, teamNeedsYou: shutNeedsYou)
+                        } else {
+                            TerminalAgentRow(
+                                shown: agent, now: now, onHold: onHold, lead: lead,
+                                projectTag: projectTag, fold: fold, teamNeedsYou: shutNeedsYou)
+                        }
+                    }
+                }
+                .modifier(TreeLines(depth: placed.depth, lines: placed.lines, open: placed.open))
+            })
     }
 }
 
-private struct ChatRow: View {
+struct ChatRow: View {
     @Environment(\.palette) private var palette
     let core: String
     let shown: AgentShown
     let now: Date
     let onHold: (() -> Void)?
     var lead: String?
+    var projectTag: String? = nil
     /// How many hang below it, when it has a team to fold.
     var fold: Int?
+    var teamNeedsYou = false
 
     var body: some View {
         if let fold {
@@ -235,7 +358,7 @@ private struct ChatRow: View {
         let away = shown.snoozedUntil != nil
         let dim = away || shown.settledAt != nil
         return Row(
-            title: shown.title, name: away ? nil : shown.name, lead: lead, dim: dim,
+            title: shown.title, name: away ? nil : shown.name, lead: lead, inlinePlace: projectTag, dim: dim,
             onPress: { Router.shared.push(.chat(core: core, agent: shown.agentId)) },
             onLongPress: onHold,
             mark: {
@@ -250,7 +373,7 @@ private struct ChatRow: View {
                 } else {
                     if shown.subagents > 0 { SubagentCount(count: shown.subagents) }
                     if shown.tasks > 0 { ShellCount(count: shown.tasks) }
-                    if let line = shown.line { LinePlace(line: line) }
+                    if teamNeedsYou && shown.turn?.state != .needsYou { NeedsYou() }
                     TurnMark(turn: shown.turn, now: now)
                 }
             },
@@ -259,13 +382,14 @@ private struct ChatRow: View {
 }
 
 /// An agent running in a terminal, listed with the chats as the host's rail lists it.
-private struct TerminalAgentRow: View {
+struct TerminalAgentRow: View {
     let shown: AgentShown
     let now: Date
-    let onOpen: () -> Void
     let onHold: (() -> Void)?
     var lead: String?
+    var projectTag: String? = nil
     var fold: Int?
+    var teamNeedsYou = false
 
     var body: some View {
         if let fold {
@@ -279,8 +403,8 @@ private struct TerminalAgentRow: View {
         let away = shown.snoozedUntil != nil
         let dim = away || shown.settledAt != nil
         return Row(
-            title: shown.title, name: away ? nil : shown.name, lead: lead, dim: dim,
-            onPress: onOpen, onLongPress: onHold,
+            title: shown.title, name: away ? nil : shown.name, lead: lead, inlinePlace: projectTag, dim: dim,
+            onLongPress: onHold,
             mark: {
                 AskerMark(
                     agentId: shown.agentId, provider: shown.cli, chief: shown.chief == true, turn: shown.turn
@@ -291,6 +415,7 @@ private struct TerminalAgentRow: View {
                 if let until = shown.snoozedUntil.map(Format.date(millis:)) {
                     WakeTime(at: until, now: now)
                 } else {
+                    if teamNeedsYou && shown.turn?.state != .needsYou { NeedsYou() }
                     TurnMark(turn: shown.turn, now: now)
                 }
             },
@@ -299,7 +424,7 @@ private struct TerminalAgentRow: View {
 }
 
 /// Snoozed under the main list, folding on a tap of its label as the Mac's rail does.
-private struct AwayGroup<Content: View>: View {
+struct AwayGroup<Content: View>: View {
     @Environment(\.palette) private var palette
     let label: String
     let fold: Folded.Group
@@ -337,6 +462,7 @@ struct WorkerRow: View {
     let worker: RemoteAgent
     let now: Date
     var lead: String?
+    var projectTag: String? = nil
     /// How many hang below it, when it has a team to fold.
     var fold: Int?
     @State private var told = false
@@ -367,6 +493,8 @@ struct WorkerRow: View {
         return Row(
             title: worker.titled == true ? worker.title : nil, name: worker.name, lead: lead,
             host: reachable ? worker.host : "\(worker.host) · \(String(localized: "Out of reach").lowercased())",
+            hostIcon: (Hub.shared.device(worker.hostId)?.kind ?? .laptop).icon,
+            inlinePlace: projectTag,
             dim: !reachable,
             onPress: {
                 if paired {
@@ -383,7 +511,6 @@ struct WorkerRow: View {
                 if reachable {
                     if worker.subagents > 0 { SubagentCount(count: worker.subagents) }
                     if worker.tasks > 0 { ShellCount(count: worker.tasks) }
-                    if let line = worker.line { LinePlace(line: line) }
                     TurnMark(turn: worker.turn, now: now)
                 }
             },
@@ -479,68 +606,5 @@ private struct Recent: View {
                 note = (problem(error), true)
             }
         }
-    }
-}
-
-/// The host's terminals, by project.
-struct Terminals: View {
-    @Environment(\.palette) private var palette
-    let view: DeviceView
-    let scope: ProjectInfo?
-
-    var body: some View {
-        var order: [String] = []
-        var groups: [String: [SessionInfo]] = [:]
-        for session in view.sessions where scope == nil || session.project == scope?.id {
-            let project = view.project(id: session.project)?.name ?? String(localized: "Other")
-            if groups[project] == nil { order.append(project) }
-            groups[project, default: []].append(session)
-        }
-        return VStack(spacing: 0) {
-            if order.isEmpty {
-                EmptyState(
-                    icon: Icons.terminal,
-                    text: scope.map { String(localized: "No terminals in \($0.name).") }
-                        ?? String(localized: "No terminals open."))
-            }
-            ForEach(order, id: \.self) { project in
-                if scope == nil { SectionLabel(project) } else { Color.clear.frame(height: 8) }
-                Rows { ForEach(groups[project] ?? [], id: \.id) { TerminalRow(session: $0) } }
-            }
-        }
-    }
-}
-
-private struct TerminalRow: View {
-    @Environment(\.palette) private var palette
-    @Environment(\.hostCore) private var core
-    let session: SessionInfo
-
-    var body: some View {
-        Row(
-            title: title, name: session.task == nil ? session.agentName : nil,
-            detailText: Text(detail).font(Theme.mono(12)), dim: !session.running,
-            mark: {
-                IconView(icon: Icons.terminal, size: 15)
-                    .foregroundStyle(session.running ? palette.live : palette.tertiary)
-            },
-            end: {
-                if session.running {
-                    if session.task != nil { Working() } else { Circle().fill(palette.live).frame(width: 7, height: 7) }
-                }
-            })
-    }
-
-    private var title: String {
-        if let task = session.task { return task.label }
-        if session.agentName != nil { return session.title ?? Catalog.label(session.agentType ?? "agent", core: core) }
-        return session.agentType ?? String(localized: "Terminal")
-    }
-
-    private var detail: String {
-        if let task = session.task { return task.command }
-        if session.running { return String(localized: "Running") }
-        if let signal = session.exit?.signal { return String(localized: "stopped by \(signal)") }
-        return session.exit?.code.map { String(localized: "exited \($0)") } ?? String(localized: "exited")
     }
 }

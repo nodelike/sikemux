@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui_kit::{Context, SharedString, Window};
+use sikemux_agents::agent_accounts::by_hand;
 use sikemux_calls::agent_sign_in::LauncherParams;
 use sikemux_calls::call;
 use sikemux_view::device::FoundBy;
@@ -81,7 +82,7 @@ impl Workbench {
                 } else if let Some(launcher) = key.strip_prefix(SIGN_IN) {
                     sign_in(bench, launcher, window, cx);
                 } else if let Some(launcher) = key.strip_prefix(INSTALL) {
-                    install(bench, launcher, window, cx);
+                    install(bench, launcher, cx);
                 } else if let Some(agent) = key.strip_prefix(OPEN) {
                     bench.open_found_agent(agent, cx);
                 } else if let Some(id) = key.strip_prefix(RESUME) {
@@ -282,8 +283,12 @@ fn sign_in(
     let Some(provider) = launcher_of(bench, launcher).map(|known| known.provider.clone()) else {
         return;
     };
+    if by_hand(&provider) {
+        let account = launcher.split_once(':').map(|(_, id)| id);
+        return crate::accounts::sign_in_agent(bench, &provider, account, window, cx);
+    }
     // An agent with accounts is signed in by the core; the rest sign in with their own command,
-    // in the sheet Settings › Agents shows.
+    // in the box over the window.
     if bench
         .reads
         .catalog
@@ -297,30 +302,15 @@ fn sign_in(
             });
         return;
     }
-    bench.open_settings(crate::settings::Page::Agents, window, cx);
     let folder = bench
         .accounts
         .current(&provider)
         .and_then(|profile| profile.config_path.clone());
-    let sheet = bench
-        .agent_setup
-        .found
-        .iter()
-        .flatten()
-        .find(|found| found.kind == provider)
-        .and_then(|found| crate::agents::setup::signing_in(found, folder.as_deref()));
-    if let Some(sheet) = sheet {
-        crate::agents::setup::run(bench, sheet, cx);
-    }
+    crate::agents::setup::sign_in(bench, &provider, folder, cx);
 }
 
-/// Runs the agent's installer in Settings › Agents, as the agent's own sign-in runs there.
-fn install(
-    bench: &mut Workbench,
-    launcher: &str,
-    window: &mut Window,
-    cx: &mut Context<Workbench>,
-) {
+/// Runs the agent's installer in the box over the window.
+fn install(bench: &mut Workbench, launcher: &str, cx: &mut Context<Workbench>) {
     let Some(launcher) = launcher_of(bench, launcher).cloned() else {
         return;
     };
@@ -333,7 +323,6 @@ fn install(
         return;
     };
     let sheet = crate::agents::setup::installer(&launcher.provider, &launcher.label, command);
-    bench.open_settings(crate::settings::Page::Agents, window, cx);
     crate::agents::setup::run(bench, sheet, cx);
 }
 

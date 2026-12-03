@@ -76,6 +76,39 @@ pub fn presets() -> Vec<SnoozePreset> {
     presets
 }
 
+/// The snooze menu's times for an ask, on this host's clock: 1 hour, 3 hours,
+/// 9:00 AM (later today if before 9 AM, else tomorrow), and next Monday 9:00 AM.
+pub fn ask_presets() -> Vec<SnoozePreset> {
+    let now = epoch_ms();
+    let morning = if calendar(now, Zone::Host).is_some_and(|today| today.tm_hour < 9) {
+        ("Later today, 9:00 AM", at_hour(now, 0, 9, 0))
+    } else {
+        ("Tomorrow, 9:00 AM", at_hour(now, 1, 9, 0))
+    };
+    let next_monday = match days_until(now, 1) {
+        days if days <= 1 => days + 7,
+        days => days,
+    };
+    let mut presets: Vec<SnoozePreset> = [
+        ("1 hour", Some(now + HOUR_MS)),
+        ("3 hours", Some(now + 3 * HOUR_MS)),
+        morning,
+        ("Next week", at_hour(now, next_monday, 9, 0)),
+    ]
+    .into_iter()
+    .filter_map(|(label, until)| {
+        let until = until.filter(|&until| until > now)?;
+        Some(SnoozePreset {
+            label: label.to_owned(),
+            until,
+        })
+    })
+    .collect();
+    presets.sort_by_key(|preset| preset.until / MINUTE_MS);
+    presets.dedup_by_key(|preset| preset.until / MINUTE_MS);
+    presets
+}
+
 const WEEKDAYS: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
 
 /// When a time the person typed comes next, such as "in 90m", "2h", "tomorrow 8",

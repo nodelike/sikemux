@@ -11,11 +11,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::chat::{Handoff, HandoffSide};
 use sikemux_wire::protocol::ChatContext;
 
 use super::feed::{Feed, HandedOver};
+use crate::agent_accounts::by_hand;
 use crate::agent_catalog::AgentKind;
 use crate::server::workspace::{AgentPatch, ChatChoice, UpdateAgentParams};
 use crate::server::{Core, CoreError, CoreResult};
@@ -30,6 +32,15 @@ const REQUEST_CHARS: usize = 8_000;
 const LONGEST_SAID: usize = 6_000;
 const COMMANDS: usize = 20;
 const COMMAND_CHARS: usize = 200;
+const FILES: usize = 40;
+const FILES_CHARS: usize = 1_500;
+const WORK_CHARS: usize = 4_000;
+const DECISIONS: usize = 40;
+const DECISION_DAYS: u64 = 14;
+const DECISIONS_CHARS: usize = 6_000;
+const RULES_CHARS: usize = 3_000;
+const NOTE_CHARS: usize = 2_000;
+const LINE_CHARS: usize = 600;
 /// The latest turns read from a sleeping chat's saved session.
 const SESSION_TURNS: usize = 60;
 
@@ -44,6 +55,33 @@ pub struct Pending {
     /// The model and agent the chat is handed over from.
     #[serde(default)]
     from: Option<HandoffSide>,
+    /// What the chat ran on before it was handed over, which switching back to resumes.
+    #[serde(default)]
+    back: Option<RanOn>,
+}
+
+/// The agent, account, model and session a chat ran on.
+#[derive(Clone, Serialize, Deserialize)]
+struct RanOn {
+    provider: String,
+    profile_id: Option<String>,
+    model: Option<String>,
+    model_provider: Option<String>,
+    effort: Option<String>,
+    resume_id: Option<String>,
+}
+
+impl RanOn {
+    fn of(agent: &WorkspaceAgent) -> Self {
+        Self {
+            provider: agent.provider.clone(),
+            profile_id: agent.profile_id.clone(),
+            model: agent.model.clone(),
+            model_provider: agent.model_provider.clone(),
+            effort: agent.effort.clone(),
+            resume_id: agent.resume_id.clone(),
+        }
+    }
 }
 
 /// The handoffs waiting, by the agent whose next message carries each, each also on disk so a
@@ -97,6 +135,7 @@ impl Handoffs {
             shown: None,
             session: Some(session.to_owned()),
             from: None,
+            back: None,
         };
         self.set(agent_id, pending);
     }
@@ -113,6 +152,12 @@ impl Handoffs {
         (pending.session.as_deref())
             .is_none_or(|built_for| built_for == session)
             .then_some((pending.context, pending.from))
+    }
+
+    fn back(&self, agent_id: &str) -> Option<(RanOn, Option<HandoffSide>)> {
+        let pending = self.pending.locked();
+        let pending = pending.get(agent_id)?;
+        Some((pending.back.clone()?, pending.from.clone()))
     }
 
     pub fn shown(&self, agent_id: &str) -> Option<Handoff> {
@@ -156,6 +201,97 @@ fn cut_end(text: &str, most: usize) -> String {
     }
 }
 
+fn shell_command(title: &str) -> Option<&str> {
+    for prefix in [
+        "Bash ",
+        "shell ",
+        "exec_command ",
+        "shell_command ",
+        "run_command ",
+    ] {
+        if let Some(cmd) = title.strip_prefix(prefix) {
+            let cmd = cmd.trim();
+            if !cmd.is_empty() {
+                return Some(cmd);
+            }
+        }
+    }
+    None
+}
+
+fn bounded_lines(lines: &[String], max_items: usize, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    let total = lines.len();
+    let mut shown = 0usize;
+    for raw in lines.iter().take(max_items) {
+        let line = cut_start(raw, LINE_CHARS);
+        let len = line.chars().count() + 1;
+        if used + len > max_chars {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&line);
+        used += len;
+        shown += 1;
+    }
+    if shown < total && shown > 0 {
+        out.push_str(&format!("\n- and {} more", total - shown));
+    }
+    out
+}
+
+#[derive(Default)]
+struct WorkspaceSnapshot {
+    modified_files: Vec<String>,
+    open_work: Vec<String>,
+    decisions: Vec<String>,
+    rules: Option<String>,
+    handoff_note: Option<String>,
+}
+
+fn snapshot_for(core: &Core, project: &str, agent_id: &str, cwd: &Path) -> WorkspaceSnapshot {
+    let modified_files: Vec<String> =
+        (core.chat_above().handoff_files)(core, project, agent_id, cwd)
+            .into_iter()
+            .map(|file| format!("- `{file}`"))
+            .collect();
+    let open_work = (core.chat_above().open_work)(core, agent_id);
+    let since = epoch_ms().saturating_sub(DECISION_DAYS * 24 * 60 * 60_000);
+    let decisions: Vec<String> =
+        (core.chat_above().board_standing_since)(core, project, since, DECISIONS)
+            .into_iter()
+            .map(|decision| match &decision.why {
+                Some(why) => format!("- #{} {} ({why})", decision.id, decision.says()),
+                None => format!("- #{} {}", decision.id, decision.says()),
+            })
+            .collect();
+    let rules = (core.chat_above().memory_after_compaction)(core, agent_id);
+    let handoff_note = core
+        .chats()
+        .get(agent_id)
+        .and_then(|chat| chat.rotation.handoff())
+        .or_else(|| {
+            core.chats()
+                .sessions
+                .kept(agent_id)
+                .and_then(|kept| kept.handoff())
+        });
+    WorkspaceSnapshot {
+        modified_files,
+        open_work,
+        decisions,
+        rules,
+        handoff_note,
+    }
+}
+
+fn snapshot(core: &Core, source: &WorkspaceAgent) -> WorkspaceSnapshot {
+    snapshot_for(core, &source.project, &source.id, &source.cwd)
+}
+
 /// What the chat said, from the feed the core holds of it, or for a chat asleep without one, from
 /// its agent's saved session.
 fn said(core: &Core, agent: &WorkspaceAgent) -> Option<HandedOver> {
@@ -181,6 +317,7 @@ fn said(core: &Core, agent: &WorkspaceAgent) -> Option<HandedOver> {
         })
     });
     let mut exchanges: Vec<(String, String)> = Vec::new();
+    let mut commands: Vec<(String, String, Option<bool>)> = Vec::new();
     for (_, _, said) in latest.said {
         match said {
             Said::Asked(text) => exchanges.push((text.trim().to_owned(), String::new())),
@@ -189,6 +326,21 @@ fn said(core: &Core, agent: &WorkspaceAgent) -> Option<HandedOver> {
                     answer.push_str(&text);
                 }
             }
+            Said::Tool { id, title, failed } => match title {
+                Some(title) => {
+                    if let Some(cmd) = shell_command(&title) {
+                        commands.push((id, cmd.to_owned(), Some(failed)));
+                    }
+                }
+                None if failed => {
+                    if let Some((_, _, outcome)) =
+                        commands.iter_mut().rev().find(|(each, ..)| *each == id)
+                    {
+                        *outcome = Some(true);
+                    }
+                }
+                None => {}
+            },
             _ => {}
         }
     }
@@ -201,12 +353,22 @@ fn said(core: &Core, agent: &WorkspaceAgent) -> Option<HandedOver> {
         }
     }
     exchanges.retain(|(asked, answered)| !asked.is_empty() || !answered.trim().is_empty());
-    Some((exchanges, Vec::new()))
+    let commands = commands
+        .into_iter()
+        .map(|(_, cmd, failed)| (cmd, failed))
+        .collect();
+    Some((exchanges, commands))
 }
 
 /// What the chat hands over from what it said, which ran on `from`, or nothing when the person
 /// has not said anything in it yet.
-fn build(said: HandedOver, from: &str, source: &str, forked: bool) -> Option<Pending> {
+fn build(
+    said: HandedOver,
+    workspace: &WorkspaceSnapshot,
+    from: &str,
+    source: &str,
+    forked: bool,
+) -> Option<Pending> {
     let (exchanges, commands) = said;
     let first = exchanges.first()?;
     let mut room = BUDGET_TOKENS * 4;
@@ -228,8 +390,29 @@ fn build(said: HandedOver, from: &str, source: &str, forked: bool) -> Option<Pen
         })
         .collect();
     let ran = ran.join("\n");
+    let files = bounded_lines(&workspace.modified_files, FILES, FILES_CHARS);
+    let work = bounded_lines(&workspace.open_work, usize::MAX, WORK_CHARS);
+    let decisions = bounded_lines(&workspace.decisions, DECISIONS, DECISIONS_CHARS);
+    let rules = workspace
+        .rules
+        .as_deref()
+        .map(|rules| cut_start(rules, RULES_CHARS))
+        .unwrap_or_default();
+    let handoff_note = workspace
+        .handoff_note
+        .as_deref()
+        .map(|note| cut_start(note, NOTE_CHARS))
+        .unwrap_or_default();
     let request = cut_start(&first.0, REQUEST_CHARS);
-    room = room.saturating_sub(ran.chars().count() + request.chars().count());
+    room = room.saturating_sub(
+        ran.chars().count()
+            + files.chars().count()
+            + work.chars().count()
+            + decisions.chars().count()
+            + rules.chars().count()
+            + handoff_note.chars().count()
+            + request.chars().count(),
+    );
 
     let mut picked: Vec<String> = Vec::new();
     for (asked, answered) in exchanges.iter().rev() {
@@ -249,6 +432,14 @@ fn build(said: HandedOver, from: &str, source: &str, forked: bool) -> Option<Pen
     }
     picked.reverse();
     let left_out = exchanges.len() - picked.len();
+    if !rules.is_empty() {
+        sections.push(format!("## Active rules and standing policy\n\n{rules}"));
+    }
+    if !handoff_note.is_empty() {
+        sections.push(format!(
+            "## Previous session's handoff note\n\n{handoff_note}"
+        ));
+    }
     if left_out > 0 {
         sections.push(format!("## The person's first request\n\n{request}"));
     }
@@ -256,6 +447,15 @@ fn build(said: HandedOver, from: &str, source: &str, forked: bool) -> Option<Pen
         "## The latest exchanges, word for word\n\n{}",
         picked.join("\n\n---\n\n")
     ));
+    if !files.is_empty() {
+        sections.push(format!("## Modified files\n\n{files}"));
+    }
+    if !work.is_empty() {
+        sections.push(format!("## Work in hand\n\n{work}"));
+    }
+    if !decisions.is_empty() {
+        sections.push(format!("## Recent decisions\n\n{decisions}"));
+    }
     if !ran.is_empty() {
         sections.push(format!("## Commands run, newest last\n\n{ran}"));
     }
@@ -292,6 +492,7 @@ fn build(said: HandedOver, from: &str, source: &str, forked: bool) -> Option<Pen
         shown: Some(shown),
         session: None,
         from: None,
+        back: None,
     })
 }
 
@@ -329,9 +530,20 @@ pub async fn hand_off(core: &Arc<Core>, params: HandOffParams) -> CoreResult<Cha
     if !params.fork && core.chats().at_work(&params.agent_id) {
         return Err("Stop the chat's turn before handing it to another agent".into());
     }
+    let earlier = (!params.fork)
+        .then(|| core.chats().handoffs.back(&params.agent_id))
+        .flatten();
+    if let Some((back, _)) = earlier.as_ref().filter(|(back, _)| {
+        back.provider == params.provider
+            && (params.profile_id.is_none() || params.profile_id == back.profile_id)
+    }) {
+        return go_back(core, source, back.clone(), params).await;
+    }
     let said = said(core, &source)
         .ok_or_else(|| CoreError::from("Sikemux no longer has what this chat said"))?;
-    let pending = build(said, &source.provider, &source.id, params.fork);
+    let workspace = snapshot(core, &source);
+    let ran_on = (earlier.as_ref()).map_or(source.provider.as_str(), |(back, _)| &back.provider);
+    let pending = build(said, &workspace, ran_on, &source.id, params.fork);
     if params.fork {
         let pending =
             pending.ok_or_else(|| CoreError::from("This chat has nothing to hand over yet"))?;
@@ -359,17 +571,17 @@ pub async fn hand_off(core: &Arc<Core>, params: HandOffParams) -> CoreResult<Cha
         });
     }
     let agent_id = params.agent_id;
-    let from = side(
-        core.chats().readable(&agent_id).ok().as_deref(),
-        &source.provider,
-        source.model.as_deref(),
-    );
-    core.chats().resets.cancel(&agent_id);
-    if let Some(chat) = core.chats().get(&agent_id) {
-        core.workspaces()
-            .note_stopping(chat.agent_id(), chat.current_now());
-        core.chats().stop(&agent_id);
-    }
+    let (back, from) = match earlier {
+        Some((back, from)) => (back, from),
+        None => (
+            RanOn::of(&source),
+            Some(side(
+                core.chats().readable(&agent_id).ok().as_deref(),
+                &source.provider,
+                source.model.as_deref(),
+            )),
+        ),
+    };
     let patch = AgentPatch {
         provider: Some(params.provider),
         profile_id: Some(params.profile_id),
@@ -379,6 +591,53 @@ pub async fn hand_off(core: &Arc<Core>, params: HandOffParams) -> CoreResult<Cha
         resume_id: Some(None),
         ..AgentPatch::default()
     };
+    let pending = pending.map(|pending| Pending {
+        from,
+        back: Some(back),
+        ..pending
+    });
+    restart(core, agent_id, patch, pending, source.project).await
+}
+
+/// Puts a chat handed over but not yet written to back on the agent and session it ran on, with
+/// nothing left to hand over.
+async fn go_back(
+    core: &Arc<Core>,
+    source: WorkspaceAgent,
+    back: RanOn,
+    params: HandOffParams,
+) -> CoreResult<ChatHandedOff> {
+    let book = core.workspaces().accounts().unwrap_or_default();
+    let profile_id = back
+        .profile_id
+        .filter(|id| by_hand(&back.provider) || book.can_keep(&back.provider, id, &source.cwd));
+    let patch = AgentPatch {
+        provider: Some(back.provider),
+        profile_id: Some(profile_id),
+        model: Some(params.model.or(back.model)),
+        model_provider: Some(params.model_provider.or(back.model_provider)),
+        effort: Some(back.effort),
+        resume_id: Some(back.resume_id),
+        ..AgentPatch::default()
+    };
+    restart(core, params.agent_id, patch, None, source.project).await
+}
+
+/// Stops the chat, moves it onto what `patch` says with `pending` waiting for its next message,
+/// and starts it again.
+async fn restart(
+    core: &Arc<Core>,
+    agent_id: String,
+    patch: AgentPatch,
+    pending: Option<Pending>,
+    project: String,
+) -> CoreResult<ChatHandedOff> {
+    core.chats().resets.cancel(&agent_id);
+    if let Some(chat) = core.chats().get(&agent_id) {
+        core.workspaces()
+            .note_stopping(chat.agent_id(), chat.current_now());
+        core.chats().stop(&agent_id);
+    }
     crate::server::workspace::update_agent(
         core,
         UpdateAgentParams {
@@ -386,18 +645,25 @@ pub async fn hand_off(core: &Arc<Core>, params: HandOffParams) -> CoreResult<Cha
             patch,
         },
     )?;
-    if let Some(pending) = pending {
-        let from = Some(from);
-        core.chats()
-            .handoffs
-            .set(&agent_id, Pending { from, ..pending });
+    match pending {
+        Some(pending) => core.chats().handoffs.set(&agent_id, pending),
+        None => {
+            core.chats().handoffs.forget(&agent_id);
+        }
     }
     (core.chat_above().start_saved)(core, &agent_id, true).await?;
     tell(core, &agent_id);
-    Ok(ChatHandedOff {
-        agent_id,
-        project: source.project,
-    })
+    Ok(ChatHandedOff { agent_id, project })
+}
+
+/// Builds a full handoff context when a resumed chat had to start a fresh vendor session
+/// (for example after an Antigravity account switch or a missing Codex thread).
+pub fn for_fresh_session(core: &Core, chat: &super::Chat) -> Option<ChatContext> {
+    let said = chat.feed.handed_over();
+    let project = core.workspaces().project_of(&chat.launch.cwd);
+    let workspace = snapshot_for(core, &project, chat.agent_id(), &chat.launch.cwd);
+    let pending = build(said, &workspace, chat.provider(), chat.agent_id(), false)?;
+    Some(pending.context)
 }
 
 /// The chat's next message goes without the handoff waiting for it.
@@ -419,6 +685,10 @@ pub fn offer_another_agent(chat: &super::Chat, launch: &sikemux_wire::protocol::
         return;
     }
     let from = chat.provider();
+    // Antigravity's chat may still go on with another of its own accounts, which it offers.
+    if by_hand(from) && !launch.fallbacks.is_empty() {
+        return;
+    }
     let Some(other) = (core.chat_above().other_agent_with_room)(&book, from, &launch.cwd) else {
         return;
     };
@@ -437,4 +707,40 @@ pub fn offer_another_agent(chat: &super::Chat, launch: &sikemux_wire::protocol::
         fields.insert("carryOnWith".to_owned(), serde_json::json!(other));
     }
     super::offers::tell_update(chat, update);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handoff_carries_rules_handoff_note_and_6kb_decisions_budget() {
+        let decisions: Vec<String> = (1..=30)
+            .map(|i| {
+                format!(
+                    "- #{i} Standing architecture decision number {i} covering cross-harness memory durability and routing."
+                )
+            })
+            .collect();
+        let workspace = WorkspaceSnapshot {
+            modified_files: vec!["- `crates/sikemux-core/src/server/memory/brief.rs`".into()],
+            open_work: vec!["- Your worker @Sabito: working on memory durability".into()],
+            decisions,
+            rules: Some("Rules:\n- #1 Consult Gemini 4 Neon, never Fable.".into()),
+            handoff_note: Some("Finishing Wave 1 verification before landing Commit 1.".into()),
+        };
+        let said = (
+            vec![("switch to antigravity".into(), "switched cleanly".into())],
+            Vec::new(),
+        );
+        let pending = build(said, &workspace, "claude", "chief-1", false).expect("handoff built");
+        let text = &pending.context.text;
+        assert!(text.contains("## Active rules and standing policy"));
+        assert!(text.contains("Consult Gemini 4 Neon, never Fable"));
+        assert!(text.contains("## Previous session's handoff note"));
+        assert!(text.contains("Finishing Wave 1 verification"));
+        assert!(text.contains("## Recent decisions"));
+        // More than the old 1,500-char (~15 short lines / ~5 normal lines) cap must fit
+        assert!(text.contains("#25 Standing architecture decision"));
+    }
 }

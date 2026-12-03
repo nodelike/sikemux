@@ -44,6 +44,24 @@ pub struct DeviceView {
     /// How this host keeps its core current, on a host that updates itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updates: Option<UpdateStatus>,
+    /// Local project chiefs that accept stashes or shares, folded by the core.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chief_targets: Vec<ChiefTarget>,
+    /// Whether this host is a laptop or a server/workstation.
+    #[serde(default)]
+    pub host_kind: HostKind,
+}
+
+/// A local project chief that accepts stashes or shares, folded by the core so clients do not
+/// re-derive it from chats, recent titles or launchers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChiefTarget {
+    pub project_id: String,
+    pub project: String,
+    pub chat_id: String,
+    pub provider: String,
+    pub active_at: u64,
 }
 
 /// How busy a host is, for the rows clients show it in.
@@ -150,9 +168,6 @@ pub struct AccountInfo {
     /// the account has said, and everything is allowed meanwhile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub features: Option<Vec<String>>,
-    /// Pro's features come free for now: before paid plans start, or while Pro is a gift.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub pro_given: bool,
     /// The orgs the account holds a seat in, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub orgs: Vec<AccountOrg>,
@@ -165,9 +180,15 @@ pub struct AccountOrg {
     pub id: String,
     pub name: String,
     pub role: OrgRole,
-    /// Whether the org's Team plan is paid. While it is not, the org's features and invites are
+    /// Whether the org has Team now. While it does not, the org's features and invites are
     /// frozen and its data is kept.
     pub active: bool,
+    /// The org has its seats free while Team is in preview.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preview: bool,
+    /// This host keeps what it holds of the org and shows nothing of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
 }
 
 /// What a member may do in an org. owner: everything, billing and deleting the org included.
@@ -207,7 +228,7 @@ impl Default for FaceStyle {
     fn default() -> Self {
         Self {
             on: true,
-            pack: "all".into(),
+            pack: "glow".into(),
             shape: "mixed".into(),
             motion: true,
         }
@@ -263,6 +284,15 @@ pub enum FoundBy {
     Said,
 }
 
+/// The shape of a host: a portable laptop or a server/workstation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HostKind {
+    #[default]
+    Laptop,
+    Server,
+}
+
 /// The computer a core runs on, as a person would recognise it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -271,6 +301,9 @@ pub struct HostInfo {
     pub name: String,
     /// The kind of computer, such as "MacBook Pro" or "Mac mini".
     pub model: String,
+    /// Whether this host is a laptop or a server/workstation.
+    #[serde(default)]
+    pub kind: HostKind,
     /// The Sikemux release running there, such as "0.4.3-nightly.5".
     pub version: String,
     pub channel: BuildChannel,
@@ -283,7 +316,7 @@ pub struct HostInfo {
 
 #[cfg(test)]
 mod tests {
-    use super::AccountInfo;
+    use super::{AccountInfo, HostInfo, HostKind};
 
     #[test]
     fn an_older_linked_host_account_still_reads() {
@@ -291,5 +324,20 @@ mod tests {
             serde_json::from_str(r#"{"name":"n","email":null,"pictureHash":null}"#).unwrap();
         assert!(!account.staff);
         assert!(account.flags.is_empty());
+    }
+
+    #[test]
+    fn an_older_host_without_kind_defaults_to_laptop() {
+        let info: HostInfo = serde_json::from_str(
+            r#"{"name":"nexus","model":"ThinkPad","version":"0.6.4","channel":"nightly","home":"/home/u"}"#,
+        )
+        .unwrap();
+        assert_eq!(info.kind, HostKind::Laptop);
+
+        let server: HostInfo = serde_json::from_str(
+            r#"{"name":"prod","model":"vServer","kind":"server","version":"0.6.4","channel":"nightly","home":"/root"}"#,
+        )
+        .unwrap();
+        assert_eq!(server.kind, HostKind::Server);
     }
 }

@@ -13,7 +13,7 @@ use sikemux_process::user_environment;
 use sikemux_pty::user_shell::login_shell_environment;
 use tokio::sync::{Notify, Semaphore, SemaphorePermit};
 
-use crate::agent_catalog::{AgentEntry, AGENTS};
+use crate::agent_catalog::AgentEntry;
 use crate::flights::{shared, Flights};
 
 /* Two seconds is what a person waits for an agent binary to name its version
@@ -21,10 +21,15 @@ before the probe gives up. A test spawns the same real process while hundreds
 of its siblings run beside it, so the shipped budget fails there for being
 busy rather than for being broken. A test that means to catch a hanging probe
 says its own timeout. */
-#[cfg(not(test))]
+#[cfg(all(not(test), windows))]
+const AGENT_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+#[cfg(all(not(test), not(windows)))]
 const AGENT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(test)]
 const AGENT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(windows)]
+const AGENT_RETRY_TIMEOUT: Duration = Duration::from_secs(12);
+#[cfg(not(windows))]
 const AGENT_RETRY_TIMEOUT: Duration = Duration::from_secs(8);
 /// How long after a check timed out it is tried again, each time it times out again.
 const RETRY_AFTER: [Duration; 2] = [Duration::from_secs(15), Duration::from_secs(60)];
@@ -36,13 +41,38 @@ const TIMED_OUT: &str = "version check timed out";
 const NOT_INSTALLED: &str = "a mise shim for a tool mise has not installed";
 
 fn push_agent_candidate(candidates: &mut Vec<PathBuf>, candidate: PathBuf) {
-    if candidate.is_file() && !candidates.contains(&candidate) {
-        candidates.push(candidate);
+    if candidate.is_file() {
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    } else {
+        push_windows_agent_candidates(candidates, &candidate);
     }
 }
 
+#[cfg(windows)]
+fn push_windows_agent_candidates(candidates: &mut Vec<PathBuf>, candidate: &Path) {
+    if candidate.extension().is_some() {
+        return;
+    }
+    for extension in ["exe", "cmd", "bat"] {
+        let with_ext = candidate.with_extension(extension);
+        if with_ext.is_file() && !candidates.contains(&with_ext) {
+            candidates.push(with_ext);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn push_windows_agent_candidates(_candidates: &mut Vec<PathBuf>, _candidate: &Path) {}
+
 fn automatic_candidates(def: &AgentEntry) -> Vec<PathBuf> {
-    let mut candidates = user_environment::find_executables(def.command);
+    if def.command.contains(['/', '\\']) || def.command.starts_with('~') {
+        let mut candidates = explicit_candidates(def.command);
+        candidates.retain(|candidate| candidate.is_file());
+        return candidates;
+    }
+    let mut candidates = user_environment::find_agents(def.command);
     if user_environment::search_path_only() {
         return candidates;
     }
@@ -54,6 +84,24 @@ fn automatic_candidates(def: &AgentEntry) -> Vec<PathBuf> {
         home.join(".bun/bin").join(def.command),
     ] {
         push_agent_candidate(&mut candidates, candidate);
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local_app_data) = user_environment::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            for dir in [
+                local_app_data.join("agy").join("bin"),
+                local_app_data.join("hermes").join("bin"),
+                local_app_data
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Links"),
+            ] {
+                push_agent_candidate(&mut candidates, dir.join(def.command));
+            }
+        }
+        if let Some(app_data) = user_environment::var_os("APPDATA").map(PathBuf::from) {
+            push_agent_candidate(&mut candidates, app_data.join("npm").join(def.command));
+        }
     }
     for path in def.install_paths {
         push_agent_candidate(&mut candidates, expand_home(path));
@@ -69,7 +117,7 @@ fn explicit_candidates(value: &str) -> Vec<PathBuf> {
     if value.contains('/') || value.contains('\\') || value.starts_with('~') {
         return vec![expand_home(value)];
     }
-    user_environment::find_executables(value)
+    user_environment::find_agents(value)
 }
 
 /// The mise program that `executable` is a shim of, if it is one.
@@ -113,6 +161,7 @@ async fn probe_agent_executable_with_timeout(
     command
         .args(def.probe)
         .envs(login_shell_environment())
+        .envs(crate::custom_agents::env_for(def.kind))
         .kill_on_drop(true)
         .stdin(sikemux_process::command::Stdio::null())
         .stdout(sikemux_process::command::Stdio::piped())
@@ -166,8 +215,27 @@ impl Probed {
     }
 }
 
-fn probed() -> &'static Mutex<HashMap<PathBuf, Probed>> {
-    static PROBED: OnceLock<Mutex<HashMap<PathBuf, Probed>>> = OnceLock::new();
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ProbeKey {
+    kind: String,
+    executable: PathBuf,
+    probe: Vec<String>,
+    env: Vec<(String, String)>,
+}
+
+fn probe_key(def: &AgentEntry, executable: &Path) -> ProbeKey {
+    ProbeKey {
+        kind: def.kind.to_owned(),
+        executable: executable.to_path_buf(),
+        probe: def.probe.iter().map(|arg| (*arg).to_owned()).collect(),
+        env: crate::custom_agents::env_for(def.kind)
+            .into_iter()
+            .collect(),
+    }
+}
+
+fn probed() -> &'static Mutex<HashMap<ProbeKey, Probed>> {
+    static PROBED: OnceLock<Mutex<HashMap<ProbeKey, Probed>>> = OnceLock::new();
     PROBED.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -186,25 +254,33 @@ pub fn forget_failures() {
     }
 }
 
+/// Drops cached probe answers for custom agents after their config changed.
+pub fn forget_custom() {
+    probed()
+        .locked()
+        .retain(|key, _| crate::agent_catalog::AgentKind::from_name(&key.kind).is_some());
+}
+
 /// Wakes once a program whose check timed out has answered in the background.
 pub fn answered_late() -> &'static Notify {
     static ANSWERED: Notify = Notify::const_new();
     &ANSWERED
 }
 
-type Probe = (PathBuf, Option<FileStamp>);
+type Probe = (ProbeKey, Option<FileStamp>);
 
 /// Asks the program at `executable` and keeps its answer, once however many
 /// ask together. A first look that times out is tried again later.
 async fn ask(
     def: &'static AgentEntry,
+    key: ProbeKey,
     executable: &Path,
     stamp: Option<FileStamp>,
     timeout: Duration,
 ) -> Result<String, String> {
     static ASKING: LazyLock<Flights<Probe, Result<String, String>>> =
         LazyLock::new(Flights::default);
-    shared(&ASKING, (executable.to_path_buf(), stamp), async {
+    shared(&ASKING, (key.clone(), stamp), async {
         let answer = {
             let _turn = probe_turn().await;
             probe_agent_executable_with_timeout(def, executable, timeout).await
@@ -216,7 +292,7 @@ async fn ask(
         let good = answer
             .clone()
             .ok()
-            .or_else(|| probed.get(executable).and_then(|kept| kept.good.clone()));
+            .or_else(|| probed.get(&key).and_then(|kept| kept.good.clone()));
         if probed.len() >= MAX_PROBED {
             probed.clear();
         }
@@ -226,10 +302,10 @@ async fn ask(
             good,
         };
         if kept.timed_out() && timeout == AGENT_PROBE_TIMEOUT {
-            retry_later(def, executable.to_path_buf(), stamp);
+            retry_later(def, key.clone(), executable.to_path_buf(), stamp);
         }
         let shown = kept.shown();
-        probed.insert(executable.to_path_buf(), kept);
+        probed.insert(key, kept);
         shown
     })
     .await
@@ -237,21 +313,28 @@ async fn ask(
 
 /// Tries a check that timed out again, off any caller's path, since a busy
 /// machine or an updater swapping the program says nothing about whether it works.
-fn retry_later(def: &'static AgentEntry, executable: PathBuf, stamp: FileStamp) {
-    let still_timed_out = move |executable: &Path| {
+fn retry_later(def: &'static AgentEntry, key: ProbeKey, executable: PathBuf, stamp: FileStamp) {
+    let still_timed_out = move |key: &ProbeKey| {
         probed()
             .locked()
-            .get(executable)
+            .get(key)
             .is_some_and(|kept| kept.stamp == Some(stamp) && kept.timed_out())
     };
     tokio::spawn(async move {
         for wait in RETRY_AFTER {
             tokio::time::sleep(wait).await;
-            if !still_timed_out(&executable) {
+            if !still_timed_out(&key) {
                 return;
             }
-            let _ = ask(def, &executable, Some(stamp), AGENT_RETRY_TIMEOUT).await;
-            if !still_timed_out(&executable) {
+            let _ = ask(
+                def,
+                key.clone(),
+                &executable,
+                Some(stamp),
+                AGENT_RETRY_TIMEOUT,
+            )
+            .await;
+            if !still_timed_out(&key) {
                 answered_late().notify_one();
                 return;
             }
@@ -265,12 +348,13 @@ async fn probe_agent_executable(
     executable: &Path,
 ) -> Result<String, String> {
     let stamp = stamp(executable);
-    if let Some(kept) = probed().locked().get(executable) {
+    let key = probe_key(def, executable);
+    if let Some(kept) = probed().locked().get(&key) {
         if stamp.is_some() && kept.stamp == stamp {
             return kept.shown();
         }
     }
-    ask(def, executable, stamp, AGENT_PROBE_TIMEOUT).await
+    ask(def, key, executable, stamp, AGENT_PROBE_TIMEOUT).await
 }
 
 /// The first of `candidates` that works, and why each one before it failed. With none
@@ -288,7 +372,9 @@ pub async fn first_healthy(
             Err(error) => failures.push(format!("{}: {error}", candidate.display())),
         }
     }
-    let slow = candidates.into_iter().find(|program| timed_out(program));
+    let slow = candidates
+        .into_iter()
+        .find(|program| timed_out(def, program));
     (slow, failures)
 }
 
@@ -303,10 +389,7 @@ pub fn candidates(def: &AgentEntry, explicit: Option<&str>) -> Vec<PathBuf> {
 /// The program to run as `agent`: the one `explicit` names, else the first found where its
 /// installers put it that works.
 pub async fn resolve(agent: &str, explicit: Option<&str>) -> Result<PathBuf, String> {
-    let def = AGENTS
-        .iter()
-        .find(|def| def.kind == agent)
-        .ok_or("Unknown agent provider")?;
+    let def = crate::agent_catalog::agent(agent).ok_or("Unknown agent provider")?;
     let (resolved, failures) = first_healthy(def, candidates(def, explicit)).await;
     resolved.ok_or_else(|| {
         if failures.is_empty() {
@@ -318,15 +401,14 @@ pub async fn resolve(agent: &str, explicit: Option<&str>) -> Result<PathBuf, Str
 }
 
 /// What the program at `executable` last said when asked whether it runs.
-pub fn said(executable: &Path) -> Option<String> {
-    probed().locked().get(executable)?.shown().ok()
+pub fn said(def: &AgentEntry, executable: &Path) -> Option<String> {
+    let key = probe_key(def, executable);
+    probed().locked().get(&key)?.shown().ok()
 }
 
-fn timed_out(program: &Path) -> bool {
-    probed()
-        .locked()
-        .get(program)
-        .is_some_and(Probed::timed_out)
+fn timed_out(def: &AgentEntry, program: &Path) -> bool {
+    let key = probe_key(def, program);
+    probed().locked().get(&key).is_some_and(Probed::timed_out)
 }
 
 const ERROR_DETAIL_LIMIT: usize = 240;

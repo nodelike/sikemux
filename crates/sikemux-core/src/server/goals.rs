@@ -14,10 +14,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
 
+use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::goals::{
-    AgentDesk, DeskCounts, DesksParams, GoalAgent, GoalClock, GoalNext, GoalRow, GoalsView,
-    LooseNeed,
+    AgentDesk, DeskCounts, DeskPage, DesksParams, GoalAgent, GoalClock, GoalNext, GoalRow,
+    GoalsView, LooseNeed,
 };
 use sikemux_view::inbox::{AgentShown, Inbox, InboxItem, InboxKind, InboxNeed};
 use sikemux_view::slice::SliceState;
@@ -32,13 +33,98 @@ use super::{inbox, Core};
 const MAX_DONE: usize = 100;
 /// How many things of one kind a desk tells the core of.
 const MAX_ON_DESK: usize = 64;
+/// How long live-page workers stay protected after the window disconnects so a reconnecting
+/// window can restore `SavedStrip` before auto-close runs.
+const RECONNECT_GRACE_MS: u64 = 60_000;
 
 #[derive(Default)]
 pub(crate) struct Goals {
     /// Every desk the window holds, and which client that window is.
     desks: Mutex<Option<(ClientId, BTreeMap<String, AgentDesk>)>>,
+    /// Agents that held a live browser page when the window disconnected, protected until `until`.
+    grace: Mutex<Option<(u64, HashSet<String>)>>,
     /// What the view last showed of its agents and needs.
     seen: Mutex<u64>,
+}
+
+impl super::part::Part for Goals {
+    fn client_gone(&self, core: &std::sync::Arc<Core>, client: ClientId) {
+        let mut kept = self.desks.locked();
+        if matches!(&*kept, Some((held_by, _)) if *held_by == client) {
+            let live: HashSet<String> = kept
+                .as_ref()
+                .map(|(_, desks)| {
+                    desks
+                        .iter()
+                        .filter(|(_, desk)| !desk.pages.is_empty())
+                        .map(|(agent_id, _)| agent_id.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            *kept = None;
+            drop(kept);
+            if !live.is_empty() {
+                let until = epoch_ms() + RECONNECT_GRACE_MS;
+                *self.grace.locked() = Some((until, live));
+                core.finishing().wake.at(until);
+            }
+            super::finished::moved(core);
+            core.changed(What::Read(Topic::Goals));
+        }
+    }
+}
+
+/// Whether `agent_id` has a live browser tab open on its desk, or is within the 60s reconnect
+/// grace window after the window disconnected while it held one.
+pub(crate) fn has_live_page(core: &Core, agent_id: &str) -> bool {
+    let live_now = core
+        .goals()
+        .desks
+        .locked()
+        .as_ref()
+        .and_then(|(_, desks)| desks.get(agent_id))
+        .is_some_and(|desk| !desk.pages.is_empty());
+    if live_now {
+        return true;
+    }
+    live_page_grace_until(core, agent_id).is_some()
+}
+
+/// When `agent_id`'s post-disconnect live-page grace expires, if it is active now.
+pub(crate) fn live_page_grace_until(core: &Core, agent_id: &str) -> Option<u64> {
+    let grace = core.goals().grace.locked();
+    let (until, agents) = grace.as_ref()?;
+    (epoch_ms() < *until && agents.contains(agent_id)).then_some(*until)
+}
+
+/// The first live browser tab reported on `agent_id`'s desk, if any.
+pub(crate) fn first_live_page(core: &Core, agent_id: &str) -> Option<DeskPage> {
+    core.goals()
+        .desks
+        .locked()
+        .as_ref()?
+        .1
+        .get(agent_id)?
+        .pages
+        .first()
+        .cloned()
+}
+
+/// The matching (or first) live browser tab reported on `agent_id`'s desk, if any.
+pub(crate) fn desk_page_of(core: &Core, agent_id: &str, tab_id: Option<&str>) -> Option<DeskPage> {
+    let kept = core.goals().desks.locked();
+    let pages = &kept.as_ref()?.1.get(agent_id)?.pages;
+    match tab_id {
+        Some(id) => pages.iter().find(|page| page.id == id).cloned(),
+        None => pages.first().cloned(),
+    }
+}
+
+#[cfg(test)]
+impl Goals {
+    pub(crate) fn expire_grace_for_test(&self) {
+        *self.grace.locked() = None;
+    }
 }
 
 /// Takes what the window's desks hold now. They close with the window, so they count only while
@@ -51,6 +137,9 @@ pub(super) fn set_desks(core: &Core, client: ClientId, params: DesksParams) {
         desk.terminals.truncate(MAX_ON_DESK);
     }
     desks.retain(|_, desk| *desk != AgentDesk::default());
+    if !desks.is_empty() {
+        *core.goals().grace.locked() = None;
+    }
     let mut kept = core.goals().desks.locked();
     let before = match &*kept {
         Some((held_by, held)) if *held_by == client && *held == desks => return,
@@ -60,6 +149,7 @@ pub(super) fn set_desks(core: &Core, client: ClientId, params: DesksParams) {
     *kept = Some((client, desks.clone()));
     drop(kept);
     super::now::asks::desks_moved(core, &before, &desks);
+    super::finished::moved(core);
     core.changed(What::Read(Topic::Goals));
 }
 

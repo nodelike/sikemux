@@ -26,9 +26,10 @@ pub use allowance::refresh as refresh_allowance;
 pub use code::sign_in_by_code;
 pub use orgs::{policy as org_policy, refresh as refresh_orgs, OrgPolicy};
 pub use sikemux_calls::account::AccountPictureParams;
-pub use sikemux_calls::account::{SignInCode, SignInPage};
+pub use sikemux_calls::account::{SeatFoldLink, SignInCode, SignInPage};
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -41,9 +42,10 @@ use sikemux_process::sync::Locked;
 use tokio::sync::{oneshot, watch};
 
 use crate::accounts::protocol::{
-    AccountProfile, Device, MacSignIn, MacSignInFinish, MacSignInState,
+    AccountProfile, Device, FoldIntent, FoldStart, FoldWhy, MacSignIn, MacSignInFinish,
+    MacSignInState,
 };
-use sikemux_view::device::AccountInfo;
+use sikemux_view::device::{AccountInfo, AccountOrg};
 use sikemux_wire::protocol::HostRegistration;
 
 use self::api::as_host;
@@ -108,6 +110,9 @@ pub struct Account {
     saved: Mutex<Option<Option<Saved>>>,
     /// What clients are sent.
     shown: Mutex<Option<AccountInfo>>,
+    /// The orgs in what clients are sent are what the account answered, not empty because this
+    /// host has not heard.
+    orgs_heard: AtomicBool,
     flight: Mutex<Option<Flight>>,
     profile_tried: Mutex<Option<Instant>>,
 }
@@ -115,6 +120,13 @@ pub struct Account {
 impl Account {
     pub fn shown(&self) -> Option<AccountInfo> {
         self.shown.locked().clone()
+    }
+
+    /// The orgs the account holds a seat in, or None while this host has not heard which.
+    pub fn orgs(&self) -> Option<Vec<AccountOrg>> {
+        let shown = self.shown.locked();
+        let heard = self.orgs_heard.load(Ordering::Acquire);
+        (shown.as_ref().filter(|_| heard)).map(|shown| shown.orgs.clone())
     }
 }
 
@@ -194,6 +206,7 @@ pub async fn show(core: &Core) {
         }
         saved = None;
     }
+    let mut orgs_heard = false;
     let shown = match (owner, folder(core)) {
         (None, _) => None,
         (Some(owner), Some(folder)) => {
@@ -214,16 +227,16 @@ pub async fn show(core: &Core) {
             };
             let allowance = allowance::read(&folder, &owner).await;
             let orgs = orgs::read(&folder, &owner).await;
+            orgs_heard = orgs.is_some();
             Some(AccountInfo {
                 name,
                 email,
                 picture_hash,
                 staff,
                 flags: flags::resolve(staff, &core.remote().flags_off()),
-                pro_given: allowance.as_ref().is_some_and(allowance::pro_given),
                 features: allowance
                     .map(|allowance| allowance.features.into_iter().map(feature_name).collect()),
-                orgs,
+                orgs: orgs.unwrap_or_default(),
             })
         }
         (Some(_), None) => Some(AccountInfo {
@@ -233,7 +246,6 @@ pub async fn show(core: &Core) {
             staff: false,
             flags: Vec::new(),
             features: None,
-            pro_given: false,
             orgs: Vec::new(),
         }),
     };
@@ -241,6 +253,7 @@ pub async fn show(core: &Core) {
         let mut kept = core.account().shown.locked();
         let changed = *kept != shown;
         *kept = shown;
+        (core.account().orgs_heard).store(orgs_heard, Ordering::Release);
         changed
     };
     if changed {
@@ -421,6 +434,25 @@ pub async fn sign_out(core: &Arc<Core>, peer: &Peer) -> CoreResult<()> {
     Ok(())
 }
 
+pub async fn start_seat_fold(core: &Core) -> CoreResult<SeatFoldLink> {
+    let body = serde_json::to_value(FoldStart {
+        why: FoldWhy::Seat,
+        invite_token: None,
+    })?;
+    let intent: FoldIntent = as_host(core, Method::POST, "/v1/account/folds", Some(body)).await?;
+    let base = crate::accounts::app_base();
+    let url = format!(
+        "{}/folds/{}#{}",
+        base.trim_end_matches('/'),
+        intent.id,
+        intent.secret
+    );
+    Ok(SeatFoldLink {
+        url,
+        expires_at: intent.expires_at,
+    })
+}
+
 async fn finish(
     core: &Arc<Core>,
     peer: &Peer,
@@ -428,11 +460,27 @@ async fn finish(
     state: &str,
     verifier: &str,
 ) -> Result<AccountInfo, String> {
-    let code = callback
+    let landed = callback
         .code(state)
         .await
         .map_err(|error| format!("sign-in was not finished: {}", error.0))?;
-    let user_id = register_host(core, peer, code, callback.redirect_uri(), verifier).await?;
+    let code = landed.code().to_owned();
+    let joined = join(core, peer, code, callback.redirect_uri(), verifier).await;
+    landed
+        .answer(joined.as_ref().map(drop).map_err(String::clone))
+        .await;
+    joined
+}
+
+/// Joins this host to the account whose sign-in gave `code`.
+async fn join(
+    core: &Arc<Core>,
+    peer: &Peer,
+    code: String,
+    redirect_uri: &str,
+    verifier: &str,
+) -> Result<AccountInfo, String> {
+    let user_id = register_host(core, peer, code, redirect_uri, verifier).await?;
     keep_saved(
         core,
         Some(Saved {

@@ -14,6 +14,7 @@ use gpui_kit::{
     div, img, px, AppContext, Context, Entity, Image, InteractiveElement, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
+use sikemux_agents::agent_accounts::by_hand;
 use sikemux_agents::agent_accounts::status::AccountStatus;
 use sikemux_agents::agent_accounts::Book;
 use sikemux_agents::agent_accounts::Profile;
@@ -34,57 +35,120 @@ use sikemux_calls::agent_accounts::Unpicking;
 use sikemux_calls::agent_sign_in::Account as SignInAccount;
 use sikemux_calls::agent_sign_in::AfterSignIn;
 use sikemux_calls::agent_sign_in::Code;
+use sikemux_calls::agent_sign_in::Page as SignInPage;
+use sikemux_calls::agent_sign_in::RelayCallback;
+use sikemux_calls::agent_sign_in::SigningIn;
 use sikemux_calls::call;
 use sikemux_calls::params::NoParams;
+use sikemux_calls::plugins::SyncSignInHarnessParams;
 use sikemux_calls::Call;
 
-use crate::core::{typed_call, Target};
+use crate::core::{typed_call, Ask, Target};
+use crate::hosts::Place;
 use crate::theme;
 use crate::theme::{SPACE_2, TEXT_3XS_H};
 use crate::workbench::Workbench;
 use sikemux_agents::agent_accounts::BUILT_IN;
 
+const RELAY_TTL: Duration = Duration::from_secs(5 * 60);
+const MAX_RELAY_REQUEST_BYTES: usize = 16 * 1024;
+
 /// An account's sign-in while it runs or after it failed.
 pub enum SignIn {
     /// The browser is out; `url` is the page it opened, once the core has it,
-    /// and `code` the field for the code some pages show.
+    /// and `code` the field for the code some pages show. `by_code` is whether the person asked
+    /// to sign in with one.
     Waiting {
         url: Option<String>,
         code: Option<Entity<InputState>>,
+        by_code: bool,
+        user_code: Option<String>,
+        sign_in_id: Option<String>,
+        relay_active: bool,
+        relay_fallback: bool,
+        opened_browser: bool,
     },
     Failed(String),
 }
 
 pub struct Dialog {
+    pub place: Place,
     pub provider: String,
     pub name: Entity<InputState>,
+    /// The code the sign-in page shows, for an agent whose page always shows one.
+    pub code: Entity<InputState>,
+    /// The code last handed to the agent.
+    pub sent: Option<String>,
     /// The account signing in, once it has one.
     pub account: Option<String>,
     /// The account this dialog made, taken away again if it closes before signing in.
     pub made: Option<String>,
     pub busy: bool,
+    /// Why the account could not be added.
+    pub failed: Option<String>,
+}
+
+impl Dialog {
+    fn account(&self) -> Option<&str> {
+        self.account.as_deref()
+    }
+}
+
+type StatusMap = HashMap<(String, Option<String>), Result<AccountStatus, String>>;
+
+#[derive(Default)]
+struct RemoteAccounts {
+    book: Option<Book>,
+    asked_book: bool,
+    status: StatusMap,
+    asking: HashSet<(String, Option<String>)>,
+    signing: HashMap<String, SignIn>,
 }
 
 #[derive(Default)]
 pub struct Accounts {
     pub book: Option<Book>,
     asked_book: bool,
-    status: HashMap<(String, Option<String>), Result<AccountStatus, String>>,
+    status: StatusMap,
     asking: HashSet<(String, Option<String>)>,
     pub signing: HashMap<String, SignIn>,
+    remote: HashMap<String, RemoteAccounts>,
+    /// Ephemeral loopback OAuth callback relay cancellation handles keyed by `sign_in_id`.
+    relay_stops: HashMap<String, tokio::sync::oneshot::Sender<()>>,
+    /// Open in-transcript sign-in cards waiting on `(place, profile_id) -> card_agent_id`.
+    card_sync: HashMap<(Place, String), String>,
     pub dialog: Option<Dialog>,
-    /// What the core says each chat may move to, by the chat, the account it is on and its model.
+    /// What the core says each chat may move to, by the chat, its agent, its account and its model.
     takers: HashMap<TakersKey, ChatAccounts>,
     asking_takers: HashSet<TakersKey>,
+    takers_generation: u64,
     /// What the Limits panel is holding open.
     pub limits: crate::agents::limits::Reveal,
     /// When coming back to the app last had the core check every agent's sign-in.
     checked_on_return: Option<Instant>,
 }
 
+/// Synthetic profile id used when signing in a harness's default account (including single-account
+/// harnesses like Grok or OpenCode that do not keep multiple profiles in `Book`).
+pub fn harness_signing_id(provider: &str) -> String {
+    format!("{BUILT_IN}{provider}")
+}
+
+fn synthetic_profile(provider: &str) -> Profile {
+    Profile {
+        id: harness_signing_id(provider),
+        name: provider.to_owned(),
+        provider: provider.to_owned(),
+        accent: "#8b8898".to_owned(),
+        executable_path: None,
+        config_path: None,
+        environment_keys: Vec::new(),
+    }
+}
+
 /// Coming back to the app often comes in bursts, and each check starts the agents' CLIs, so it
 /// happens at most this often, as on the Mac.
-type TakersKey = (String, String, Option<String>);
+type TakersKey = (String, String, String, Option<String>);
 
 const CHECK_ON_RETURN_AT_MOST_EVERY: Duration = Duration::from_secs(30);
 
@@ -111,7 +175,7 @@ pub fn face(picture: Arc<Image>, provider: &str, size: f32, cx: &gpui_kit::App) 
                 .bottom(px(-size * 0.22))
                 .size(px(badge))
                 .rounded_full()
-                .bg(t.surface)
+                .bg(crate::see_through::overlay(t.surface, t))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -123,7 +187,7 @@ pub fn face(picture: Arc<Image>, provider: &str, size: f32, cx: &gpui_kit::App) 
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(crate::ui::mark(provider, disc - 1.)),
+                        .child(crate::ui::mark(provider, disc - 1., cx)),
                 ),
         )
 }
@@ -196,27 +260,56 @@ fn redraw(bench: &Workbench, cx: &mut Context<Workbench>) {
 }
 
 impl Accounts {
+    pub fn book_on(&self, place: &Place) -> Option<&Book> {
+        match place {
+            Place::This => self.book.as_ref(),
+            Place::Account(host) => self.remote.get(host)?.book.as_ref(),
+        }
+    }
+
     pub fn profile(&self, id: &str) -> Option<&Profile> {
-        self.book
-            .as_ref()?
+        self.profile_on(&Place::This, id)
+    }
+
+    pub fn profile_on(&self, place: &Place, id: &str) -> Option<&Profile> {
+        self.book_on(place)?
             .profiles
             .iter()
             .find(|profile| profile.id == id)
     }
 
+    /// Resolves `id` from the host's book, or returns a synthetic default profile for
+    /// single-account harnesses (e.g. `builtin-grok`, `builtin-opencode`).
+    fn profile_or_synthetic(&self, place: &Place, id: &str) -> Option<Profile> {
+        if let Some(profile) = self.profile_on(place, id) {
+            return Some(profile.clone());
+        }
+        let provider = id.strip_prefix(BUILT_IN)?;
+        AgentKind::from_name(provider)?;
+        Some(synthetic_profile(provider))
+    }
+
     /// The account's avatar: drawn from its id, so a rename keeps it, in the palette for its
     /// place among its agent's accounts, so accounts listed together never share one.
     pub fn avatar(&self, profile: &Profile) -> Arc<Image> {
-        let place = (self.of(&profile.provider).iter())
+        self.avatar_on(&Place::This, profile)
+    }
+
+    pub fn avatar_on(&self, place: &Place, profile: &Profile) -> Arc<Image> {
+        let place_index = (self.of_on(place, &profile.provider).iter())
             .position(|account| account.id == profile.id)
             .unwrap_or_default();
-        crate::agents::marble::avatar(&profile.id, place)
+        crate::agents::marble::avatar(&profile.id, place_index)
     }
 
     /// The accounts `provider` has, in the order they were added.
     pub fn of(&self, provider: &str) -> Vec<&Profile> {
-        self.book
-            .iter()
+        self.of_on(&Place::This, provider)
+    }
+
+    pub fn of_on(&self, place: &Place, provider: &str) -> Vec<&Profile> {
+        self.book_on(place)
+            .into_iter()
             .flat_map(|book| &book.profiles)
             .filter(|profile| profile.provider == provider)
             .collect()
@@ -224,12 +317,53 @@ impl Accounts {
 
     /// The account `provider` runs on now, else its first.
     pub fn current(&self, provider: &str) -> Option<&Profile> {
-        self.book.as_ref()?.in_use(provider)
+        self.current_on(&Place::This, provider)
+    }
+
+    pub fn current_on(&self, place: &Place, provider: &str) -> Option<&Profile> {
+        self.book_on(place)?.in_use(provider)
+    }
+
+    pub fn signing_on(&self, place: &Place, id: &str) -> Option<&SignIn> {
+        match place {
+            Place::This => self.signing.get(id),
+            Place::Account(host) => self.remote.get(host)?.signing.get(id),
+        }
+    }
+
+    fn signing_map_mut(&mut self, place: &Place) -> &mut HashMap<String, SignIn> {
+        match place {
+            Place::This => &mut self.signing,
+            Place::Account(host) => &mut self.remote.entry(host.clone()).or_default().signing,
+        }
+    }
+
+    fn status_map(&self, place: &Place) -> Option<&StatusMap> {
+        match place {
+            Place::This => Some(&self.status),
+            Place::Account(host) => self.remote.get(host).map(|r| &r.status),
+        }
+    }
+
+    fn status_map_mut(&mut self, place: &Place) -> &mut StatusMap {
+        match place {
+            Place::This => &mut self.status,
+            Place::Account(host) => &mut self.remote.entry(host.clone()).or_default().status,
+        }
+    }
+
+    fn asking_map_mut(&mut self, place: &Place) -> &mut HashSet<(String, Option<String>)> {
+        match place {
+            Place::This => &mut self.asking,
+            Place::Account(host) => &mut self.remote.entry(host.clone()).or_default().asking,
+        }
     }
 
     /// Drops what the core said each chat may move to and would pick, so the next look asks again.
     pub fn forget_takers(&mut self) {
         self.takers.clear();
+        self.asking_takers.clear();
+        self.takers_generation = self.takers_generation.wrapping_add(1);
     }
 
     /// Whether new chats go to the account whose week ends soonest, as they do unless the person
@@ -237,30 +371,65 @@ impl Accounts {
     pub fn smart(&self) -> bool {
         self.book.as_ref().is_none_or(|book| book.smart)
     }
+
+    /// Whether smart accounts picks among `provider`'s accounts at chat start.
+    pub fn smart_for(&self, provider: &str) -> bool {
+        self.book
+            .as_ref()
+            .is_none_or(|book| book.smart_for(provider))
+    }
 }
 
 /// Reads the accounts the core keeps, the first time something shows them.
 pub fn read(bench: &mut Workbench, cx: &mut Context<Workbench>) {
-    if !std::mem::replace(&mut bench.accounts.asked_book, true) {
-        fetch(bench, cx);
+    read_on(bench, &Place::This, cx);
+}
+
+pub fn read_on(bench: &mut Workbench, place: &Place, cx: &mut Context<Workbench>) {
+    let asked = match place {
+        Place::This => std::mem::replace(&mut bench.accounts.asked_book, true),
+        Place::Account(host) => std::mem::replace(
+            &mut bench
+                .accounts
+                .remote
+                .entry(host.clone())
+                .or_default()
+                .asked_book,
+            true,
+        ),
+    };
+    if !asked {
+        fetch_on(bench, place.clone(), cx);
     }
 }
 
 /// Reads the accounts again when the core says they changed, once something showed them.
-pub fn book_moved(bench: &Workbench, cx: &mut Context<Workbench>) {
-    if bench.accounts.asked_book {
-        fetch(bench, cx);
+pub fn book_moved_on(bench: &Workbench, place: &Place, cx: &mut Context<Workbench>) {
+    let asked = match place {
+        Place::This => bench.accounts.asked_book,
+        Place::Account(host) => bench
+            .accounts
+            .remote
+            .get(host)
+            .is_some_and(|r| r.asked_book),
+    };
+    if asked {
+        fetch_on(bench, place.clone(), cx);
     }
 }
 
-fn fetch(bench: &Workbench, cx: &mut Context<Workbench>) {
+fn fetch_on(bench: &Workbench, place: Place, cx: &mut Context<Workbench>) {
     let asks = bench.asks.clone();
     cx.spawn(async move |bench, cx| {
-        let book = Target::here(&asks)
+        let book = Target::new(&asks, place.clone())
             .request_typed::<call::AgentAccounts>(NoParams {})
             .await;
         let _ = bench.update(cx, |bench, cx| {
-            adopt(bench, book.unwrap_or_default(), cx);
+            if let Ok(book) = book {
+                adopt_on(bench, &place, book, cx);
+            } else if place == Place::This {
+                adopt_on(bench, &place, Book::default(), cx);
+            }
         });
     })
     .detach();
@@ -274,11 +443,14 @@ pub fn takers<'a>(
     on: &str,
     cx: &mut Context<Workbench>,
 ) -> Option<&'a ChatAccounts> {
-    let model = (bench.shown().into_iter())
+    let saved = (bench.shown().into_iter())
         .flat_map(|view| &view.workspace.agents)
-        .find(|saved| saved.id == agent)
-        .and_then(|saved| saved.model.clone());
-    let key = (agent.to_owned(), on.to_owned(), model);
+        .find(|saved| saved.id == agent);
+    let provider = saved
+        .map(|saved| saved.provider.clone())
+        .unwrap_or_default();
+    let model = saved.and_then(|saved| saved.model.clone());
+    let key = (agent.to_owned(), provider, on.to_owned(), model);
     let known = bench.accounts.takers.get(&key);
     if known.is_none() && !bench.accounts.asking_takers.contains(&key) {
         let this = cx.entity();
@@ -292,6 +464,7 @@ fn ask_takers(bench: &mut Workbench, key: TakersKey, cx: &mut Context<Workbench>
     {
         return;
     }
+    let generation = bench.accounts.takers_generation;
     let params = ChatAccountsParams {
         agent_id: key.0.clone(),
     };
@@ -299,11 +472,26 @@ fn ask_takers(bench: &mut Workbench, key: TakersKey, cx: &mut Context<Workbench>
     cx.spawn(async move |bench, cx| {
         let answer = asked.await;
         let _ = bench.update(cx, |bench, cx| {
+            if bench.accounts.takers_generation != generation {
+                return;
+            }
             bench.accounts.asking_takers.remove(&key);
-            let answer = answer.unwrap_or_else(|why| ChatAccounts {
-                none_because: Some(why),
-                ..ChatAccounts::default()
-            });
+            let answer = match answer {
+                Ok(answer) => {
+                    if answer
+                        .account
+                        .as_ref()
+                        .is_some_and(|account| account.id != key.2)
+                    {
+                        return;
+                    }
+                    answer
+                }
+                Err(why) => ChatAccounts {
+                    none_because: Some(why),
+                    ..ChatAccounts::default()
+                },
+            };
             bench.accounts.takers.insert(key, answer);
             redraw(bench, cx);
         });
@@ -323,7 +511,7 @@ pub fn move_chat(bench: &Workbench, agent: &str, profile: &Profile, cx: &mut Con
     cx.spawn(async move |bench, cx| {
         let answer = asked.await;
         let _ = bench.update(cx, |bench, cx| {
-            bench.accounts.takers.clear();
+            bench.accounts.forget_takers();
             if let Err(why) = answer {
                 let note = crate::toast::error(t!(
                     "The chat stayed off {name}: {why}",
@@ -358,19 +546,46 @@ pub fn sign_in_then_move(
         .profile(profile_id)
         .map(|profile| profile.provider.clone());
     if let Some(provider) = provider {
-        open_sign_in(bench, &provider, Some(profile_id), window, cx);
+        sign_in_agent(bench, &provider, Some(profile_id), window, cx);
     }
 }
 
 /// Keeps the accounts as the core answered them after a change.
-fn adopt(bench: &mut Workbench, book: Book, cx: &mut Context<Workbench>) {
-    bench.accounts.takers.clear();
-    bench.accounts.book = Some(book);
-    ask_statuses(bench, cx);
+fn adopt_on(bench: &mut Workbench, place: &Place, book: Book, cx: &mut Context<Workbench>) {
+    if *place == Place::This {
+        bench.accounts.forget_takers();
+        bench.accounts.book = Some(book);
+    } else if let Place::Account(host) = place {
+        bench.accounts.remote.entry(host.clone()).or_default().book = Some(book);
+    }
+    ask_statuses_on(bench, place, cx);
     redraw(bench, cx);
 }
 
+fn adopt(bench: &mut Workbench, book: Book, cx: &mut Context<Workbench>) {
+    adopt_on(bench, &Place::This, book, cx);
+}
+
 /// Changes the accounts in the core with the call `C`, then keeps what it answers.
+fn change_on<C: Call<Answer = Book> + 'static>(
+    bench: &Workbench,
+    place: Place,
+    params: C::Params,
+    cx: &mut Context<Workbench>,
+) where
+    C::Params: serde::Serialize,
+{
+    let asked = Target::new(&bench.asks, place.clone()).request_typed::<C>(params);
+    cx.spawn(async move |bench, cx| {
+        let answer = asked.await;
+        let _ = bench.update(cx, |bench, cx| match answer {
+            Ok(book) => adopt_on(bench, &place, book, cx),
+            Err(why) => bench.notify(crate::toast::error(why), cx),
+        });
+    })
+    .detach();
+}
+
 fn change<C: Call<Answer = Book> + 'static>(
     bench: &Workbench,
     params: C::Params,
@@ -378,33 +593,30 @@ fn change<C: Call<Answer = Book> + 'static>(
 ) where
     C::Params: serde::Serialize,
 {
-    let asked = Target::here(&bench.asks).request_typed::<C>(params);
-    cx.spawn(async move |bench, cx| {
-        let Ok(book) = asked.await else {
-            return;
-        };
-        let _ = bench.update(cx, |bench, cx| adopt(bench, book, cx));
-    })
-    .detach();
+    change_on::<C>(bench, Place::This, params, cx);
 }
 
 pub fn save(bench: &Workbench, profile: &Profile, cx: &mut Context<Workbench>) {
-    let profile = profile.clone();
-    change::<call::SaveAgentAccount>(bench, Saving { profile }, cx);
+    save_on(bench, &Place::This, profile, cx);
 }
 
-pub fn remove(bench: &Workbench, id: &str, cx: &mut Context<Workbench>) {
+pub fn save_on(bench: &Workbench, place: &Place, profile: &Profile, cx: &mut Context<Workbench>) {
+    let profile = profile.clone();
+    change_on::<call::SaveAgentAccount>(bench, place.clone(), Saving { profile }, cx);
+}
+
+pub fn remove_on(bench: &Workbench, place: &Place, id: &str, cx: &mut Context<Workbench>) {
     let id = id.to_owned();
-    change::<call::RemoveAgentAccount>(bench, Removing { id }, cx);
+    change_on::<call::RemoveAgentAccount>(bench, place.clone(), Removing { id }, cx);
 }
 
 /// Makes the account the one its agent runs on; the core moves open chats there.
-pub fn select(bench: &Workbench, profile: &Profile, cx: &mut Context<Workbench>) {
+pub fn select_on(bench: &Workbench, place: &Place, profile: &Profile, cx: &mut Context<Workbench>) {
     let params = Choosing {
         provider: profile.provider.clone(),
         id: profile.id.clone(),
     };
-    change::<call::SelectAgentAccount>(bench, params, cx);
+    change_on::<call::SelectAgentAccount>(bench, place.clone(), params, cx);
 }
 
 /// Makes the account the one its agent runs on, as `select` does, and answers with what the
@@ -421,10 +633,12 @@ pub fn pick(
     };
     let asked = Target::here(&bench.asks).request_typed::<call::PickAgentAccount>(params);
     cx.spawn(async move |bench, cx| {
-        let Ok(picked) = asked.await else {
-            return;
-        };
+        let answer = asked.await;
         let _ = bench.update(cx, |bench, cx| {
+            let picked = match answer {
+                Ok(picked) => picked,
+                Err(why) => return bench.notify(crate::toast::error(why), cx),
+            };
             adopt(bench, picked.book, cx);
             then(bench, picked.undo, cx);
             if let Some(first) = picked.stayed.first() {
@@ -497,8 +711,38 @@ pub fn used(bench: &Workbench, profile: &Profile) -> Option<f64> {
     bench.usage_peak(&launcher_of(bench, profile))
 }
 
-/// Opens Settings on its agents with the add-account dialog for `provider`, signing in
-/// the account `id` there when there is one.
+/// Whether the agent can have more than one account.
+pub fn keeps_several(bench: &Workbench, provider: &str) -> bool {
+    (bench.reads.catalog.kind(provider)).is_none_or(|kind| kind.accounts)
+}
+
+/// Whether the account signs in only with its agent's own command in a terminal, as the one
+/// sign-in that agent keeps for itself does.
+pub fn signs_in_itself(profile: &Profile) -> bool {
+    by_hand(&profile.provider) && profile.config_path.is_none()
+}
+
+/// Signs the agent in: with its own command in the sheet over the window when it has one
+/// sign-in or keeps this one itself, else in the add-account dialog.
+pub fn sign_in_agent(
+    bench: &mut Workbench,
+    provider: &str,
+    id: Option<&str>,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    let itself = match id.and_then(|id| bench.accounts.profile(id)) {
+        Some(profile) => signs_in_itself(profile),
+        None => by_hand(provider),
+    };
+    match keeps_several(bench, provider) && !itself {
+        true => open_sign_in(bench, provider, id, window, cx),
+        false => crate::agents::setup::sign_in(bench, provider, None, cx),
+    }
+}
+
+/// Opens the add-account dialog for `provider` over the window, signing in the account `id`
+/// there when there is one.
 pub fn open_sign_in(
     bench: &mut Workbench,
     provider: &str,
@@ -506,10 +750,9 @@ pub fn open_sign_in(
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) {
-    bench.open_settings(crate::settings::Page::Models, window, cx);
     open_dialog(bench, provider, window, cx);
     if let Some(id) = id {
-        sign_in_again(bench, id, cx);
+        sign_in_again(bench, id, window, cx);
     }
 }
 
@@ -518,53 +761,73 @@ pub fn status<'a>(
     bench: &'a Workbench,
     profile: &Profile,
 ) -> Option<&'a Result<AccountStatus, String>> {
-    bench.accounts.status.get(&key(profile))
+    status_on(bench, &Place::This, profile)
+}
+
+pub fn status_on<'a>(
+    bench: &'a Workbench,
+    place: &Place,
+    profile: &Profile,
+) -> Option<&'a Result<AccountStatus, String>> {
+    bench.accounts.status_map(place)?.get(&key(profile))
 }
 
 /// Asks each account's agent who it is signed in as, where nobody has yet.
-fn ask_statuses(bench: &mut Workbench, cx: &mut Context<Workbench>) {
+fn ask_statuses_on(bench: &mut Workbench, place: &Place, cx: &mut Context<Workbench>) {
     let unasked: Vec<(String, Option<String>)> = bench
         .accounts
-        .book
-        .iter()
+        .book_on(place)
+        .into_iter()
         .flat_map(|book| &book.profiles)
         .map(key)
-        .filter(|key| !bench.accounts.status.contains_key(key))
+        .filter(|key| {
+            !bench
+                .accounts
+                .status_map(place)
+                .is_some_and(|map| map.contains_key(key))
+        })
         .collect();
-    ask(bench, unasked, cx);
+    ask_on(bench, place, unasked, cx);
 }
 
 /// Asks each of the agent's accounts who it is signed in as again, as refreshing its plan limits
 /// does; what each said before shows until it answers.
 pub fn ask_again(bench: &mut Workbench, provider: &str, cx: &mut Context<Workbench>) {
     let accounts = bench.accounts.of(provider).into_iter().map(key).collect();
-    ask(bench, accounts, cx);
+    ask_on(bench, &Place::This, accounts, cx);
 }
 
-fn ask(
+fn ask_on(
     bench: &mut Workbench,
+    place: &Place,
     accounts: Vec<(String, Option<String>)>,
     cx: &mut Context<Workbench>,
 ) {
     let unasked: Vec<_> = accounts
         .into_iter()
-        .filter(|key| !bench.accounts.asking.contains(key))
+        .filter(|key| !bench.accounts.asking_map_mut(place).contains(key))
         .collect();
     for asked in unasked {
-        bench.accounts.asking.insert(asked.clone());
+        bench.accounts.asking_map_mut(place).insert(asked.clone());
         let asks = bench.asks.clone();
+        let place_owned = place.clone();
         let params = AgentAccount {
             provider: asked.0.clone(),
             config_path: asked.1.clone(),
         };
         cx.spawn(async move |bench, cx| {
-            let status = Target::here(&asks)
+            let status = Target::new(&asks, place_owned.clone())
                 .request_typed::<call::AgentAccountStatus>(params)
                 .await;
             let _ = bench.update(cx, |bench, cx| {
-                bench.accounts.asking.remove(&asked);
-                bench.accounts.status.insert(asked, status);
-                bench.accounts.takers.clear();
+                bench.accounts.asking_map_mut(&place_owned).remove(&asked);
+                bench
+                    .accounts
+                    .status_map_mut(&place_owned)
+                    .insert(asked, status);
+                if place_owned == Place::This {
+                    bench.accounts.forget_takers();
+                }
                 redraw(bench, cx);
             });
         })
@@ -575,17 +838,29 @@ fn ask(
 /// Asks every account who it is signed in as again, as the core says an agent's sign-in changed;
 /// what each said before shows until it answers.
 pub fn statuses_moved(bench: &mut Workbench, cx: &mut Context<Workbench>) {
-    if !bench.accounts.asked_book {
+    statuses_moved_on(bench, &Place::This, cx);
+}
+
+pub fn statuses_moved_on(bench: &mut Workbench, place: &Place, cx: &mut Context<Workbench>) {
+    let asked_book = match place {
+        Place::This => bench.accounts.asked_book,
+        Place::Account(host) => bench
+            .accounts
+            .remote
+            .get(host)
+            .is_some_and(|r| r.asked_book),
+    };
+    if !asked_book {
         return;
     }
     let accounts = bench
         .accounts
-        .book
-        .iter()
+        .book_on(place)
+        .into_iter()
         .flat_map(|book| &book.profiles)
         .map(key)
         .collect();
-    ask(bench, accounts, cx);
+    ask_on(bench, place, accounts, cx);
 }
 
 /// Has the core check every agent's sign-in again as the person comes back to the app, since
@@ -611,20 +886,25 @@ pub fn check_on_return(bench: &mut Workbench, cx: &mut Context<Workbench>) {
 }
 
 /// Marks the account to be asked about again, since its sign-in changed.
-fn forget(bench: &mut Workbench, profile: &Profile, cx: &mut Context<Workbench>) {
+fn forget_on(bench: &mut Workbench, place: &Place, profile: &Profile, cx: &mut Context<Workbench>) {
     let key = key(profile);
-    bench.accounts.status.remove(&key);
+    bench.accounts.status_map_mut(place).remove(&key);
     let asks = bench.asks.clone();
+    let place_owned = place.clone();
     let params = Forget {
         provider: Some(key.0),
         config_path: key.1,
     };
     cx.spawn(async move |bench, cx| {
-        let forgot = Target::here(&asks).request_typed::<call::ForgetAgentStatus>(params);
+        let forgot = Target::new(&asks, place_owned.clone())
+            .request_typed::<call::ForgetAgentStatus>(params);
         let _ = forgot.await;
         let _ = bench.update(cx, |bench, cx| {
-            ask_statuses(bench, cx);
-            bench.read_usage();
+            ask_statuses_on(bench, &place_owned, cx);
+            if place_owned == Place::This {
+                bench.read_usage();
+            }
+            crate::agents::setup::read(bench, cx);
             redraw(bench, cx);
         });
     })
@@ -646,84 +926,259 @@ fn signing_in(profile: &Profile) -> Result<SignInAccount, String> {
     })
 }
 
-/// Runs the account's own sign-in. The page it opens is kept for when no browser came up.
-pub fn sign_in(bench: &mut Workbench, id: &str, cx: &mut Context<Workbench>) {
-    let Some(profile) = bench.accounts.profile(id).cloned() else {
+/// Runs the account's own sign-in, in the add-account dialog when its page may show a code to
+/// paste. The page it opens is kept for when no browser came up.
+pub fn sign_in(bench: &mut Workbench, id: &str, window: &mut Window, cx: &mut Context<Workbench>) {
+    start_sign_in_on(bench, &Place::This, id, false, None, window, cx);
+}
+
+pub fn sign_in_on(
+    bench: &mut Workbench,
+    place: &Place,
+    id: &str,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    start_sign_in_on(bench, place, id, false, None, window, cx);
+}
+
+/// Signs in with a code the page shows, for when the page cannot come back to this Mac by itself.
+pub fn sign_in_by_code(
+    bench: &mut Workbench,
+    id: &str,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    let place = bench
+        .accounts
+        .dialog
+        .as_ref()
+        .map(|open| open.place.clone())
+        .unwrap_or(Place::This);
+    again_on(bench, &place, id, true, window, cx);
+}
+
+/// Signs in a harness's default account on `place` (local or remote own host). When
+/// `open_dialog` is true, opens the shared sign-in dialog scoped to `place`; when false (such as
+/// from an in-transcript sign-in card), tracks progress inline on the card and syncs back to
+/// `card_agent_id` once done.
+pub fn sign_in_harness_on(
+    bench: &mut Workbench,
+    place: &Place,
+    provider: &str,
+    open_dialog: bool,
+    card_agent_id: Option<String>,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    read_on(bench, place, cx);
+    let id = bench
+        .accounts
+        .current_on(place, provider)
+        .map(|profile| profile.id.clone())
+        .unwrap_or_else(|| harness_signing_id(provider));
+    if *place == Place::This && open_dialog {
+        let itself = bench.accounts.profile(&id).is_some_and(signs_in_itself)
+            || !keeps_several(bench, provider);
+        if itself {
+            return crate::agents::setup::sign_in(bench, provider, None, cx);
+        }
+    }
+    if open_dialog {
+        open_dialog_on(bench, place, provider, window, cx);
+        if let Some(dialog) = bench.accounts.dialog.as_mut() {
+            dialog.account = Some(id.clone());
+            dialog.sent = None;
+        }
+    }
+    start_sign_in_on(bench, place, &id, false, card_agent_id, window, cx);
+}
+
+fn stop_relay_for(bench: &mut Workbench, place: &Place, id: &str) {
+    let sign_in_id = bench.accounts.signing_on(place, id).and_then(|s| match s {
+        SignIn::Waiting { sign_in_id, .. } => sign_in_id.clone(),
+        SignIn::Failed(_) => None,
+    });
+    if let Some(sign_in_id) = sign_in_id {
+        if let Some(stop) = bench.accounts.relay_stops.remove(&sign_in_id) {
+            let _ = stop.send(());
+        }
+    }
+}
+
+fn start_sign_in_on(
+    bench: &mut Workbench,
+    place: &Place,
+    id: &str,
+    by_code: bool,
+    card_agent_id: Option<String>,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    let Some(profile) = bench.accounts.profile_or_synthetic(place, id) else {
         return;
     };
-    if matches!(bench.accounts.signing.get(id), Some(SignIn::Waiting { .. })) {
+    let remote = *place != Place::This;
+    if !remote && card_agent_id.is_none() && signs_in_itself(&profile) {
+        return crate::agents::setup::sign_in(bench, &profile.provider, None, cx);
+    }
+    if !remote && card_agent_id.is_none() && by_hand(&profile.provider) {
+        let shown = (bench.accounts.dialog.as_ref())
+            .filter(|open| open.place == *place && open.account() == Some(id));
+        let Some(code) = shown.map(|open| open.code.clone()) else {
+            return open_sign_in_on(bench, place, &profile.provider, Some(id), window, cx);
+        };
+        if by_code {
+            code.update(cx, |code, cx| code.focus(window, cx));
+        }
+    }
+    if matches!(
+        bench.accounts.signing_on(place, id),
+        Some(SignIn::Waiting { by_code: now, .. }) if *now || !by_code
+    ) {
         return;
     }
-    bench.accounts.signing.insert(
+    if let Some(card_agent_id) = card_agent_id {
+        bench
+            .accounts
+            .card_sync
+            .insert((place.clone(), id.to_owned()), card_agent_id);
+    }
+    stop_relay_for(bench, place, id);
+    bench.accounts.signing_map_mut(place).insert(
         id.to_owned(),
         SignIn::Waiting {
             url: None,
             code: None,
+            by_code,
+            user_code: None,
+            sign_in_id: None,
+            relay_active: false,
+            relay_fallback: false,
+            opened_browser: false,
         },
     );
     redraw(bench, cx);
-    let target = Target::here(&bench.asks);
+    let place_owned = place.clone();
+    let target = Target::new(&bench.asks, place_owned.clone());
     let params = signing_in(&profile);
     cx.spawn(async move |bench, cx| {
         let answer = match params {
-            Ok(params) => target.request_typed::<call::AgentSignIn>(params).await,
+            Ok(account) => {
+                let params = SigningIn {
+                    account,
+                    by_code,
+                    remote,
+                };
+                target.request_typed::<call::AgentSignIn>(params).await
+            }
             Err(error) => Err(error),
         };
         let _ = bench.update(cx, |bench, cx| {
-            match answer {
+            let replaced = matches!(
+                bench.accounts.signing_on(&place_owned, &profile.id),
+                Some(SignIn::Waiting { by_code: now, .. }) if *now != by_code
+            );
+            if replaced && answer.is_err() {
+                return;
+            }
+            stop_relay_for(bench, &place_owned, &profile.id);
+            let card_agent = bench
+                .accounts
+                .card_sync
+                .remove(&(place_owned.clone(), profile.id.clone()));
+            let host_id = match &place_owned {
+                Place::This => None,
+                Place::Account(host) => Some(host.clone()),
+            };
+            match &answer {
                 Err(message) if message != "Sign-in stopped" => {
                     bench
                         .accounts
-                        .signing
-                        .insert(profile.id.clone(), SignIn::Failed(message));
+                        .signing_map_mut(&place_owned)
+                        .insert(profile.id.clone(), SignIn::Failed(message.clone()));
+                    if let Some(card_agent_id) = card_agent {
+                        bench
+                            .chat_target(&card_agent_id)
+                            .call_typed::<call::SyncSignInHarness>(SyncSignInHarnessParams {
+                                kind: profile.provider.clone(),
+                                host_id,
+                                missing: false,
+                                signed_in: false,
+                                failed: Some(message.clone()),
+                            });
+                    }
                 }
                 Err(_) => {
-                    bench.accounts.signing.remove(&profile.id);
+                    bench
+                        .accounts
+                        .signing_map_mut(&place_owned)
+                        .remove(&profile.id);
                 }
                 Ok(_) => {
-                    bench.accounts.signing.remove(&profile.id);
+                    bench
+                        .accounts
+                        .signing_map_mut(&place_owned)
+                        .remove(&profile.id);
+                    if let Some(card_agent_id) = card_agent {
+                        bench
+                            .chat_target(&card_agent_id)
+                            .call_typed::<call::SyncSignInHarness>(SyncSignInHarnessParams {
+                                kind: profile.provider.clone(),
+                                host_id,
+                                missing: false,
+                                signed_in: true,
+                                failed: None,
+                            });
+                    }
+                    let label = bench.agent_name(&profile.provider).to_owned();
+                    let note = match &place_owned {
+                        Place::This => {
+                            crate::toast::success(t!("Signed in to {agent}", agent = label))
+                        }
+                        Place::Account(host) => crate::toast::success(t!(
+                            "Signed in to {agent} on {host}",
+                            agent = label,
+                            host = bench.host_name(host)
+                        )),
+                    };
+                    bench.notify(note, cx);
                 }
             }
-            forget(bench, &profile, cx);
+            forget_on(bench, &place_owned, &profile, cx);
         });
     })
     .detach();
 }
 
 /// Hands each waiting sign-in the page its agent opened, when the core says one did.
-pub fn pages_moved(bench: &Workbench, cx: &mut Context<Workbench>) {
-    if !bench
-        .accounts
-        .signing
-        .values()
-        .any(|signing| matches!(signing, SignIn::Waiting { url: None, .. }))
-    {
+pub fn pages_moved_on(bench: &Workbench, place: &Place, cx: &mut Context<Workbench>) {
+    let any_waiting = match place {
+        Place::This => bench
+            .accounts
+            .signing
+            .values()
+            .any(|s| matches!(s, SignIn::Waiting { .. })),
+        Place::Account(host) => bench.accounts.remote.get(host).is_some_and(|r| {
+            r.signing
+                .values()
+                .any(|s| matches!(s, SignIn::Waiting { .. }))
+        }),
+    };
+    if !any_waiting {
         return;
     }
     let asks = bench.asks.clone();
+    let place_owned = place.clone();
     cx.spawn(async move |bench, cx| {
-        let asked = Target::here(&asks).request_typed::<call::AgentSignIns>(NoParams {});
+        let asked = Target::new(&asks, place_owned.clone())
+            .request_typed::<call::AgentSignIns>(NoParams {});
         let Ok(pages) = asked.await else {
             return;
         };
         let _ = bench.update(cx, |bench, cx| {
-            let Workbench { accounts, .. } = bench;
             for page in pages {
-                let opened_for =
-                    accounts
-                        .book
-                        .iter()
-                        .flat_map(|book| &book.profiles)
-                        .find(|profile| {
-                            page.agent == profile.provider
-                                && profile.config_path == page.config_path
-                        });
-                let Some(id) = opened_for.map(|profile| profile.id.clone()) else {
-                    continue;
-                };
-                if let Some(SignIn::Waiting { url, .. }) = accounts.signing.get_mut(&id) {
-                    *url = Some(page.url);
-                }
+                apply_page(bench, &place_owned, page, cx);
             }
             redraw(bench, cx);
         });
@@ -731,28 +1186,257 @@ pub fn pages_moved(bench: &Workbench, cx: &mut Context<Workbench>) {
     .detach();
 }
 
-pub fn cancel_sign_in(bench: &Workbench, id: &str) {
-    let Some(profile) = bench.accounts.profile(id) else {
+fn apply_page(bench: &mut Workbench, place: &Place, page: SignInPage, cx: &mut Context<Workbench>) {
+    let id = bench
+        .accounts
+        .book_on(place)
+        .into_iter()
+        .flat_map(|book| &book.profiles)
+        .find(|profile| page.agent == profile.provider && profile.config_path == page.config_path)
+        .map(|profile| profile.id.clone())
+        .or_else(|| {
+            page.config_path
+                .is_none()
+                .then(|| harness_signing_id(&page.agent))
+        });
+    let Some(id) = id else {
         return;
     };
-    if let Ok(account) = signing_in(profile) {
-        let _ = bench
-            .asks
-            .send(typed_call::<call::CancelAgentSignIn>(account));
+    let remote = *place != Place::This;
+    let mut start_relay: Option<(String, u16, String, String)> = None;
+    let mut open_url_now: Option<String> = None;
+
+    if let Some(SignIn::Waiting {
+        url,
+        user_code,
+        sign_in_id,
+        relay_active,
+        relay_fallback,
+        opened_browser,
+        ..
+    }) = bench.accounts.signing_map_mut(place).get_mut(&id)
+    {
+        *url = Some(page.url.clone());
+        if page.user_code.is_some() {
+            *user_code = page.user_code.clone();
+        }
+        if page.sign_in_id.is_some() {
+            *sign_in_id = page.sign_in_id.clone();
+        }
+        if remote {
+            if let (Some(sid), Some(port), Some(path)) = (
+                page.sign_in_id.as_ref(),
+                page.callback_port,
+                page.callback_path.as_ref(),
+            ) {
+                if !*relay_active && !*relay_fallback {
+                    *relay_active = true;
+                    *opened_browser = true;
+                    start_relay = Some((sid.clone(), port, path.clone(), page.url.clone()));
+                }
+            } else if !*opened_browser {
+                *opened_browser = true;
+                open_url_now = Some(page.url.clone());
+            }
+        }
+    }
+
+    if let Some((sid, port, path, auth_url)) = start_relay {
+        start_loopback_relay(bench, place.clone(), id, sid, port, path, auth_url, cx);
+    } else if let Some(auth_url) = open_url_now {
+        cx.open_url(&auth_url);
     }
 }
 
-pub fn dismiss_failure(bench: &mut Workbench, id: &str) {
-    if matches!(bench.accounts.signing.get(id), Some(SignIn::Failed(_))) {
-        bench.accounts.signing.remove(id);
+/// Phase 3: binds a single-use, 5-minute TTL loopback listener on `127.0.0.1:<port>` on this Mac,
+/// opens `auth_url` in the Mac browser, and tunnels the single `GET <callback_path>?...` over E2EE
+/// `sikemux-linked` via `relaySignInCallback` to the remote own host.
+#[allow(clippy::too_many_arguments)]
+fn start_loopback_relay(
+    bench: &mut Workbench,
+    place: Place,
+    profile_id: String,
+    sign_in_id: String,
+    port: u16,
+    callback_path: String,
+    auth_url: String,
+    cx: &mut Context<Workbench>,
+) {
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    if let Some(prev) = bench
+        .accounts
+        .relay_stops
+        .insert(sign_in_id.clone(), stop_tx)
+    {
+        let _ = prev.send(());
+    }
+    let asks = bench.asks.clone();
+    cx.spawn(async move |bench, cx| {
+        let bound = tokio::net::TcpListener::bind(("127.0.0.1", port)).await;
+        let listener = match bound {
+            Ok(listener) => listener,
+            Err(_) => {
+                let _ = bench.update(cx, |bench, cx| {
+                    bench.accounts.relay_stops.remove(&sign_in_id);
+                    if let Some(SignIn::Waiting {
+                        relay_active,
+                        relay_fallback,
+                        ..
+                    }) = bench.accounts.signing_map_mut(&place).get_mut(&profile_id)
+                    {
+                        *relay_active = false;
+                        *relay_fallback = true;
+                    }
+                    cx.open_url(&auth_url);
+                    redraw(bench, cx);
+                });
+                return;
+            }
+        };
+        let _ = bench.update(cx, |_, cx| {
+            cx.open_url(&auth_url);
+        });
+        let _ = run_single_use_relay(
+            listener,
+            stop_rx,
+            asks,
+            place.clone(),
+            sign_in_id.clone(),
+            callback_path,
+        )
+        .await;
+        let _ = bench.update(cx, |bench, cx| {
+            bench.accounts.relay_stops.remove(&sign_in_id);
+            if let Some(SignIn::Waiting { relay_active, .. }) =
+                bench.accounts.signing_map_mut(&place).get_mut(&profile_id)
+            {
+                *relay_active = false;
+            }
+            redraw(bench, cx);
+        });
+    })
+    .detach();
+}
+
+async fn run_single_use_relay(
+    listener: tokio::net::TcpListener,
+    mut stop_rx: tokio::sync::oneshot::Receiver<()>,
+    asks: tokio::sync::mpsc::UnboundedSender<Ask>,
+    place: Place,
+    sign_in_id: String,
+    expected_path: String,
+) -> Result<(), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let deadline = tokio::time::Instant::now() + RELAY_TTL;
+    loop {
+        let accepted = tokio::select! {
+            _ = &mut stop_rx => return Ok(()),
+            _ = tokio::time::sleep_until(deadline) => return Err("Callback relay expired".into()),
+            res = listener.accept() => res.map_err(|e| e.to_string())?,
+        };
+        let (mut stream, peer) = accepted;
+        if !peer.ip().is_loopback() {
+            continue;
+        }
+        let mut buf = vec![0u8; MAX_RELAY_REQUEST_BYTES];
+        let n = match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => continue,
+        };
+        let request = String::from_utf8_lossy(buf.get(..n).unwrap_or(&buf));
+        let Some(first_line) = request.lines().next() else {
+            continue;
+        };
+        let mut parts = first_line.split_whitespace();
+        let method = parts.next().unwrap_or_default();
+        let target = parts.next().unwrap_or_default();
+        if target == "/favicon.ico" {
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            continue;
+        }
+        let (path, query) = match target.split_once('?') {
+            Some((p, q)) => (p.to_owned(), q.to_owned()),
+            None => (target.to_owned(), String::new()),
+        };
+        if method != "GET" || path != expected_path {
+            let _ = stream
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Request")
+                .await;
+            continue;
+        }
+        let relayed = Target::new(&asks, place)
+            .request_typed::<call::RelaySignInCallback>(RelayCallback {
+                sign_in_id,
+                path,
+                query,
+            })
+            .await;
+        let (status, content_type, body) = match relayed {
+            Ok(ok) => {
+                let body = if ok.body.trim().is_empty() {
+                    "<html><body><h2>Signed in!</h2><p>You can close this tab and return to Sikemux.</p></body></html>".to_owned()
+                } else {
+                    ok.body
+                };
+                (ok.status, ok.content_type, body)
+            }
+            Err(why) => (
+                502,
+                "text/plain; charset=utf-8".to_owned(),
+                format!("Sign-in callback relay failed: {why}"),
+            ),
+        };
+        let reason = if status == 200 { "OK" } else { "Done" };
+        let header = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(header.as_bytes()).await;
+        let _ = stream.write_all(body.as_bytes()).await;
+        let _ = stream.flush().await;
+        return Ok(());
+    }
+}
+
+pub fn cancel_sign_in_on(bench: &mut Workbench, place: &Place, id: &str) {
+    stop_relay_for(bench, place, id);
+    bench
+        .accounts
+        .card_sync
+        .remove(&(place.clone(), id.to_owned()));
+    let Some(profile) = bench.accounts.profile_or_synthetic(place, id) else {
+        return;
+    };
+    if let Ok(account) = signing_in(&profile) {
+        Target::new(&bench.asks, place.clone()).call_typed::<call::CancelAgentSignIn>(account);
+    }
+}
+
+pub fn dismiss_failure_on(bench: &mut Workbench, place: &Place, id: &str) {
+    if matches!(
+        bench.accounts.signing_on(place, id),
+        Some(SignIn::Failed(_))
+    ) {
+        bench.accounts.signing_map_mut(place).remove(id);
     }
 }
 
 /// Opens the field for the code the sign-in page showed.
-pub fn ask_code(bench: &mut Workbench, id: &str, window: &mut Window, cx: &mut Context<Workbench>) {
+pub fn ask_code_on(
+    bench: &mut Workbench,
+    place: &Place,
+    id: &str,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
     let field = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Code from the page")));
     field.update(cx, |field, cx| field.focus(window, cx));
-    if let Some(SignIn::Waiting { code, .. }) = bench.accounts.signing.get_mut(id) {
+    if let Some(SignIn::Waiting { code, .. }) = bench.accounts.signing_map_mut(place).get_mut(id) {
         *code = Some(field);
     }
     redraw(bench, cx);
@@ -760,12 +1444,34 @@ pub fn ask_code(bench: &mut Workbench, id: &str, window: &mut Window, cx: &mut C
 
 /// Hands the running sign-in the code typed into its field.
 pub fn submit_code(bench: &mut Workbench, id: &str, cx: &mut Context<Workbench>) {
-    let Some(profile) = bench.accounts.profile(id).cloned() else {
+    let place = bench
+        .accounts
+        .dialog
+        .as_ref()
+        .map(|open| open.place.clone())
+        .unwrap_or(Place::This);
+    submit_code_on(bench, &place, id, cx);
+}
+
+pub fn submit_code_on(bench: &mut Workbench, place: &Place, id: &str, cx: &mut Context<Workbench>) {
+    let Some(profile) = bench.accounts.profile_or_synthetic(place, id) else {
         return;
     };
     let Some(SignIn::Waiting {
-        code: Some(field), ..
-    }) = bench.accounts.signing.get(id)
+        url: Some(_),
+        code: field,
+        ..
+    }) = bench.accounts.signing_on(place, id)
+    else {
+        return;
+    };
+    let field_owned = field.clone();
+    let dialog = (bench.accounts.dialog.as_mut()).filter(|open| {
+        open.place == *place && open.account() == Some(id) && by_hand(&open.provider)
+    });
+    let Some(field) = field_owned
+        .as_ref()
+        .or(dialog.as_deref().map(|open| &open.code))
     else {
         return;
     };
@@ -776,34 +1482,78 @@ pub fn submit_code(bench: &mut Workbench, id: &str, cx: &mut Context<Workbench>)
     let Ok(account) = signing_in(&profile) else {
         return;
     };
-    let asked =
-        Target::here(&bench.asks).request_typed::<call::AgentSignInCode>(Code { account, code });
+    if let Some(dialog) = dialog {
+        dialog.sent = Some(code.clone());
+    }
+    let place_owned = place.clone();
+    let asked = Target::new(&bench.asks, place_owned.clone())
+        .request_typed::<call::AgentSignInCode>(Code { account, code });
     cx.spawn(async move |bench, cx| {
-        if asked.await.is_ok() {
-            let _ = bench.update(cx, |bench, cx| {
-                if let Some(SignIn::Waiting { code, .. }) =
-                    bench.accounts.signing.get_mut(&profile.id)
-                {
-                    *code = None;
+        let answer = asked.await;
+        let _ = bench.update(cx, |bench, cx| {
+            if let Err(why) = answer {
+                if let Some(dialog) = bench.accounts.dialog.as_mut() {
+                    dialog.sent = None;
                 }
-                redraw(bench, cx);
-            });
-        }
+                return bench.notify(crate::toast::error(why), cx);
+            }
+            if let Some(SignIn::Waiting { code, .. }) = bench
+                .accounts
+                .signing_map_mut(&place_owned)
+                .get_mut(&profile.id)
+            {
+                *code = None;
+            }
+            redraw(bench, cx);
+        });
     })
     .detach();
 }
 
-pub fn sign_out(bench: &Workbench, id: &str, cx: &mut Context<Workbench>) {
-    let Some(profile) = bench.accounts.profile(id).cloned() else {
+/// Puts the code the person copied in the dialog's field, and hands it on when it is one of
+/// Google's.
+pub fn paste_code(
+    bench: &mut Workbench,
+    id: &str,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    let copied = copied.unwrap_or_default().trim().to_owned();
+    let Some(dialog) = &bench.accounts.dialog else {
+        return;
+    };
+    let place = dialog.place.clone();
+    let code = dialog.code.clone();
+    let googles = copied.starts_with("4/") && !copied.contains(char::is_whitespace);
+    code.update(cx, |code, cx| {
+        code.set_value(copied, window, cx);
+        code.focus(window, cx);
+    });
+    match googles {
+        true => submit_code_on(bench, &place, id, cx),
+        false => redraw(bench, cx),
+    }
+}
+
+pub fn sign_out_on(bench: &Workbench, place: &Place, id: &str, cx: &mut Context<Workbench>) {
+    let Some(profile) = bench.accounts.profile_or_synthetic(place, id) else {
         return;
     };
     let Ok(account) = signing_in(&profile) else {
         return;
     };
-    let asked = Target::here(&bench.asks).request_typed::<call::AgentSignOut>(account);
+    let place_owned = place.clone();
+    let asked =
+        Target::new(&bench.asks, place_owned.clone()).request_typed::<call::AgentSignOut>(account);
     cx.spawn(async move |bench, cx| {
-        let _ = asked.await;
-        let _ = bench.update(cx, |bench, cx| forget(bench, &profile, cx));
+        let answer = asked.await;
+        let _ = bench.update(cx, |bench, cx| {
+            if let Err(why) = answer {
+                bench.notify(crate::toast::error(why), cx);
+            }
+            forget_on(bench, &place_owned, &profile, cx);
+        });
     })
     .detach();
 }
@@ -815,45 +1565,112 @@ pub fn open_dialog(
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) {
+    open_dialog_on(bench, &Place::This, provider, window, cx);
+}
+
+pub fn open_dialog_on(
+    bench: &mut Workbench,
+    place: &Place,
+    provider: &str,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    read_on(bench, place, cx);
     let name = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Work")));
     name.update(cx, |name, cx| name.focus(window, cx));
+    let code = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Code from the page")));
     bench.accounts.dialog = Some(Dialog {
+        place: place.clone(),
         provider: provider.to_owned(),
         name,
+        code,
+        sent: None,
         account: None,
         made: None,
         busy: false,
+        failed: None,
     });
     redraw(bench, cx);
 }
 
-/// Signs an account already there in again, from the dialog.
-pub fn sign_in_again(bench: &mut Workbench, id: &str, cx: &mut Context<Workbench>) {
-    if let Some(dialog) = bench.accounts.dialog.as_mut() {
-        dialog.account = Some(id.to_owned());
+pub fn open_sign_in_on(
+    bench: &mut Workbench,
+    place: &Place,
+    provider: &str,
+    id: Option<&str>,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    open_dialog_on(bench, place, provider, window, cx);
+    if let Some(id) = id {
+        again_on(bench, place, id, false, window, cx);
     }
-    dismiss_failure(bench, id);
-    sign_in(bench, id, cx);
+}
+
+/// Signs an account already there in again, from the dialog.
+pub fn sign_in_again(
+    bench: &mut Workbench,
+    id: &str,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    let place = bench
+        .accounts
+        .dialog
+        .as_ref()
+        .map(|open| open.place.clone())
+        .unwrap_or(Place::This);
+    again_on(bench, &place, id, false, window, cx);
+}
+
+fn again_on(
+    bench: &mut Workbench,
+    place: &Place,
+    id: &str,
+    by_code: bool,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    let itself = *place == Place::This
+        && bench
+            .accounts
+            .profile_on(place, id)
+            .is_some_and(signs_in_itself);
+    if itself {
+        bench.accounts.dialog = None;
+    }
+    if let Some(dialog) = bench.accounts.dialog.as_mut() {
+        dialog.place = place.clone();
+        dialog.account = Some(id.to_owned());
+        dialog.sent = None;
+        let code = dialog.code.clone();
+        code.update(cx, |code, cx| code.set_value("", window, cx));
+    }
+    dismiss_failure_on(bench, place, id);
+    start_sign_in_on(bench, place, id, by_code, None, window, cx);
 }
 
 /// Makes the account named in the dialog: a folder of its own sharing the default one's
 /// chats and settings, then signs it in.
-pub fn add(bench: &mut Workbench, brand: String, cx: &mut Context<Workbench>) {
+pub fn add(bench: &mut Workbench, brand: String, window: &mut Window, cx: &mut Context<Workbench>) {
     let Some(dialog) = bench.accounts.dialog.as_mut() else {
         return;
     };
-    let name = dialog.name.read(cx).value().trim().to_owned();
+    let field = dialog.name.clone();
+    let name = field.read(cx).value().trim().to_owned();
     if name.is_empty() || dialog.busy {
         return;
     }
     dialog.busy = true;
+    dialog.failed = None;
+    let place = dialog.place.clone();
     let provider = dialog.provider.clone();
     let asks = bench.asks.clone();
     redraw(bench, cx);
-    cx.spawn(async move |bench, cx| {
+    cx.spawn_in(window, async move |bench, cx| {
         let made = async {
-            let here = Target::here(&asks);
-            let folder = here
+            let target = Target::new(&asks, place.clone());
+            let folder = target
                 .request_typed::<call::AddAgentAccount>(Adding {
                     provider: provider.clone(),
                     name: name.clone(),
@@ -870,25 +1687,34 @@ pub fn add(bench: &mut Workbench, brand: String, cx: &mut Context<Workbench>) {
                 environment_keys: Vec::new(),
             };
             let id = profile.id.clone();
-            let book = here
+            let book = target
                 .request_typed::<call::SaveAgentAccount>(Saving { profile })
                 .await?;
             Ok::<_, String>((id, book))
         }
         .await;
-        let _ = bench.update(cx, |bench, cx| {
-            if let Some(dialog) = bench.accounts.dialog.as_mut() {
+        let _ = bench.update_in(cx, |bench, window, cx| {
+            let mut dialog = (bench.accounts.dialog.as_mut()).filter(|open| open.name == field);
+            if let Some(dialog) = dialog.as_mut() {
                 dialog.busy = false;
             }
-            let Ok((id, book)) = made else {
-                return redraw(bench, cx);
+            let (id, book) = match made {
+                Ok(made) => made,
+                Err(why) => {
+                    match dialog {
+                        Some(dialog) => dialog.failed = Some(why),
+                        None => bench.notify(crate::toast::error(why), cx),
+                    }
+                    return redraw(bench, cx);
+                }
             };
-            adopt(bench, book, cx);
-            if let Some(dialog) = bench.accounts.dialog.as_mut() {
+            adopt_on(bench, &place, book, cx);
+            let dialog = (bench.accounts.dialog.as_mut()).filter(|open| open.name == field);
+            if let Some(dialog) = dialog {
                 dialog.made = Some(id.clone());
                 dialog.account = Some(id.clone());
             }
-            sign_in(bench, &id, cx);
+            sign_in_on(bench, &place, &id, window, cx);
         });
     })
     .detach();
@@ -900,14 +1726,18 @@ pub fn close_dialog(bench: &mut Workbench, cx: &mut Context<Workbench>) {
     let Some(dialog) = bench.accounts.dialog.take() else {
         return;
     };
+    let place = dialog.place;
     if let Some(id) = &dialog.account {
-        let waiting = matches!(bench.accounts.signing.get(id), Some(SignIn::Waiting { .. }));
+        let waiting = matches!(
+            bench.accounts.signing_on(&place, id),
+            Some(SignIn::Waiting { .. })
+        );
         if waiting {
-            cancel_sign_in(bench, id);
+            cancel_sign_in_on(bench, &place, id);
         }
-        let unfinished = bench.accounts.signing.contains_key(id);
+        let unfinished = bench.accounts.signing_on(&place, id).is_some();
         if dialog.made.as_deref() == Some(id.as_str()) && unfinished {
-            remove(bench, id, cx);
+            remove_on(bench, &place, id, cx);
         }
     }
     redraw(bench, cx);

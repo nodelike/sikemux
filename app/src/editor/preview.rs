@@ -9,12 +9,12 @@ use std::rc::Rc;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    actions, div, img, point, px, AnyElement, App, AppContext, ClipboardItem, Context, Entity,
+    actions, canvas, div, point, px, AnyElement, App, AppContext, ClipboardItem, Context, Entity,
     FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, KeyBinding,
     MouseButton, ParentElement, Pixels, RenderOnce, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, Subscription, Window,
+    StatefulInteractiveElement, Styled, Subscription, Window,
 };
-use gpui_transcript::{Copy, DocFind, DocSelect, Markdown, Query, Style};
+use gpui_transcript::{Copy, DocFind, DocSelect, Markdown, Picture as MdPicture, Query, Style};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::{Document, FileKey, OpenAt};
@@ -159,7 +159,8 @@ impl RenderOnce for Body {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_default();
-        let quiet = Tokens::get(cx).text_tertiary;
+        let tokens = Tokens::get(cx);
+        let (quiet, dark) = (tokens.text_tertiary, tokens.dark);
         let (pictures, asks) = (folder.clone(), self.asks);
         let style = Rc::new(Style {
             on_link: Some(Rc::new(
@@ -168,8 +169,8 @@ impl RenderOnce for Body {
                 },
             )),
             image: Some(Rc::new(
-                move |src: &str, alt: &str, _: &mut Window, _: &mut App| {
-                    picture(src, alt, &pictures, asks.as_ref(), quiet)
+                move |pic: &MdPicture, _: &mut Window, _: &mut App| {
+                    picture(pic, dark, &pictures, asks.as_ref(), quiet)
                 },
             )),
             gap: px(14.),
@@ -179,14 +180,10 @@ impl RenderOnce for Body {
         let pen = (self.select).pen(style, &self.markdown, self.found.as_deref());
         let id = SharedString::from(format!("markdown-{}", self.path.display()));
         let focus = self.focus.clone();
-        let (pressed, dragged, released, copied) = (
-            self.select.clone(),
-            self.select.clone(),
-            self.select.clone(),
-            self.select,
-        );
+        let (pressed, followed, copied) = (self.select.clone(), self.select.clone(), self.select);
+        let scroll = self.scroll.clone();
         let (markdown, copying) = (self.markdown.clone(), self.markdown.clone());
-        div()
+        let pages = div()
             .id(id.clone())
             .size_full()
             .overflow_y_scroll()
@@ -197,12 +194,6 @@ impl RenderOnce for Body {
                 pressed.press(event, &markdown);
                 window.refresh();
             })
-            .on_mouse_move(move |event, window, _| {
-                if dragged.drag(event) {
-                    window.refresh();
-                }
-            })
-            .on_mouse_up(MouseButton::Left, move |_, _, _| released.release())
             .on_action(move |_: &Copy, _, cx| {
                 if let Some(text) = copied.selected_text(&copying) {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -215,7 +206,15 @@ impl RenderOnce for Body {
                     .px(px(28.))
                     .py(px(PAD_Y))
                     .child(pen.markdown(id, &self.markdown, window, cx)),
+            );
+        div().relative().size_full().child(pages).child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| followed.follow(bounds, &scroll, window),
             )
+            .absolute()
+            .inset_0(),
+        )
     }
 }
 
@@ -418,12 +417,16 @@ pub(super) fn bar(this: &Entity<Workbench>, key: &FileKey, finding: &Finding, cx
 /// A picture the markdown shows at its own size, no wider than the text: a file beside the
 /// one being read, or one on the web, which the core fetches.
 fn picture(
-    src: &str,
-    alt: &str,
+    pic: &MdPicture,
+    dark: bool,
     folder: &Path,
     asks: Option<&UnboundedSender<Ask>>,
     quiet: Hsla,
 ) -> AnyElement {
+    let src = match dark {
+        true => pic.dark.as_deref().unwrap_or(pic.src.as_ref()),
+        false => pic.light.as_deref().unwrap_or(pic.src.as_ref()),
+    };
     let picture = if src.starts_with("http://") || src.starts_with("https://") {
         asks.map(|asks| Picture::Remote(Remote::new(src.to_owned(), asks.clone())))
     } else {
@@ -431,17 +434,18 @@ fn picture(
         let local = local.split(['#', '?']).next().unwrap_or(local);
         asks.map(|_| Picture::File(folder.join(local)))
     };
-    let alt = SharedString::from(alt.to_owned());
+    let alt = pic.alt.clone();
     let unloaded = move || {
         ui::text(alt.clone(), TEXT_XS, FontWeight::NORMAL)
             .text_color(quiet)
             .into_any_element()
     };
+    let explicit = (
+        pic.width.map(|w| px(w as f32)),
+        pic.height.map(|h| px(h as f32)),
+    );
     match picture {
-        Some(picture) => img(picture.source_at(px(WIDTH)))
-            .max_w_full()
-            .with_fallback(unloaded)
-            .into_any_element(),
+        Some(picture) => picture.fitted_view(px(WIDTH), explicit, unloaded),
         None => unloaded(),
     }
 }

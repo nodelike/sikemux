@@ -17,11 +17,6 @@ use sikemux_base::cli::protocol::{HarnessRequest, SIM_CANCEL_METHOD, SIM_OFFERED
 const BOOT_MARGIN: Duration = Duration::from_secs(12);
 /// Time kept back for reading the screen once an action is done.
 const SETTLE_MARGIN: Duration = Duration::from_secs(4);
-const SETTLE_STEP: Duration = if cfg!(test) {
-    Duration::from_millis(10)
-} else {
-    Duration::from_millis(300)
-};
 /// How often an agent waiting for a simulator looks again.
 const WAIT_STEP: Duration = Duration::from_secs(2);
 /// A device reports itself booted a little before its screen can be read; this waits up to 30 s.
@@ -29,6 +24,10 @@ pub(crate) const SCREEN_READY_READS: usize = 30;
 pub(crate) const SCREEN_READY_STEP: Duration = Duration::from_secs(1);
 /// Enough reads for an app to finish launching, about three and a half seconds.
 const SETTLE_READS: usize = 12;
+/// Bounded retries for a transient empty app tree (such as a modal fade-out): ~500 ms.
+const EMPTY_READS: usize = 5;
+/// Bounded retries for `sim tap` by label when a screen is mid-remount (e.g. hot reload): ~2.1 s.
+const LABEL_WAIT_READS: usize = 7;
 /// Elements whose centre is above this are the status bar's: time, signal, battery.
 const STATUS_BAR_HEIGHT: f64 = 60.0;
 /// How many reads, a step apart, to wait for a launched app to come to the front: ten seconds.
@@ -48,11 +47,37 @@ const HOME_READS: usize = 20;
 const KEYBOARD_READS: usize = 20;
 /// How many pictures, a step apart, to wait for a turn to come round: three seconds.
 const TURN_READS: usize = 20;
-const TURN_STEP: Duration = if cfg!(test) {
-    Duration::from_millis(10)
-} else {
-    Duration::from_millis(150)
-};
+
+/// How long to wait between two looks at a device, and wall-clock caps on waiting
+/// for a change or for a continuously animating screen to settle.
+#[derive(Clone, Copy)]
+pub(crate) struct Steps {
+    pub settle: Duration,
+    pub turn: Duration,
+    pub empty: Duration,
+    pub change_budget: Duration,
+    pub settle_budget: Duration,
+}
+
+impl Steps {
+    pub const DEVICE: Self = Self {
+        settle: Duration::from_millis(300),
+        turn: Duration::from_millis(150),
+        empty: Duration::from_millis(100),
+        change_budget: Duration::from_millis(1500),
+        settle_budget: Duration::from_millis(2500),
+    };
+    /// For a stand-in helper in tests, whose screen never moves.
+    #[cfg(all(test, unix))]
+    pub const STAND_IN: Self = Self {
+        settle: Duration::from_millis(10),
+        turn: Duration::from_millis(10),
+        empty: Duration::from_millis(10),
+        change_budget: Duration::from_secs(5),
+        settle_budget: Duration::from_secs(5),
+    };
+}
+
 /// A swipe that starts this close to an edge is sent as a system gesture, as the helper decides.
 const EDGE: f64 = 10.0;
 const MAX_ELEMENTS: usize = 200;
@@ -60,9 +85,10 @@ const MAX_REMOVED: usize = 50;
 const MAX_TEXT: usize = 200;
 const DEFAULT_LOG_LINES: usize = 200;
 const MAX_LOG_LINES: usize = 500;
-const MAX_LOG_LINE: usize = 2000;
+const IOS_LOG_CAPACITY: usize = 2000;
+pub(crate) const MAX_LOG_LINE: usize = 2000;
 /// Well under the 4 MB an answer may be.
-const MAX_LOG_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_LOG_BYTES: usize = 256 * 1024;
 /// Typed text is sent this many characters at a time, so a cancelled call stops typing soon.
 const TEXT_CHUNK: usize = 40;
 /// Two reads' elements this close, in points, can be the same element when nothing else tells them apart.
@@ -149,15 +175,22 @@ pub(super) async fn run(
                     .map(|device| {
                         let holder = claims.get(&device.udid);
                         let mine = holder.is_some_and(|claim| manager.is_mine(claim, agent_id));
-                        json!({
+                        let active_other = holder
+                            .filter(|_| !mine)
+                            .filter(|claim| !manager.is_expired_lease(claim, agent_id));
+                        let mut entry = json!({
                             "udid": device.udid,
                             "name": device.name,
                             "os": device.os,
                             "booted": device.booted,
                             "platform": if is_android(&device.udid) { "android" } else { "ios" },
                             "attached": mine,
-                            "inUseBy": holder.filter(|_| !mine).map(holder_text),
-                        })
+                            "inUseBy": active_other.map(holder_text),
+                        });
+                        if let (Some(serial), Some(map)) = (&device.serial, entry.as_object_mut()) {
+                            map.insert("serial".into(), serial.clone().into());
+                        }
+                        entry
                     })
                     .collect::<Vec<_>>(),
             }))
@@ -169,23 +202,70 @@ pub(super) async fn run(
         "sim.state" => settled_state(manager, agent_id, None, Report::Full).await,
         "sim.tap" => {
             let device = attached(manager, agent_id)?;
-            let before = read_screen(manager, &device).await?;
-            let numbered = manager.number(agent_id, &before.elements);
-            let point = match text("label") {
-                Some(label) => labelled(&numbered, label)?,
-                None => tap_point(
-                    &numbered,
-                    params.get("index").and_then(Value::as_u64),
-                    number("x"),
-                    number("y"),
-                )?,
+            let (before, point, intent) = match text("label") {
+                Some(label) => {
+                    let (before, point, element) =
+                        resolve_label_tap(manager, agent_id, &device, label).await?;
+                    (before, point, TapIntent::Label(label.to_owned(), element))
+                }
+                None => match params.get("index").and_then(Value::as_u64) {
+                    Some(index) => {
+                        let before = read_non_empty_screen(manager, &device).await?;
+                        let numbered = manager.number(agent_id, &before.elements);
+                        let (fallback_point, target) =
+                            tap_target(&numbered, Some(index), None, None)?;
+                        let element = target.ok_or("element is not on the screen now")?.clone();
+                        let point = numbered
+                            .iter()
+                            .position(|(number, _)| *number as u64 == index)
+                            .and_then(|pos| before.frames.get(pos).copied())
+                            .map_or(fallback_point, |frame| visible_center(frame, before.size));
+                        (before, point, TapIntent::Index(element))
+                    }
+                    None => {
+                        let before = read_screen(manager, &device).await?;
+                        let (point, _) = tap_target(&[], None, number("x"), number("y"))?;
+                        let hit = interactive_element_at(&before, point).cloned();
+                        (before, point, TapIntent::Point(point, hit))
+                    }
+                },
             };
-            let mut fields = json!({ "udid": device.udid, "x": point.0, "y": point.1 });
-            if let (Some(duration), Some(fields)) = (number("duration"), fields.as_object_mut()) {
-                fields.insert("duration".to_owned(), duration.into());
+            let targeted_dismiss_region = intent.targets_dismiss_region();
+            let duration = number("duration");
+            let report = report(params)?;
+            send_tap(manager, &device.udid, point, duration).await?;
+            let after_first = settle_read(manager, &device, Some(&before)).await?;
+            let retap = if popover_was_dismissed(&before, &after_first)
+                && !targeted_dismiss_region
+                && !near_deadline()
+            {
+                popover_retap_point(&intent, &before, &after_first)
+            } else {
+                None
+            };
+            let (mut state, note) = if let Some(retap_point) = retap {
+                send_tap(manager, &device.udid, retap_point, duration).await?;
+                let after_second = settle_read(manager, &device, Some(&after_first)).await?;
+                let (state, _) =
+                    finish_state(manager, agent_id, &device, after_second, report).await?;
+                (state, Some(POPOVER_RETAPPED_NOTE.to_owned()))
+            } else {
+                let (state, after) =
+                    finish_state(manager, agent_id, &device, after_first, report).await?;
+                let note = popover_dismissed_note_for_tap(
+                    &intent,
+                    &before,
+                    &after,
+                    targeted_dismiss_region,
+                )
+                .map(str::to_owned)
+                .or_else(|| no_op_label_tap_note(&intent, point, &before, &after));
+                (state, note)
+            };
+            if let (Some(note), Some(state)) = (note, state.as_object_mut()) {
+                state.insert("note".to_owned(), note.into());
             }
-            manager.request("tap", fields).await?;
-            settled_state(manager, agent_id, Some(before), report(params)?).await
+            Ok(state)
         }
         "sim.swipe" => {
             let device = attached(manager, agent_id)?;
@@ -214,7 +294,9 @@ pub(super) async fn run(
         "sim.type" => {
             let device = attached(manager, agent_id)?;
             let before = read_screen(manager, &device).await?;
-            let typed: Vec<char> = text("text").ok_or("text is required")?.chars().collect();
+            let raw = text("text").ok_or("text is required")?;
+            let submit = params.get("submit").and_then(Value::as_bool) == Some(true);
+            let steps = type_steps(raw, submit);
             // The first key from a hardware keyboard sends iOS's own keyboard away, and keys
             // that arrive while it goes are lost, so a lone Shift sends it away first.
             let shift = json!({ "udid": device.udid, "key": "Shift" });
@@ -223,17 +305,38 @@ pub(super) async fn run(
             } else {
                 before.clone()
             };
-            for chunk in typed.chunks(TEXT_CHUNK) {
-                let chunk: String = chunk.iter().collect();
-                manager
-                    .request("text", json!({ "udid": device.udid, "text": chunk }))
-                    .await?;
+            for step in &steps {
+                match step {
+                    TypeStep::Text(chunk) => {
+                        manager
+                            .request("text", json!({ "udid": device.udid, "text": chunk }))
+                            .await?;
+                    }
+                    TypeStep::Key(key) => {
+                        manager
+                            .request("key", json!({ "udid": device.udid, "key": key }))
+                            .await?;
+                    }
+                }
             }
-            let state = settled_state(manager, agent_id, Some(before), report(params)?).await?;
-            let after = read_screen(manager, &device).await?;
-            let printable = typed.iter().any(|typed| !typed.is_control());
-            if printable && !landed(&fields.elements, &after.elements) {
+            let (mut state, after) =
+                settled_state_with_read(manager, agent_id, Some(before.clone()), report(params)?)
+                    .await?;
+            let printable = raw.chars().any(|typed| !typed.is_control());
+            let submitted = submit || steps.contains(&TypeStep::Key("Enter"));
+            if printable && !landed(before.keyboard, &fields, &after, raw, submitted) {
                 return Err(NOT_TYPED.into());
+            }
+            let warning = if !submit && trailing_escaped_newline(raw) {
+                Some(
+                    "text ended with literal \\n instead of a newline; pass submit: true (or a real newline) to press Return"
+                        .to_owned(),
+                )
+            } else {
+                dropped_text_warning(&fields, &after, raw, submitted)
+            };
+            if let (Some(warning), Some(state)) = (warning, state.as_object_mut()) {
+                state.insert("warning".to_owned(), warning.into());
             }
             Ok(state)
         }
@@ -249,26 +352,59 @@ pub(super) async fn run(
                     if near_deadline() || read_screen(manager, &device).await?.app == HOME_SCREEN {
                         break;
                     }
-                    pause(SETTLE_STEP).await?;
+                    pause(manager.steps().settle).await?;
                 }
             }
             settled_state(manager, agent_id, Some(before), report(params)?).await
         }
         "sim.screenshot" => {
+            use base64::Engine;
             let device = attached(manager, agent_id)?;
+            let save_to = match text("path") {
+                Some(given) => Some(confine_output_path(project, given)?),
+                None => None,
+            };
+            let (format, mime_type) = match save_to.as_deref() {
+                Some(dest) if is_jpeg_path(dest) => ("jpeg", "image/jpeg"),
+                Some(_) => ("png", "image/png"),
+                None => ("jpeg", "image/jpeg"),
+            };
             let shot = manager
                 .request(
                     "screenshot",
-                    json!({ "udid": device.udid, "format": "jpeg", "pointSize": true }),
+                    json!({ "udid": device.udid, "format": format, "pointSize": true }),
                 )
                 .await?;
-            Ok(json!({
-                "data": shot.get("jpeg"),
-                "mimeType": "image/jpeg",
+            let encoded = shot
+                .get(format)
+                .or_else(|| shot.get("jpeg"))
+                .or_else(|| shot.get("png"));
+            let mut reply = json!({
+                "data": encoded,
+                "mimeType": mime_type,
                 "title": format!("{} ({})", device.name, device.os),
                 "width": shot.get("width"),
                 "height": shot.get("height"),
-            }))
+            });
+            if let Some(dest) = save_to {
+                let b64 = encoded
+                    .and_then(Value::as_str)
+                    .ok_or("the simulator returned no screenshot image")?;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .map_err(|error| format!("could not decode screenshot image: {error}"))?;
+                sikemux_process::files::write_atomic(&dest, &bytes, false).map_err(|error| {
+                    format!("could not save screenshot to {}: {error}", dest.display())
+                })?;
+                if let Some(map) = reply.as_object_mut() {
+                    map.insert(
+                        "path".to_owned(),
+                        dest.to_string_lossy().into_owned().into(),
+                    );
+                    map.insert("bytes".to_owned(), bytes.len().into());
+                }
+            }
+            Ok(reply)
         }
         "sim.launch" => launch(manager, agent_id, params).await,
         "sim.terminate" => {
@@ -287,7 +423,7 @@ pub(super) async fn run(
         "sim.install" => {
             let device = attached(manager, agent_id)?;
             let path = inside_project(project, text("path").ok_or("path is required")?)?;
-            if !is_android(&device.udid) {
+            let (mut reply, bundle) = if !is_android(&device.udid) {
                 let (udid, app) = (device.udid.clone(), path.clone());
                 let installed = tokio::task::spawn_blocking(move || {
                     super::bundle::already_installed(&udid, &app)
@@ -298,23 +434,134 @@ pub(super) async fn run(
                 .ok()
                 .flatten();
                 if let Some(bundle) = installed {
-                    return Ok(
+                    (
                         json!({ "bundleId": bundle, "unchanged": "this build is already on the device" }),
-                    );
+                        Some(bundle),
+                    )
+                } else {
+                    let reply = manager
+                        .request("install", json!({ "udid": device.udid, "path": path }))
+                        .await?;
+                    let bundle = reply
+                        .get("bundleId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    (reply, bundle)
+                }
+            } else {
+                let reply = manager
+                    .request("install", json!({ "udid": device.udid, "path": path }))
+                    .await?;
+                (reply, None)
+            };
+            if let Some(bundle) = reply.get("bundleId").and_then(Value::as_str) {
+                manager.forget_launch(agent_id, bundle);
+            }
+            if !is_android(&device.udid) {
+                let (udid, app, bundle_id) = (
+                    device.udid.clone(),
+                    path.clone(),
+                    bundle.unwrap_or_default(),
+                );
+                let conflicts = tokio::task::spawn_blocking(move || {
+                    let custom: Vec<String> = super::bundle::bundle_schemes(&app)
+                        .into_iter()
+                        .filter(|scheme| is_custom_scheme(scheme))
+                        .collect();
+                    super::bundle::duplicate_scheme_conflicts(&udid, &bundle_id, &custom)
+                })
+                .await
+                .unwrap_or_default();
+                if let (Some(warning), Some(fields)) = (
+                    duplicate_scheme_install_warning(&conflicts),
+                    reply.as_object_mut(),
+                ) {
+                    fields.insert("warning".to_owned(), warning.into());
                 }
             }
+            Ok(reply)
+        }
+        "sim.uninstall" => {
+            let device = attached(manager, agent_id)?;
+            let bundle = text("bundleId").ok_or("bundleId is required")?;
+            manager.forget_launch(agent_id, bundle);
             manager
-                .request("install", json!({ "udid": device.udid, "path": path }))
-                .await
+                .request(
+                    "uninstall",
+                    json!({ "udid": device.udid, "bundleId": bundle }),
+                )
+                .await?;
+            Ok(json!({ "uninstalled": bundle }))
         }
         "sim.openUrl" => {
             let device = attached(manager, agent_id)?;
             let before = read_screen(manager, &device).await?;
             let url = text("url").ok_or("url is required")?;
-            manager
+            let open_reply = manager
                 .request("openUrl", json!({ "udid": device.udid, "url": url }))
                 .await?;
-            settled_state(manager, agent_id, Some(before), report(params)?).await
+            let (mut state, after) =
+                settled_state_with_read(manager, agent_id, Some(before.clone()), report(params)?)
+                    .await?;
+            if !is_android(&device.udid) {
+                if let Some(scheme) = custom_url_scheme(url) {
+                    let helper_claimants: Vec<String> = open_reply
+                        .get("matchingBundleIds")
+                        .and_then(Value::as_array)
+                        .map(|list| {
+                            list.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let claimants = if !helper_claimants.is_empty() {
+                        Some(helper_claimants)
+                    } else {
+                        let (udid, scheme_owned) = (device.udid.clone(), scheme.clone());
+                        tokio::task::spawn_blocking(move || {
+                            super::bundle::installed_scheme_claimants(&udid, &scheme_owned)
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    };
+                    if after.app == HOME_SCREEN || after.app == SYSTEM {
+                        let installed = claimants.as_ref().map(|ids| !ids.is_empty());
+                        if let Some(error) =
+                            unhandled_custom_url_scheme_error(url, &before, &after, installed)
+                        {
+                            return Err(error);
+                        }
+                    }
+                    if let Some(claimants) = claimants.filter(|ids| ids.len() > 1) {
+                        let foreground_bundle = match after.bundle_id.clone() {
+                            Some(id) => Some(id),
+                            None => match after.pid {
+                                Some(pid) => tokio::task::spawn_blocking(move || {
+                                    super::bundle::bundle_id_for_pid(pid)
+                                })
+                                .await
+                                .ok()
+                                .flatten(),
+                                None => None,
+                            },
+                        };
+                        if let (Some(warning), Some(fields)) = (
+                            duplicate_scheme_open_warning(
+                                &scheme,
+                                &claimants,
+                                foreground_bundle.as_deref(),
+                                &after.app,
+                            ),
+                            state.as_object_mut(),
+                        ) {
+                            fields.insert("warning".to_owned(), warning.into());
+                        }
+                    }
+                }
+            }
+            Ok(state)
         }
         "sim.touchPath" => {
             let device = attached(manager, agent_id)?;
@@ -351,9 +598,11 @@ pub(super) async fn run(
             settled_state(manager, agent_id, Some(before), report(params)?).await
         }
         "sim.detach" => {
-            let device = manager
-                .release(agent_id)
-                .ok_or("no simulator is attached")?;
+            let device = manager.release(agent_id).ok_or_else(|| {
+                manager
+                    .detach_reason_error(agent_id)
+                    .unwrap_or_else(|| "no simulator is attached".into())
+            })?;
             Ok(
                 json!({ "detached": format!("{} ({})", device.name, device.os), "udid": device.udid }),
             )
@@ -411,6 +660,7 @@ pub fn inspect(manager: &SimulatorManager, agent_id: Option<&str>) -> Value {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Device {
     pub udid: String,
+    pub serial: Option<String>,
     pub name: String,
     pub os: String,
     pub booted: bool,
@@ -437,15 +687,31 @@ pub(crate) struct Element {
 /// An element with the number an agent refers to it by.
 pub(crate) type Numbered = (usize, Element);
 
+/// A frame in device points: `(x, y, width, height)`.
+pub(super) type Frame = (f64, f64, f64, f64);
+
 /// One accessibility read: the frontmost app, its elements, the size of the
-/// app's window, which follows the app when it turns, and whether iOS's own
-/// keyboard is on screen.
+/// app's window, which follows the app when it turns, whether iOS's own
+/// keyboard is on screen, and its text fields with focus metadata.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Read {
     pub app: String,
+    pub pid: Option<i64>,
+    pub bundle_id: Option<String>,
     pub elements: Vec<Element>,
+    pub frames: Vec<Frame>,
     pub size: Option<(f64, f64)>,
     pub keyboard: bool,
+    pub text_fields: Vec<TextFieldState>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct TextFieldState {
+    pub identifier: String,
+    pub label: String,
+    pub value: String,
+    pub focused: bool,
+    pub secure: bool,
 }
 
 /// Gives each element a number that stays with it from read to read. An
@@ -533,6 +799,10 @@ fn device_from(value: &Value) -> Option<Device> {
     let booted = state == Some("booted");
     Some(Device {
         warm: booted || is_android(&udid) || super::load::booted_before(&udid),
+        serial: value
+            .get("serial")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         name: value.get("name")?.as_str()?.to_owned(),
         os: value
             .get("runtime")
@@ -620,11 +890,19 @@ pub(super) fn pick_device<'a>(
         .map_or(Pick::Create, Pick::Use)
 }
 
-/// A named device by udid or name, newest iOS first when a name repeats, a booted one before one that is not.
+/// A named device by udid, running ADB serial, or name, newest OS first when a name repeats,
+/// a booted one before one that is not.
 pub(super) fn choose_device<'a>(devices: &'a [Device], wanted: &str) -> Result<&'a Device, String> {
+    let wanted_serial = wanted.strip_prefix("adb:").unwrap_or(wanted);
     devices
         .iter()
         .find(|device| device.udid == wanted)
+        .or_else(|| {
+            devices.iter().find(|device| {
+                device.serial.as_deref() == Some(wanted_serial)
+                    || device.udid.strip_prefix("adb:") == Some(wanted_serial)
+            })
+        })
         .or_else(|| {
             devices
                 .iter()
@@ -659,6 +937,7 @@ async fn attach(
     fresh: bool,
 ) -> Result<Value, String> {
     let line = InLine { manager, agent_id };
+    let mut reclaimed = HashSet::new();
     let (mut device, mut starting) = loop {
         let devices = list_devices(manager).await?;
         let chosen = choose_for(manager, agent_id, project, wanted, fresh, &devices)?;
@@ -669,7 +948,8 @@ async fn attach(
             break (device.clone(), None);
         }
         let cold = chosen.as_ref().is_none_or(|device| !device.warm);
-        match manager.room(agent_id, &devices, cold) {
+        let target_udid = chosen.as_ref().map(|device| device.udid.as_str());
+        match manager.room(agent_id, &devices, cold, target_udid) {
             Ok(starting) => match chosen {
                 Some(device) => break (device, Some(starting)),
                 None => {
@@ -679,7 +959,39 @@ async fn attach(
                     )
                 }
             },
-            Err(queued) if near_deadline() || matches!(queued, Queued::TooLong) => {
+            Err(queued @ (Queued::TooLong { .. } | Queued::Blocked { .. })) => {
+                return Err(queued_text(&queued));
+            }
+            Err(
+                ref queued @ Queued::Waiting {
+                    place: 0,
+                    wait: Some(Wait::Full { .. }),
+                    ..
+                },
+            ) => {
+                if let Some((idle, was_mine)) =
+                    manager.reclaim_candidate(agent_id, target_udid, &devices, &reclaimed)
+                {
+                    reclaimed.insert(idle.udid.clone());
+                    if was_mine {
+                        manager.release(agent_id);
+                    }
+                    if manager
+                        .request("shutdown", json!({ "udid": idle.udid }))
+                        .await
+                        .is_ok()
+                    {
+                        manager.forget_booted(&idle.udid);
+                    }
+                    continue;
+                }
+                if near_deadline() {
+                    line.keep_place();
+                    return Err(queued_text(queued));
+                }
+                pause(WAIT_STEP).await?;
+            }
+            Err(queued) if near_deadline() => {
                 line.keep_place();
                 return Err(queued_text(&queued));
             }
@@ -687,6 +999,9 @@ async fn attach(
         }
     };
     drop(line);
+    let already_held = manager
+        .attached(agent_id)
+        .is_some_and(|current| current.udid == device.udid);
     manager.hold(agent_id, project, &device)?;
     if !device.booted {
         manager.note_booted(&device.udid);
@@ -714,6 +1029,18 @@ async fn attach(
         }
     }
     drop(starting);
+    let attach_note = if is_android(&device.udid) {
+        let note = manager
+            .android()
+            .prepare_attach(&device.udid, !already_held)
+            .await?;
+        if device.serial.is_none() {
+            device.serial = manager.android().serial_of(&device.udid);
+        }
+        note
+    } else {
+        None
+    };
     let screen = manager
         .request("screen", json!({ "udid": device.udid }))
         .await?;
@@ -736,6 +1063,17 @@ async fn attach(
     let mut state = settled_state(manager, agent_id, None, Report::Full).await?;
     if let Some(state) = state.as_object_mut() {
         state.insert("shown".to_owned(), SHOWN_ON_DESK.into());
+        if let Some(serial) = &device.serial {
+            state.insert("serial".to_owned(), serial.clone().into());
+        }
+        if let Some(note) = attach_note {
+            state.insert("note".to_owned(), note.into());
+        }
+        if is_android(&device.udid) {
+            if let Some(warning) = manager.android().low_storage_warning(&device.udid).await {
+                state.insert("warning".to_owned(), warning.into());
+            }
+        }
     }
     Ok(state)
 }
@@ -813,16 +1151,33 @@ fn choose_for(
                 .filter(|device| chosen || is_android(&device.udid) == android)
                 .cloned()
                 .collect();
-            match pick_device(
+            let all_held = manager.all_held_by_others(agent_id);
+            let project_name = project_device_name(project);
+            let booted = manager.booted_by_sikemux();
+            let picked = match pick_device(
                 &candidates,
-                &held,
+                &all_held,
                 desk.as_deref(),
                 remembered.as_deref(),
-                &project_device_name(project),
-                &manager.booted_by_sikemux(),
+                &project_name,
+                &booted,
             ) {
+                Pick::Use(device) => Pick::Use(device),
+                Pick::Create if all_held.len() > held.len() => pick_device(
+                    &candidates,
+                    &held,
+                    desk.as_deref(),
+                    remembered.as_deref(),
+                    &project_name,
+                    &booted,
+                ),
+                Pick::Create => Pick::Create,
+            };
+            match picked {
                 Pick::Use(device) => Ok(Some(device.clone())),
-                Pick::Create if android => any_android(&candidates, &held).map(Some),
+                Pick::Create if android => any_android(&candidates, &all_held)
+                    .or_else(|_| any_android(&candidates, &held))
+                    .map(Some),
                 Pick::Create => Ok(None),
             }
         }
@@ -831,45 +1186,68 @@ fn choose_for(
 
 /// What an agent waiting for a simulator is told.
 pub(super) fn queued_text(queued: &Queued) -> String {
-    let (place, wait, machine) = match queued {
-        Queued::TooLong => {
-            return format!(
-                "you waited {} minutes and no simulator freed up; ask the person which to shut down. Never boot one with simctl or Xcode yourself",
-                super::MOST_WAIT.as_secs() / 60
-            )
+    let reason = |wait: &Option<Wait>, machine: &super::load::Machine, slots: &[String]| {
+        let holders = if slots.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", slots.join(", "))
+        };
+        match wait {
+            Some(Wait::Full { running, limit }) if machine.busy() => format!(
+                "{} is busy (load {:.0} on {} cores) and already runs {running} simulator{} (limit {limit}{holders})",
+                this_computer(),
+                machine.load.unwrap_or_default(),
+                machine.cores,
+                if *running == 1 { "" } else { "s" },
+            ),
+            Some(Wait::Full { running, limit }) => format!(
+                "{} runs {running} simulator{}, as many as its cores and memory take now (limit {limit}{holders})",
+                this_computer(),
+                if *running == 1 { "" } else { "s" },
+            ),
+            Some(Wait::Starting) => {
+                format!("another simulator is starting, and a first boot goes alone{holders}")
+            }
+            None => format!("agents ahead of you start theirs first{holders}"),
         }
+    };
+    match queued {
+        Queued::TooLong {
+            wait,
+            machine,
+            slots,
+        } => format!(
+            "you waited {} minutes and no simulator freed up: {}. Ask the person which to shut down; never boot one with simctl or Xcode yourself",
+            super::MOST_WAIT.as_secs() / 60,
+            reason(wait, machine, slots),
+        ),
+        Queued::Blocked {
+            wait,
+            machine,
+            slots,
+        } => format!(
+            "no simulator slot is available: {}. Ask the person to shut down an unused simulator; never boot one with simctl or Xcode yourself",
+            reason(wait, machine, slots),
+        ),
         Queued::Waiting {
             place,
             wait,
             machine,
-        } => (*place, wait, machine),
-    };
-    let why = match wait {
-        Some(Wait::Full { running, .. }) if machine.busy() => format!(
-            "{} is busy (load {:.0} on {} cores) and already runs {running} simulator{}",
-            this_computer(),
-            machine.load.unwrap_or_default(),
-            machine.cores,
-            if *running == 1 { "" } else { "s" },
-        ),
-        Some(Wait::Full { running, limit }) => format!(
-            "{} runs {running} simulator{}, as many as its cores and memory take now ({limit})",
-            this_computer(),
-            if *running == 1 { "" } else { "s" },
-        ),
-        Some(Wait::Starting) => "another simulator is starting, and a first boot goes alone".into(),
-        None => "agents ahead of you start theirs first".into(),
-    };
-    let line = match place {
-        0 => "you are next in line".to_owned(),
-        ahead => format!(
-            "{ahead} agent{} ahead of you",
-            if ahead == 1 { " is" } else { "s are" }
-        ),
-    };
-    format!(
-        "waiting for a simulator: {line}, as {why}. Call sim attach again within a minute to keep your place; never boot one with simctl or Xcode yourself"
-    )
+            slots,
+        } => {
+            let line = match *place {
+                0 => "you are next in line".to_owned(),
+                ahead => format!(
+                    "{ahead} agent{} ahead of you",
+                    if ahead == 1 { " is" } else { "s are" }
+                ),
+            };
+            format!(
+                "waiting for a simulator: {line}, as {}. Call sim attach again within a minute to keep your place; never boot one with simctl or Xcode yourself",
+                reason(wait, machine, slots),
+            )
+        }
+    }
 }
 
 fn this_computer() -> &'static str {
@@ -965,7 +1343,7 @@ pub(super) fn newest_iphone(runtimes: &Value) -> Option<(String, String)> {
 fn attached(manager: &SimulatorManager, agent_id: &str) -> Result<Device, String> {
     manager
         .attached(agent_id)
-        .ok_or_else(|| "no simulator is attached; call sim attach first".into())
+        .ok_or_else(|| manager.no_attachment_error(agent_id))
 }
 
 fn near_deadline() -> bool {
@@ -1060,7 +1438,7 @@ async fn wait_for_front(
         if drawn {
             return Ok(true);
         }
-        pause(SETTLE_STEP).await?;
+        pause(manager.steps().settle).await?;
     }
     Ok(false)
 }
@@ -1071,6 +1449,16 @@ pub(super) fn frontmost_pid(reply: &Value) -> Option<i64> {
         .iter()
         .find(|element| element["type"] == "Application")?["pid"]
         .as_i64()
+}
+
+pub(super) fn frontmost_bundle_id(reply: &Value) -> Option<String> {
+    reply["elements"]
+        .as_array()?
+        .iter()
+        .find(|element| element["type"] == "Application")?["bundleId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
 }
 
 /// A path the agent gave, which must name something inside its project.
@@ -1087,6 +1475,310 @@ pub(super) fn inside_project(project: &str, path: &str) -> Result<PathBuf, Strin
     })
 }
 
+/// An output file path the agent gave, which may not exist yet and must resolve inside its project
+/// or the system temp folder.
+pub(super) fn confine_output_path(project: &str, path: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let trimmed = path.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.ends_with('/')
+        || trimmed.ends_with('\\')
+    {
+        return Err("screenshot path must name a file inside the project or temp folder".into());
+    }
+    let project_root = sikemux_process::files::real_path(project)
+        .map_err(|error| format!("project path is unavailable: {error}"))?;
+    let expanded = sikemux_process::paths::expand_home(trimmed);
+    if expanded
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err("screenshot path must be inside the project or temp folder".into());
+    }
+    let (candidate, allowed_roots) = if expanded.is_absolute() {
+        let mut roots = vec![project_root];
+        if let Ok(temp_root) = sikemux_process::files::real_path(std::env::temp_dir()) {
+            if !roots.contains(&temp_root) {
+                roots.push(temp_root);
+            }
+        }
+        (expanded, roots)
+    } else {
+        let candidate = project_root.join(&expanded);
+        (candidate, vec![project_root])
+    };
+    let in_allowed_root = |path: &Path| {
+        allowed_roots.iter().all(|root| path != root)
+            && allowed_roots.iter().any(|root| path.starts_with(root))
+    };
+    let in_or_eq_allowed_root =
+        |path: &Path| allowed_roots.iter().any(|root| path.starts_with(root));
+    if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+        if meta.is_dir() {
+            return Err(format!("{} is a directory", candidate.display()));
+        }
+        let real = sikemux_process::files::real_path(&candidate)
+            .map_err(|error| format!("invalid screenshot path: {error}"))?;
+        if real.is_dir() {
+            return Err(format!("{} is a directory", candidate.display()));
+        }
+        if !in_allowed_root(&real) {
+            return Err("screenshot path must be inside the project or temp folder".into());
+        }
+        return Ok(real);
+    }
+    let Some(existing) = candidate
+        .ancestors()
+        .skip(1)
+        .find(|ancestor| std::fs::symlink_metadata(ancestor).is_ok())
+    else {
+        return Err("screenshot path must be inside the project or temp folder".into());
+    };
+    let real_existing = sikemux_process::files::real_path(existing)
+        .map_err(|error| format!("invalid screenshot path: {error}"))?;
+    if !in_or_eq_allowed_root(&real_existing) {
+        return Err("screenshot path must be inside the project or temp folder".into());
+    }
+    let tail = candidate
+        .strip_prefix(existing)
+        .map_err(|_| "screenshot path must be inside the project or temp folder".to_owned())?;
+    let mut target = real_existing;
+    let mut saw_normal = false;
+    for component in tail.components() {
+        match component {
+            Component::Normal(part) => {
+                target.push(part);
+                saw_normal = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("screenshot path must be inside the project or temp folder".into());
+            }
+        }
+    }
+    if !saw_normal || !in_allowed_root(&target) {
+        return Err("screenshot path must name a file inside the project or temp folder".into());
+    }
+    Ok(target)
+}
+
+fn is_jpeg_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum LogLevel {
+    Verbose = 0,
+    Debug = 1,
+    Info = 2,
+    Warn = 3,
+    Error = 4,
+}
+
+impl LogLevel {
+    pub(crate) fn parse(text: &str) -> Result<Self, String> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "verbose" | "v" => Ok(Self::Verbose),
+            "debug" | "d" => Ok(Self::Debug),
+            "info" | "i" => Ok(Self::Info),
+            "warn" | "warning" | "w" => Ok(Self::Warn),
+            "error" | "e" => Ok(Self::Error),
+            other => Err(format!(
+                "level must be verbose, debug, info, warn or error, not {other}"
+            )),
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Verbose => "verbose",
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LogFilter {
+    pub level: Option<LogLevel>,
+    pub tag: Option<String>,
+    pub search: Option<String>,
+    pub exclude: Option<String>,
+}
+
+impl LogFilter {
+    pub(crate) fn from_params(params: &Value) -> Result<Self, String> {
+        let level = match params.get("level").and_then(Value::as_str) {
+            Some(text) => Some(LogLevel::parse(text)?),
+            None => None,
+        };
+        let opt_text = |key: &str| {
+            params
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        Ok(Self {
+            level,
+            tag: opt_text("tag"),
+            search: opt_text("search"),
+            exclude: opt_text("exclude"),
+        })
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.level.is_none()
+            && self.tag.is_none()
+            && self.search.is_none()
+            && self.exclude.is_none()
+    }
+
+    fn matches_text(&self, line: &str) -> bool {
+        self.search
+            .as_deref()
+            .is_none_or(|needle| contains_ignore_ascii_case(line, needle))
+            && self
+                .exclude
+                .as_deref()
+                .is_none_or(|needle| !contains_ignore_ascii_case(line, needle))
+    }
+
+    pub(crate) fn matches_android(&self, line: &str) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        if !self.matches_text(line) {
+            return false;
+        }
+        if self.level.is_none() && self.tag.is_none() {
+            return true;
+        }
+        let Some((level, tag)) = parse_android_log_meta(line) else {
+            return false;
+        };
+        self.level.is_none_or(|min| level >= min)
+            && self
+                .tag
+                .as_deref()
+                .is_none_or(|wanted| tag.eq_ignore_ascii_case(wanted))
+    }
+
+    pub(crate) fn matches_ios(&self, line: &str) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        if !self.matches_text(line) {
+            return false;
+        }
+        if self.level.is_none() && self.tag.is_none() {
+            return true;
+        }
+        let Some((level, tag)) = parse_ios_log_meta(line) else {
+            return false;
+        };
+        self.level.is_none_or(|min| level >= min)
+            && self
+                .tag
+                .as_deref()
+                .is_none_or(|wanted| ios_tag_matches(tag, wanted))
+    }
+}
+
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn next_ascii_token<'a>(rest: &mut &'a str) -> Option<&'a str> {
+    let trimmed = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    if trimmed.is_empty() {
+        *rest = trimmed;
+        return None;
+    }
+    match trimmed.find(|c: char| c.is_ascii_whitespace()) {
+        Some(end) => {
+            let token = trimmed.get(..end)?;
+            *rest = trimmed.get(end..).unwrap_or_default();
+            Some(token)
+        }
+        None => {
+            *rest = "";
+            Some(trimmed)
+        }
+    }
+}
+
+pub(crate) fn parse_android_log_meta(line: &str) -> Option<(LogLevel, &str)> {
+    let mut rest = line;
+    let _date = next_ascii_token(&mut rest)?;
+    let _time = next_ascii_token(&mut rest)?;
+    let pid = next_ascii_token(&mut rest)?;
+    let tid = next_ascii_token(&mut rest)?;
+    if !pid.bytes().all(|b| b.is_ascii_digit()) || !tid.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let level = match next_ascii_token(&mut rest)? {
+        "V" => LogLevel::Verbose,
+        "D" => LogLevel::Debug,
+        "I" => LogLevel::Info,
+        "W" => LogLevel::Warn,
+        "E" | "F" | "A" => LogLevel::Error,
+        _ => return None,
+    };
+    let tail = rest.trim_start();
+    let tag = tail.split_once(':').map_or(tail, |(tag, _)| tag).trim();
+    Some((level, tag))
+}
+
+fn parse_ios_log_meta(line: &str) -> Option<(LogLevel, Option<&str>)> {
+    let mut rest = line;
+    let date = next_ascii_token(&mut rest)?;
+    let time = next_ascii_token(&mut rest)?;
+    if !date.contains('-') || !time.contains(':') {
+        return None;
+    }
+    let level = match next_ascii_token(&mut rest)? {
+        "Db" => LogLevel::Debug,
+        "I" | "In" | "Df" => LogLevel::Info,
+        "E" | "Er" | "F" | "Ft" => LogLevel::Error,
+        _ => return None,
+    };
+    let tail = rest.trim_start();
+    let tag = tail.split_once(']').and_then(|(_, after)| {
+        let inner = after.trim_start().strip_prefix('[')?;
+        let (bracket, _) = inner.split_once(']')?;
+        (!bracket.is_empty()).then_some(bracket)
+    });
+    Some((level, tag))
+}
+
+fn ios_tag_matches(bracket: Option<&str>, wanted: &str) -> bool {
+    let Some(bracket) = bracket else {
+        return false;
+    };
+    if bracket.eq_ignore_ascii_case(wanted) {
+        return true;
+    }
+    bracket
+        .split_once(':')
+        .is_some_and(|(subsystem, category)| {
+            subsystem.eq_ignore_ascii_case(wanted) || category.eq_ignore_ascii_case(wanted)
+        })
+}
+
 async fn logs(manager: &SimulatorManager, agent_id: &str, params: &Value) -> Result<Value, String> {
     let device = attached(manager, agent_id)?;
     let cursor = params.get("cursor").and_then(Value::as_u64).unwrap_or(0);
@@ -1096,12 +1788,36 @@ async fn logs(manager: &SimulatorManager, agent_id: &str, params: &Value) -> Res
         .map_or(DEFAULT_LOG_LINES, |limit| limit as usize)
         .clamp(1, MAX_LOG_LINES);
     let process = params.get("process").and_then(Value::as_str);
+    let filter = LogFilter::from_params(params)?;
+    let android = is_android(&device.udid);
     let mut fields = Map::new();
     fields.insert("udid".to_owned(), device.udid.clone().into());
     fields.insert("after".to_owned(), cursor.into());
-    fields.insert("limit".to_owned(), limit.into());
+    fields.insert(
+        "limit".to_owned(),
+        if !android && !filter.is_empty() {
+            IOS_LOG_CAPACITY
+        } else {
+            limit
+        }
+        .into(),
+    );
     if let Some(process) = process {
         fields.insert("process".to_owned(), process.into());
+    }
+    if android {
+        if let Some(level) = filter.level {
+            fields.insert("level".to_owned(), level.as_str().into());
+        }
+        if let Some(tag) = &filter.tag {
+            fields.insert("tag".to_owned(), tag.as_str().into());
+        }
+        if let Some(search) = &filter.search {
+            fields.insert("search".to_owned(), search.as_str().into());
+        }
+        if let Some(exclude) = &filter.exclude {
+            fields.insert("exclude".to_owned(), exclude.as_str().into());
+        }
     }
     let generation = params
         .get("generation")
@@ -1122,8 +1838,55 @@ async fn logs(manager: &SimulatorManager, agent_id: &str, params: &Value) -> Res
             );
         }
     }
-    cap_logs(&mut reply, MAX_LOG_BYTES);
+    if !android && !filter.is_empty() {
+        filter_ios_logs(&mut reply, &filter, limit, MAX_LOG_BYTES);
+    } else {
+        cap_logs(&mut reply, MAX_LOG_BYTES);
+    }
     Ok(reply)
+}
+
+pub(super) fn filter_ios_logs(reply: &mut Value, filter: &LogFilter, limit: usize, budget: usize) {
+    let Some(lines) = reply["lines"].as_array().cloned() else {
+        return;
+    };
+    let end = reply["cursor"].as_u64().unwrap_or(0);
+    let underlying_more = reply["more"].as_bool().unwrap_or(false);
+    let first_seq = if lines.is_empty() {
+        end
+    } else {
+        end.saturating_sub((lines.len() - 1) as u64)
+    };
+    let mut kept = Vec::new();
+    let mut used = 0usize;
+    let mut last_kept = end;
+    let mut more = underlying_more;
+    for (idx, value) in lines.iter().enumerate() {
+        let raw = value.as_str().unwrap_or_default();
+        if !filter.matches_ios(raw) {
+            continue;
+        }
+        if kept.len() >= limit {
+            more = true;
+            break;
+        }
+        let clipped = clip(raw, MAX_LOG_LINE);
+        let cost = clipped.len() + 4;
+        if used + cost > budget && !kept.is_empty() {
+            more = true;
+            break;
+        }
+        used += cost;
+        last_kept = first_seq + idx as u64;
+        kept.push(Value::String(clipped));
+    }
+    reply["lines"] = kept.into();
+    if more && !underlying_more {
+        reply["cursor"] = last_kept.into();
+    } else if more {
+        reply["cursor"] = last_kept.min(end).into();
+    }
+    reply["more"] = more.into();
 }
 
 /// Keeps a log answer under `budget` bytes: long lines are cut, and lines past
@@ -1152,7 +1915,7 @@ pub(super) fn cap_logs(reply: &mut Value, budget: usize) {
     }
 }
 
-fn clip(text: &str, limit: usize) -> String {
+pub(crate) fn clip(text: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
         return text.to_owned();
     }
@@ -1175,24 +1938,29 @@ async fn read_screen(manager: &SimulatorManager, device: &Device) -> Result<Read
                     && started.elapsed() < NO_APP_WAIT
                     && !near_deadline() =>
             {
-                pause(SETTLE_STEP).await?;
+                pause(manager.steps().settle).await?;
             }
             reply => break reply?,
         }
     };
     let size = app_size(&reply).or(device.screen);
-    let (app, elements) = elements_from(&reply, size);
+    let (app, elements, frames) = screen_from(&reply, size);
+    let pid = frontmost_pid(&reply);
+    let bundle_id = frontmost_bundle_id(&reply);
     let elements_read = reply.get("elements").map(flattened).unwrap_or_default();
-    let keyboard = elements_read.into_iter().any(|element| {
-        element["traits"]
-            .as_array()
-            .is_some_and(|traits| traits.iter().any(|trait_| trait_ == "KeyboardKey"))
-    });
+    let keyboard = elements_read
+        .iter()
+        .any(|element| has_trait(element, "KeyboardKey"));
+    let text_fields = text_fields_from(&elements_read);
     Ok(Read {
         app,
+        pid,
+        bundle_id,
         elements,
+        frames,
         size,
         keyboard,
+        text_fields,
     })
 }
 
@@ -1222,7 +1990,7 @@ async fn turned(
             if near_deadline() || size.is_some_and(|(width, height)| (width > height) == wide) {
                 break;
             }
-            pause(TURN_STEP).await?;
+            pause(manager.steps().turn).await?;
         }
     }
     let mut last = None;
@@ -1241,33 +2009,281 @@ async fn turned(
             break;
         }
         last = Some(picture);
-        pause(TURN_STEP).await?;
+        pause(manager.steps().turn).await?;
     }
     Ok(())
 }
 
 const NOT_TYPED: &str = "The text did not reach a field: no text field's value changed. Tap the field to focus it, then type again.";
 
-const TEXT_ROLES: [&str; 4] = ["TextField", "SecureTextField", "SearchField", "TextView"];
+const TEXT_ROLES: [&str; 5] = [
+    "TextField",
+    "SecureTextField",
+    "SearchField",
+    "TextView",
+    "TextArea",
+];
 
-/// Whether typing changed a text field's value, as it does in the field that has the keys.
-/// A screen without one, such as a game drawing its own, cannot tell and counts as typed.
-fn landed(before: &[Element], after: &[Element]) -> bool {
-    let values = |elements: &[Element]| -> Vec<(String, String, String)> {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum TypeStep {
+    Text(String),
+    Key(&'static str),
+}
+
+/// Splits `text` into bounded printable chunks and explicit hardware key presses so
+/// line endings, Tab, Backspace, and `submit` trigger real key events on both iOS and Android.
+pub(super) fn type_steps(text: &str, submit: bool) -> Vec<TypeStep> {
+    let mut steps = Vec::new();
+    let mut chunk = String::new();
+    let mut chunk_len = 0usize;
+    let flush = |steps: &mut Vec<TypeStep>, chunk: &mut String, chunk_len: &mut usize| {
+        if !chunk.is_empty() {
+            steps.push(TypeStep::Text(std::mem::take(chunk)));
+            *chunk_len = 0;
+        }
+    };
+    let mut chars = text.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                flush(&mut steps, &mut chunk, &mut chunk_len);
+                steps.push(TypeStep::Key("Enter"));
+            }
+            '\n' => {
+                flush(&mut steps, &mut chunk, &mut chunk_len);
+                steps.push(TypeStep::Key("Enter"));
+            }
+            '\t' => {
+                flush(&mut steps, &mut chunk, &mut chunk_len);
+                steps.push(TypeStep::Key("Tab"));
+            }
+            '\u{8}' => {
+                flush(&mut steps, &mut chunk, &mut chunk_len);
+                steps.push(TypeStep::Key("Backspace"));
+            }
+            other => {
+                chunk.push(other);
+                chunk_len += 1;
+                if chunk_len >= TEXT_CHUNK {
+                    flush(&mut steps, &mut chunk, &mut chunk_len);
+                }
+            }
+        }
+    }
+    flush(&mut steps, &mut chunk, &mut chunk_len);
+    if submit {
+        steps.push(TypeStep::Key("Enter"));
+    }
+    steps
+}
+
+pub(super) fn trailing_escaped_newline(text: &str) -> bool {
+    let Some(prefix) = text.strip_suffix('n') else {
+        return false;
+    };
+    let backslashes = prefix.chars().rev().take_while(|&c| c == '\\').count();
+    backslashes % 2 == 1
+}
+
+fn has_trait(element: &Value, name: &str) -> bool {
+    element["traits"]
+        .as_array()
+        .is_some_and(|traits| traits.iter().any(|trait_| trait_ == name))
+}
+
+fn value_text(element: &Value) -> String {
+    match element.get("value") {
+        Some(Value::String(text)) => readable(text),
+        Some(Value::Number(number)) => number.to_string(),
+        _ => String::new(),
+    }
+}
+
+pub(super) fn text_fields_from(elements: &[&Value]) -> Vec<TextFieldState> {
+    elements
+        .iter()
+        .filter_map(|element| {
+            let role = element
+                .get("type")
+                .and_then(Value::as_str)
+                .map(readable)
+                .unwrap_or_default();
+            if !TEXT_ROLES.contains(&role.as_str()) && !has_trait(element, "TextEntry") {
+                return None;
+            }
+            let frame = &element["frame"];
+            let (Some(width), Some(height)) = (frame["width"].as_f64(), frame["height"].as_f64())
+            else {
+                return None;
+            };
+            if width <= 0.0 || height <= 0.0 {
+                return None;
+            }
+            let text_field = |key: &str| {
+                element
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(readable)
+                    .unwrap_or_default()
+            };
+            let focused = element.get("focused").and_then(Value::as_bool) == Some(true)
+                || has_trait(element, "IsEditing");
+            Some(TextFieldState {
+                identifier: text_field("identifier"),
+                label: text_field("label"),
+                value: value_text(element),
+                focused,
+                secure: role == "SecureTextField",
+            })
+        })
+        .collect()
+}
+
+fn expected_typed(raw: &str) -> String {
+    let mut out = String::new();
+    for character in raw.chars() {
+        match character {
+            '\u{8}' => {
+                out.pop();
+            }
+            '\r' | '\n' | '\t' => {}
+            other if !other.is_control() => out.push(other),
+            _ => {}
+        }
+    }
+    readable(&out)
+}
+
+fn non_status_bar_changed(before: &[Element], after: &[Element]) -> bool {
+    fn body(elements: &[Element]) -> Vec<&Element> {
         elements
             .iter()
-            .filter(|element| TEXT_ROLES.contains(&element.role.as_str()))
-            .map(|element| {
+            .filter(|element| element.center.1 >= STATUS_BAR_HEIGHT)
+            .collect()
+    }
+    body(before) != body(after)
+}
+
+/// Whether typing reached a text field.
+/// A screen without text fields, such as a game drawing its own, cannot tell and counts as typed.
+/// On iOS, an empty UITextField reports its placeholder as AXValue, so typing text equal to that
+/// placeholder leaves AXValue unchanged; we accept that only when focus, the active keyboard,
+/// or a non-status-bar UI change confirms delivery.
+pub(super) fn landed(
+    before_keyboard: bool,
+    before: &Read,
+    after: &Read,
+    raw: &str,
+    submitted: bool,
+) -> bool {
+    fn values(read: &Read) -> Vec<(&str, &str, &str)> {
+        read.text_fields
+            .iter()
+            .map(|field| {
                 (
-                    element.identifier.clone(),
-                    element.label.clone(),
-                    element.value.clone(),
+                    field.identifier.as_str(),
+                    field.label.as_str(),
+                    field.value.as_str(),
                 )
             })
             .collect()
-    };
+    }
     let (was, now) = (values(before), values(after));
-    was.is_empty() && now.is_empty() || was != now
+    if (was.is_empty() && now.is_empty()) || was != now {
+        return true;
+    }
+    let any_focused = before
+        .text_fields
+        .iter()
+        .chain(&after.text_fields)
+        .any(|field| field.focused);
+    let ui_changed = non_status_bar_changed(&before.elements, &after.elements);
+    if submitted && (any_focused || before_keyboard) && ui_changed {
+        return true;
+    }
+    let expected = expected_typed(raw);
+    if expected.is_empty() {
+        return false;
+    }
+    before
+        .text_fields
+        .iter()
+        .zip(&after.text_fields)
+        .any(|(was, now)| {
+            if now.value != expected {
+                return false;
+            }
+            let focused = was.focused || now.focused;
+            if any_focused {
+                focused
+            } else {
+                before_keyboard || ui_changed
+            }
+        })
+}
+
+/// Non-fatal readback warning when a single non-secure text field changed on a non-submitted
+/// `sim type` and read back a shorter subsequence missing at least one alphanumeric character.
+pub(super) fn dropped_text_warning(
+    before: &Read,
+    after: &Read,
+    raw: &str,
+    submitted: bool,
+) -> Option<String> {
+    if submitted || raw.contains('\u{8}') || raw.contains('\t') {
+        return None;
+    }
+    let expected = expected_typed(raw);
+    if expected.chars().count() < 2 {
+        return None;
+    }
+    let mut changed = before
+        .text_fields
+        .iter()
+        .zip(&after.text_fields)
+        .filter(|(was, now)| {
+            was.identifier == now.identifier && was.label == now.label && was.value != now.value
+        });
+    let (was, now) = changed.next()?;
+    if changed.next().is_some() || now.secure || now.value.contains('•') {
+        return None;
+    }
+    let entered = if !was.value.is_empty() {
+        now.value
+            .strip_prefix(&was.value)
+            .filter(|suffix| !suffix.is_empty())
+            .unwrap_or(now.value.as_str())
+    } else {
+        now.value.as_str()
+    };
+    if entered.is_empty() || entered.chars().count() >= expected.chars().count() {
+        return None;
+    }
+    if !is_subsequence_missing_alnum(entered, &expected) {
+        return None;
+    }
+    Some(format!(
+        "typed \"{expected}\" but the field reads \"{entered}\" (a character may have been dropped)"
+    ))
+}
+
+fn is_subsequence_missing_alnum(actual: &str, expected: &str) -> bool {
+    let mut actual_chars = actual.chars().peekable();
+    let mut missing_alnum = false;
+    for expected_char in expected.chars() {
+        if actual_chars
+            .peek()
+            .is_some_and(|actual_char| actual_char.eq_ignore_ascii_case(&expected_char))
+        {
+            actual_chars.next();
+        } else if expected_char.is_ascii_alphanumeric() {
+            missing_alnum = true;
+        }
+    }
+    actual_chars.peek().is_none() && missing_alnum
 }
 
 /// The screen once iOS's own keyboard has left it. It starts leaving a second
@@ -1281,7 +2297,7 @@ async fn keyboard_gone(
         if !latest.keyboard || near_deadline() {
             break;
         }
-        pause(SETTLE_STEP).await?;
+        pause(manager.steps().settle).await?;
         latest = read_screen(manager, device).await?;
     }
     Ok(latest)
@@ -1300,30 +2316,87 @@ async fn settled_state(
     before: Option<Read>,
     report: Report,
 ) -> Result<Value, String> {
+    settled_state_with_read(manager, agent_id, before, report)
+        .await
+        .map(|(state, _)| state)
+}
+
+async fn settled_state_with_read(
+    manager: &SimulatorManager,
+    agent_id: &str,
+    before: Option<Read>,
+    report: Report,
+) -> Result<(Value, Read), String> {
     let device = attached(manager, agent_id)?;
-    let mut latest = read_screen(manager, &device).await?;
+    let latest = settle_read(manager, &device, before.as_ref()).await?;
+    finish_state(manager, agent_id, &device, latest, report).await
+}
+
+async fn settle_read(
+    manager: &SimulatorManager,
+    device: &Device,
+    before: Option<&Read>,
+) -> Result<Read, String> {
+    let steps = manager.steps();
+    let mut latest = read_screen(manager, device).await?;
     if let Some(before) = before {
+        let change_started = Instant::now();
         for _ in 0..CHANGE_READS {
-            if latest != before || near_deadline() {
+            if &latest != before
+                || near_deadline()
+                || change_started.elapsed() >= steps.change_budget
+            {
                 break;
             }
-            pause(SETTLE_STEP).await?;
-            latest = read_screen(manager, &device).await?;
+            pause(steps.settle).await?;
+            latest = read_screen(manager, device).await?;
         }
     }
+    let android = is_android(&device.udid);
+    let retry_empty = |read: &Read| {
+        !android
+            && read.elements.is_empty()
+            && !is_launching(read)
+            && before.is_none_or(|before| !before.elements.is_empty() || before.app != read.app)
+    };
+    let settle_started = Instant::now();
     let mut reads = 1;
+    let mut empty_reads = 0;
     while !near_deadline() {
-        pause(SETTLE_STEP).await?;
-        let next = read_screen(manager, &device).await?;
-        let opening = launching(&(next.app.clone(), next.elements.clone()));
-        let settled = next == latest && !opening;
+        let step = if retry_empty(&latest) && empty_reads < EMPTY_READS {
+            steps.empty
+        } else {
+            steps.settle
+        };
+        pause(step).await?;
+        let next = read_screen(manager, device).await?;
+        let opening = is_launching(&next);
+        let waiting_empty = retry_empty(&next) && {
+            empty_reads += 1;
+            empty_reads < EMPTY_READS
+        };
+        let settled = next == latest && !opening && !waiting_empty;
         latest = next;
         reads += 1;
-        if settled || (reads >= SETTLE_READS && !opening) {
+        if settled
+            || (!opening
+                && !waiting_empty
+                && (reads >= SETTLE_READS || settle_started.elapsed() >= steps.settle_budget))
+        {
             break;
         }
     }
     checkpoint()?;
+    Ok(latest)
+}
+
+async fn finish_state(
+    manager: &SimulatorManager,
+    agent_id: &str,
+    device: &Device,
+    latest: Read,
+    report: Report,
+) -> Result<(Value, Read), String> {
     let numbered = manager.number(agent_id, &latest.elements);
     let previous = manager.last_read(agent_id);
     let mut state = Map::new();
@@ -1353,10 +2426,15 @@ async fn settled_state(
             json!({ "width": width, "height": height }),
         );
     }
-    if !matches!(report, Report::Outcome) {
-        manager.remember_read(agent_id, latest.app, numbered);
+    if is_android(&device.udid) {
+        if let Some(warning) = manager.android().take_runtime_warning(&device.udid) {
+            state.insert("warning".to_owned(), warning.into());
+        }
     }
-    Ok(Value::Object(state))
+    if !matches!(report, Report::Outcome) {
+        manager.remember_read(agent_id, latest.app.clone(), numbered);
+    }
+    Ok((Value::Object(state), latest))
 }
 
 /// How much an acting tool says about the screen afterwards, as the browser's tools do.
@@ -1430,10 +2508,27 @@ pub(super) fn launching(screen: &(String, Vec<Element>)) -> bool {
             .all(|element| element.center.1 < STATUS_BAR_HEIGHT)
 }
 
+fn is_launching(read: &Read) -> bool {
+    read.app == SYSTEM
+        && read
+            .elements
+            .iter()
+            .all(|element| element.center.1 < STATUS_BAR_HEIGHT)
+}
+
 /// The frontmost app's name and its elements, from one accessibility read.
 pub(super) fn elements_from(reply: &Value, screen: Option<(f64, f64)>) -> (String, Vec<Element>) {
+    let (app, elements, _) = screen_from(reply, screen);
+    (app, elements)
+}
+
+pub(super) fn screen_from(
+    reply: &Value,
+    screen: Option<(f64, f64)>,
+) -> (String, Vec<Element>, Vec<Frame>) {
     let mut app = String::new();
     let mut elements = Vec::new();
+    let mut frames = Vec::new();
     let mut app_icons = false;
     for value in flattened(&reply["elements"]) {
         app_icons |= value["traits"]
@@ -1472,6 +2567,7 @@ pub(super) fn elements_from(reply: &Value, screen: Option<(f64, f64)>) -> (Strin
         if label.is_empty() && value_text.is_empty() && role == "GenericElement" {
             continue;
         }
+        frames.push((x, y, width, height));
         elements.push(Element {
             role,
             label,
@@ -1494,7 +2590,7 @@ pub(super) fn elements_from(reply: &Value, screen: Option<(f64, f64)>) -> (Strin
     if app.is_empty() {
         app = if app_icons { HOME_SCREEN } else { SYSTEM }.to_owned();
     }
-    (app, elements)
+    (app, elements, frames)
 }
 
 /// Every element of a read and those inside it, in the order a person reads them.
@@ -1600,48 +2696,580 @@ pub(super) fn timed(
         .collect()
 }
 
+const POPOVER_DISMISS_REGION: &str = "PopoverDismissRegion";
+const POPOVER_DISMISSED_NOTE: &str = "This tap dismissed an iPadOS popover overlay (PopoverDismissRegion) and likely did not activate the target underneath; tap again to trigger it.";
+const POPOVER_RETAPPED_NOTE: &str = "First tap dismissed an iPadOS popover overlay (PopoverDismissRegion), so the target was tapped again to activate it.";
+
+const INTERACTIVE_ROLES: [&str; 17] = [
+    "Button",
+    "Link",
+    "Cell",
+    "CheckBox",
+    "RadioButton",
+    "Switch",
+    "TextField",
+    "SecureTextField",
+    "SearchField",
+    "TextView",
+    "TextArea",
+    "Tab",
+    "MenuItem",
+    "Slider",
+    "Stepper",
+    "PopUpButton",
+    "DisclosureTriangle",
+];
+
+enum TapIntent {
+    Label(String, Element),
+    Index(Element),
+    Point((f64, f64), Option<Element>),
+}
+
+impl TapIntent {
+    fn targets_dismiss_region(&self) -> bool {
+        match self {
+            Self::Label(_, element) | Self::Index(element) => is_popover_dismiss_region(element),
+            Self::Point(_, Some(element)) => is_popover_dismiss_region(element),
+            Self::Point(_, None) => false,
+        }
+    }
+}
+
+async fn send_tap(
+    manager: &SimulatorManager,
+    udid: &str,
+    point: (f64, f64),
+    duration: Option<f64>,
+) -> Result<(), String> {
+    let mut fields = json!({ "udid": udid, "x": point.0, "y": point.1 });
+    if let (Some(duration), Some(fields)) = (duration, fields.as_object_mut()) {
+        fields.insert("duration".to_owned(), duration.into());
+    }
+    manager.request("tap", fields).await?;
+    Ok(())
+}
+
+fn is_popover_dismiss_region(element: &Element) -> bool {
+    element.identifier == POPOVER_DISMISS_REGION
+}
+
+fn popover_was_dismissed(before: &Read, after: &Read) -> bool {
+    before.app == after.app
+        && before.elements.iter().any(is_popover_dismiss_region)
+        && !after.elements.iter().any(is_popover_dismiss_region)
+}
+
+fn interactive_element_at(read: &Read, point: (f64, f64)) -> Option<&Element> {
+    read.elements
+        .iter()
+        .zip(&read.frames)
+        .filter(|(element, (x, y, width, height))| {
+            !is_popover_dismiss_region(element)
+                && !element.offscreen
+                && element.enabled
+                && INTERACTIVE_ROLES.contains(&element.role.as_str())
+                && point.0 >= *x
+                && point.0 <= *x + *width
+                && point.1 >= *y
+                && point.1 <= *y + *height
+        })
+        .min_by(|(_, a), (_, b)| (a.2 * a.3).total_cmp(&(b.2 * b.3)))
+        .map(|(element, _)| element)
+}
+
+fn same_identity(a: &Element, b: &Element) -> bool {
+    a.role == b.role && a.label == b.label && a.identifier == b.identifier
+}
+
+fn still_untriggered_target(before: &Element, after: &Element) -> bool {
+    !is_popover_dismiss_region(after)
+        && !after.offscreen
+        && after.enabled
+        && same_identity(before, after)
+        && after.value == before.value
+}
+
+fn find_same_element<'a>(
+    before_elements: &[Element],
+    after_elements: &'a [Element],
+    target: &Element,
+) -> Option<&'a Element> {
+    let matches: Vec<&Element> = after_elements
+        .iter()
+        .filter(|candidate| same_identity(candidate, target))
+        .collect();
+    if matches.len() == 1
+        && before_elements
+            .iter()
+            .filter(|candidate| same_identity(candidate, target))
+            .count()
+            == 1
+    {
+        return matches.first().copied();
+    }
+    matches
+        .into_iter()
+        .map(|candidate| (candidate, distance(target.center, candidate.center)))
+        .filter(|(_, apart)| *apart <= SAME_PLACE)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(candidate, _)| candidate)
+}
+
+fn popover_retap_point(intent: &TapIntent, before: &Read, after: &Read) -> Option<(f64, f64)> {
+    match intent {
+        TapIntent::Label(label, before_el) => {
+            let index = match_labelled_index(&after.elements, Some(&after.frames), label).ok()?;
+            let after_el = after.elements.get(index)?;
+            let point = after
+                .frames
+                .get(index)
+                .copied()
+                .map_or(after_el.center, |frame| visible_center(frame, after.size));
+            still_untriggered_target(before_el, after_el).then_some(point)
+        }
+        TapIntent::Index(before_el) => {
+            let after_el = find_same_element(&before.elements, &after.elements, before_el)?;
+            still_untriggered_target(before_el, after_el).then_some(after_el.center)
+        }
+        TapIntent::Point(point, Some(before_el)) => {
+            let after_el = interactive_element_at(after, *point)?;
+            still_untriggered_target(before_el, after_el).then_some(*point)
+        }
+        TapIntent::Point(_, None) => None,
+    }
+}
+
+fn no_op_label_tap_note(
+    intent: &TapIntent,
+    point: (f64, f64),
+    before: &Read,
+    after: &Read,
+) -> Option<String> {
+    let TapIntent::Label(label, tapped) = intent else {
+        return None;
+    };
+    if before.app != after.app || non_status_bar_changed(&before.elements, &after.elements) {
+        return None;
+    }
+    if !tapped.enabled {
+        return Some(format!(
+            "Tapped disabled {} {} at ({}, {}) with no screen change.",
+            tapped.role,
+            quoted(&tapped.label),
+            point.0,
+            point.1
+        ));
+    }
+    if INTERACTIVE_ROLES.contains(&tapped.role.as_str()) {
+        return None;
+    }
+    let needle = label.to_lowercase();
+    let candidate = after.elements.iter().find(|element| {
+        element.enabled
+            && !element.offscreen
+            && INTERACTIVE_ROLES.contains(&element.role.as_str())
+            && !same_identity(element, tapped)
+            && (element.label.to_lowercase().contains(&needle)
+                || element.identifier.eq_ignore_ascii_case(label))
+    })?;
+    Some(format!(
+        "Tapped non-interactive {} {} at ({}, {}) with no screen change; try interactive {} {} at ({}, {}).",
+        tapped.role,
+        quoted(&tapped.label),
+        point.0,
+        point.1,
+        candidate.role,
+        quoted(&candidate.label),
+        candidate.center.0,
+        candidate.center.1
+    ))
+}
+
+fn popover_dismissed_note_for_tap(
+    intent: &TapIntent,
+    before: &Read,
+    after: &Read,
+    targeted_dismiss_region: bool,
+) -> Option<&'static str> {
+    if targeted_dismiss_region || !popover_was_dismissed(before, after) {
+        return None;
+    }
+    let target_still_present = match intent {
+        TapIntent::Label(_, before_el) | TapIntent::Index(before_el) => {
+            find_same_element(&before.elements, &after.elements, before_el).is_some()
+        }
+        TapIntent::Point(_, Some(before_el)) => {
+            find_same_element(&before.elements, &after.elements, before_el).is_some()
+        }
+        TapIntent::Point(_, None) => false,
+    };
+    target_still_present.then_some(POPOVER_DISMISSED_NOTE)
+}
+
+const SYSTEM_URL_SCHEMES: [&str; 43] = [
+    "http",
+    "https",
+    "about",
+    "data",
+    "file",
+    "blob",
+    "tel",
+    "telprompt",
+    "mailto",
+    "sms",
+    "mms",
+    "facetime",
+    "facetime-audio",
+    "maps",
+    "geo",
+    "prefs",
+    "app-prefs",
+    "app-settings",
+    "settings",
+    "itms-apps",
+    "itms-appss",
+    "itms-services",
+    "shortcuts",
+    "calshow",
+    "mobilenotes",
+    "photos-redirect",
+    "shoebox",
+    "wallet",
+    "clock-alarm",
+    "clock-timer",
+    "weather",
+    "music",
+    "podcasts",
+    "books",
+    "ibooks",
+    "news",
+    "applenews",
+    "stocks",
+    "home",
+    "findmy",
+    "x-web-search",
+    "x-apple-reminderkit",
+    "imessage",
+];
+
+pub(super) fn is_custom_scheme(scheme: &str) -> bool {
+    !scheme.is_empty() && !SYSTEM_URL_SCHEMES.contains(&scheme.to_ascii_lowercase().as_str())
+}
+
+pub(super) fn custom_url_scheme(url: &str) -> Option<String> {
+    let (scheme, _) = url.trim().split_once(':')?;
+    let mut chars = scheme.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_alphabetic()
+        || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return None;
+    }
+    let lower = scheme.to_ascii_lowercase();
+    is_custom_scheme(&lower).then_some(lower)
+}
+
+pub(super) fn duplicate_scheme_open_warning(
+    scheme: &str,
+    matching_bundle_ids: &[String],
+    foreground_bundle_id: Option<&str>,
+    foreground_app: &str,
+) -> Option<String> {
+    if matching_bundle_ids.len() < 2 {
+        return None;
+    }
+    let opened = match foreground_bundle_id {
+        Some(bundle_id) => format!("opened {bundle_id} in the foreground"),
+        None if !foreground_app.is_empty() => format!("foreground app: \"{foreground_app}\""),
+        None => "foreground app unknown".to_owned(),
+    };
+    Some(format!(
+        "Multiple installed apps claim scheme '{scheme}://': {} ({opened}). Remove stale bundles with sim uninstall.",
+        matching_bundle_ids.join(", ")
+    ))
+}
+
+pub(super) fn duplicate_scheme_install_warning(
+    conflicts: &[(String, Vec<String>)],
+) -> Option<String> {
+    if conflicts.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = conflicts
+        .iter()
+        .map(|(scheme, ids)| format!("'{scheme}://' ({})", ids.join(", ")))
+        .collect();
+    Some(format!(
+        "Multiple installed apps claim custom URL scheme(s): {}. Deep links may open the wrong app; remove stale bundles with sim uninstall.",
+        parts.join("; ")
+    ))
+}
+
+pub(super) fn unhandled_custom_url_scheme_error(
+    url: &str,
+    before: &Read,
+    after: &Read,
+    installed_handles: Option<bool>,
+) -> Option<String> {
+    let scheme = custom_url_scheme(url)?;
+    if installed_handles == Some(true) {
+        return None;
+    }
+    let on_springboard = |app: &str| app == HOME_SCREEN || app == SYSTEM;
+    if !on_springboard(&after.app) {
+        return None;
+    }
+    let alert_appeared =
+        after.app == SYSTEM && non_status_bar_changed(&before.elements, &after.elements);
+    if alert_appeared {
+        return None;
+    }
+    if installed_handles == Some(false) || on_springboard(&before.app) {
+        return Some(format!(
+            "no installed app handles scheme '{scheme}://'; install the app first with sim install"
+        ));
+    }
+    None
+}
+
+async fn read_non_empty_screen(
+    manager: &SimulatorManager,
+    device: &Device,
+) -> Result<Read, String> {
+    let mut read = read_screen(manager, device).await?;
+    for _ in 0..EMPTY_READS {
+        if !read.elements.is_empty() || is_launching(&read) || near_deadline() {
+            break;
+        }
+        pause(manager.steps().empty).await?;
+        read = read_screen(manager, device).await?;
+    }
+    Ok(read)
+}
+
+async fn resolve_label_tap(
+    manager: &SimulatorManager,
+    agent_id: &str,
+    device: &Device,
+    label: &str,
+) -> Result<(Read, (f64, f64), Element), String> {
+    let mut attempt = 0;
+    loop {
+        let before = read_screen(manager, device).await?;
+        match match_labelled_index(&before.elements, Some(&before.frames), label) {
+            Ok(index) => {
+                let element = before
+                    .elements
+                    .get(index)
+                    .ok_or("element is not on the screen now")?
+                    .clone();
+                let point = before
+                    .frames
+                    .get(index)
+                    .copied()
+                    .map_or(element.center, |frame| visible_center(frame, before.size));
+                return Ok((before, point, element));
+            }
+            Err(failure @ (LabelMatchFailure::Missing | LabelMatchFailure::Offscreen))
+                if attempt < LABEL_WAIT_READS && !near_deadline() =>
+            {
+                let _ = failure;
+                attempt += 1;
+                pause(manager.steps().settle).await?;
+            }
+            Err(failure) => {
+                let numbered = manager.number(agent_id, &before.elements);
+                return Err(label_error_message(failure, &numbered, label));
+            }
+        }
+    }
+}
+
+fn frame_area((_, _, width, height): Frame) -> f64 {
+    width * height
+}
+
+fn frame_contains(outer: Frame, inner: Frame) -> bool {
+    const SLOP: f64 = 1.0;
+    outer.0 - SLOP <= inner.0
+        && outer.1 - SLOP <= inner.1
+        && outer.0 + outer.2 + SLOP >= inner.0 + inner.2
+        && outer.1 + outer.3 + SLOP >= inner.1 + inner.3
+}
+
+fn visible_center((x, y, width, height): Frame, screen: Option<(f64, f64)>) -> (f64, f64) {
+    let Some((screen_width, screen_height)) = screen else {
+        return ((x + width / 2.0).round(), (y + height / 2.0).round());
+    };
+    let left = x.max(0.0);
+    let top = y.max(0.0);
+    let right = (x + width).min(screen_width);
+    let bottom = (y + height).min(screen_height);
+    if right > left && bottom > top {
+        (
+            ((left + right) / 2.0).round(),
+            ((top + bottom) / 2.0).round(),
+        )
+    } else {
+        ((x + width / 2.0).round(), (y + height / 2.0).round())
+    }
+}
+
+enum LabelMatchFailure {
+    Missing,
+    Offscreen,
+    Ambiguous(Vec<usize>),
+}
+
 /// The element `name` labels or identifies. An exact label or identifier wins
 /// over a partial label, and more than one equally good match is an error, so a
 /// tap never lands on an element the agent did not mean.
+#[cfg(all(test, unix))]
 pub(super) fn labelled(elements: &[Numbered], name: &str) -> Result<(f64, f64), String> {
-    let exact = |(_, element): &&Numbered| element.label == name || element.identifier == name;
-    let partial =
-        |(_, element): &&Numbered| element.label.to_lowercase().contains(&name.to_lowercase());
-    let mut matches: Vec<&Numbered> = elements.iter().filter(exact).collect();
-    if matches.is_empty() {
-        matches = elements.iter().filter(partial).collect();
+    let raw: Vec<Element> = elements
+        .iter()
+        .map(|(_, element)| element.clone())
+        .collect();
+    match match_labelled_index(&raw, None, name) {
+        Ok(index) => raw
+            .get(index)
+            .map(|element| element.center)
+            .ok_or_else(|| "element is not on the screen now".into()),
+        Err(failure) => Err(label_error_message(failure, elements, name)),
     }
-    let reachable: Vec<&Numbered> = matches
+}
+
+fn match_labelled_index(
+    elements: &[Element],
+    frames: Option<&[Frame]>,
+    name: &str,
+) -> Result<usize, LabelMatchFailure> {
+    let exact =
+        |(_, element): &(usize, &Element)| element.label == name || element.identifier == name;
+    let needle = name.to_lowercase();
+    let partial = |(_, element): &(usize, &Element)| element.label.to_lowercase().contains(&needle);
+    let mut matches: Vec<usize> = elements
+        .iter()
+        .enumerate()
+        .filter(exact)
+        .map(|(index, _)| index)
+        .collect();
+    if matches.is_empty() {
+        matches = elements
+            .iter()
+            .enumerate()
+            .filter(partial)
+            .map(|(index, _)| index)
+            .collect();
+    }
+    let reachable: Vec<usize> = matches
         .iter()
         .copied()
-        .filter(|(_, element)| !element.offscreen)
+        .filter(|&index| {
+            elements
+                .get(index)
+                .is_some_and(|element| !element.offscreen)
+        })
         .collect();
     match reachable.as_slice() {
-        [(_, element)] => Ok(element.center),
-        [] if !matches.is_empty() => Err(format!(
-            "\"{name}\" is off the screen; scroll it into view, then tap it"
-        )),
-        [] => Err(format!(
+        [only] => return Ok(*only),
+        [] if !matches.is_empty() => return Err(LabelMatchFailure::Offscreen),
+        [] => return Err(LabelMatchFailure::Missing),
+        _ => {}
+    }
+    let enabled: Vec<usize> = reachable
+        .iter()
+        .copied()
+        .filter(|&index| elements.get(index).is_some_and(|element| element.enabled))
+        .collect();
+    let candidates = if !enabled.is_empty() {
+        enabled
+    } else {
+        reachable
+    };
+    if let [only] = candidates.as_slice() {
+        return Ok(*only);
+    }
+    let interactive: Vec<usize> = candidates
+        .iter()
+        .copied()
+        .filter(|&index| {
+            elements
+                .get(index)
+                .is_some_and(|element| INTERACTIVE_ROLES.contains(&element.role.as_str()))
+        })
+        .collect();
+    if let [only] = interactive.as_slice() {
+        return Ok(*only);
+    }
+    let candidates = if !interactive.is_empty() {
+        interactive
+    } else {
+        candidates
+    };
+    if let Some(frames) = frames {
+        if let Some(&innermost) = candidates.iter().min_by(|&&a, &&b| {
+            let area = |index: usize| frames.get(index).copied().map_or(f64::INFINITY, frame_area);
+            area(a).total_cmp(&area(b))
+        }) {
+            if let Some(&target_frame) = frames.get(innermost) {
+                let nested = candidates.iter().all(|&index| {
+                    index == innermost
+                        || frames
+                            .get(index)
+                            .copied()
+                            .is_some_and(|outer| frame_contains(outer, target_frame))
+                });
+                if nested {
+                    return Ok(innermost);
+                }
+            }
+        }
+    }
+    Err(LabelMatchFailure::Ambiguous(candidates))
+}
+
+fn label_error_message(failure: LabelMatchFailure, elements: &[Numbered], name: &str) -> String {
+    match failure {
+        LabelMatchFailure::Offscreen => {
+            format!("\"{name}\" is off the screen; scroll it into view, then tap it")
+        }
+        LabelMatchFailure::Missing => format!(
             "no element on screen is labelled \"{name}\"; it may be scrolled out of view, so scroll and read the screen again"
-        )),
-        several => {
-            let listed: Vec<String> = several.iter().take(5).map(|numbered| line(numbered)).collect();
-            Err(format!(
+        ),
+        LabelMatchFailure::Ambiguous(indices) => {
+            let listed: Vec<String> = indices
+                .iter()
+                .take(5)
+                .filter_map(|&index| elements.get(index).map(line))
+                .collect();
+            format!(
                 "{} elements match \"{name}\": {}; tap one by its number",
-                several.len(),
+                indices.len(),
                 listed.join("; ")
-            ))
+            )
         }
     }
 }
 
 /// Where to tap: an element by its number, or a point.
+#[cfg(all(test, unix))]
 pub(super) fn tap_point(
     elements: &[Numbered],
     index: Option<u64>,
     x: Option<f64>,
     y: Option<f64>,
 ) -> Result<(f64, f64), String> {
+    tap_target(elements, index, x, y).map(|(point, _)| point)
+}
+
+fn tap_target(
+    elements: &[Numbered],
+    index: Option<u64>,
+    x: Option<f64>,
+    y: Option<f64>,
+) -> Result<((f64, f64), Option<&Element>), String> {
     if let Some(index) = index {
         let (_, element) = elements
             .iter()
@@ -1654,10 +3282,10 @@ pub(super) fn tap_point(
                 "element {index} is off the screen; scroll it into view, then read again"
             ));
         }
-        return Ok(element.center);
+        return Ok((element.center, Some(element)));
     }
     match (x, y) {
-        (Some(x), Some(y)) => Ok((x, y)),
+        (Some(x), Some(y)) => Ok(((x, y), None)),
         _ => Err("give an element number, a label, or both x and y".into()),
     }
 }

@@ -63,7 +63,6 @@ struct TranscriptRow: View {
     var body: some View {
         let look = entry.look
         VStack(alignment: .leading, spacing: 0) {
-            if let worktree = look.worktree { WorktreeLine(worktree: worktree) }
             if let line = look.team, let id = look.teamId {
                 TeamFoldLine(
                     line: line, open: look.teamOpen, all: look.teamAll, onToggle: { context.actions.toggleRun(id) },
@@ -83,20 +82,28 @@ struct TranscriptRow: View {
 struct TranscriptMessage: View {
     @Environment(\.palette) private var palette
     @Environment(TranscriptContext.self) private var context
+    @Environment(\.crew) private var crew
     let message: ChatMessage
     var look = RowLook()
 
     var body: some View {
         if let letters = message.letters, !letters.isEmpty {
-            Letters(message: message, letters: letters, strip: look.strip)
-                .contentShape(Rectangle())
-                .onTapGesture { tap() }
+            Letters(
+                message: message, letters: letters, strip: look.strip, followsTeamLetter: look.followsTeamLetter
+            )
+            .environment(\.crew, crew?.naming(message.named ?? []))
+            .contentShape(Rectangle())
+            .onTapGesture { tap() }
         } else if message.role == .user {
             UserMessage(message: message, look: look, tap: tap)
         } else {
             VStack(alignment: .leading, spacing: 0) {
-                Parts(id: message.id, parts: shownParts, live: look.live, restored: context.leftOut[message.id])
-                    .environment(\.whyChips, WhyLink.chips(message.chips ?? [], here: context.agentId))
+                Parts(
+                    id: message.id, parts: shownParts, apart: apart, live: look.live,
+                    restored: context.leftOut[message.id]
+                )
+                .environment(\.whyChips, WhyLink.chips(message.chips ?? [], here: context.agentId))
+                .environment(\.crew, crew?.naming(message.named ?? []))
                 if !look.live { LeftOutLine(message: message) }
                 if let strip = look.strip { StripView(strip: strip, mine: false) }
             }
@@ -111,6 +118,12 @@ struct TranscriptMessage: View {
         return message.parts.enumerated().filter { kept.contains($0.offset) }.map(\.element)
     }
 
+    /// The parts a closed turn's reply draws apart from its calls, as the messages it sent are.
+    private var apart: Set<String> {
+        guard message.team == nil, let fold = message.fold else { return [] }
+        return Set(message.parts.enumerated().filter { fold.shown.contains($0.offset) }.map(\.element.id))
+    }
+
     private func tap() {
         Haptics.select()
         context.actions.tap(message)
@@ -119,7 +132,10 @@ struct TranscriptMessage: View {
 
 private struct UserMessage: View {
     @Environment(\.palette) private var palette
+    @Environment(\.crew) private var crew
+    @Environment(\.displayScale) private var scale
     @Environment(TranscriptContext.self) private var context
+    @State private var thumbs: [String: UIImage] = [:]
     let message: ChatMessage
     let look: RowLook
     let tap: () -> Void
@@ -132,6 +148,10 @@ private struct UserMessage: View {
         }
         let text = typed.map(\.text).joined(separator: "\n\n")
         let spans = message.spans ?? []
+        let imagePaths = spans.compactMap { span -> String? in
+            guard span.chip?.kind == .image, let path = span.chip?.carried, !path.isEmpty else { return nil }
+            return path
+        }
         let context = (message.context ?? []).filter { item in !spans.contains { $0.chip?.carried == item.uri } }
         let attachments = message.attachments ?? []
         VStack(alignment: .trailing, spacing: 0) {
@@ -140,8 +160,9 @@ private struct UserMessage: View {
             if look.editing {
                 MessageEditor(rowId: message.id, text: text)
             } else if !text.isEmpty || (attachments.isEmpty && context.isEmpty) {
-                Text(words(text: text, spans: spans, typed: typed))
+                FileGlyph.text(words(text: text, spans: spans, typed: typed), ink: palette.inkDim, scale: scale)
                     .sentWords(palette)
+                    .pillRenderer(palette: palette)
                     .textSelection(.enabled)
                     .mineBubble(palette, failed: failed)
                     .opacity(look.unsent?.state == .sending ? 0.7 : 1)
@@ -180,21 +201,62 @@ private struct UserMessage: View {
         .frame(maxWidth: .infinity, alignment: .trailing)
         .padding(.top, look.followsOwn ? 4 : 20)
         .padding(.bottom, look.followedByOwn ? 0 : 10)
+        .task(id: imagePaths) {
+            guard let core = self.context.core else { return }
+            for path in imagePaths where thumbs[path] == nil {
+                guard let file = await HostFiles.shared.read(core: core, path: path) else { continue }
+                if let image = await Task.detached(operation: { UIImage.thumbnail(of: file, pixels: 96) }).value {
+                    thumbs[path] = image
+                }
+            }
+        }
     }
 
+    @MainActor
     private func words(text: String, spans: [SentSpan], typed: [ChatPart.Text]) -> AttributedString {
         if let finding = context.finding { return finding.marked(typed, palette: palette) }
         guard !spans.isEmpty else { return AttributedString(text) }
         var out = AttributedString()
         for span in spans {
-            if let chip = span.chip {
-                var run = AttributedString(chip.label)
-                run.foregroundColor = palette.accent
-                run.backgroundColor = palette.active
-                out += run
-            } else {
+            guard let chip = span.chip, chip.kind != .other else {
                 out += AttributedString(span.text)
+                continue
             }
+            let (key, title) = PillWords.words(kind: chip.kind, label: chip.label)
+            let mark: AttributedString
+            var link: URL?
+            switch chip.kind {
+            case .image:
+                if let path = chip.carried, let thumb = thumbs[path] {
+                    mark = FileGlyph.thumbnail(key: "sent:\(path)", image: thumb, size: 14)
+                } else {
+                    mark = FileGlyph.mark(icon: "IconImage", size: 12, tint: palette.tertiary)
+                }
+                if let path = chip.carried { link = TranscriptLink.file(path) }
+            case .agent:
+                let agentId = PillWords.agentId(from: chip.carried)
+                if let known = crew?.agent(agentId) {
+                    mark = FileGlyph.agent(known, accent: palette.accent, size: 13)
+                } else {
+                    mark = FileGlyph.mark(icon: "IconAgent", size: 12, tint: palette.tertiary)
+                }
+                if let agentId { link = AgentChip.url(agentId: agentId) }
+            default:
+                mark = FileGlyph.mark(icon: PillWords.icon(for: chip.kind), size: 12, tint: palette.tertiary)
+            }
+            var run = AttributedString("\u{2009}") + mark + AttributedString("\u{2009}\(key)")
+            run.font = Theme.ui(12.5, .medium)
+            run.foregroundColor = palette.ink
+            if let title {
+                var secondary = AttributedString(" \(title)")
+                secondary.font = Theme.ui(12.5)
+                secondary.foregroundColor = palette.secondary
+                run += secondary
+            }
+            run += AttributedString("\u{2009}")
+            run.backgroundColor = palette.active
+            if let link { run.link = link }
+            out += PillSpan.wrap(run)
         }
         return out
     }
@@ -251,33 +313,35 @@ private struct Letters: View {
     let message: ChatMessage
     let letters: [AgentLetter]
     let strip: Strip?
+    let followsTeamLetter: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            ForEach(LetterGroup.of(letters), id: \.at) { group in
-                switch group.kind {
+        let grouped = Self.annotatedGroups(letters, followsTeamLetter: followsTeamLetter)
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(grouped, id: \.group.at) { item in
+                switch item.group.kind {
                 case .answers(let answers):
                     let first = answers[0]
                     AnsweredQuestions(
                         agentId: first.agentId ?? "", cli: first.cli,
                         asker: first.agentId == context.agentId ? nil : first.name,
-                        answers: answers.map {
+                        answers: answers.enumerated().map { offset, letter in
                             Answered(
-                                question: $0.question ?? "", answer: $0.text, secret: $0.secret ?? false,
-                                files: $0.attachments ?? [])
+                                id: "\(message.id)/letter/\(item.group.at + offset)/question",
+                                question: letter.question ?? "", questionTree: letter.questionTree,
+                                answer: letter.text, secret: letter.secret ?? false,
+                                files: letter.attachments ?? [])
                         })
                 case .letter(let letter):
                     if let trigger = letter.trigger {
-                        FiredTrigger(id: "\(message.id)/letter/\(group.at)", fired: trigger, at: message.sentAt)
+                        FiredTrigger(id: "\(message.id)/letter/\(item.group.at)", fired: trigger, at: message.sentAt)
                     } else {
-                        From(at: message.sentAt) {
-                            AgentFaceView(agentId: letter.agentId, provider: letter.cli, size: 17)
-                            Text("@\(letter.name)").font(Theme.ui(12.5, .semibold)).foregroundStyle(palette.ink)
-                                .lineLimit(1)
+                        From(at: message.sentAt, separated: item.separated) {
+                            SenderPill(agentId: letter.agentId, provider: letter.cli, name: letter.name, size: 12.5)
                         } content: {
                             LongText(
-                                id: "\(message.id)/letter/\(group.at)", text: letter.text, md: letter.tree, live: false,
-                                style: ProseStyle(size: 14, lineHeight: 22, color: palette.ink))
+                                id: "\(message.id)/letter/\(item.group.at)", text: letter.text, md: letter.tree,
+                                live: false, style: ProseStyle(size: 14, lineHeight: 22, color: palette.ink))
                         }
                     }
                 }
@@ -289,8 +353,31 @@ private struct Letters: View {
                         text: letters.map(\.text).joined(separator: "\n\n")), mine: false)
             }
         }
-        .padding(.top, 14)
+        .padding(.top, followsTeamLetter ? 6 : 10)
         .padding(.bottom, 6)
+    }
+
+    private struct AnnotatedGroup {
+        let group: LetterGroup
+        let separated: Bool
+    }
+
+    private static func annotatedGroups(_ letters: [AgentLetter], followsTeamLetter: Bool) -> [AnnotatedGroup] {
+        var prevWasMessage = followsTeamLetter
+        return LetterGroup.of(letters).map { group in
+            switch group.kind {
+            case .answers:
+                prevWasMessage = false
+                return AnnotatedGroup(group: group, separated: false)
+            case .letter(let letter) where letter.trigger != nil:
+                prevWasMessage = false
+                return AnnotatedGroup(group: group, separated: false)
+            case .letter:
+                let separated = prevWasMessage
+                prevWasMessage = true
+                return AnnotatedGroup(group: group, separated: separated)
+            }
+        }
     }
 }
 
@@ -324,18 +411,21 @@ private struct LetterGroup {
 struct Parts: View {
     let id: String
     let parts: [ChatPart]
+    var apart: Set<String> = []
     let live: Bool
     /// Text parts' trees with what was left out of them back in place, by part, while the reader shows it.
     var restored: [String: PartTree]? = nil
 
     var body: some View {
-        let groups = PartGroup.of(parts)
+        let groups = PartGroup.of(parts, apart: apart)
         VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
                 let last = live && index == groups.count - 1
                 switch group {
                 case .tools(let first, let tools):
                     ToolGroup(id: "\(id)/\(first)", parts: tools, live: last)
+                case .pages(_, let pages):
+                    PageCard(pages: pages)
                 case .part(let part):
                     PartView(part: part, last: last, restored: restored)
                         .padding(.top, index > 0 && part.isText ? 10 : 0)
@@ -384,10 +474,12 @@ private struct PartView: View {
             AgentNoticeLine(notice: notice.notice)
         case .account(let account):
             AccountLine(move: account.move)
-        case .rotation, .contextHandoff:
+        case .contextHandoff(let handoff):
+            ContextHandoffLine(handoff: handoff.handoff)
+        case .rotation:
             EmptyView()
         case .tool(let tool):
-            if let page = tool.page { PageCard(page: page) }
+            if let sent = tool.sent { SentLine(id: tool.id, row: tool.tool.row, sent: sent) }
         case .unknown:
             EmptyView()
         }
@@ -509,33 +601,93 @@ struct WorkSummary: View {
     }
 }
 
+/// A message an agent sent others at the end of its turn, as on the Mac: one line a tap opens onto what it said.
+private struct SentLine: View {
+    @Environment(\.palette) private var palette
+    @Environment(TranscriptContext.self) private var context
+    let id: String
+    let row: ToolRow
+    let sent: PartTree
+
+    var body: some View {
+        let open = context.folds.isOpen("sent/\(id)", false)
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                Haptics.select()
+                withAnimation(.easeOut(duration: 0.16)) {
+                    context.folds.set("sent/\(id)", !open)
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    FoldChevron(open: open)
+                    Text("Sent to").font(Theme.ui(12.5, .semibold)).foregroundStyle(palette.ink).fixedSize()
+                    if let agents = row.agents, !agents.isEmpty {
+                        AgentPills(row: row, agents: agents)
+                    } else {
+                        Text(row.target).font(Theme.ui(12.5)).foregroundStyle(palette.ink).lineLimit(1)
+                    }
+                    Text(row.detail ?? "").font(Theme.ui(12.5)).foregroundStyle(palette.inkDim).lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .layoutPriority(-1)
+                }
+                .frame(height: 28)
+                .padding(.horizontal, 6)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(ActiveFill(radius: 6))
+            .padding(.horizontal, -6)
+            .accessibilityLabel(
+                String(localized: "Sent to \(row.target)") + (row.detail.map { ". \($0)" } ?? "")
+            )
+            .accessibilityValue(open ? "expanded" : "collapsed")
+            if open {
+                LetterFrame {
+                    LongText(
+                        id: id, text: "", md: sent, live: false,
+                        style: ProseStyle(size: 14, lineHeight: 22, color: palette.ink)
+                    )
+                }
+                .padding(.top, 6)
+            }
+        }
+        .padding(.top, 6)
+        .padding(.bottom, 2)
+    }
+}
+
+private struct FoldChevron: View {
+    @Environment(\.palette) private var palette
+    let open: Bool
+
+    var body: some View {
+        IconView(icon: Icons.chevron, size: 10)
+            .foregroundStyle(palette.ink.mixed(with: palette.inkDim, 0.6))
+            .opacity(0.7)
+            .rotationEffect(.degrees(open ? 90 : 0))
+    }
+}
+
 /// The one line a run of messages between agents folds to, as on the Mac: a tap opens it where it is.
 struct TeamFoldLine: View {
     @Environment(\.palette) private var palette
+    @Environment(\.crew) private var crew
     let line: TeamLine
     let open: Bool
     let all: Bool
     let onToggle: () -> Void
     let onAll: () -> Void
 
-    private var words: (String, Bool) {
-        guard let need = line.need else { return (line.latest.map { "@\($0.name): \($0.text)" } ?? "", false) }
-        let name = "@\(need.name)"
-        let said: String =
-            switch need.kind {
-            case .asks:
-                need.text.map { String(localized: "\(name) asks: \($0)") }
-                    ?? String(localized: "\(name) has a question")
-            case .waits: need.text.map { "\(name): \($0)" } ?? String(localized: "\(name) waits on you")
-            case .failed:
-                need.text.map { String(localized: "\(name) failed: \($0)") } ?? String(localized: "\(name) failed")
-            default: String(localized: "\(name) stopped")
-            }
-        return (said, true)
-    }
-
     var body: some View {
-        let (said, wanting) = words
+        let latest = line.latest
+        let latestId = latest?.agentId.flatMap { $0.isEmpty ? nil : $0 }
+        let alone = latestId != nil && line.agents.count == 1 && line.more == 0
+        let said: String =
+            if let latest {
+                latestId != nil ? latest.text : "@\(latest.name): \(latest.text)"
+            } else {
+                ""
+            }
+        let spoken = latest.map { "@\($0.name): \($0.text)" } ?? ""
         let count = line.messages == 1 ? String(localized: "1 message") : String(localized: "\(line.messages) messages")
         VStack(alignment: .leading, spacing: 0) {
             Button {
@@ -543,21 +695,26 @@ struct TeamFoldLine: View {
                 onToggle()
             } label: {
                 HStack(spacing: 6) {
-                    IconView(icon: Icons.chevron, size: 10)
-                        .foregroundStyle(palette.ink.mixed(with: palette.inkDim, 0.6))
-                        .opacity(0.7)
-                        .rotationEffect(.degrees(open ? 90 : 0))
-                    HStack(spacing: 2) {
-                        ForEach(Array(line.agents.enumerated()), id: \.offset) { _, agent in
-                            AgentFaceView(agentId: agent.agentId, provider: agent.cli, size: 16)
-                        }
-                        if line.more > 0 {
-                            Text("+\(line.more)").font(Theme.ui(11)).foregroundStyle(palette.inkDim).padding(
-                                .leading, 2)
+                    FoldChevron(open: open)
+                    if !alone, !line.agents.isEmpty || line.more > 0 {
+                        HStack(spacing: 2) {
+                            ForEach(Array(line.agents.enumerated()), id: \.offset) { _, agent in
+                                let known = crew?.agent(agent.agentId)
+                                AgentFaceView(
+                                    agentId: agent.agentId, provider: agent.cli, chief: known?.chief == true, size: 15)
+                            }
+                            if line.more > 0 {
+                                Text("+\(line.more)").font(Theme.ui(11)).foregroundStyle(palette.inkDim).padding(
+                                    .leading, 2)
+                            }
                         }
                     }
-                    Text(count).font(Theme.ui(12.5, .semibold)).foregroundStyle(palette.ink)
-                    Text(said).font(Theme.ui(12.5)).foregroundStyle(wanting ? palette.danger : palette.inkDim)
+                    Text(count).font(Theme.ui(12.5, .semibold)).foregroundStyle(palette.ink).fixedSize()
+                    if let latest, let latestId {
+                        let cli = line.agents.first { $0.agentId == latestId }?.cli ?? ""
+                        SenderPill(agentId: latestId, provider: cli, name: latest.name, size: 12)
+                    }
+                    Text(said).font(Theme.ui(12.5)).foregroundStyle(palette.inkDim)
                         .lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     if let took = line.took {
@@ -570,7 +727,7 @@ struct TeamFoldLine: View {
             }
             .buttonStyle(ActiveFill(radius: 6))
             .padding(.horizontal, -6)
-            .accessibilityLabel("\(count). \(said)")
+            .accessibilityLabel("\(count). \(spoken)")
             .accessibilityValue(open ? "expanded" : "collapsed")
             if open, !all, line.earlier > 0 {
                 Button(action: onAll) {

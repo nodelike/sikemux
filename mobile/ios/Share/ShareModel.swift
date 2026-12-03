@@ -1,4 +1,5 @@
 import LinkPresentation
+import LocalAuthentication
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -15,6 +16,7 @@ private let picturesShown = 4
 final class ShareModel: ObservableObject {
     enum Phase {
         case loading
+        case locked
         case ready
         case sending(Double)
         case done(title: String, detail: String)
@@ -30,10 +32,11 @@ final class ShareModel: ObservableObject {
     @Published var thumbnails: [UIImage] = []
     /// Called once the confirmation has shown, to close the sheet.
     var onFinish: (() -> Void)?
-    private(set) var chats: [ShareSnapshot.Chat] = []
-    private(set) var newChat: ShareSnapshot.NewChat?
+    private(set) var chiefs: [ShareSnapshot.Chief] = []
     private var upload: StashUpload?
     private var lastSend: (() -> Void)?
+    private var pendingInputs: [NSExtensionItem] = []
+    private var authenticating = false
     private let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 
     var tooBig: [String] {
@@ -58,8 +61,41 @@ final class ShareModel: ObservableObject {
             return
         }
         self.upload = upload
-        chats = snapshot.chats
-        newChat = snapshot.newChat
+        chiefs = snapshot.locked ? [] : snapshot.chiefs
+        if snapshot.locked {
+            pendingInputs = inputs
+            phase = .locked
+            await unlock()
+            return
+        }
+        await finishLoad(inputs)
+    }
+
+    func unlock() async {
+        guard case .locked = phase, !authenticating else { return }
+        authenticating = true
+        let passed = await Self.authenticate()
+        authenticating = false
+        guard passed else { return }
+        let inputs = pendingInputs
+        pendingInputs = []
+        phase = .loading
+        await finishLoad(inputs)
+    }
+
+    private static func authenticate() async -> Bool {
+        let context = LAContext()
+        do {
+            return try await context.evaluatePolicy(
+                .deviceOwnerAuthentication, localizedReason: String(localized: "Unlock Sikemux"))
+        } catch let error as LAError where error.code == .passcodeNotSet || error.code == .biometryNotEnrolled {
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func finishLoad(_ inputs: [NSExtensionItem]) async {
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         } catch {
@@ -102,22 +138,19 @@ final class ShareModel: ObservableObject {
         }
     }
 
-    func toChat(_ chat: ShareSnapshot.Chat) {
-        send(
-            to: StashTarget(hostKey: chat.host, chatId: chat.chatId),
-            done: (
-                chat.name.map { String(localized: "Added to @\($0)'s draft") }
-                    ?? String(localized: "Added to the chat's draft"),
-                String(localized: "Unsent, on \(chat.hostName)")
-            ))
+    /// Whether two listed chiefs share this project name, so the host tells them apart.
+    func showHost(for chief: ShareSnapshot.Chief) -> Bool {
+        chiefs.filter { $0.project == chief.project }.count > 1
     }
 
-    func toNewChat(_ chat: ShareSnapshot.NewChat) {
+    func toChief(_ chief: ShareSnapshot.Chief) {
+        let detail =
+            showHost(for: chief)
+            ? String(localized: "Unsent, in \(chief.project) on \(chief.hostName)")
+            : String(localized: "Unsent, in \(chief.project)")
         send(
-            to: StashTarget(hostKey: chat.host, projectPath: chat.projectPath, newChat: true),
-            done: (
-                String(localized: "In a new chat in \(chat.project)"), String(localized: "Unsent, on \(chat.hostName)")
-            ))
+            to: StashTarget(hostKey: chief.host, chatId: chief.chatId),
+            done: (String(localized: "Added to @Chief's draft"), detail))
     }
 
     func toStash() {
@@ -125,6 +158,8 @@ final class ShareModel: ObservableObject {
     }
 
     func cleanUp() {
+        upload?.invalidate()
+        upload = nil
         do {
             try FileManager.default.removeItem(at: folder)
         } catch {

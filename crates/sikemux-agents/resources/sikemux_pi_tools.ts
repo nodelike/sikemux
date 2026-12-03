@@ -162,6 +162,17 @@ const TOOL_PERMISSION = "sikemux-tool-permission";
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls", "tool_search"]);
 const SIKEMUX_TOOL_PREFIX = "mcp__sikemux-tools__";
 
+function runsCommand(tool: string, input: Record<string, unknown>): boolean {
+  switch (tool.slice(SIKEMUX_TOOL_PREFIX.length)) {
+    case "process_start":
+      return true;
+    case "trigger_add":
+      return typeof input.check === "string";
+    default:
+      return false;
+  }
+}
+
 /**
  * Pi leaves permissions to its extensions. A chat starts Pi with the mode in
  * its environment, which a terminal does not, where Pi runs as it always has.
@@ -178,7 +189,8 @@ function askBeforeTools(pi: ExtensionAPI, initial: string): void {
     if (
       mode === "bypass" ||
       READ_ONLY_TOOLS.has(event.toolName) ||
-      event.toolName.startsWith(SIKEMUX_TOOL_PREFIX)
+      (event.toolName.startsWith(SIKEMUX_TOOL_PREFIX) &&
+        !runsCommand(event.toolName, event.input))
     )
       return;
     const allowed = await ctx.ui.confirm(
@@ -243,12 +255,16 @@ export default async function sikemuxBrowser(pi: ExtensionAPI): Promise<void> {
   }
 
   const client = new McpClient(command, args);
+  let instructions = "";
   try {
-    await client.request("initialize", {
+    const initialized = await client.request("initialize", {
       protocolVersion: "2025-03-26",
       capabilities: {},
       clientInfo: { name: "sikemux-pi", version: "1" },
     });
+    if (typeof initialized.instructions === "string") {
+      instructions = initialized.instructions.trim();
+    }
     client.notify("notifications/initialized");
     const listed = await client.request("tools/list");
     const tools = Array.isArray(listed.tools) ? listed.tools : [];
@@ -301,6 +317,11 @@ export default async function sikemuxBrowser(pi: ExtensionAPI): Promise<void> {
       `[sikemux-tools] ${error instanceof Error ? error.message : String(error)}`,
     );
     return;
+  }
+  if (instructions) {
+    pi.on("before_agent_start", (event) => ({
+      systemPrompt: `${event.systemPrompt}\n\n${instructions}`,
+    }));
   }
   pi.on("session_shutdown", async () => client.stop());
 }

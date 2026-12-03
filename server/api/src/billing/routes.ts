@@ -6,11 +6,10 @@ import type {
   Invoice,
   InvoiceList,
   PaddleCheckout,
-  SeatPause,
   Subscription,
 } from "@sikemux/protocol";
 import { Hono, type Context } from "hono";
-import { sql, type Kysely, type Selectable, type Transaction } from "kysely";
+import { sql, type Kysely, type Selectable } from "kysely";
 
 import { audit, type AuditAction } from "../audit.ts";
 import { holdStanding, requireIdentity, type AuthEnv } from "../auth.ts";
@@ -27,12 +26,13 @@ import {
 import { perUser } from "../limits.ts";
 import type { Logger } from "../log.ts";
 import { orgRole } from "../orgs/roles.ts";
+import { orgBody } from "../orgs/shared.ts";
 import { requireBillingAccess } from "./access.ts";
 import { allowance } from "./allowance.ts";
 import { applyProviderEvents } from "./apply.ts";
 import { openerRole, refusal } from "./checks.ts";
 import { ownCustomer } from "./customers.ts";
-import { makeDueCalls, takeCancelTurn } from "./calls.ts";
+import { makeDueCalls, withCancelTurn } from "./calls.ts";
 import { CATALOG, product, unitPrice } from "./catalog.ts";
 import {
   heldSubscription,
@@ -44,16 +44,14 @@ import { PaddleProvider } from "./paddle.ts";
 import {
   askRefund,
   planRefund,
+  planRefunds,
   refundPending,
+  refundTargetKey,
   type PlanRefund,
 } from "./refunds.ts";
-import {
-  checkSeatPauses,
-  seatIncludesPro,
-  seatPauseOf,
-  seatsIncludingPro,
-} from "./seat-pause.ts";
 import { lockSeats, seatsHeld } from "./seats.ts";
+import { moveToPreview } from "./move-to-preview.ts";
+import { mayUseTeam, requireTeam } from "./team.ts";
 import { StandInProvider } from "./stand-in.ts";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -121,15 +119,13 @@ export function billingProviderRoutes({
 function subscriptionBody(
   row: SubscriptionRow,
   refund: PlanRefund,
-  seatPause: SeatPause | undefined,
 ): Subscription {
   return {
     id: row.id,
     product: row.product,
     interval: row.interval,
     quantity: row.quantity,
-    status:
-      row.status !== "paused" ? row.status : seatPause ? "active" : "lapsed",
+    status: row.status !== "paused" ? row.status : "lapsed",
     currentPeriodEnd: row.current_period_end.toISOString(),
     cancelAtPeriodEnd: row.cancel_at_period_end,
     startedAt: row.started_at.toISOString(),
@@ -150,7 +146,6 @@ function subscriptionBody(
     ...(refund.amount && (refund.until || refund.requestedAt)
       ? { refundAmount: refund.amount }
       : {}),
-    ...(seatPause ? { seatPause } : {}),
   };
 }
 
@@ -169,7 +164,7 @@ async function subscriptionWithRefund(
           row.customer_id,
           row.provider_subscription_id,
         );
-  return subscriptionBody(row, refund, await seatPauseOf(db, row));
+  return subscriptionBody(row, refund);
 }
 
 function customersOf(db: Kysely<Tables>, payer: Payer) {
@@ -221,7 +216,10 @@ export function billingRoutes({
     } satisfies PaddleCheckout);
   });
 
-  app.use(requireIdentity(verifier, db), requireBillingAccess(db, live));
+  app.use(requireIdentity(verifier, db));
+  if (live) app.get("/catalog", (c) => c.json(CATALOG));
+  else app.get("/catalog", requireTeam(db, live), (c) => c.json(CATALOG));
+  app.use(requireBillingAccess(db, live));
 
   /** The payer a request is about: the person, or with `orgId`, an org they own. */
   const payerOf = async (
@@ -326,7 +324,7 @@ export function billingRoutes({
     await makeDueCalls(db, ready, c.get("log"));
   };
 
-  /** The payer's plan that has not ended, Pro or Team, as the provider acts on it. */
+  /** The payer's open subscription, preferring Team over Shed boxes, as the provider acts on it. */
   const openPlanOf = async (
     payer: Payer,
     userId: string,
@@ -345,7 +343,7 @@ export function billingRoutes({
       .select("billing_customers.provider_customer_id")
       .where("billing_customers.provider", "=", ready.name)
       .where("subscriptions.status", "!=", "ended")
-      .where("subscriptions.product", "in", ["pro", "team"])
+      .orderBy((eb) => eb("subscriptions.product", "!=", "team"))
       .orderBy("subscriptions.started_at", "desc")
       .executeTakeFirst();
     return row ? heldSubscription(row, row.provider_customer_id) : null;
@@ -410,8 +408,6 @@ export function billingRoutes({
     return invoiceBody(row, refund?.until);
   };
 
-  app.get("/catalog", (c) => c.json(CATALOG));
-
   app.get("/", async (c) => {
     const payer = await payerOf(c, c.req.query("org"));
     const { userId } = c.get("identity");
@@ -442,11 +438,29 @@ export function billingRoutes({
       return customer?.paid_by ? "another_owner" : "departed";
     };
     const paidBy = planPayer();
-    const body: BillingOverview = {
-      allowance: await allowance(db, payer, { live }),
-      subscriptions: await Promise.all(
-        rows.map((row) => subscriptionWithRefund(db, provider?.name, row)),
+    const activeRows = rows.filter((row) => row.status !== "ended");
+    const [ownAllowance, refunds] = await Promise.all([
+      allowance(db, payer, { live }),
+      planRefunds(
+        db,
+        provider?.name,
+        activeRows.map((row) => ({
+          customerId: row.customer_id,
+          providerSubscriptionId: row.provider_subscription_id,
+        })),
       ),
+    ]);
+    const body: BillingOverview = {
+      allowance: ownAllowance,
+      subscriptions: rows.map((row) => {
+        const refund =
+          row.status === "ended"
+            ? { covers: [] }
+            : (refunds.get(
+                refundTargetKey(row.customer_id, row.provider_subscription_id),
+              ) ?? { covers: [] });
+        return subscriptionBody(row, refund);
+      }),
       live,
       canBuy: provider !== null && (paidBy === null || paidBy === "you"),
       ...(paidBy ? { payer: paidBy } : {}),
@@ -461,10 +475,10 @@ export function billingRoutes({
     const payer = await payerOf(c, request.orgId);
     const { userId } = c.get("identity");
     const sold = product(request.product);
-    if (sold.payer === "person" && "orgId" in payer)
-      throw badRequest(`${sold.name} is bought by a person, not an org.`);
     if (sold.payer === "org" && "userId" in payer)
       throw badRequest(`${sold.name} is bought for an org: send its orgId.`);
+    if (sold.payer === "org" && !(await mayUseTeam(db, userId)))
+      throw forbidden("Team isn't open to your account now.");
     const unit = unitPrice(sold.id, request.interval);
     if (!unit)
       throw badRequest(`${sold.name} is not sold by the ${request.interval}.`);
@@ -473,82 +487,89 @@ export function billingRoutes({
         `${sold.name} is sold up to ${sold.maxQuantity} at once.`,
       );
 
-    const customer = await db.transaction().execute(async (trx) => {
-      await holdStanding(trx, userId);
-      const values =
-        "userId" in payer
-          ? { user_id: payer.userId, provider: ready.name }
-          : { org_id: payer.orgId, provider: ready.name };
-      await trx
-        .insertInto("billing_customers")
-        .values(values)
-        .onConflict((oc) => oc.doNothing())
-        .execute();
-      const orgId = "orgId" in payer ? payer.orgId : null;
-      const role = await openerRole(trx, orgId, userId);
-      const found = await customersOf(trx, payer)
-        .select(["id", "paid_by"])
-        .where("provider", "=", ready.name)
-        .forUpdate()
-        .executeTakeFirstOrThrow();
-      const refused = await refusal(trx, {
-        customerId: found.id,
-        orgId,
-        paidBy: found.paid_by,
-        openedBy: userId,
-        openerRole: role,
-        product: sold.id,
-        quantity: request.quantity,
-      });
-      if (refused) throw new ApiFailure(409, "conflict", refused);
-      if (sold.kind === "plan") {
-        const holding = await trx
-          .selectFrom("subscriptions")
-          .select("id")
-          .where("customer_id", "=", found.id)
-          .where("product", "=", sold.id)
-          .where("status", "<>", "ended")
-          .executeTakeFirst();
-        if (holding)
-          throw new ApiFailure(
-            409,
-            "conflict",
-            `This already holds ${sold.name}; change that subscription instead.`,
-          );
-      }
-      return found;
-    });
-
-    const providerCustomerId = await ownCustomer(
-      db,
-      ready,
-      clerk,
-      c.get("log"),
-      userId,
-    );
-    const checkout = await ready.checkout({
-      providerCustomerId,
-      product: sold.id,
-      interval: request.interval,
-      quantity: request.quantity,
-      unit,
-      returnUrl: `${appOrigin}/billing`,
-    });
-    await db.transaction().execute(async (trx) => {
-      await holdStanding(trx, userId);
-      await trx
-        .insertInto("billing_checkouts")
-        .values({
-          provider: ready.name,
-          provider_checkout_id: checkout.providerCheckoutId,
-          customer_id: customer.id,
-          opened_by: userId,
-          provider_customer_id: providerCustomerId,
+    const checkoutKey =
+      "userId" in payer
+        ? `checkout:user:${payer.userId}`
+        : `checkout:org:${payer.orgId}`;
+    const { customer, checkout } = await inTurn(checkoutKey, async () => {
+      const customer = await db.transaction().execute(async (trx) => {
+        await holdStanding(trx, userId);
+        const values =
+          "userId" in payer
+            ? { user_id: payer.userId, provider: ready.name }
+            : { org_id: payer.orgId, provider: ready.name };
+        await trx
+          .insertInto("billing_customers")
+          .values(values)
+          .onConflict((oc) => oc.doNothing())
+          .execute();
+        const orgId = "orgId" in payer ? payer.orgId : null;
+        const role = await openerRole(trx, orgId, userId);
+        const found = await customersOf(trx, payer)
+          .select(["id", "paid_by"])
+          .where("provider", "=", ready.name)
+          .forUpdate()
+          .executeTakeFirstOrThrow();
+        const refused = await refusal(trx, {
+          customerId: found.id,
+          orgId,
+          paidBy: found.paid_by,
+          openedBy: userId,
+          openerRole: role,
           product: sold.id,
-          interval: request.interval,
           quantity: request.quantity,
-        })
-        .execute();
+        });
+        if (refused) throw new ApiFailure(409, "conflict", refused);
+        if (sold.kind === "plan") {
+          const holding = await trx
+            .selectFrom("subscriptions")
+            .select("id")
+            .where("customer_id", "=", found.id)
+            .where("product", "=", sold.id)
+            .where("status", "<>", "ended")
+            .executeTakeFirst();
+          if (holding)
+            throw new ApiFailure(
+              409,
+              "conflict",
+              `This already holds ${sold.name}; change that subscription instead.`,
+            );
+        }
+        return found;
+      });
+
+      const providerCustomerId = await ownCustomer(
+        db,
+        ready,
+        clerk,
+        c.get("log"),
+        userId,
+      );
+      const checkout = await ready.checkout({
+        providerCustomerId,
+        product: sold.id,
+        interval: request.interval,
+        quantity: request.quantity,
+        unit,
+        returnUrl: `${appOrigin}/billing`,
+      });
+      await db.transaction().execute(async (trx) => {
+        await holdStanding(trx, userId);
+        await trx
+          .insertInto("billing_checkouts")
+          .values({
+            provider: ready.name,
+            provider_checkout_id: checkout.providerCheckoutId,
+            customer_id: customer.id,
+            opened_by: userId,
+            provider_customer_id: providerCustomerId,
+            product: sold.id,
+            interval: request.interval,
+            quantity: request.quantity,
+          })
+          .execute();
+      });
+      return { customer, checkout };
     });
     await audit(db, {
       userId,
@@ -581,15 +602,8 @@ export function billingRoutes({
       throw new ApiFailure(
         409,
         "conflict",
-        row.paused_for_seat_at
-          ? "This plan is paused while a seat includes Pro, so it can't change."
-          : "This plan is paused, so it can't change.",
+        "This plan is paused, so it can't change.",
       );
-    if (row.user_id !== null && row.product === "pro") {
-      const seats = await seatsIncludingPro(db, row.user_id);
-      if (seats.length)
-        throw new ApiFailure(409, "conflict", seatIncludesPro(seats));
-    }
     const subscription = heldSubscription(row, row.provider_customer_id);
     const paid = await ready.paid(subscription);
     const next = {
@@ -740,7 +754,7 @@ export function billingRoutes({
         return asked;
       };
       const { row, next, same, when } = await inTurn(
-        c.req.param("subscriptionId") ?? "",
+        `sub:${c.req.param("subscriptionId") ?? ""}`,
         take,
       );
       const { userId } = c.get("identity");
@@ -766,94 +780,43 @@ export function billingRoutes({
       perUser(limiter, "billing-change", 20),
       async (c) => {
         const ready = needProvider(provider);
-        const row = await subscriptionFor(c);
-        if (!cancel) {
-          requirePayer(c, row);
-          await refusePending(row);
-        }
-        const { userId } = c.get("identity");
-        const said = (action: AuditAction, detail?: Record<string, unknown>) =>
-          audit(db, {
-            userId,
-            actor: `user:${userId}`,
-            action,
-            subject: row.id,
-            ...(detail && { detail }),
-          });
-        if (row.cancel_at_period_end === cancel)
-          return c.json(await reread(row.id));
-        if (
-          row.paused_for_seat_at &&
-          (row.paid_left !== null || row.resumes_at !== null)
-        ) {
-          const firstDays =
-            cancel &&
-            (
-              await planRefund(
-                db,
-                ready.name,
-                row.customer_id,
-                row.provider_subscription_id,
-              )
-            ).covers.length > 0;
-          if (firstDays) await refundPlan(c, ready, row, row.id);
-          else {
-            await db.transaction().execute(async (trx) => {
-              await trx
-                .selectFrom("subscriptions")
-                .select("id")
-                .where("id", "=", row.id)
-                .forUpdate()
-                .execute();
-              if (!cancel) await refuseTakeBackAfterKeptRefund(trx, row);
-              await trx
-                .updateTable("subscriptions")
-                .set({
-                  cancel_at_period_end: cancel,
-                  cancel_asked_at: cancel ? sql<Date>`now()` : null,
-                  ...(!cancel && { kept_without_refund_at: null }),
-                })
-                .where("id", "=", row.id)
-                .execute();
-              if (row.user_id) await checkSeatPauses(trx, [row.user_id]);
-            });
-            await makeDueCalls(db, ready, c.get("log"));
-            await said(
-              cancel
-                ? "billing.subscription_canceled"
-                : "billing.subscription_resumed",
-              { why: "paused_for_seat" },
-            );
+        const subKey = `sub:${c.req.param("subscriptionId") ?? ""}`;
+        const updatedId = await inTurn(subKey, async () => {
+          const row = await subscriptionFor(c);
+          if (!cancel) {
+            requirePayer(c, row);
+            await refusePending(row);
           }
-        } else {
-          if (row.paused_for_seat_at && row.status === "paused")
-            throw new ApiFailure(
-              409,
-              "conflict",
-              "This plan is still being paused for your seat, which can take up to an hour when the payment service is slow. Try again later.",
-            );
+          const { userId } = c.get("identity");
+          const said = (
+            action: AuditAction,
+            detail?: Record<string, unknown>,
+          ) =>
+            audit(db, {
+              userId,
+              actor: `user:${userId}`,
+              action,
+              subject: row.id,
+              ...(detail && { detail }),
+            });
+          if (row.cancel_at_period_end === cancel) return row.id;
           const subscription = heldSubscription(row, row.provider_customer_id);
           const when = row.status === "paused" ? "now" : "period_end";
           const recordCancel = () =>
-            db.transaction().execute(async (trx) => {
-              await trx
-                .updateTable("subscriptions")
-                .set({
-                  cancel_at_period_end: cancel,
-                  cancel_asked_at: cancel ? sql<Date>`now()` : null,
-                })
-                .where("id", "=", row.id)
-                .where("status", "<>", "ended")
-                .execute();
-              if (!cancel && row.user_id && row.product === "pro")
-                await checkSeatPauses(trx, [row.user_id]);
-            });
+            db
+              .updateTable("subscriptions")
+              .set({
+                cancel_at_period_end: cancel,
+                cancel_asked_at: cancel ? sql<Date>`now()` : null,
+              })
+              .where("id", "=", row.id)
+              .where("status", "<>", "ended")
+              .execute();
           if (cancel) {
             await ready.cancel(subscription, when);
             await recordCancel();
           } else {
-            await db.transaction().execute(async (turn) => {
-              await takeCancelTurn(turn, row.provider_subscription_id);
+            await withCancelTurn(row.provider_subscription_id, async () => {
               await db
                 .updateTable("subscriptions")
                 .set({ cancel_asked_at: null })
@@ -881,10 +844,37 @@ export function billingRoutes({
               : "billing.subscription_resumed",
             cancel && when === "now" ? { when } : undefined,
           );
-        }
-        return c.json(await reread(row.id));
+          return row.id;
+        });
+        return c.json(await reread(updatedId));
       },
     );
+
+  app.post(
+    "/orgs/:orgId/preview",
+    perUser(limiter, "billing-change", 20),
+    async (c) => {
+      const ready = needProvider(provider);
+      if (live)
+        throw new ApiFailure(409, "conflict", "The free preview has ended.");
+      const orgId = c.req.param("orgId");
+      await payerOf(c, orgId);
+      const { userId } = c.get("identity");
+      const moved = await moveToPreview(db, ready.name, orgId, userId);
+      if (moved) await makeDueCalls(db, ready, c.get("log"));
+      return c.json(
+        await orgBody(
+          db,
+          await db
+            .selectFrom("orgs")
+            .selectAll()
+            .where("id", "=", orgId)
+            .executeTakeFirstOrThrow(),
+          "owner",
+        ),
+      );
+    },
+  );
 
   app.get("/invoices", async (c) => {
     const payer = await payerOf(c, c.req.query("org"));
@@ -899,8 +889,33 @@ export function billingRoutes({
       .orderBy("at", "desc")
       .limit(200)
       .execute();
+    const refundableRows = rows.filter(
+      (row) =>
+        row.reason === "first_payment" &&
+        row.status === "paid" &&
+        !row.refund_requested_at,
+    );
+    const refunds = await planRefunds(
+      db,
+      provider?.name,
+      refundableRows.map((row) => ({
+        customerId: row.customer_id,
+        providerSubscriptionId: row.provider_subscription_id,
+      })),
+    );
     const body: InvoiceList = {
-      invoices: await Promise.all(rows.map((row) => invoiceWithRefund(row))),
+      invoices: rows.map((row) => {
+        const refundable =
+          row.reason === "first_payment" &&
+          row.status === "paid" &&
+          !row.refund_requested_at;
+        const until = refundable
+          ? refunds.get(
+              refundTargetKey(row.customer_id, row.provider_subscription_id),
+            )?.until
+          : undefined;
+        return invoiceBody(row, until);
+      }),
     };
     return c.json(body);
   });
@@ -974,28 +989,6 @@ export function billingRoutes({
   return app;
 }
 
-/** Once the refund of a cancelled plan's kept paid time is asked, the plan is ending for good. */
-async function refuseTakeBackAfterKeptRefund(
-  trx: Transaction<Tables>,
-  row: SubscriptionRow,
-) {
-  const kept = await trx
-    .selectFrom("invoices")
-    .select(["kept_refunded_at", "kept_refund_refused_at"])
-    .where("customer_id", "=", row.customer_id)
-    .where("provider_subscription_id", "=", row.provider_subscription_id)
-    .where("kept_refund", "is not", null)
-    .execute();
-  if (!kept.length) return;
-  throw new ApiFailure(
-    409,
-    "conflict",
-    kept.some((one) => !one.kept_refunded_at && !one.kept_refund_refused_at)
-      ? "The refund of your unused paid time is on its way, and this plan is ending."
-      : "The refund of your unused paid time was already asked for, so this plan is ending.",
-  );
-}
-
 function invoiceBody(
   row: Selectable<Tables["invoices"]>,
   refundableUntil: Date | undefined,
@@ -1009,14 +1002,6 @@ function invoiceBody(
     at: row.at.toISOString(),
     ...(row.refund_requested_at && row.status !== "refunded"
       ? { refundRequestedAt: row.refund_requested_at.toISOString() }
-      : {}),
-    ...(row.kept_refunded_at && row.status !== "refunded"
-      ? {
-          partlyRefunded: {
-            amount: Number(row.kept_refund),
-            currency: row.currency,
-          },
-        }
       : {}),
     ...(refundableUntil
       ? { refundableUntil: refundableUntil.toISOString() }

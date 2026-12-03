@@ -1,6 +1,6 @@
 //! Bringing a chat up: from a client's ask, a hand-over, a restart or an agent that started it.
 
-use super::offers::offer_options;
+use super::offers::{offer_options, show_options};
 use super::*;
 use crate::server::chat_state::ChatParts;
 use crate::server::workspace_state::WorkspaceCore;
@@ -41,10 +41,11 @@ pub fn idle(core: &Arc<Core>, agent_id: &str, provider: &str, cwd: &str) -> Arc<
         clippy::panic,
         reason = "a chat a test cannot list is meant to stop the test"
     )]
-    let (chat, _) = core
+    let chat = core
         .chats()
         .insert(core, launch, Origin::default(), None)
-        .unwrap_or_else(|error| panic!("{error}"));
+        .unwrap_or_else(|error| panic!("{error}"))
+        .chat;
     chat
 }
 
@@ -165,6 +166,9 @@ fn bring_up(
     if !chat.unstarted() && !chat.feed.holds_said() {
         native::show_saved(chat);
     }
+    if !chat.unstarted() && chat.launch.resume_id.is_none() {
+        show_options(core, chat);
+    }
     launch(core, chat, queue, begin);
     if chat.unstarted() {
         native::show_saved(chat);
@@ -176,7 +180,6 @@ fn bring_up(
 }
 
 fn wait_for_person(chat: &Chat) {
-    chat.feed.wait_for_person();
     chat.unstarted.store(true, Ordering::Release);
 }
 
@@ -266,16 +269,30 @@ pub fn start(
     validate(&launch_spec)?;
     let resume_id = launch_spec.resume_id.clone();
     let waking = core.workspaces().agent(&launch_spec.agent_id).is_some();
-    let (chat, queue) = core.chats().insert(core, launch_spec, origin, None)?;
-    if resume_id.is_none() && !briefed {
-        *chat.brief.locked() = (core.chat_above().memory_for_chat)(core, &chat.launch.cwd);
-    }
-    if core.workspaces().is_chief(chat.agent_id()) {
-        *chat.brief.locked() = Some((core.chat_above().chief_brief)(core, &chat.launch.cwd));
+    let registry::Inserted {
+        chat,
+        queue,
+        replaced,
+    } = core.chats().insert(core, launch_spec, origin, None)?;
+    let pinned = resume_id
+        .as_deref()
+        .and_then(|session_id| core.chats().sessions.brief_for(chat.agent_id(), session_id));
+    if let Some((brief, mem_rev)) = pinned {
+        chat.set_brief(brief);
+        if mem_rev > 0 {
+            chat.set_seen_mem_rev(mem_rev);
+        }
     } else {
-        let mut brief = chat.brief.locked();
-        if brief.is_some() || !waking {
-            *brief = super::rotation::with_hired_seat(core, chat.agent_id(), brief.take());
+        if !briefed && (resume_id.is_none() || matches!(chat.provider(), "antigravity" | "codex")) {
+            *chat.brief.locked() = (core.chat_above().memory_for_chat)(core, &chat.launch.cwd);
+        }
+        if core.workspaces().is_chief(chat.agent_id()) {
+            *chat.brief.locked() = Some((core.chat_above().chief_brief)(core, &chat.launch.cwd));
+        } else {
+            let mut brief = chat.brief.locked();
+            if brief.is_some() || !waking {
+                *brief = super::rotation::with_hired_seat(core, chat.agent_id(), brief.take());
+            }
         }
     }
     core.workspaces().note_begun(
@@ -303,6 +320,9 @@ pub fn start(
     }
     if waits_for_person {
         wait_for_person(&chat);
+    }
+    for old in replaced {
+        old.reattach_subscribers();
     }
     let notice = match notice {
         Some(update) if waits_for_person => {
@@ -358,9 +378,28 @@ pub fn resume(core: &Arc<Core>, record: ChatRecord) {
         .chats()
         .insert(core, record.launch, record.origin, None)
     {
-        Ok((chat, queue)) => {
+        Ok(registry::Inserted {
+            chat,
+            queue,
+            replaced,
+        }) => {
+            let pinned = chat
+                .launch
+                .resume_id
+                .as_deref()
+                .and_then(|sid| core.chats().sessions.brief_for(chat.agent_id(), sid));
+            let brief = record
+                .brief
+                .or_else(|| pinned.as_ref().and_then(|(b, _)| b.clone()));
+            chat.set_brief(brief);
+            if let Some((_, mem_rev)) = pinned.filter(|(_, rev)| *rev > 0) {
+                chat.set_seen_mem_rev(mem_rev);
+            }
             if record.unstarted {
                 wait_for_person(&chat);
+            }
+            for old in replaced {
+                old.reattach_subscribers();
             }
             chat.keep(kept::Progress::STARTING);
             bring_up(
@@ -460,14 +499,33 @@ pub fn take_up(core: &Arc<Core>, dir: &std::path::Path, kept: KeptChat) -> CoreR
     (core.chat_above().feed_moved)(core, &launch_spec.agent_id, &kept.feed, feed.id());
     let saved = launch_spec.resume_id.is_some();
     let flags = TurnProgress::saved(saved);
-    let (chat, queue) = core.chats().insert(
+    let registry::Inserted {
+        chat,
+        queue,
+        replaced,
+    } = core.chats().insert(
         core,
         launch_spec.clone(),
         kept.origin.clone(),
         Some((feed, flags)),
     )?;
+    let pinned = launch_spec
+        .resume_id
+        .as_deref()
+        .and_then(|sid| core.chats().sessions.brief_for(chat.agent_id(), sid));
+    let brief = kept
+        .brief
+        .clone()
+        .or_else(|| pinned.as_ref().and_then(|(b, _)| b.clone()));
+    chat.set_brief(brief);
+    if let Some((_, mem_rev)) = pinned.filter(|(_, rev)| *rev > 0) {
+        chat.set_seen_mem_rev(mem_rev);
+    }
     if kept.unstarted {
         wait_for_person(&chat);
+    }
+    for old in replaced {
+        old.reattach_subscribers();
     }
     chat.saved_reading.send_replace(true);
     let core = core.clone();
@@ -526,8 +584,10 @@ pub fn carry_on(
 ) {
     // The kept record is written after the feed, so it may still say a turn is at work
     // whose end the feed has on disk.
-    let working = kept.working && !chat.feed.settled();
-    let waited_on = (chat.feed.running_task()).filter(|_| !working && kept.offline.is_none());
+    let stopped = (core.chat_above().stopped_by_agent)(core, chat.agent_id());
+    let working = kept.working && !chat.feed.settled() && !stopped;
+    let waited_on =
+        (chat.feed.running_task()).filter(|_| !working && !stopped && kept.offline.is_none());
     chat.feed.agent_gone();
     chat.cut_turn();
     let resumes = kept.reloadable && launch_spec.resume_id.is_some();
@@ -589,11 +649,19 @@ pub fn adopt(
     // Known before the tool endpoint is taken up, so the agent's next call is not refused.
     sikemux_agents::callers::started(live.agent.pid, &live.launch.agent_id);
     let feed = Feed::restored(live.launch.agent_id.clone(), live.feed);
-    let (chat, queue) = core
+    let registry::Inserted {
+        chat,
+        queue,
+        replaced,
+    } = core
         .chats()
         .insert(core, live.launch, live.origin, Some((feed, live.flags)))
         .map_err(|error| error.to_string())?;
+    for old in replaced {
+        old.reattach_subscribers();
+    }
     chat.set_current(live.current);
+    chat.set_brief(live.brief);
     if let Some(kept) = live.model_grant {
         chat.hold_model_grant(core.model_proxy().restore(kept));
     }

@@ -14,10 +14,6 @@ private func platformName(_ platform: String) -> String {
     ["ios": "iOS", "android": "Android", "macos": "macOS", "linux": "Linux", "web": "Web"][platform] ?? platform
 }
 
-private func hostKind(_ platform: String) -> IconDef {
-    platform == "linux" ? Icons.desktop : Icons.laptop
-}
-
 /// Who may connect to a host: the devices asking now, answered here, and those already paired, changed or removed here.
 struct PairingScreen: View {
     let core: String
@@ -134,7 +130,7 @@ private struct PairingContent: View {
                     Row(
                         title: request.name.isEmpty ? String(localized: "A host") : request.name,
                         detail: String(localized: "\(platformName(request.platform)) · from your account"),
-                        mark: { IconView(icon: hostKind(request.platform), size: 18).foregroundStyle(palette.ink) },
+                        mark: { IconView(icon: Icons.laptop, size: 18).foregroundStyle(palette.ink) },
                         end: { EmptyView() })
                     chips {
                         Chip(title: "Decline", busy: busy == request.id) { answer(request.id, nil) }
@@ -161,7 +157,10 @@ private struct PairingContent: View {
                     .compactMap { $0 }.joined(separator: " · ")
                     Row(
                         title: link.name, detail: detail,
-                        mark: { IconView(icon: hostKind(link.platform), size: 18).foregroundStyle(palette.secondary) },
+                        mark: {
+                            IconView(icon: resolveHostKind(infoKind: link.kind).icon, size: 18)
+                                .foregroundStyle(palette.secondary)
+                        },
                         end: { EmptyView() })
                 }
             }
@@ -247,7 +246,7 @@ private struct ApprovalRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             Toggle("Require approval for new devices", isOn: Binding(get: { on ?? false }, set: { flip($0) }))
                 .labelsHidden()
-                .tint(palette.live)
+                .toggleStyle(AuraSwitchStyle())
                 .disabled(on == nil)
         }
         .padding(.horizontal, 10)

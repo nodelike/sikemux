@@ -3,6 +3,7 @@
 
 use crate::server::changed::ChangedCore;
 use crate::server::chat_state::ChatParts;
+pub use sikemux_calls::agent_updates::InstallAgent;
 pub use sikemux_calls::agent_updates::UpdateAgents;
 pub use sikemux_calls::agent_updates::Updating;
 pub use sikemux_calls::agent_updates::{is_newer, newer_first};
@@ -61,7 +62,7 @@ pub(super) fn add_versions(core: &Arc<Core>, agents: &mut [Installed]) {
         let program = agent.available.then(|| PathBuf::from(&agent.command));
         agent.version = program
             .as_deref()
-            .and_then(discovery::said)
+            .and_then(|program| discovery::said(def, program))
             .and_then(|said| release(&said));
         let mut running: Vec<String> = chats
             .iter()
@@ -105,7 +106,7 @@ fn latest(core: &Arc<Core>, def: &'static AgentEntry, program: Option<PathBuf>) 
     if fresh {
         return latest;
     }
-    if matches!(source, Latest::Command(_)) && program.is_none() {
+    if program.is_none() {
         return latest;
     }
     known_now.insert(
@@ -177,6 +178,134 @@ async fn command_latest(program: &Path, args: &[&str]) -> Option<String> {
     release(answer.get("latestVersion")?.as_str()?)
 }
 
+/// One install or update runs at a time on a host.
+static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn canonical_arch(arch: &str) -> Option<&'static str> {
+    match arch.trim().to_ascii_lowercase().as_str() {
+        "x86_64" | "amd64" => Some("x86_64"),
+        "aarch64" | "arm64" => Some("arm64"),
+        _ => None,
+    }
+}
+
+fn check_install_platform(
+    os: &str,
+    host_arch: &str,
+    expected_arch: Option<&str>,
+) -> Result<(), String> {
+    let host_arch = canonical_arch(host_arch)
+        .ok_or_else(|| format!("Remote install is not supported on {os}/{host_arch}"))?;
+    if !matches!(os, "linux" | "macos" | "windows") {
+        return Err(format!(
+            "Remote install is not supported on {os}/{host_arch}"
+        ));
+    }
+    if let Some(expected) = expected_arch {
+        let Some(expected) = canonical_arch(expected) else {
+            return Err(format!("Unsupported target architecture: {expected}"));
+        };
+        if expected != host_arch {
+            return Err(format!(
+                "Host architecture mismatch: expected {expected}, host is {host_arch}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn installer_command(script: &str) -> sikemux_process::command::AsyncCommand {
+    #[cfg(windows)]
+    {
+        let preload = sikemux_pty::shell::WINDOWS_POWERSHELL_PRELOAD;
+        let wrapped = format!(
+            "{preload}\n[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n$ProgressPreference = 'SilentlyContinue'\n$ErrorActionPreference = 'Stop'\n$global:LASTEXITCODE = 0\ntry {{\n{script}\n}} catch {{\n[Console]::Error.WriteLine($_)\nif ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} else {{ exit 1 }}\n}}\nif (-not $?) {{ if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}\nif ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\nexit 0"
+        );
+        let mut command = Command::into_async(user_environment::agent_command("powershell.exe"));
+        command.args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &wrapped,
+        ]);
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        let mut command = Command::into_async(user_environment::agent_command("/bin/sh"));
+        command.args(["-c", script]);
+        command
+    }
+}
+
+/// Queues a zero-sudo install of `asked.kind` on this host, streaming progress through
+/// `Updating::Running { said }`.
+pub(super) async fn install(core: &Arc<Core>, asked: InstallAgent) -> super::CoreResult<()> {
+    let Some(def) = agent_catalog::agent(&asked.kind) else {
+        return Err(format!("{} is not an agent Sikemux knows", asked.kind).into());
+    };
+    let Some(script) = def.install_command() else {
+        return Err(format!("{} has no installer", def.label).into());
+    };
+    check_install_platform(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        asked.arch.as_deref(),
+    )?;
+    {
+        let mut updates = updates().locked();
+        if matches!(
+            updates.get(def.kind),
+            Some(Updating::Queued | Updating::Running { .. })
+        ) {
+            return Ok(());
+        }
+        updates.insert(def.kind.to_owned(), Updating::Queued);
+    }
+    core.changed(What::Read(Topic::AgentStatus));
+    let core = core.clone();
+    tokio::spawn(async move {
+        let _turn = TURN.lock().await;
+        set(&core, def.kind, Some(Updating::Running { said: None }));
+        let command = installer_command(script);
+        let ended = run_command(&core, def.kind, command, "installer").await;
+        if cfg!(windows) {
+            user_environment::reread();
+        }
+        discovery::forget_failures();
+        crate::agent_accounts::status::forget(Some(def.kind), None);
+        let failed = ended.as_ref().err().cloned();
+        set(
+            &core,
+            def.kind,
+            ended.err().map(|reason| Updating::Failed { reason }),
+        );
+        super::workspace::refresh_launchers(core.clone()).await;
+        match failed {
+            None => super::sign_in_asks::harness_moved(
+                &core,
+                def.kind,
+                None,
+                false,
+                sikemux_view::chat::SignInState::Waiting,
+            ),
+            Some(reason) => super::sign_in_asks::harness_moved(
+                &core,
+                def.kind,
+                None,
+                true,
+                sikemux_view::chat::SignInState::Failed { reason },
+            ),
+        }
+        core.changed(What::View);
+        core.changed(What::Read(Topic::AgentStatus));
+    });
+    Ok(())
+}
+
 /// Queues an update of each agent in `kinds`, or of every agent with a newer release out,
 /// passing over one already queued or running.
 pub(super) async fn update(core: &Arc<Core>, asked: UpdateAgents) -> super::CoreResult<()> {
@@ -217,13 +346,15 @@ pub(super) async fn update(core: &Arc<Core>, asked: UpdateAgents) -> super::Core
     for (kind, program) in queued {
         let core = core.clone();
         tokio::spawn(async move {
-            static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
             let _turn = TURN.lock().await;
             let Some(def) = agent_catalog::agent(&kind) else {
                 return;
             };
             set(&core, &kind, Some(Updating::Running { said: None }));
             let ended = run(&core, def, &program).await;
+            if cfg!(windows) {
+                user_environment::reread();
+            }
             discovery::forget_failures();
             set(
                 &core,
@@ -249,19 +380,24 @@ fn set(core: &Core, kind: &str, updating: Option<Updating>) {
 
 /// Runs the agent's own updater, or its installer when it has none, passing on what it prints.
 async fn run(core: &Core, def: &AgentEntry, program: &Path) -> Result<(), String> {
-    let mut command = match (def.update, def.install) {
+    let command = match (def.update, def.install_command()) {
         (Some(args), _) => {
             let mut command = Command::into_async(user_environment::agent_command(program));
             command.args(args);
             command
         }
-        (None, Some(install)) => {
-            let mut command = Command::into_async(user_environment::agent_command("/bin/sh"));
-            command.args(["-c", install]);
-            command
-        }
+        (None, Some(install)) => installer_command(install),
         (None, None) => return Err(format!("{} has no updater", def.label)),
     };
+    run_command(core, def.kind, command, "updater").await
+}
+
+async fn run_command(
+    core: &Core,
+    kind: &str,
+    mut command: sikemux_process::command::AsyncCommand,
+    noun: &str,
+) -> Result<(), String> {
     command
         .envs(login_shell_environment())
         .kill_on_drop(true)
@@ -272,7 +408,7 @@ async fn run(core: &Core, def: &AgentEntry, program: &Path) -> Result<(), String
         .spawn()
         .map_err(|error| format!("could not start: {error}"))?;
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
-        return Err("could not read what the updater says".into());
+        return Err(format!("could not read what the {noun} says"));
     };
     let (lines, mut heard) = tokio::sync::mpsc::unbounded_channel::<String>();
     for out in [
@@ -281,14 +417,21 @@ async fn run(core: &Core, def: &AgentEntry, program: &Path) -> Result<(), String
     ] {
         let lines = lines.clone();
         tokio::spawn(async move {
-            let mut read = BufReader::new(out).lines();
-            while let Ok(Some(line)) = read.next_line().await {
-                let _ = lines.send(line);
+            let mut read = BufReader::new(out);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match read.read_until(b'\n', &mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&buf);
+                        let _ = lines.send(line.trim_end_matches(['\r', '\n']).to_owned());
+                    }
+                }
             }
         });
     }
     drop(lines);
-    let kind = def.kind;
     let mut last: Option<String> = None;
     let mut passed_on = Instant::now();
     let listening = async {
@@ -309,8 +452,8 @@ async fn run(core: &Core, def: &AgentEntry, program: &Path) -> Result<(), String
     })
     .await;
     match waited {
-        Err(_) => Err("the updater took over ten minutes".into()),
-        Ok(Err(error)) => Err(format!("could not wait for the updater: {error}")),
+        Err(_) => Err(format!("the {noun} took over ten minutes")),
+        Ok(Err(error)) => Err(format!("could not wait for the {noun}: {error}")),
         Ok(Ok(status)) if status.success() => Ok(()),
         Ok(Ok(status)) => Err(last.unwrap_or_else(|| format!("exited with {status}"))),
     }
@@ -356,4 +499,22 @@ pub fn release(said: &str) -> Option<String> {
                     .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
         })
         .map(str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_platform_checks_supported_os_and_arch() {
+        assert!(check_install_platform("linux", "x86_64", None).is_ok());
+        assert!(check_install_platform("linux", "aarch64", Some("arm64")).is_ok());
+        assert!(check_install_platform("linux", "x86_64", Some("amd64")).is_ok());
+        assert!(check_install_platform("macos", "aarch64", Some("arm64")).is_ok());
+        assert!(check_install_platform("linux", "aarch64", Some("x86_64")).is_err());
+        assert!(check_install_platform("windows", "x86_64", None).is_ok());
+        assert!(check_install_platform("windows", "aarch64", Some("arm64")).is_ok());
+        assert!(check_install_platform("freebsd", "x86_64", None).is_err());
+        assert!(check_install_platform("linux", "riscv64", None).is_err());
+    }
 }

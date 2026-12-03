@@ -16,9 +16,12 @@ pub struct Playbook {
     pub notes: Vec<Entry>,
     pub landing: Landing,
     pub automation: Vec<RunsAlone>,
-    /// Where agents' actions land outside this machine, and which of them wait for the person.
-    #[serde(default)]
-    pub places: crate::places::Places,
+    /// Background memory consolidation state and reversible dream log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dreaming: Option<DreamState>,
+    /// Project decisions (standing and overruled), newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<crate::slice::Decision>,
 }
 
 /// A rule or knowledge Sikemux keeps, as the Playbook lists it.
@@ -27,6 +30,8 @@ pub struct Playbook {
 pub struct Entry {
     pub id: u64,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was: Option<String>,
     pub learned: Learned,
     /// Knowledge of how things are, rather than a rule.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -34,6 +39,15 @@ pub struct Entry {
     /// Knowledge no longer known to hold, which stays out of briefs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stale: bool,
+    /// Short reason when `stale` is true (e.g. changed anchored paths or failed check).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_reason: Option<String>,
+    /// Always carried in Tier 1 briefs regardless of recency or cap.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    /// Repository paths anchored to this entry for code-anchored staleness.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anchored_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sensitive: bool,
     #[serde(default, skip_serializing_if = "crate::memory::Store::is_project")]
@@ -151,4 +165,79 @@ pub enum RunsAlone {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         from_github: bool,
     },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DreamStatus {
+    #[default]
+    Idle,
+    Running,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DreamCounts {
+    pub merged: u32,
+    pub retired: u32,
+    pub pinned: u32,
+    pub needs_check: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DreamChangeKind {
+    Merge,
+    Retire,
+    Pin,
+    Contradiction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DreamNoteSummary {
+    pub id: u64,
+    pub text: String,
+    pub who: String,
+    pub at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DreamChangeView {
+    pub id: String,
+    pub kind: DreamChangeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    pub before: Vec<DreamNoteSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undone: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DreamRunView {
+    pub id: String,
+    pub ran_at: u64,
+    pub how: String,
+    pub checked: u32,
+    pub duration_ms: u64,
+    pub counts: DreamCounts,
+    pub changes: Vec<DreamChangeView>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DreamState {
+    pub status: DreamStatus,
+    #[serde(default)]
+    pub progress: u32,
+    #[serde(default)]
+    pub total: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<DreamRunView>,
 }

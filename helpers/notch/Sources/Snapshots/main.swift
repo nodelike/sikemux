@@ -46,7 +46,7 @@ let fixture = #"""
      "choices": {"allowOnce": "o1", "allowAlways": "o2", "reject": "o3", "command": "pnpm test --filter core -- --runInBand", "title": "Run tests"}}
   ],
   "faceStyle": {"motion": true},
-  "inbox": {"working": 2, "rollup": {"subagents": 3, "tasks": 2}, "agents": [
+  "inbox": {"working": 2, "remoteAgents": [], "rollup": {"subagents": 3, "tasks": 2}, "agents": [
     {"agentId": "c1", "chief": true, "name": "Chief", "cli": "claude", "project": "p-sikemux", "projectName": "sikemux", "title": "Friendlier welcome screen", "titled": true, "turn": {"state": "working", "since": AGO(40)}, "group": "working", "failed": false, "subagents": 0, "tasks": 0},
     {"agentId": "a1", "name": "Otter", "cli": "claude", "project": "p-sikemux", "projectName": "sikemux", "title": "Fix the login flake", "titled": true, "turn": {"state": "needsYou", "since": AGO(134), "call": {"id": "p1", "question": "Run pnpm test?", "waitingSince": AGO(134), "count": 1}}, "group": "blocked", "failed": false, "subagents": 0, "tasks": 0},
     {"agentId": "a9", "name": "Maple", "cli": "codex", "project": "p-server", "projectName": "server", "title": "Move the ledger import", "titled": true, "turn": {"state": "needsYou", "since": AGO(60), "call": {"id": "q1", "question": "Cents or decimals?", "waitingSince": AGO(60), "count": 1}}, "group": "blocked", "failed": false, "subagents": 0, "tasks": 0},
@@ -134,8 +134,8 @@ func catalogueFaces() -> [AgentFace] {
 }
 let faces = arguments.contains("--faces") ? catalogueFaces() : []
 let agents = faces.isEmpty ? decoded.inbox.agents : decoded.inbox.agents.enumerated().map { index, agent in
-    AgentShown(agentId: agent.agentId, chief: agent.chief, name: agent.name, cli: agent.cli, title: agent.title, titled: agent.titled, session: agent.session, group: agent.group, turn: agent.turn, subagents: agent.subagents, tasks: agent.tasks, failed: agent.failed, nextTrigger: agent.nextTrigger, line: agent.line, calledAt: agent.calledAt,
-               face: faces[index % faces.count], project: agent.project, projectName: agent.projectName, reconnecting: agent.reconnecting,
+    AgentShown(agentId: agent.agentId, chief: agent.chief, name: agent.name, cli: agent.cli, title: agent.title, titled: agent.titled, session: agent.session, group: agent.group, turn: agent.turn, subagents: agent.subagents, tasks: agent.tasks, failed: agent.failed, activeAt: agent.activeAt, startedAt: agent.startedAt, nextTrigger: agent.nextTrigger, calledAt: agent.calledAt,
+               face: faces[index % faces.count], lead: agent.lead, project: agent.project, projectName: agent.projectName, reconnecting: agent.reconnecting,
                snoozedUntil: nil, settledAt: nil)
 }
 /// The new welcome screen as staging shows it, drawn to a file for a call's evidence.
@@ -228,14 +228,14 @@ func asker(_ id: String, _ name: String, _ cli: String) -> CallAsker { CallAsker
 /// The calls the demo agents put to the person: Maple's question, naming and font, Kite's two ships to production,
 /// each with a picture where it has one.
 let demoCalls = [
-    PersonCall(id: "q1", project: "/Users/me/server", kind: .taste, asker: asker("a9", "Maple", "codex"), joined: nil, about: nil, page: nil, morePages: nil,
-               question: "Should amounts be stored in cents or as decimals?",
+    PersonCall(id: "q1", project: "/Users/me/server", kind: .taste, asker: asker("a9", "Maple", "codex"), joined: nil, about: nil, page: nil, morePages: nil, shownIn: nil,
+               question: "Should amounts be stored in cents or as decimals?", headline: nil,
                context: "The API sends decimals but the ledger table uses integers.", assumption: nil,
                options: [CallOption(id: "1", label: "Cents", detail: nil, picture: nil), CallOption(id: "2", label: "Decimals", detail: nil, picture: nil)],
                pick: "1", against: "every import converts what the API sends.", evidence: nil, action: nil, brief: nil, place: nil,
-               canHandBack: false, multi: nil, secret: nil, raisedAt: now - 60_000, state: .open, answer: nil, outcome: nil),
-    PersonCall(id: "7", project: "/Users/me/storefront", kind: .production, asker: asker("a12", "Kite", "claude"), joined: nil, about: nil, page: nil, morePages: nil,
-               question: "Ship the new welcome screen to everyone?",
+               canHandBack: false, multi: nil, secret: nil, raisedAt: now - 60_000, state: .open, snoozedUntil: nil, answer: nil, outcome: nil),
+    PersonCall(id: "7", project: "/Users/me/storefront", kind: .production, asker: asker("a12", "Kite", "claude"), joined: nil, about: nil, page: nil, morePages: nil, shownIn: nil,
+               question: "Ship the new welcome screen to everyone?", headline: nil,
                context: "You asked for a friendlier welcome screen. It's on staging, and sign-ups there held at 4.1% over two days.", assumption: nil,
                options: [CallOption(id: "all", label: "Ship it to everyone", detail: nil, picture: nil),
                          CallOption(id: "half", label: "Ship to half first", detail: nil, picture: nil),
@@ -244,15 +244,15 @@ let demoCalls = [
                evidence: [CallEvidence(what: "Now", picture: welcomePicture(file: "welcome-now", now: true)),
                           CallEvidence(what: "New", picture: welcomePicture(file: "welcome"))],
                action: "vercel deploy --prod", brief: nil,
-               place: CallPlace(id: "production", name: "production"), canHandBack: false, multi: nil, secret: nil, raisedAt: now - 720_000, state: .open, answer: nil, outcome: nil),
-    PersonCall(id: "m1", project: "/Users/me/storefront", kind: .money, asker: asker("a12", "Kite", "claude"), joined: nil, about: nil, page: nil, morePages: nil,
-               question: "Buy the display font, $40?", context: "The welcome screen's heading uses it. The licence covers the web and the app for good.", assumption: nil,
+               place: CallPlace(id: "production", name: "production"), canHandBack: false, multi: nil, secret: nil, raisedAt: now - 720_000, state: .open, snoozedUntil: nil, answer: nil, outcome: nil),
+    PersonCall(id: "m1", project: "/Users/me/storefront", kind: .money, asker: asker("a12", "Kite", "claude"), joined: nil, about: nil, page: nil, morePages: nil, shownIn: nil,
+               question: "Buy the display font, $40?", headline: nil, context: "The welcome screen's heading uses it. The licence covers the web and the app for good.", assumption: nil,
                options: [CallOption(id: "buy", label: "Buy it", detail: "$40 once", picture: nil),
                          CallOption(id: "free", label: "Use a free font instead", detail: nil, picture: nil)],
                pick: "buy", against: "a free font is close enough that most people won't see the difference.", evidence: nil, action: nil, brief: nil,
-               place: nil, canHandBack: false, multi: nil, secret: nil, raisedAt: now - 180_000, state: .open, answer: nil, outcome: nil),
-    PersonCall(id: "w1", project: "/Users/me/server", kind: .production, asker: asker("a13", "Yuki", "claude"), joined: nil, about: nil, page: nil, morePages: nil,
-               question: "Ship bank transfer on invoices to everyone?", context: nil, assumption: nil,
+               place: nil, canHandBack: false, multi: nil, secret: nil, raisedAt: now - 180_000, state: .open, snoozedUntil: nil, answer: nil, outcome: nil),
+    PersonCall(id: "w1", project: "/Users/me/server", kind: .production, asker: asker("a13", "Yuki", "claude"), joined: nil, about: nil, page: nil, morePages: nil, shownIn: nil,
+               question: "Ship bank transfer on invoices to everyone?", headline: nil, context: nil, assumption: nil,
                options: [CallOption(id: "allow", label: "Ship it to everyone", detail: nil, picture: nil),
                          CallOption(id: "tenth", label: "Ship to a tenth of customers first", detail: nil, picture: nil),
                          CallOption(id: "refuse", label: "Not yet", detail: nil, picture: nil)],
@@ -263,22 +263,22 @@ let demoCalls = [
                                 shows: "On staging since Tuesday, 41 test invoices paid and none failed.",
                                 cannotUndo: "If it is rolled back, invoices already paid by transfer stay paid."),
                place: CallPlace(id: "production", name: "production"), canHandBack: false, multi: nil, secret: nil,
-               raisedAt: now - 120_000, state: .open, answer: nil, outcome: nil),
-    PersonCall(id: "t1", project: "/Users/me/server", kind: .taste, asker: asker("a9", "Maple", "codex"), joined: nil, about: nil, page: nil, morePages: nil,
-               question: "What do we call the new way to pay?", context: "It sits beside Card on every invoice. Testers asked when the money arrives.", assumption: nil,
+               raisedAt: now - 120_000, state: .open, snoozedUntil: nil, answer: nil, outcome: nil),
+    PersonCall(id: "t1", project: "/Users/me/server", kind: .taste, asker: asker("a9", "Maple", "codex"), joined: nil, about: nil, page: nil, morePages: nil, shownIn: nil,
+               question: "What do we call the new way to pay?", headline: nil, context: "It sits beside Card on every invoice. Testers asked when the money arrives.", assumption: nil,
                options: [CallOption(id: "1", label: "Bank transfer (2–3 days)", detail: nil, picture: invoicePicture("Bank transfer (2–3 days)", file: "name-1")),
                          CallOption(id: "2", label: "Pay by bank", detail: nil, picture: invoicePicture("Pay by bank", file: "name-2")),
                          CallOption(id: "3", label: "Bank transfer", detail: nil, picture: invoicePicture("Bank transfer", file: "name-3"))],
                pick: "1", against: "it is the longest, and on a phone it takes two lines beside Card.", evidence: nil, action: nil, brief: nil,
-               place: nil, canHandBack: false, multi: nil, secret: nil, raisedAt: now - 3_600_000, state: .open, answer: nil, outcome: nil),
+               place: nil, canHandBack: false, multi: nil, secret: nil, raisedAt: now - 3_600_000, state: .open, snoozedUntil: nil, answer: nil, outcome: nil),
 ]
 
 /// A call for a secret, which takes no words on the island: the person answers it in Sikemux.
 let secretCalls = [
-    PersonCall(id: "s1", project: "/Users/me/server", kind: .access, asker: asker("a15", "Rowan", "claude"), joined: nil, about: nil, page: nil, morePages: nil,
-               question: "Paste the npm token so the package can publish", context: nil, assumption: nil, options: [], pick: nil,
+    PersonCall(id: "s1", project: "/Users/me/server", kind: .access, asker: asker("a15", "Rowan", "claude"), joined: nil, about: nil, page: nil, morePages: nil, shownIn: nil,
+               question: "Paste the npm token so the package can publish", headline: nil, context: nil, assumption: nil, options: [], pick: nil,
                against: nil, evidence: nil, action: nil, brief: nil, place: nil, canHandBack: false, multi: nil, secret: true,
-               raisedAt: now - 60_000, state: .open, answer: nil, outcome: nil),
+               raisedAt: now - 60_000, state: .open, snoozedUntil: nil, answer: nil, outcome: nil),
 ]
 
 /// The workspace with each project standing as the core would put it, for the agents and calls shown.
@@ -286,26 +286,42 @@ let secretCalls = [
 let chiefCalls = [
     PersonCall(id: "c1q", project: "/Users/me/sikemux", kind: .taste,
                asker: CallAsker(agentId: "c1", name: "Chief", cli: "claude", chief: true), joined: nil,
-               about: asker("a9", "Maple", "codex"), page: CallPage(id: "5f0c2b8e9d1a4c7b8e6f3a2d1c0b9a87", title: "Welcome greeting, both ways"), morePages: nil,
-               question: "Should the welcome screen say hello by name?", context: "Sign-up already has the name; the screen greets everyone the same today.",
+               about: asker("a9", "Maple", "codex"), page: CallPage(id: "5f0c2b8e9d1a4c7b8e6f3a2d1c0b9a87", title: "Welcome greeting, both ways"), morePages: nil, shownIn: nil,
+               question: "Should the welcome screen say hello by name?", headline: nil, context: "Sign-up already has the name; the screen greets everyone the same today.",
                assumption: nil,
                options: [CallOption(id: "name", label: "Greet them by name", detail: nil, picture: nil),
                          CallOption(id: "same", label: "Keep one greeting", detail: nil, picture: nil)],
                pick: "name", against: "a name typed in a hurry reads back wrong on the first screen.", evidence: nil, action: nil,
-               brief: nil, place: nil, canHandBack: false, multi: nil, secret: nil, raisedAt: now - 180_000, state: .open,
+               brief: nil, place: nil, canHandBack: false, multi: nil, secret: nil, raisedAt: now - 180_000, state: .open, snoozedUntil: nil,
+               answer: nil, outcome: nil),
+    PersonCall(id: "c1md", project: "/Users/me/sikemux", kind: .look,
+               asker: CallAsker(agentId: "c1", name: "Chief", cli: "claude", chief: true), joined: nil,
+               about: nil, page: CallPage(id: "8b1e3f2a9c4d7e6f1a2b3c4d5e6f7a8b", title: "WebArena-Pro Benchmark: Sikemux Meta-Harness vs Official"), morePages: nil, shownIn: nil,
+               question: """
+               WebArena-Pro benchmark dashboard is ready — open the artifact for the full 1:1 official parity, before/after speedups, per-site breakdown, and failure audit.
+
+               - **Headline:** Sikemux + Antigravity Gemini 4 Neon ranks **#1 on `test39` at 71.8% raw (28/39; 90.0% adjusted)** — **+7.7 pp** over both top official harnesses (`Codex · GPT 6.1 Sol` & `OpenCode · Qwen 3.8 Max Prime`, 64.1%).
+               - **Claude Opus 5.5:** Ties official Playwright MCP 1:1 (**61.5%**, 24/39) in 65.1s *median* wall time, and cut `pilot30` wall time **-33%** (`46.3s → 30.9s`) after our 5 browser fixes.
+               - **Reliability:** **0** Sikemux browser-tool bugs across all 138 post-fix runs — see [methodology](https://docs.sikemux.com).
+               """,
+               headline: "**WebArena-Pro** `test39` dashboard is ready", context: nil,
+               assumption: nil,
+               options: [CallOption(id: "seen", label: "Seen", detail: nil, picture: nil)],
+               pick: nil, against: nil, evidence: nil, action: nil,
+               brief: nil, place: nil, canHandBack: false, multi: nil, secret: nil, raisedAt: now - 90_000, state: .open, snoozedUntil: nil,
                answer: nil, outcome: nil),
 ]
 
 func standing(_ workspace: Workspace, agents: [AgentShown], calls: [PersonCall]) -> Workspace {
     let projects = workspace.projects.map { project in
-        let open = calls.filter { $0.project == project.path && $0.state == .open }.count
+        let open = calls.filter { $0.project == project.path && $0.state == .open && $0.snoozedUntil == nil }.count
         let states = agents.filter { $0.project == project.id }.compactMap { $0.turn?.state }
         let standing: ProjectStanding =
             open > 0 || states.contains(.needsYou) ? .needsYou
             : states.contains(where: { $0 == .working || $0 == .waiting }) ? .atWork
             : .atRest
         return ProjectInfo(id: project.id, name: project.name, path: project.path, chief: project.chief,
-                           agents: project.agents, standing: standing, calls: open > 0 ? open : nil)
+                           chiefHome: project.chiefHome, agents: project.agents, standing: standing, calls: open > 0 ? open : nil)
     }
     return Workspace(projects: projects, launchers: workspace.launchers, palette: workspace.palette)
 }
@@ -313,7 +329,7 @@ func standing(_ workspace: Workspace, agents: [AgentShown], calls: [PersonCall])
 let full = DeviceView(
     workspace: standing(decoded.workspace, agents: agents, calls: (decoded.calls ?? []) + demoCalls),
     attentions: decoded.attentions,
-    inbox: Inbox(items: decoded.inbox.items.filter { $0.kind != .hostAlert }, working: decoded.inbox.working, agents: agents, rollup: decoded.inbox.rollup),
+    inbox: Inbox(items: decoded.inbox.items.filter { $0.kind != .hostAlert }, working: decoded.inbox.working, remoteAgents: decoded.inbox.remoteAgents, agents: agents, rollup: decoded.inbox.rollup, teamNeedsYou: decoded.inbox.teamNeedsYou),
     calls: (decoded.calls ?? []) + demoCalls, now: decoded.now, faceStyle: decoded.faceStyle, load: nil
 )
 
@@ -332,8 +348,10 @@ func view(keeping ids: Set<String>?, load: HostLoad? = nil) -> DeviceView {
         attentions: full.attentions.filter { ids.contains($0.agentId) },
         inbox: Inbox(
             items: items, working: items.filter { $0.kind == .working }.count,
+            remoteAgents: full.inbox.remoteAgents.filter { ids.contains($0.agentId) },
             agents: agents,
-            rollup: AgentRollup(subagents: agents.reduce(0) { $0 + $1.subagents }, tasks: agents.reduce(0) { $0 + $1.tasks })
+            rollup: AgentRollup(subagents: agents.reduce(0) { $0 + $1.subagents }, tasks: agents.reduce(0) { $0 + $1.tasks }),
+            teamNeedsYou: full.inbox.teamNeedsYou
         ),
         calls: calls, now: full.now, faceStyle: full.faceStyle, load: load
     )
@@ -475,6 +493,7 @@ render("P8-own-words", agents: ["a2", "a9"], height: 380, card: { store in
 render("P10-money-call", agents: ["a2", "a12"], height: 420) { $0.mode = .call("m1") }
 render("P13-chief-call", agents: ["c1", "a2"], height: 420) { $0.mode = .call("c1q") }
 render("P14-secret-call", agents: ["a2", "a15"], height: 300) { $0.mode = .call("s1") }
+render("P15-markdown-call", agents: ["c1", "a2"], height: 560) { $0.mode = .call("c1md") }
 render("P9-what-runs", agents: ["a2", "a12"], height: 720, card: { $0.drafts["7"]?.actionOpen = true }) { $0.mode = .call("7") }
 render("P2-finished", agents: ["a2", "a4"]) { $0.mode = .peekDone("agent:a4") }
 render("P3-connect", agents: ["a2", "a3"], height: 240, devices: [PendingDevice(id: "d1", name: "Pixel 8", platform: "android", expiresAt: now + 112_000)]) {
@@ -489,6 +508,11 @@ render("O1b-list-call", agents: ["a1", "a2", "a9", "a12"], height: 900) {
 render("O1e-list-chief-call", agents: ["c1", "a1", "a2", "a9"], height: 900) {
     $0.mode = .open
     $0.listCall = "t1"
+    $0.callsOpen = true
+}
+render("O1f-list-markdown-call", agents: ["c1", "a1", "a2", "a9"], height: 760) {
+    $0.mode = .open
+    $0.listCall = "c1md"
     $0.callsOpen = true
 }
 render("O1c-list-weighty-call", agents: ["a1", "a2", "a13"], height: 900, card: { $0.drafts["w1"]?.actionOpen = true }) {

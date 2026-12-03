@@ -200,7 +200,7 @@ fn island(t: &Tokens) -> StyleRefinement {
         .p_0()
         .gap(px(0.))
         .rounded(px(12.))
-        .bg(t.surface_raised)
+        .bg(crate::see_through::overlay(t.surface_raised, t))
         .border_color(t.border)
 }
 

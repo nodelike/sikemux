@@ -55,6 +55,7 @@ icons!(
     Bolt => "bolt",
     BoltFill => "bolt-fill",
     Book => "book",
+    Bookmark => "bookmark",
     Briefcase => "briefcase",
     Building => "building",
     Camera => "camera",
@@ -62,13 +63,16 @@ icons!(
     Grip => "grip",
     Checkout => "checkout",
     Chevron => "chevron",
+    ChevronDown => "chevron-down",
     Claude => "claude",
     Click => "click",
     Clock => "clock",
     Close => "close",
+    Cloudflare => "cloudflare",
     Code => "code",
     Codex => "codex",
     CollapseAll => "collapse-all",
+    Columns2 => "columns-2",
     Command => "command",
     Contrast => "contrast",
     Commit => "commit",
@@ -77,6 +81,7 @@ icons!(
     CircleDashed => "circle-dashed",
     CircleSlash => "circle-slash",
     Copy => "copy",
+    CreditCard => "credit-card",
     Cube => "cube",
     Dashboard => "dashboard",
     Database => "database",
@@ -85,11 +90,14 @@ icons!(
     Download => "download",
     Editor => "editor",
     ExpandAll => "expand-all",
+    Maximize => "maximize",
     ExternalLink => "external-link",
     Eye => "eye",
+    EyeOff => "eye-off",
     Fetch => "fetch",
     File => "file",
     FilePlus => "file-plus",
+    Fingerprint => "fingerprint",
     Flask => "flask",
     Focus => "focus",
     Snip => "snip",
@@ -116,6 +124,7 @@ icons!(
     Issue => "issue",
     Issues => "issues",
     Jira => "jira",
+    Key => "key",
     Keyboard => "keyboard",
     Laptop => "laptop",
     Leaf => "leaf",
@@ -134,6 +143,7 @@ icons!(
     Message => "message",
     Mic => "mic",
     Minus => "minus",
+    Moon => "moon",
     More => "more",
     Mouse => "mouse",
     Move => "move",
@@ -143,16 +153,20 @@ icons!(
     PanelLeft => "panel-left",
     PanelRight => "panel-right",
     Pencil => "pencil",
+    Android => "android",
     Phone => "phone",
     Pinch => "pinch",
     Plug => "plug",
     Plus => "plus",
     Pin => "pin",
+    PinOff => "pin-off",
     Pointer => "pointer",
     Pull => "pull",
     Power => "power",
+    Presentation => "presentation",
     PullRequest => "pull-request",
     Push => "push",
+    Puzzle => "puzzle",
     Record => "record",
     Refresh => "refresh",
     Reply => "reply",
@@ -163,6 +177,7 @@ icons!(
     Restore => "restore",
     Resume => "resume",
     Rotate => "rotate",
+    Rows2 => "rows-2",
     Run => "run",
     Rundeck => "rundeck",
     Search => "search",
@@ -171,6 +186,7 @@ icons!(
     Share => "share",
     Shield => "shield",
     ShieldBolt => "shield-bolt",
+    ShieldCheck => "shield-check",
     Signoz => "signoz",
     Slack => "slack",
     Sort => "sort",
@@ -196,6 +212,7 @@ icons!(
     Timer => "timer",
     TouchPath => "touch-path",
     Trash => "trash",
+    Undo => "undo",
     Unlink => "unlink",
     Upload => "upload",
     User => "user",
@@ -256,7 +273,34 @@ icons!(
     Ubuntu => "ubuntu",
     Debian => "debian",
     Omarchy => "omarchy",
+    OnePassword => "onepassword",
     Linux => "linux",
+    WindowMinimize => "window-minimize",
+    WindowMaximize => "window-maximize",
+    WindowRestore => "window-restore",
+    WindowClose => "window-close",
+    Notion => "notion",
+    Sentry => "sentry",
+    Atlassian => "atlassian",
+    Stripe => "stripe",
+    Supabase => "supabase",
+    Posthog => "posthog",
+    Datadog => "datadog",
+    Intercom => "intercom",
+    Neon => "neon",
+    Netlify => "netlify",
+    Railway => "railway",
+    Prisma => "prisma",
+    Workos => "workos",
+    Todoist => "todoist",
+    Huggingface => "huggingface",
+    Context7 => "context7",
+    Figma => "figma",
+    Asana => "asana",
+    Hubspot => "hubspot",
+    Paypal => "paypal",
+    Webflow => "webflow",
+    Canva => "canva",
 );
 
 /// Whether an SVG draws in `currentColor`.
@@ -366,6 +410,38 @@ pub fn sharp_picture(icon: Icon, points: f32) -> ImageSource {
                 window.use_asset::<ImgResourceLoader>(&while_it_renders, cx)
             })
     }))
+}
+
+enum DynamicConnectorIcon {}
+
+impl Asset for DynamicConnectorIcon {
+    type Source = (String, i32);
+    type Output = Result<Arc<RenderImage>, ImageCacheError>;
+
+    fn load(
+        (path, side): Self::Source,
+        cx: &mut App,
+    ) -> impl Future<Output = Self::Output> + Send + 'static {
+        let renderer = cx.svg_renderer();
+        async move {
+            let bytes = std::fs::read(&path).unwrap_or_default();
+            let svg = renderer.parse_svg(&bytes)?;
+            let side = DevicePixels(side);
+            Ok(renderer.render_parsed(&svg, SvgSize::ExactSize(size(side, side)))?)
+        }
+    }
+}
+
+/// Renders a sanitized disk-cached Remote MCP connector icon (SVG or PNG) at crisp HiDPI pixels.
+pub fn dynamic_connector_picture(path: String, points: f32) -> ImageSource {
+    if path.to_ascii_lowercase().ends_with(".svg") {
+        ImageSource::Custom(Arc::new(move |window, cx| {
+            let side = (points * window.scale_factor()).ceil() as i32;
+            window.use_asset::<DynamicConnectorIcon>(&(path.clone(), side), cx)
+        }))
+    } else {
+        ImageSource::Resource(Resource::Path(Arc::from(std::path::Path::new(&path))))
+    }
 }
 
 pub fn agent(provider: &str) -> Icon {

@@ -1,19 +1,17 @@
-//! Snip mode: the person drags a box over an agent's page, and what it covers comes back as a
-//! picture with the page's address and the elements under it, for the agent's chat.
+//! Snip mode: the person drags a box or clicks an element on an agent's page, and what it covers
+//! comes back as a picture with the page's address and the elements under it, for the agent's chat.
 
 use std::time::Duration;
 
 use serde_json::{json, Value};
 
 use crate::manager::BrowserManager;
-use crate::native;
-use crate::tools::{active, call, screenshot};
-use crate::PAGE_SCRIPT;
+use crate::tools::{active, call, screenshot, wait_page_helper};
 
 /// How long one wait for a box lasts before the next takes over.
 const WAIT: Duration = Duration::from_secs(60);
 
-/// A box the person dragged over a page.
+/// A region or clicked element the person snipped on a page.
 pub struct Snip {
     pub jpeg: Vec<u8>,
     /// Where the box sat in the page's viewport, the page's address and title, and the
@@ -34,33 +32,52 @@ impl Snip {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnipMode {
+    Snip,
+    Pin,
+}
+
+impl SnipMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SnipMode::Snip => "snip",
+            SnipMode::Pin => "pin",
+        }
+    }
+}
+
 pub enum Snipped {
-    /// The person dragged a box over tab `tab_id`; `page` is what the page said of it.
+    /// The person dragged a box or clicked an element on tab `tab_id`; `page` is what the page said of it.
     Boxed { tab_id: String, page: Value },
-    /// The person clicked an element on tab `tab_id` and wrote a note on it: `pin` is what the
-    /// page said of it.
+    /// The person clicked an element in pin mode on tab `tab_id` and chose immediate send.
     Pinned { tab_id: String, pin: Value },
+    /// The person added a numbered draft pin to the review batch without sending yet.
+    DraftPinned { tab_id: String, pin: Value },
+    /// The person picked an element to attach as a chip in the chat composer.
+    ElementPicked { tab_id: String, element: Value },
     /// The person pressed Escape on the page.
     Ended,
     /// The wait ran out, or another took it over.
     Nothing,
 }
 
-/// Puts the agent's shown page in snip mode, its box and cursor drawn in `accent` (`#rrggbb`),
-/// and waits for the person's next box, flashing `taken`, the box taken last, first.
+/// Puts the agent's shown page in `mode` (`snip` or `pin`), drawn in `accent` (`#rrggbb`),
+/// and waits for the person's next interaction, flashing `taken`, the box taken last, first.
 pub async fn wait(
     manager: &BrowserManager,
     agent_id: &str,
+    mode: SnipMode,
     taken: Option<&Value>,
     accent: &str,
 ) -> Result<Snipped, String> {
     let (tab_id, view) = active(manager, agent_id)?;
+    let mode_arg = Value::from(mode.as_str());
     let taken = taken.map_or_else(|| "null".to_owned(), Value::to_string);
     let accent = Value::from(accent);
-    let body = format!(
-        "{PAGE_SCRIPT}\nreturn JSON.stringify(await window.__sikemux.snip(true, {taken}, {accent}));"
-    );
-    let Some(answer) = native::wait_helper(&view, &body, WAIT).await? else {
+    let expr =
+        format!("JSON.stringify(await window.__sikemux.snip({mode_arg}, {taken}, {accent}))");
+    let Some(answer) = wait_page_helper(&view, &expr, WAIT).await? else {
         return Ok(Snipped::Nothing);
     };
     let page: Value = serde_json::from_str(&answer)
@@ -75,6 +92,18 @@ pub async fn wait(
         return Ok(Snipped::Pinned {
             tab_id,
             pin: pin.clone(),
+        });
+    }
+    if let Some(pin) = page.get("draftPin").filter(|pin| pin.is_object()) {
+        return Ok(Snipped::DraftPinned {
+            tab_id,
+            pin: pin.clone(),
+        });
+    }
+    if let Some(element) = page.get("element").filter(|el| el.is_object()) {
+        return Ok(Snipped::ElementPicked {
+            tab_id,
+            element: element.clone(),
         });
     }
     Ok(Snipped::Boxed { tab_id, page })

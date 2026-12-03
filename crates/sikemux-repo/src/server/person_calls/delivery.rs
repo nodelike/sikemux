@@ -1,0 +1,276 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use sikemux_calls::questions::AnswerParams;
+use sikemux_process::clock::epoch_ms;
+use sikemux_process::sync::Locked;
+use sikemux_view::calls::{
+    AnswerCallParams, CallAnswer, CallClient, CallKind, CallResult, PersonCall, DO_NOT_DOING,
+};
+
+use super::{
+    attached, client_of, kept, key_of, open, AfterStart, Source, ACCOUNT_REFUSED, GONE,
+    NOT_A_CLIENT, ORG_WAITING,
+};
+use crate::server::access::Peer;
+use crate::server::desktop_holds::{self, DesktopHolds};
+use crate::server::remote_state::RemoteParts;
+use crate::server::repo_state::RepoParts;
+use crate::server::{Core, CoreResult};
+
+/// The option of a held action that lets it run once.
+pub const HOLD_ALLOW: &str = "allow";
+pub const HOLD_REFUSE: &str = "refuse";
+
+/// What the person's answer is, as the call keeps it, and what they typed with it. A secret is
+/// never kept.
+fn answer_of(
+    call: &PersonCall,
+    client: CallClient,
+    params: &AnswerCallParams,
+) -> CoreResult<(CallAnswer, Option<String>)> {
+    let text = |text: &Option<String>| {
+        text.as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    let (note, words) = (text(&params.note), text(&params.words));
+    let known = |id: &String| call.options.iter().any(|option| option.id == *id);
+    if params.option.as_ref().is_some_and(|id| !known(id)) {
+        return Err("that is not one of the call's options".into());
+    }
+    let picked = params.option.is_some();
+    if picked && words.is_some() {
+        return Err("answer with an option and a note, or in your own words".into());
+    }
+    if !picked && words.is_none() {
+        return Err("pick an option or answer in your own words".into());
+    }
+    if params.option.as_deref() == Some(DO_NOT_DOING) && note.is_none() {
+        return Err("say why you're not doing it".into());
+    }
+    let typed = note.clone().or(words.clone());
+    let answer = CallAnswer {
+        option: params.option.clone(),
+        options: Vec::new(),
+        note: note.filter(|_| !call.secret),
+        words: words.filter(|_| !call.secret),
+        none: false,
+        by: client,
+        at: epoch_ms(),
+        waited_ms: epoch_ms().saturating_sub(call.raised_at),
+    };
+    Ok((answer, typed))
+}
+
+pub(super) fn call_of(core: &Core, id: &str) -> CoreResult<PersonCall> {
+    Ok(open(&core.person_calls().book.locked(), id)?.call.clone())
+}
+
+/// The person answers a call from the app, the notch or a phone.
+pub async fn answer(core: &Arc<Core>, peer: &Peer, params: AnswerCallParams) -> CoreResult<()> {
+    let client = client_of(peer).ok_or(NOT_A_CLIENT)?;
+    let call = call_of(core, &params.id)?;
+    let (answer, typed) = answer_of(&call, client, &params)?;
+    if call.secret && !params.paths.is_empty() {
+        return Err("a secret is typed into the call, never attached".into());
+    }
+    crate::server::chat::prompt::check_attachments(&params.paths)?;
+    if call.kind == CallKind::Money {
+        core.remote().may_sign(peer)?;
+    }
+    let (call, source) = core.person_calls().take_answer(&call.id, answer)?;
+    if let Err(error) = core.person_calls().starting_on_yes(&call.id) {
+        return Err(core.person_calls().unanswer(core, &call.id, error));
+    }
+    core.person_calls().changed(core);
+    let core = core.clone();
+    let mut delivering = tokio::spawn(async move {
+        let reached = Box::pin(deliver(&core, &call, &source, typed, params.paths)).await;
+        if reached.is_err() {
+            core.person_calls().reopen(&call.id);
+            core.person_calls().changed(&core);
+        }
+        reached
+    });
+    match tokio::time::timeout(REPLY_WAITS_FOR_DELIVERY, &mut delivering).await {
+        Ok(reached) => reached.unwrap_or(Ok(())),
+        Err(_) => {
+            tokio::spawn(async move {
+                if let Ok(Err(error)) = delivering.await {
+                    eprintln!(
+                        "sikemux core: an answered call did not reach its asker, so it is open again: {error}"
+                    );
+                }
+            });
+            Ok(())
+        }
+    }
+}
+
+/// How long answering a call waits for the answer to reach the asker, so a quick failure still
+/// says why in the reply.
+const REPLY_WAITS_FOR_DELIVERY: Duration = Duration::from_secs(2);
+
+/// Takes the answer to whatever raised the call.
+pub(super) async fn deliver(
+    core: &Arc<Core>,
+    call: &PersonCall,
+    source: &Source,
+    typed: Option<String>,
+    paths: Vec<String>,
+) -> CoreResult<()> {
+    let answer = call.answer.as_ref().ok_or(GONE)?;
+    let listed = || match (&typed, paths.is_empty()) {
+        (_, true) => typed.clone(),
+        (Some(typed), false) => Some(format!("{typed}\n\n{}", attached(&paths))),
+        (None, false) => Some(attached(&paths)),
+    };
+    match source {
+        Source::Question(_) => {
+            let index = |option: &String| call.options.iter().position(|known| known.id == *option);
+            let ids = core.person_calls().questions_of(&call.id);
+            if ids.is_empty() {
+                return Err(GONE.into());
+            }
+            let mut failed = None;
+            for id in ids {
+                let params = AnswerParams {
+                    id,
+                    answer: typed.clone(),
+                    paths: paths.clone(),
+                    choice: answer.option.as_ref().and_then(index),
+                    ..AnswerParams::default()
+                };
+                if let Err(error) = (core.repo_above().questions_answer)(core, params).await {
+                    failed = failed.or(Some(error));
+                }
+            }
+            if let Some(error) = failed {
+                return Err(error.into());
+            }
+            core.person_calls().settle(&call.id, CallResult::Heard);
+        }
+        Source::Raised
+            if key_of(core, &call.id).is_some_and(|key| key.starts_with(ACCOUNT_REFUSED)) =>
+        {
+            let key = key_of(core, &call.id).unwrap_or_default();
+            (core.repo_above().accounts_call_answered)(core, call, &key).await;
+        }
+        Source::Raised
+            if key_of(core, &call.id).is_some_and(|key| key.starts_with(ORG_WAITING)) =>
+        {
+            let key = key_of(core, &call.id).unwrap_or_default();
+            (core.repo_above().memory_call_answered)(core, call, &key);
+        }
+        Source::Raised if key_of(core, &call.id).is_some_and(|key| DesktopHolds::is_key(&key)) => {
+            let key = key_of(core, &call.id).unwrap_or_default();
+            desktop_holds::answered(core, call, &key, listed()).await;
+        }
+        Source::Raised => {
+            tell_askers(core, call, listed()).await;
+            core.person_calls().settle(&call.id, CallResult::Heard);
+        }
+    }
+    Ok(())
+}
+
+/// Tells every agent waiting on the call what the person answered.
+async fn tell_askers(core: &Arc<Core>, call: &PersonCall, typed: Option<String>) {
+    let Some(said) = said(call, typed) else {
+        return;
+    };
+    let text = format!("The person answered \"{}\":\n{said}", call.question);
+    tell(core, call, &text).await;
+}
+
+/// What the person answered, in words: the option they picked and what they typed with it.
+fn said(call: &PersonCall, typed: Option<String>) -> Option<String> {
+    let answer = call.answer.as_ref()?;
+    let picked = (answer.option.iter().chain(&answer.options))
+        .filter_map(|id| call.options.iter().find(|option| option.id == *id))
+        .map(|option| option.label.clone());
+    let said: Vec<String> = picked.chain(typed).collect();
+    (!said.is_empty()).then(|| said.join("\n\n"))
+}
+
+pub(super) async fn after_restart(core: &Arc<Core>, left: AfterStart) {
+    let said = [
+        (
+            left.lapsed,
+            "Sikemux restarted before the person's yes to \"{}\" was used, so it lapsed. Try it again when you need it; that asks them again.",
+        ),
+        (
+            left.interrupted,
+            "Sikemux restarted while your action ran after the person's yes to \"{}\", so it may have run. Check what happened before you try it again.",
+        ),
+    ];
+    for (ids, words) in said {
+        for id in ids {
+            if let Some(call) = call_any(core, &id) {
+                let text = words.replace("{}", &call.question);
+                tell(core, &call, &text).await;
+            }
+        }
+    }
+    for id in left.undelivered {
+        redeliver(core, &id).await;
+    }
+    core.person_calls().changed(core);
+}
+
+fn call_any(core: &Core, id: &str) -> Option<PersonCall> {
+    kept(&core.person_calls().book.locked(), id).map(|kept| kept.call.clone())
+}
+
+/// Tells every agent waiting on the call, waiting for any that has stopped.
+async fn tell(core: &Arc<Core>, call: &PersonCall, text: &str) {
+    for asker in std::iter::once(&call.asker).chain(&call.joined) {
+        let to = asker.agent_id.clone();
+        let _ = (core.repo_above().messages_for_person_waiting)(core, to, text.to_owned()).await;
+    }
+}
+
+async fn redeliver(core: &Arc<Core>, id: &str) {
+    let Some((call, source)) = kept(&core.person_calls().book.locked(), id)
+        .map(|kept| (kept.call.clone(), kept.source.clone()))
+    else {
+        return;
+    };
+    let Some(answer) = &call.answer else {
+        return;
+    };
+    let typed = answer.note.clone().or(answer.words.clone());
+    let picked = answer.option.is_some() || !answer.options.is_empty();
+    if let Source::Question(_) = source {
+        let questions = core.person_calls().questions_of(id);
+        let open = (questions.iter())
+            .any(|question| (core.repo_above().questions_is_open)(core, question));
+        if !open {
+            let text = match said(&call, typed.clone()) {
+                Some(said) => format!(
+                    "The person answered \"{}\" as Sikemux restarted, and the answer may not have reached you:\n{said}",
+                    call.question
+                ),
+                None => format!(
+                    "The person answered \"{}\" as Sikemux restarted, and the answer was not kept. Ask them again if you still need it.",
+                    call.question
+                ),
+            };
+            tell(core, &call, &text).await;
+            core.person_calls().settle(id, CallResult::Heard);
+            return;
+        }
+        if !picked && typed.is_none() {
+            core.person_calls().reopen(id);
+            return;
+        }
+    }
+    if deliver(core, &call, &source, typed, Vec::new())
+        .await
+        .is_err()
+    {
+        core.person_calls().reopen(id);
+    }
+}

@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import Observation
 import SwiftUI
 
@@ -33,15 +34,138 @@ final class CallDraft {
     }
 }
 
-/// Pictures the cards show, read once from this host's disk.
+/// Pictures the cards show, decoded off the main thread and cached in memory.
+@MainActor
 enum CallPictures {
-    private static let cache = NSCache<NSString, NSImage>()
+    private static let cache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 32
+        return cache
+    }()
+    private static var waiters: [String: [(NSImage?) -> Void]] = [:]
+    private static var failed: Set<String> = []
 
-    static func image(_ path: String) -> NSImage? {
-        if let kept = cache.object(forKey: path as NSString) { return kept }
-        guard let image = NSImage(contentsOfFile: path) else { return nil }
-        cache.setObject(image, forKey: path as NSString)
-        return image
+    static func cached(_ path: String) -> NSImage? {
+        cache.object(forKey: path as NSString)
+    }
+
+    static func load(_ path: String, completion: @escaping (NSImage?) -> Void) {
+        if let kept = cache.object(forKey: path as NSString) {
+            completion(kept)
+            return
+        }
+        if failed.contains(path) {
+            completion(nil)
+            return
+        }
+        if waiters[path] != nil {
+            waiters[path]?.append(completion)
+            return
+        }
+        waiters[path] = [completion]
+        DispatchQueue.global(qos: .userInitiated).async {
+            let decoded = decode(path)
+            DispatchQueue.main.async {
+                if let decoded {
+                    cache.setObject(decoded, forKey: path as NSString)
+                } else {
+                    failed.insert(path)
+                }
+                let callbacks = waiters.removeValue(forKey: path) ?? []
+                callbacks.forEach { $0(decoded) }
+            }
+        }
+    }
+
+    private nonisolated static func decode(_ path: String) -> NSImage? {
+        let url = URL(fileURLWithPath: path) as CFURL
+        guard let source = CGImageSourceCreateWithURL(url, nil),
+              let cgImage = CGImageSourceCreateImageAtIndex(
+                  source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+              )
+        else { return nil }
+        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let dpiX = (props?[kCGImagePropertyDPIWidth] as? CGFloat) ?? 72
+        let dpiY = (props?[kCGImagePropertyDPIHeight] as? CGFloat) ?? 72
+        let size = NSSize(
+            width: CGFloat(cgImage.width) * 72 / max(dpiX, 1),
+            height: CGFloat(cgImage.height) * 72 / max(dpiY, 1)
+        )
+        return NSImage(cgImage: cgImage, size: size)
+    }
+}
+
+private struct CallPictureView: View {
+    let path: String
+    @State private var image: NSImage?
+
+    init(path: String) {
+        self.path = path
+        _image = State(initialValue: CallPictures.cached(path))
+    }
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(nsImage: image).resizable().aspectRatio(contentMode: .fill)
+            } else {
+                Theme.raised
+            }
+        }
+        .onAppear { load() }
+        .onChange(of: path) { _, _ in
+            image = CallPictures.cached(path)
+            load()
+        }
+    }
+
+    private func load() {
+        guard image == nil else { return }
+        let requested = path
+        CallPictures.load(requested) { loaded in
+            if path == requested { image = loaded }
+        }
+    }
+}
+
+private struct EvidencePictureView: View {
+    let path: String
+    let width: CGFloat
+    @State private var image: NSImage?
+
+    init(path: String, width: CGFloat) {
+        self.path = path
+        self.width = width
+        _image = State(initialValue: CallPictures.cached(path))
+    }
+
+    var body: some View {
+        let ratio = image.map { $0.size.width / max(1, $0.size.height) } ?? 2
+        let height = max(148, width / ratio)
+        Group {
+            if let image {
+                Image(nsImage: image).resizable().aspectRatio(contentMode: .fill)
+            } else {
+                Theme.raised
+            }
+        }
+        .frame(width: height * ratio, height: height)
+        .frame(width: width, height: 148, alignment: .topLeading)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.hairline, lineWidth: 1))
+        .onAppear { load() }
+        .onChange(of: path) { _, _ in
+            image = CallPictures.cached(path)
+            load()
+        }
+    }
+
+    private func load() {
+        guard image == nil else { return }
+        let requested = path
+        CallPictures.load(requested) { loaded in
+            if path == requested { image = loaded }
+        }
     }
 }
 
@@ -73,13 +197,17 @@ struct CallCard: View {
     }
 
     var body: some View {
+        let parts = Markdown.questionParts(call.question)
         VStack(alignment: .leading, spacing: 0) {
             if showsWho { who.padding(.bottom, 8) }
-            Text(call.question)
-                .font(Theme.ui(15, .semibold))
-                .foregroundStyle(Theme.ink)
-                .lineSpacing(2)
-                .padding(.bottom, 3)
+            if let headline = parts.headline {
+                InlineMarkdownText(headline, style: .headline, onOpenURL: store.openExternal)
+                    .padding(.bottom, parts.body != nil ? 8 : 3)
+            }
+            if let questionBody = parts.body {
+                prose(questionBody)
+                    .padding(.bottom, context != nil ? 6 : 0)
+            }
             if let context {
                 prose(context)
             }
@@ -87,7 +215,7 @@ struct CallCard: View {
                 pageRow(page).padding(.top, 12)
             }
             ForEach(Array((call.evidence ?? []).filter { $0.picture == nil }.enumerated()), id: \.offset) { _, evidence in
-                prose(evidence.what).foregroundStyle(Theme.inkDim)
+                prose(evidence.what, style: .dim).padding(.top, 6)
             }
             if pictured {
                 strip.padding(.top, 12).padding(.bottom, 14)
@@ -106,10 +234,13 @@ struct CallCard: View {
             }
             options
             if let against = call.against {
-                (Text("Against it: ").foregroundStyle(Theme.inkDim) + Text(against).foregroundStyle(Theme.inkSoft))
-                    .font(Theme.ui(12.5))
-                    .lineSpacing(2)
-                    .padding(.top, 12)
+                InlineMarkdownText(
+                    against,
+                    style: .body,
+                    prefix: ("Against it: ", Theme.inkDim),
+                    onOpenURL: store.openExternal
+                )
+                .padding(.top, 12)
             }
             if call.kind == .production, let action = call.action {
                 whatRuns(action).padding(.top, 8)
@@ -121,12 +252,8 @@ struct CallCard: View {
         .onChange(of: typed || fieldFocused, initial: true) { _, held in island.callHeld = held }
     }
 
-    private func prose(_ text: String) -> some View {
-        Text(text)
-            .font(Theme.ui(12.5))
-            .foregroundStyle(Theme.inkSoft)
-            .lineSpacing(2)
-            .fixedSize(horizontal: false, vertical: true)
+    private func prose(_ text: String, style: MarkdownStyle = .body) -> some View {
+        MarkdownView(text: text, style: style, onOpenURL: store.openExternal)
     }
 
     private var who: some View {
@@ -155,17 +282,17 @@ struct CallCard: View {
         .frame(height: 20)
     }
 
-    /// The page the call names, which opens its agent in Sikemux, where the page is.
+    /// The artifact the call names, which opens on its asker's desk in Sikemux.
     private func pageRow(_ page: CallPage) -> some View {
         let owner = call.about ?? call.asker
         let others = call.morePages?.count ?? 0
         let more = others > 0 ? " · +\(others) more" : ""
-        return Button { store.focus(owner.agentId) } label: {
+        return Button { store.openPage(page, of: call) } label: {
             HStack(spacing: 10) {
                 IconView(icon: Icons.window, size: 14).foregroundStyle(Theme.inkDim)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(page.title).font(Theme.ui(13, .medium)).foregroundStyle(Theme.ink).lineLimit(1)
-                    Text("@\(owner.name)'s page" + more).font(Theme.ui(11.5)).foregroundStyle(Theme.inkDim)
+                    Text("@\(owner.name)'s artifact" + more).font(Theme.ui(11.5)).foregroundStyle(Theme.inkDim)
                 }
                 Spacer(minLength: 8)
                 Text("Open").font(Theme.ui(12)).foregroundStyle(Theme.inkSoft)
@@ -187,24 +314,12 @@ struct CallCard: View {
     }
 
     private func picture(_ path: String) -> some View {
-        Group {
-            if let image = CallPictures.image(path) {
-                Image(nsImage: image).resizable().aspectRatio(contentMode: .fill)
-            } else {
-                Theme.raised
-            }
-        }
+        CallPictureView(path: path)
     }
 
     /// Evidence shows the page from its top, the card's full width, or half of it for one of two.
     private func evidence(_ path: String, width: CGFloat) -> some View {
-        let ratio = CallPictures.image(path).map { $0.size.width / max(1, $0.size.height) } ?? 2
-        let height = max(148, width / ratio)
-        return picture(path)
-            .frame(width: height * ratio, height: height)
-            .frame(width: width, height: 148, alignment: .topLeading)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.hairline, lineWidth: 1))
+        EvidencePictureView(path: path, width: width)
     }
 
     /// A taste call's pictures: the chosen option's leads, large, the others smaller and dimmed
@@ -316,9 +431,9 @@ struct CallCard: View {
 
     @ViewBuilder
     private var buttons: some View {
-        TextButton(title: "Open chat", icon: Icons.message) { store.focus(call.asker.agentId) }
+        TextButton(title: "Open chat", icon: Icons.message) { store.focus(call.desk) }
         if call.secret == true {
-            GoButton(title: "Answer in Sikemux", enabled: true) { store.focus(call.asker.agentId) }
+            GoButton(title: "Answer in Sikemux", enabled: true) { store.focus(call.desk) }
         } else {
             GoButton(title: "Go with this", enabled: (!chosen.isEmpty || typed) && !draft.sending, action: goWithThis)
         }
@@ -343,9 +458,9 @@ private struct OptionRow: View {
             HStack(spacing: 10) {
                 Radio(on: chosen)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(option.label).font(Theme.ui(13)).foregroundStyle(Theme.ink)
+                    InlineMarkdownText(option.label, style: .optionLabel, allowLinks: false)
                     if let detail = option.detail {
-                        Text(detail).font(Theme.ui(11.5)).foregroundStyle(Theme.inkDim)
+                        InlineMarkdownText(detail, style: .optionDetail, allowLinks: false)
                     }
                 }
                 Spacer(minLength: 8)
@@ -438,7 +553,7 @@ struct CallCount: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Text(count == 1 ? "1 call" : "\(count) calls")
+            Text(count == 1 ? "1 ask" : "\(count) asks")
                 .font(Theme.ui(12, .semibold))
                 .monospacedDigit()
                 .foregroundStyle(Theme.warn)
@@ -500,9 +615,9 @@ private struct CallsLine: View {
         Button(action: toggle) {
             HStack(spacing: 10) {
                 Circle().fill(Theme.warn).frame(width: 7, height: 7).frame(width: 20, height: 20)
-                Text(count == 1 ? "1 call" : "\(count) calls")
+                Text(count == 1 ? "1 ask" : "\(count) asks")
                     .font(Theme.ui(13, .semibold)).foregroundStyle(Theme.ink).fixedSize()
-                Text(open ? "" : newest.question)
+                Text(open ? "" : newest.previewHeadline)
                     .font(Theme.ui(11.5)).foregroundStyle(Theme.inkDim).lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if !open {
@@ -559,10 +674,11 @@ private struct CallRow: View {
 
     var body: some View {
         let entry = store.entries.first { $0.agentId == call.asker.agentId }
+        let headline = call.previewHeadline
         Button(action: choose) {
             HStack(spacing: 10) {
                 AskerLook(call: call, face: entry?.agent?.face)
-                Text(open ? entry?.title ?? call.question : call.question)
+                Text(open ? entry?.title ?? headline : headline)
                     .font(Theme.ui(13, .semibold)).foregroundStyle(Theme.ink).lineLimit(1)
                 Spacer(minLength: 8)
                 if open, let project = store.projectName(call.project) {
@@ -581,9 +697,16 @@ private struct CallRow: View {
 }
 
 extension PersonCall {
-    /// What the person types for it is kept private, a secret's or an access call's, so the notch takes
-    /// no words for it: they are typed in the asker's chat.
-    var keepsWordsPrivate: Bool { secret == true || kind == .access }
+    /// The agent whose chat shows it.
+    var desk: String { shownIn?.first ?? asker.agentId }
+
+    /// A secret is kept private, so the notch takes no words for it: they are typed in the asker's chat.
+    var keepsWordsPrivate: Bool { secret == true }
+
+    var previewHeadline: String {
+        let raw = headline.flatMap { $0.isEmpty ? nil : $0 } ?? question
+        return Markdown.plainLine(raw)
+    }
 }
 
 /// Who asks a call: the project's chief wears Sikemux's S, as its rows do; any other agent its own face.

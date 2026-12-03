@@ -7,6 +7,7 @@ struct SheetModifier<SheetContent: View>: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var still
     @Binding var isPresented: Bool
     var tall = false
+    var scrolls = true
     var onDismiss: (() -> Void)?
     @ViewBuilder var sheet: SheetContent
     @State private var drag: CGFloat = 0
@@ -62,18 +63,22 @@ struct SheetModifier<SheetContent: View>: ViewModifier {
                 VStack(spacing: 0) {
                     Capsule()
                         .fill(palette.borderStrong)
-                        .frame(width: 36, height: 5)
-                        .padding(.top, 8)
-                        .padding(.bottom, 12)
-                    ViewThatFits(in: .vertical) {
+                        .frame(width: 34, height: 4)
+                        .padding(.top, 10)
+                        .padding(.bottom, 10)
+                    if scrolls {
+                        SheetScrollBody { sheet }
+                    } else {
                         sheet
-                        ScrollView(showsIndicators: false) { sheet }
                     }
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, insets.bottom + 12)
                 .frame(maxWidth: .infinity)
-                .frame(height: tall ? proxy.size.height * 0.82 : nil, alignment: .top)
+                .frame(
+                    height: tall ? min(proxy.size.height * 0.82, max(0, proxy.size.height - insets.top - 24)) : nil,
+                    alignment: .top
+                )
                 .background(
                     UnevenRoundedRectangle(
                         topLeadingRadius: Radius.sheet, topTrailingRadius: Radius.sheet, style: .continuous
@@ -117,10 +122,26 @@ struct SheetModifier<SheetContent: View>: ViewModifier {
 extension View {
     /// Shows `content` in the app's sheet while `isPresented` holds.
     func sheet<Content: View>(
-        shown isPresented: Binding<Bool>, tall: Bool = false, onDismiss: (() -> Void)? = nil,
+        shown isPresented: Binding<Bool>, tall: Bool = false, scrolls: Bool = true, onDismiss: (() -> Void)? = nil,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        modifier(SheetModifier(isPresented: isPresented, tall: tall, onDismiss: onDismiss, sheet: content))
+        modifier(
+            SheetModifier(
+                isPresented: isPresented, tall: tall, scrolls: scrolls, onDismiss: onDismiss, sheet: content))
+    }
+}
+
+/// The scrollable middle of a sheet whose header or footer stays pinned: fits tightly when short and scrolls when tall.
+struct SheetScrollBody<Content: View>: View {
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        ViewThatFits(in: .vertical) {
+            content()
+            ScrollView(showsIndicators: false) {
+                content()
+            }
+        }
     }
 }
 
@@ -148,6 +169,7 @@ private struct LiftedSheet<SheetContent: View>: ViewModifier {
     @Environment(\.palette) private var palette
     @Binding var isPresented: Bool
     var tall: Bool
+    var scrolls: Bool
     var onDismiss: (() -> Void)?
     @ViewBuilder var sheet: SheetContent
     @State private var covering = false
@@ -159,7 +181,7 @@ private struct LiftedSheet<SheetContent: View>: ViewModifier {
                 Color.clear
                     .ignoresSafeArea()
                     .sheet(
-                        shown: $inner, tall: tall,
+                        shown: $inner, tall: tall, scrolls: scrolls,
                         onDismiss: {
                             cover(false)
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { onDismiss?() }
@@ -188,9 +210,11 @@ extension View {
     /// Shows `content` in the app's sheet over the whole window while `isPresented` holds, from a view that does not
     /// fill the screen.
     func liftedSheet<Content: View>(
-        shown isPresented: Binding<Bool>, tall: Bool = false, onDismiss: (() -> Void)? = nil,
+        shown isPresented: Binding<Bool>, tall: Bool = false, scrolls: Bool = true, onDismiss: (() -> Void)? = nil,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        modifier(LiftedSheet(isPresented: isPresented, tall: tall, onDismiss: onDismiss, sheet: content))
+        modifier(
+            LiftedSheet(
+                isPresented: isPresented, tall: tall, scrolls: scrolls, onDismiss: onDismiss, sheet: content))
     }
 }

@@ -274,7 +274,6 @@ pub struct Button {
     wide: bool,
     mouse_only: bool,
     icon_only: bool,
-    shrinks: bool,
 }
 
 /// A button can open a popover; it looks the same open or closed.
@@ -307,19 +306,12 @@ impl Button {
             wide: false,
             mouse_only: false,
             icon_only: false,
-            shrinks: false,
         }
     }
 
     /// Drawn as its icon alone, its label kept for VoiceOver and shown over it.
     pub fn icon_only(mut self, icon_only: bool) -> Self {
         self.icon_only = icon_only;
-        self
-    }
-
-    /// Narrows to the room its row has, its label cut short with an ellipsis.
-    pub fn shrinks(mut self) -> Self {
-        self.shrinks = true;
         self
     }
 
@@ -410,7 +402,10 @@ impl RenderOnce for Button {
             .focusable(!self.mouse_only)
             .tab_stop(!self.mouse_only)
             .on_hover(keep_over)
-            .when(self.disabled, |button| button.opacity(0.5))
+            .when(
+                self.disabled && !matches!(self.variant, Variant::Primary | Variant::Outline),
+                |button| button.opacity(0.5),
+            )
             .when(!self.disabled, |button| button.cursor_pointer())
             .group(GROUP)
             .accessibility_label(self.label.clone())
@@ -436,7 +431,9 @@ impl RenderOnce for Button {
                 .text_size(crate::theme::ui_text(TEXT_2XS_H))
                 .text_color(fade(
                     "ink",
-                    if lit {
+                    if self.disabled && self.variant == Variant::Outline {
+                        t.text_disabled
+                    } else if lit {
                         t.text_primary
                     } else {
                         t.text_secondary
@@ -450,15 +447,24 @@ impl RenderOnce for Button {
                         (false, false) => t.surface_hover.opacity(0.),
                     },
                 )),
-            Variant::Primary => base
-                .h(px(28.))
-                .px(SPACE_3)
-                .justify_center()
-                .gap(SPACE_1H)
-                .bg(t.accent)
-                .text_size(crate::theme::ui_text(TEXT_SM))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.on_accent),
+            Variant::Primary => {
+                let primary = base
+                    .h(px(28.))
+                    .px(SPACE_3)
+                    .justify_center()
+                    .gap(SPACE_1H)
+                    .text_size(crate::theme::ui_text(TEXT_SM))
+                    .font_weight(FontWeight::SEMIBOLD);
+                if self.disabled {
+                    primary
+                        .border(crate::theme::border())
+                        .border_color(t.border)
+                        .bg(t.surface_hover)
+                        .text_color(t.text_disabled)
+                } else {
+                    primary.bg(t.accent).text_color(t.on_accent)
+                }
+            }
             Variant::Dashed => base
                 .h(px(22.))
                 .px(SPACE_2)
@@ -499,13 +505,17 @@ impl RenderOnce for Button {
                     button.font_weight(FontWeight::SEMIBOLD).gap(SPACE_3)
                 })
         });
-        let (glyph, rest) = match self.variant {
-            Variant::Primary => (13., t.on_accent),
-            Variant::Outline | Variant::Ghost => (11., t.text_secondary),
-            Variant::Dashed => (11., t.text_tertiary),
+        let (glyph, rest) = match (self.variant, self.disabled) {
+            (Variant::Primary, true) => (13., t.text_disabled),
+            (Variant::Primary, false) => (13., t.on_accent),
+            (Variant::Outline, true) => (11., t.text_disabled),
+            (Variant::Outline | Variant::Ghost, _) => (11., t.text_secondary),
+            (Variant::Dashed, _) => (11., t.text_tertiary),
         };
-        let hover = if self.variant == Variant::Primary {
+        let hover = if self.variant == Variant::Primary && !self.disabled {
             t.on_accent
+        } else if self.disabled {
+            rest
         } else {
             t.text_primary
         };
@@ -524,18 +534,7 @@ impl RenderOnce for Button {
         .children(self.icon.map(|icon_name| {
             icon(icon_name, glyph).text_color(fade("glyph", if lit { hover } else { rest }))
         }))
-        .when(self.shrinks, |button| button.min_w_0())
-        .when(!self.icon_only, |button| {
-            button.child(if self.shrinks {
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .child(self.label)
-                    .into_any_element()
-            } else {
-                self.label.into_any_element()
-            })
-        })
+        .when(!self.icon_only, |button| button.child(self.label))
         .children(self.trail)
         .children(self.keys.map(|keys| {
             kbd(keys, cx)
@@ -736,13 +735,18 @@ impl Segmented {
                                 segment.on_click(move |_, window, cx| handler(&index, window, cx))
                             })
                             .children(glyph.map(|glyph| {
-                                icon(glyph, 12.)
-                                    .text_color(ink)
-                                    .when(!chosen && !locked, |glyph| {
-                                        glyph.group_hover(GROUP, move |style| {
-                                            style.text_color(t.text_secondary)
+                                if glyph.is_picture() {
+                                    super::picture(glyph, 12., ink)
+                                } else {
+                                    icon(glyph, 12.)
+                                        .text_color(ink)
+                                        .when(!chosen && !locked, |glyph| {
+                                            glyph.group_hover(GROUP, move |style| {
+                                                style.text_color(t.text_secondary)
+                                            })
                                         })
-                                    })
+                                        .into_any_element()
+                                }
                             }))
                             .child(text(label, TEXT_2XS, FontWeight::NORMAL))
                             .when_some(why, |segment, why| {
@@ -827,13 +831,18 @@ impl RenderOnce for Segmented {
                                 segment.tooltip(super::tooltip(tip))
                             })
                             .children(glyph.map(|glyph| {
-                                icon(glyph, 13.)
-                                    .text_color(ink(chosen))
-                                    .when(!locked, |glyph| {
-                                        glyph.group_hover(GROUP, move |style| {
-                                            style.text_color(t.text_primary)
+                                if glyph.is_picture() {
+                                    super::picture(glyph, 13., ink(chosen))
+                                } else {
+                                    icon(glyph, 13.)
+                                        .text_color(ink(chosen))
+                                        .when(!locked, |glyph| {
+                                            glyph.group_hover(GROUP, move |style| {
+                                                style.text_color(t.text_primary)
+                                            })
                                         })
-                                    })
+                                        .into_any_element()
+                                }
                             }))
                             .when(!icons_only, |segment| {
                                 segment.child(
@@ -881,6 +890,7 @@ pub struct Field {
     flush: bool,
     small: bool,
     mono: bool,
+    invalid: bool,
     hint: Option<SharedString>,
 }
 
@@ -892,6 +902,7 @@ impl Field {
             flush: false,
             small: false,
             mono: false,
+            invalid: false,
             hint: None,
         }
     }
@@ -899,6 +910,11 @@ impl Field {
     /// For what is typed as code: a path, a command, a colour.
     pub fn mono(mut self) -> Self {
         self.mono = true;
+        self
+    }
+
+    pub fn invalid(mut self, invalid: bool) -> Self {
+        self.invalid = invalid;
         self
     }
 
@@ -941,12 +957,9 @@ impl RenderOnce for Field {
                 .h(px(if self.small { TOOLBAR_HEIGHT } else { 34. }))
                 .px(px(if self.small { 8. } else { 10. }))
                 .border(crate::theme::border())
-                .border_color(t.line)
+                .border_color(if self.invalid { t.danger } else { t.line })
                 .rounded(radius_2())
-                .bg(Hsla {
-                    a: 0.62,
-                    ..t.line_soft
-                }),
+                .bg(crate::see_through::field_fill(t)),
         }
         .text_color(t.text_tertiary)
         .children(
@@ -1069,7 +1082,9 @@ pub fn corner_dot(color: Hsla, cx: &App) -> impl IntoElement {
 
 /// A `height` tall badge centred 4px in from its parent's top-right corner, whatever its size.
 fn corner_badge(color: Hsla, height: f32, cx: &App) -> gpui_kit::Div {
-    let ground = crate::see_through::ground(Tokens::get(cx).surface, cx);
+    let surface = Tokens::get(cx).surface;
+    let ground = crate::see_through::ground(surface, cx);
+    let ink = Hsla { a: 1., ..surface };
     let out = px(4. - height / 2.);
     div()
         .absolute()
@@ -1080,5 +1095,5 @@ fn corner_badge(color: Hsla, height: f32, cx: &App) -> gpui_kit::Div {
         .bg(color)
         .border_2()
         .border_color(ground)
-        .text_color(ground)
+        .text_color(ink)
 }

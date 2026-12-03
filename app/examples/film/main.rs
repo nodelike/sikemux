@@ -22,8 +22,14 @@
 //!   signed-in                   signs the film's core in to a local accounts API, as the
 //!                               person, host and orgs the world's sikemuxAccount names; a
 //!                               scene with a host step and none of these signs in first
+//!   signed-out                  signs Antigravity out; its sign-in in a terminal asks for a
+//!                               code: 4821 signs it in, 0000 ends well but leaves it signed out
+//!   slow S                      has Antigravity take S seconds to start from here on
+//!   pick CONFIG VALUE           picks VALUE for the last chat's CONFIG, such as its model
 //!   host NAME                   signs in another host on the same account, a throwaway core
 //!                               of its own holding a copy of the last project
+//!   joins HOST "NAME" PLATFORM [left]  has a device of that name join HOST, or `here`, with a
+//!                               ticket from the account, then has the person remove it there
 //!   saved HOST "TITLE"          saves a Claude chat titled TITLE in the last project, on HOST
 //!                               or `here`
 //!   asleep HOST                 stops HOST answering, as a computer gone to sleep
@@ -54,6 +60,7 @@
 //!   cursor P / move P [S]       puts the cursor at P, or glides it there
 //!   click [P] / dclick [P] / rclick [P]    clicks, gliding to P first
 //!   press / release / drag P [S]           holds the button, lets it go, or drags to P
+//!   drop P FILE...              drops FILEs, as from Finder, at P
 //!   type "TEXT" [PER_SECOND]    types at a person's pace
 //!   key NAME                    presses a key such as enter or cmd-k
 //!   zoom P SCALE [S] / zoom BOX [S] / zoom out [S]    moves the camera
@@ -65,6 +72,10 @@
 //!                               of the shared project over the peer link, on a recorded team
 //!   wait S / mark KIND / still NAME / end [HOLD]
 //!   snap NAME                   saves the window alone as drawn, without the stage or cursor
+//!   opens NAME KEY S            presses KEY to open a chat and watches its composer for S real
+//!                               seconds: says when it is first drawn and saves each look it has
+//!                               as NAME and the milliseconds it took, failing if its placeholder,
+//!                               trust mode or model changes
 //!   toast "TEXT"                shows a toast saying TEXT, as a finished download does
 //!   calls FILE                  puts the calls FILE lists, as the core's view writes them, to
 //!                               the person: each asked by the agent of its asker's name, in the
@@ -95,9 +106,10 @@ use world::*;
 use anyhow::{anyhow, bail, Context as _};
 use film_frame::{Compositor, Picture, Pointer, Setup, Shape, View};
 use gpui::{
-    point, px, size, AnyWindowHandle, AppContext, HeadlessAppContext, Keystroke, Modifiers,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PinchEvent, PlatformInput, Role,
-    ScrollDelta, ScrollEvent, ScrollSource, TouchPhase,
+    point, px, size, AnyWindowHandle, AppContext, Bounds, ElementId, ExternalPaths, FileDropEvent,
+    HeadlessAppContext, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PinchEvent, PlatformInput, Role, ScrollDelta, ScrollEvent, ScrollSource,
+    SharedString, TouchPhase,
 };
 use serde_json::{json, Value};
 use sikemux_client::client::CoreClient;
@@ -377,7 +389,6 @@ fn main() -> anyhow::Result<()> {
                 staff: false,
                 flags: Vec::new(),
                 features: None,
-                pro_given: false,
                 orgs: Vec::new(),
             }),
         compositor,
@@ -443,6 +454,8 @@ fn main() -> anyhow::Result<()> {
                 out.display(),
                 director.recorded as f64 / FPS
             );
+        } else {
+            let _ = std::fs::remove_file(&partial);
         }
     }
     if let Some(events) = &args.events {

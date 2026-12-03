@@ -1,0 +1,213 @@
+package com.nodelike.sikemux.chat.transcript
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.nodelike.sikemux.core.MdElement
+import com.nodelike.sikemux.core.MdNode
+import com.nodelike.sikemux.core.WhyChip
+import com.nodelike.sikemux.design.BrandMark
+import com.nodelike.sikemux.design.PhoneIcons
+import com.nodelike.sikemux.design.SikemuxTheme
+
+private val headingScales = floatArrayOf(1.52f, 1.24f, 0.72f)
+private val headingRoom = floatArrayOf(0.61f, 1.5f, 0.4f)
+
+@Composable
+internal fun HeadingBlock(
+    heading: MdElement.H,
+    style: ProseStyle,
+    crew: TranscriptCrew,
+    whyChips: List<WhyChip>,
+    marks: FindMarks?,
+    first: Boolean,
+    callbacks: MarkdownCallbacks,
+) {
+    val palette = SikemuxTheme.palette
+    val level = heading.l.toInt().coerceIn(1, 6)
+    val isLabel = level == 3
+    val scale = headingScales.getOrNull(level - 1) ?: 1f
+    val sizeSp = style.sizeSp * scale
+    val topPad = if (first) 0.dp else (style.sizeSp * (headingRoom.getOrNull(level - 1) ?: 0.4f)).dp
+    val tracking =
+        when (level) {
+            1 -> (-0.33f).sp
+            2 -> (-0.18f).sp
+            3 -> 1.67f.sp
+            else -> 0.sp
+        }
+    val headingStyle =
+        ProseStyle(
+            sizeSp = sizeSp,
+            lineHeightSp = sizeSp * if (isLabel) 1.6f else 1.3f,
+            color = if (isLabel) palette.inkDim else palette.ink,
+        )
+    if (isLabel) {
+        Text(
+            text = FindText.words(MdElement.P(heading.c), separated = false).uppercase(),
+            style =
+                SikemuxTheme.typography.ui(sizeSp, FontWeight.SemiBold).copy(
+                    lineHeight = headingStyle.lineHeightSp.sp,
+                    letterSpacing = tracking,
+                ),
+            color = headingStyle.color,
+            modifier = Modifier.fillMaxWidth().padding(top = topPad),
+        )
+    } else {
+        RichProseText(
+            nodes = heading.c,
+            style = headingStyle,
+            crew = crew,
+            whyChips = whyChips,
+            marks = marks,
+            callbacks = callbacks,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacingSp = tracking.value,
+            modifier = Modifier.padding(top = topPad),
+        )
+    }
+}
+
+@Composable
+internal fun ListBlock(
+    items: List<MdNode>,
+    firstNumber: Int?,
+    style: ProseStyle,
+    crew: TranscriptCrew,
+    whyChips: List<WhyChip>,
+    marks: FindMarks?,
+    depth: Int,
+    callbacks: MarkdownCallbacks,
+) {
+    val palette = SikemuxTheme.palette
+    val starts =
+        remember(items, marks) {
+            if (marks != null) FindText.starts(items, separated = true, top = false, at = marks.base) else emptyList()
+        }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+        items.forEachIndexed { index, node ->
+            val li = (node as? MdNode.Element)?.value as? MdElement.Li ?: return@forEachIndexed
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.Top,
+                modifier = Modifier.fillMaxWidth().padding(start = 2.dp),
+            ) {
+                ListMarker(checked = li.checked, number = firstNumber?.plus(index), depth = depth, style = style)
+                val itemStyle = if (li.checked == true) style.copy(color = palette.tertiary) else style
+                MdNodeContents(
+                    nodes = li.c,
+                    style = itemStyle,
+                    crew = crew,
+                    whyChips = whyChips,
+                    marks = if (index in starts.indices) marks?.from(starts[index]) else marks,
+                    separated = false,
+                    depth = depth + 1,
+                    callbacks = callbacks,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ListMarker(
+    checked: Boolean?,
+    number: Int?,
+    depth: Int,
+    style: ProseStyle,
+) {
+    val palette = SikemuxTheme.palette
+    val typography = SikemuxTheme.typography
+    when {
+        checked != null -> {
+            val shape = RoundedCornerShape(4.dp)
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier =
+                    Modifier
+                        .padding(top = 4.dp)
+                        .size(15.dp)
+                        .clip(shape)
+                        .background(if (checked) palette.selected else Color.Transparent)
+                        .border(1.dp, if (checked) palette.borderSelected else palette.borderStrong, shape),
+            ) {
+                if (checked) BrandMark(vector = PhoneIcons.Check, size = 10.dp, tint = palette.accent)
+            }
+        }
+        number != null -> {
+            Text(
+                text = "%02d".format(number),
+                style = typography.mono(11f),
+                color = palette.accent,
+                modifier = Modifier.width(20.dp).padding(top = 3.dp),
+            )
+        }
+        else -> {
+            Text(
+                text = "•",
+                style = typography.ui(style.sizeSp),
+                color = if (depth > 0) palette.inkDim else palette.accent,
+                modifier = Modifier.padding(start = 4.dp).width(14.dp),
+            )
+        }
+    }
+}
+
+@Composable
+internal fun DetailsBlock(
+    details: MdElement.Details,
+    style: ProseStyle,
+    crew: TranscriptCrew,
+    whyChips: List<WhyChip>,
+    marks: FindMarks?,
+    callbacks: MarkdownCallbacks,
+) {
+    val palette = SikemuxTheme.palette
+    var open by remember(details) { mutableStateOf(details.open == true) }
+    val shown = open || marks != null
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.clickable { open = !open },
+        ) {
+            BrandMark(
+                vector = PhoneIcons.Chevron,
+                size = 10.dp,
+                tint = palette.inkFaint,
+                modifier = Modifier.rotate(if (shown) 90f else 0f),
+            )
+            Text(
+                text = details.summary.ifEmpty { "Details" },
+                style = SikemuxTheme.typography.ui(style.sizeSp, FontWeight.SemiBold),
+                color = palette.ink,
+            )
+        }
+        if (shown) {
+            MdNodeContents(details.c, style, crew, whyChips, marks, separated = true, depth = 0, callbacks = callbacks)
+        }
+    }
+}

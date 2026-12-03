@@ -98,6 +98,17 @@ pub struct CallLink {
     pub url: String,
 }
 
+/// A live browser tab attached to a do call so the person can take it over without reload.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallTab {
+    pub agent_id: String,
+    pub tab_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    pub url: String,
+}
+
 /// A file or diff the asker opened for the person before asking, as it stood then.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
@@ -147,6 +158,13 @@ pub enum CallChange {
 pub struct CallPlace {
     pub id: String,
     pub name: String,
+    /// The repository it changes, which is all a yes from now on is said about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_label: Option<String>,
 }
 
 /// What a weighty call, such as a cutover or a public release, says before its options.
@@ -205,7 +223,7 @@ pub enum CallResult {
     /// The asker was told the answer.
     Heard,
     Shipped,
-    /// The person said no, so it did not ship.
+    /// The person said no, or their yes ended with nothing seen to run on it.
     NotShipped,
     /// It went, and failed.
     Failed,
@@ -240,8 +258,11 @@ pub struct CallOutcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CallWhy {
-    /// Sikemux restarted after the person said yes and before it ran, so the yes lapsed.
+    /// Sikemux restarted after the person said yes and before it saw what that lets run start,
+    /// so the yes lapsed.
     Restarted,
+    /// The agent that asked no longer needed it.
+    TakenBack,
     /// One from a later release.
     #[serde(other)]
     Unknown,
@@ -265,21 +286,30 @@ pub struct PersonCall {
     /// The agent whose work the call is about, when that is not the asker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub about: Option<CallAsker>,
+    /// The teammate on the Team plan whose escalation brought this ask to you, when not yours.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_person: Option<crate::teammates::Teammate>,
     /// The page that shows what the call is about, such as the mockup of its choices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<CallPage>,
     /// Pages after the first, when the call names several, drawn under it in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub more_pages: Vec<CallPage>,
-    /// The chats whose call bar lists it: its askers', every lead above them or above the agent
-    /// it is about, and its project's chief.
+    /// The chats that list it, the one that opens it first: the lead at the top over each agent
+    /// that asks, or the agent itself when none started it, and its project's chief.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shown_in: Vec<String>,
     /// Where a do call's task is done, or the change a look call shows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<CallLink>,
+    /// Live browser tab held for human takeover on a do call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<CallTab>,
     /// The decision, in one line; on a do call, what to do; on a look call, what to look at.
     pub question: String,
+    /// The question where one line shows: its first words, without what marks them up.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub headline: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
     /// What the asker goes on with until the person answers, in its own words, one line; none
@@ -317,6 +347,9 @@ pub struct PersonCall {
     pub secret: bool,
     pub raised_at: u64,
     pub state: CallState,
+    /// Snoozed out of active asks until then, in Unix milliseconds; none when active or settled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_until: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<CallAnswer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -324,9 +357,26 @@ pub struct PersonCall {
 }
 
 impl PersonCall {
+    /// What the call goes by where one line shows: its short title, else its headline.
+    pub fn name(&self) -> &str {
+        (self.title.as_deref())
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or(&self.headline)
+    }
+
+    /// The chat that opens it: the first that lists it, else its asker's.
+    pub fn desk(&self) -> &str {
+        (self.shown_in.first()).unwrap_or(&self.asker.agent_id)
+    }
+
     /// Every page the call names, the first one first.
     pub fn pages(&self) -> impl Iterator<Item = &CallPage> {
         self.page.iter().chain(&self.more_pages)
+    }
+
+    /// Whether the call is open and snoozed out of active asks.
+    pub fn snoozed(&self) -> bool {
+        self.state == CallState::Open && self.snoozed_until.is_some()
     }
 }
 
@@ -359,4 +409,13 @@ pub struct AnswerCallParams {
 #[serde(rename_all = "camelCase")]
 pub struct CallParams {
     pub id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnoozeCallParams {
+    pub id: String,
+    /// When the call resurfaces, in Unix milliseconds; none unsnoozes it immediately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<u64>,
 }

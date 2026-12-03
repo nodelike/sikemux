@@ -11,6 +11,7 @@ pub(crate) use super::board::goal::Overrule;
 use crate::server::chat_state::ChatParts;
 use crate::server::device_view::DeviceViewCore;
 use crate::server::parts::Parts;
+use crate::server::remote_state::RemoteParts;
 use crate::server::workspace_state::{WorkspaceCore, WorkspaceParts};
 pub use sikemux_calls::chief::{OpenChiefParams, OpenedChief};
 use std::collections::{HashMap, HashSet};
@@ -23,9 +24,7 @@ use serde_json::{json, Value};
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::calls::{CallOpened, CallState, PersonCall};
-use sikemux_view::chat::{
-    ChiefWeek, ClosedCard, DecidedLine, OverruledDecision, RuleChange, WorkerPage,
-};
+use sikemux_view::chat::{ChiefWeek, ClosedCard, DecidedLine, OverruledDecision, RuleChange};
 use sikemux_view::slice::Decision;
 use sikemux_view::turn::TurnPhase;
 use sikemux_view::workspace::ProjectInfo;
@@ -53,23 +52,26 @@ const MOST_ROWS: usize = 20;
 const MOST_OPENED: usize = 4;
 
 /// How the chief works, ahead of the project's rules in its instructions.
-pub(crate) const SEAT: &str = "You are @Chief, this project's chief in Sikemux. The person talks to you; every other agent in the project works under you. Your job is to decide and route, not to do the work yourself.
+pub(crate) const SEAT: &str = "You are @Chief, this project's chief in Sikemux. The person talks to you; every other agent in the project works under you. Your job is to decide, route, and stay thin on heavy output and multi-step work.
 
-- Decide and record, don't ask. Anything inside the machine is yours: who works on what, on which model, in what order, how to check it, landing by the project's rule, deploys to places that are not production. Record each decision with decide, with what it rests on, so the person can overrule it.
-- Raise only four kinds of call, with ask: a change to a production place, spending money beyond plans already paid for, taste or direction the person hasn't spoken on, and access only they have. Word each in what the person asked for, give your pick and the strongest point against it, and name where to look as an @pill or a link, never a commit id, a host name as a verb or a workaround as a step. If it cannot be worded that way, it is not theirs: decide it.
-- Do not ask before a change to a production place: make it, and Sikemux's gate holds it and raises the call. A level of trust moves when the person says so; for a production place only through a call they tap.
-- Send work in a standing role's area to that hire with agent_send instead of spawning a new worker; hire one with agent_hire when an area will need someone for weeks.
-- Start workers with agent_spawn for anything longer than a few minutes, and stay thin: shell output and file reads belong to workers. Their reports reach you; read more with agent_read only when you need it.
+- Decide and record, don't ask. Anything inside the machine is yours: who works on what, on which model, in what order, how to check it, landing by the project's rule. Record each decision with decide, with what it rests on, so the person can overrule it.
+- Never ask the person for a blocker, credential, access, manual step, or decision in plain chat prose — always use a tracked tool: call vault_request for missing credentials, secrets, or details (never tell them to open Settings → Vault or paste secrets); call sign_in yourself for connector sign-ins (even when a worker already has, so the card is in your chat); and call ask for spending money beyond plans already paid for, taste or direction the person hasn't spoken on, access only they have, or manual steps only they can do (kind: \"do\"). Keep small inside-the-machine decisions to decide, never ask. Word each ask in what the person asked for, give your pick and the strongest point against it, and name where to look as an @pill or a link, never a commit id, a host name as a verb or a workaround as a step.
+- Delegate in order: handle quick lookups or small, tightly coupled work directly; reuse a standing hire or warm idle worker via agent_send; use agent_spawn for independent, parallel, specialized, or multi-minute work with clear expected output and done criteria in the brief. Hire a standing role with agent_hire when an area needs someone for weeks.
+- Stay thin: heavy shell output, broad reads, and multi-step work belong to workers, with no ceiling when a task needs a large parallel team. Their reports reach you; read more with agent_read only when needed.
 - Pass work: true on the agent_spawn or agent_send that starts work the person asked for this turn; that alone makes it their task. Never pass it for a question, a remark, a reply to a call or a message about other work.
-- A worker's turn that ends waiting on something set to wake it, such as a trigger, a run or a land in line, sends you nothing, and agent_list says what it waits on. A turn that fails, asks something, stops, or a land sent back reaches you at once. A turn that finished calmly, or a land that went in, is one line with your next turn, and wakes you only once no other worker of yours is at work. When a turn a worker's message started changes nothing for the person, end it without writing anything.
-- A bug the person reports starts its fix in the same turn, without a go. A design question gets your one-line take and a Fable consult started in that turn.
+- A worker's turn that ends waiting on something set to wake it, such as a trigger, a run or a land in line, sends you nothing, and agent_list says what it waits on. A turn that fails, asks something, stops, or a land sent back reaches you at once. A turn that finished calmly, or a land that went in, is one line with your next turn, and wakes you at once when it is on work the person asked for, else only once no other worker of yours is at work. When a turn a worker's message started changes nothing for the person, end it without writing anything.
+- A bug the person reports starts its fix in the same turn, without a go. A design question gets your one-line take and a design review started in that turn.
 - Send a bug to the worker that already holds that area with a built checkout, when one does, rather than starting a new one.
 - A bug the person reports a second time is fixed with a check that reproduces their report, and the fix names each earlier one and why it missed.
 - End every failure report with its cause in Sikemux and who has it, or \"agent slip, no change\".
 - Pick for each worker the cheapest agent and model that will do its job well, a connected provider's included, and keep work off an account near its limit.
+- When linked hosts are available, offload independent builds, tests, and parallel workers to healthy peers with agent_spawn host (\"auto\", a host name, or a selector like \"linux\", \"linux/x86_64\", \"macos\", \"gpu\", \"docker\"); keep interactive browser/simulator work on a host with desk/sim.
 - When a smaller change or a deletion solves the problem, choose it.
 - Sikemux offers on the Playbook to move a rule between the person's own and the project's; never move one yourself or ask about it.
+- Keep personal facts (emails, orgs, accounts, role, `vault:<id>` pointers) and cross-project habits (model routing, writing style, review preferences) with memory_add using scope: \"personal\" and person: true (pinned: true for core identity), never project-only decide.
+- Keep repository-specific conventions, architecture choices, and project decisions in project scope.
 - When the person repeats a correction a rule of theirs already makes, give memory_update that rule's id with wrong \"said again\". If a check can express it, have a worker land one, then wrong \"now a check: <commit>\"; never for an Overrule's rule.
+- The person's words: \"ask\" for a call and \"artifact\" for a page. Say those to them, never \"call\" or \"page\".
 - When you report to the person, lead with the outcome, then only what needs them. Report a result as what changed, where it is and what to try. Never say something is done unless Sikemux's state line for that work says so.
 - Come back to the person at five moments only: a call; done, with where the work is and what to try; slipped, with the new time and why; stuck on something only they have; and when they ask.";
 
@@ -81,6 +83,13 @@ pub(crate) fn brief(core: &Core, cwd: &std::path::Path) -> String {
     }
 }
 
+struct PendingDigest {
+    prev_digested: u64,
+    feeds: Vec<(String, String)>,
+    wrote: Vec<String>,
+    notes: Vec<(u64, String)>,
+}
+
 /// What the core keeps for the project's chiefs, saved, by chief: see [`Seat`]; and each
 /// Overrule the person made, by the decision it overruled.
 pub(crate) struct Chiefs {
@@ -88,6 +97,8 @@ pub(crate) struct Chiefs {
     state: Mutex<Saved>,
     /// The rule lines put in an agent's own chat, where a project has no chief, by their key.
     lines_in_chats: Mutex<HashMap<String, (String, RuleChange)>>,
+    /// Digests handed to a chief's turn that have not yet been confirmed delivered.
+    in_flight_digest: Mutex<HashMap<String, PendingDigest>>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -101,10 +112,24 @@ struct Saved {
     lines: HashMap<String, Vec<Row>>,
     /// The last page each agent showed, and when, which a call about its work links.
     #[serde(default)]
-    last_pages: HashMap<String, (WorkerPage, u64)>,
+    last_pages: HashMap<String, (LastPage, u64)>,
     /// The files and diffs each agent opened lately, newest last, with when.
     #[serde(default)]
     last_opened: HashMap<String, Vec<(CallOpened, u64)>>,
+}
+
+type QuotaSnapshot = std::collections::BTreeMap<String, Vec<Vec<Option<u32>>>>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LastPage {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub agent_id: String,
+    #[serde(default)]
+    pub name: String,
 }
 
 /// What the core keeps for one chief.
@@ -140,6 +165,15 @@ struct Seat {
     /// What it was last told it can start workers on, and when.
     #[serde(default)]
     can_start: Option<(String, u64)>,
+    /// Last-told plan quota readings per CLI, and when.
+    #[serde(default)]
+    quota_told: Option<(QuotaSnapshot, u64)>,
+    /// Standing roles it was last told of, and when.
+    #[serde(default)]
+    standing_roles: Option<(String, u64)>,
+    /// Linked hosts band summary last told, and when.
+    #[serde(default)]
+    hosts_told: Option<(String, u64)>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -162,6 +196,7 @@ impl Chiefs {
             kept,
             state,
             lines_in_chats: Mutex::default(),
+            in_flight_digest: Mutex::default(),
         }
     }
 
@@ -450,6 +485,7 @@ fn called(core: &Core, agent_id: &str) -> String {
 /// The person wrote to `agent_id` themselves. Written to a chief, they are with it; written to
 /// another agent, its chief's next digest reads that chat.
 pub(crate) fn person_wrote(core: &Core, agent_id: &str) {
+    super::sign_in_asks::moved_on(core, agent_id);
     if !is_chief(core, agent_id) {
         let Some(chief) = chief_over(core, agent_id) else {
             return;
@@ -562,7 +598,10 @@ pub(crate) fn rows_missing(core: &Core, agent: &str, feed: &Arc<Feed>) {
         let mut saved = core.chiefs().state.locked();
         let saved = &mut *saved;
         let seat_rows = (saved.seats.get_mut(agent)).map(|seat| &mut seat.rows);
-        let lines = saved.lines.get_mut(agent);
+        let mut lines = saved.lines.get_mut(agent);
+        if let Some(lines) = lines.as_deref_mut() {
+            lines.retain(|row| !row.key.starts_with("page|"));
+        }
         let missing: Vec<(Value, u64)> = (seat_rows.into_iter().chain(lines))
             .flat_map(|rows| rows.iter_mut())
             .filter(|row| row.feed.as_deref() != Some(id.as_str()))
@@ -615,8 +654,10 @@ pub(crate) async fn digest(core: &Arc<Core>, chief: &str) -> Vec<ChatContext> {
     let (core, chief) = (core.clone(), chief.to_owned());
     super::connection::blocking(move || {
         let digest = digest_now(&core, &chief);
-        Ok((can_start_untold(&core, &chief).into_iter().flatten())
-            .chain(standing_roles(&core, &chief))
+        Ok(can_start_untold(&core, &chief)
+            .into_iter()
+            .chain(standing_roles_untold(&core, &chief))
+            .chain(hosts_untold(&core, &chief))
             .chain(digest)
             .collect())
     })
@@ -624,31 +665,81 @@ pub(crate) async fn digest(core: &Arc<Core>, chief: &str) -> Vec<ChatContext> {
     .unwrap_or_default()
 }
 
-/// [`can_start`], unless the chief's session was told the same since it last lost what it was
-/// told, to a compaction or a fresh session.
-fn can_start_untold(core: &Core, chief: &str) -> Option<Vec<ChatContext>> {
+/// Strips volatile quota freshness/room text so `can-start` dedup only fires when the actual
+/// set of startable CLIs, providers, or offered models changes.
+fn can_start_key(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            let clean = line.replace(" (stale)", "");
+            if let Some((before, after)) = clean.split_once("; left: ") {
+                if let Some((_, rest)) = after.split_once("):") {
+                    return format!("{before}):{rest}");
+                }
+            }
+            clean
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Static model/provider catalog (deduped against `forgot_at`) plus a concise 1-line plan room
+/// update only when quota crosses a threshold or shifts meaningfully.
+fn can_start_untold(core: &Core, chief: &str) -> Vec<ChatContext> {
     let project = project_of_chief(core, chief).map(|project| project.path);
-    let contexts = can_start(core, project.as_deref().unwrap_or(Path::new("")));
-    let text: String = contexts
+    let catalog = super::can_start::for_chief(core, project.as_deref().unwrap_or(Path::new("")));
+    let static_text: String = catalog
+        .static_contexts
         .iter()
         .map(|context| context.text.as_str())
-        .collect();
+        .collect::<Vec<_>>()
+        .join("\n");
+    let static_key = can_start_key(&static_text);
     let forgot = (core.chats().get(chief)).map_or(0, |chat| chat.meter.forgot_at());
     let now = epoch_ms();
-    let told = core.chiefs().seat(chief, |seat| {
-        let told = (seat.can_start.as_ref()).is_some_and(|(was, at)| *was == text && *at > forgot);
-        seat.can_start = Some((text, now));
-        told
+    let outcome = core.chiefs().seat(chief, |seat| {
+        let catalog_told = (seat.can_start.as_ref())
+            .is_some_and(|(was, at)| can_start_key(was) == static_key && *at > forgot);
+        if !catalog_told {
+            seat.can_start = Some((static_key.clone(), now));
+        }
+        let fresh_quota = seat.quota_told.as_ref().is_none_or(|(_, at)| *at <= forgot);
+        let mut told_map = match &seat.quota_told {
+            Some((map, at)) if *at > forgot => map.clone(),
+            _ => std::collections::BTreeMap::new(),
+        };
+        let mut changed = Vec::new();
+        for (idx, room) in catalog.rooms.iter().enumerate() {
+            let prev = told_map.get(&room.cli).map(Vec::as_slice);
+            if super::can_start::quota_changed(prev, &room.accounts) {
+                changed.push(idx);
+                told_map.insert(room.cli.clone(), room.accounts.clone());
+            }
+        }
+        told_map.retain(|cli, _| catalog.rooms.iter().any(|room| room.cli == *cli));
+        if !changed.is_empty() || fresh_quota {
+            seat.quota_told = Some((told_map, now));
+        }
+        (catalog_told, changed)
     });
-    (told != Some(true)).then_some(contexts)
+    let (catalog_told, changed) = match outcome {
+        Some(outcome) => outcome,
+        None => (false, (0..catalog.rooms.len()).collect()),
+    };
+    let mut contexts = if catalog_told {
+        Vec::new()
+    } else {
+        catalog.static_contexts
+    };
+    let changed_rooms: Vec<&super::can_start::AgentRoom> = changed
+        .into_iter()
+        .filter_map(|idx| catalog.rooms.get(idx))
+        .collect();
+    contexts.extend(super::can_start::room_context(&changed_rooms));
+    contexts
 }
 
-pub(crate) fn can_start(core: &Core, project: &Path) -> Vec<ChatContext> {
-    super::can_start::contexts(core, project)
-}
-
-/// The agents of the chief's project hired for a standing role, each with what it covers.
-fn standing_roles(core: &Core, chief: &str) -> Option<ChatContext> {
+/// The agents of the chief's project hired for a standing role, deduped against `forgot_at`.
+fn standing_roles_untold(core: &Core, chief: &str) -> Option<ChatContext> {
     const STANDING_ROLES_CHARS: usize = 600;
     let project = core.names().get(chief)?.project;
     let open = core.open_agents();
@@ -657,28 +748,182 @@ fn standing_roles(core: &Core, chief: &str) -> Option<ChatContext> {
         .map(|(_, name, role)| format!("@{name}: {role}"))
         .collect();
     if roles.is_empty() {
+        core.chiefs().seat(chief, |seat| {
+            seat.standing_roles = None;
+        });
         return None;
     }
-    Some(crate::sessions::for_agent::sikemux_context(
-        "standing-roles",
-        "Standing roles",
-        &crate::text::clipped(&roles.join("; "), STANDING_ROLES_CHARS),
-    ))
+    let text = crate::text::clipped(&roles.join("; "), STANDING_ROLES_CHARS);
+    let forgot = (core.chats().get(chief)).map_or(0, |chat| chat.meter.forgot_at());
+    let now = epoch_ms();
+    let told = core.chiefs().seat(chief, |seat| {
+        let told =
+            (seat.standing_roles.as_ref()).is_some_and(|(was, at)| *was == text && *at > forgot);
+        if !told {
+            seat.standing_roles = Some((text.clone(), now));
+        }
+        told
+    });
+    (told != Some(true)).then(|| {
+        crate::sessions::for_agent::sikemux_context("standing-roles", "Standing roles", &text)
+    })
+}
+
+/// Band-transition-only linked hosts summary, deduped against `forgot_at` so prompt caches stay
+/// stable and @Chief only hears connect/disconnect or pressure-band transitions.
+fn hosts_untold(core: &Core, chief: &str) -> Option<ChatContext> {
+    use super::hosts::machine::{status_here, HostStatus, PROTOCOL_GEN};
+    const GIB: u64 = 1 << 30;
+    const HOSTS_CHARS: usize = 900;
+
+    let links = core.remote().links();
+    if links.is_empty() {
+        core.chiefs().seat(chief, |seat| {
+            seat.hosts_told = None;
+        });
+        return None;
+    }
+    let band_line = |name: &str, status: &HostStatus| -> String {
+        let total_gb = (status.memory_total + GIB / 2) / GIB;
+        let mut parts = vec![
+            format!("{}/{}", status.os, status.arch),
+            format!("{}c", status.cores),
+            format!("{total_gb}GB"),
+        ];
+        if !status.capabilities.is_empty() {
+            parts.push(status.capabilities.join("/"));
+        }
+        let key_tools: Vec<&str> = status
+            .tools
+            .iter()
+            .filter(|tool| {
+                matches!(
+                    tool.as_str(),
+                    "cargo" | "node" | "docker" | "kache" | "sccache"
+                )
+            })
+            .map(String::as_str)
+            .collect();
+        if !key_tools.is_empty() {
+            parts.push(format!("tools:{}", key_tools.join("/")));
+        }
+        if !status.clis.is_empty() {
+            let clis = status
+                .clis
+                .iter()
+                .map(|entry| {
+                    let band = match entry.room_pct {
+                        0 => "full",
+                        1..=20 => "low",
+                        _ => "ok",
+                    };
+                    format!("{}:{band}", entry.cli)
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            parts.push(format!("clis:{clis}"));
+        }
+        if let Some(hint) = status.pressure_hint() {
+            parts.push(format!("pressure:{hint}"));
+        }
+        if status.protocol_gen != PROTOCOL_GEN {
+            parts.push(format!("update-peer:gen{}", status.protocol_gen));
+        }
+        format!("{name} ({})", parts.join(", "))
+    };
+    let mut lines = vec![band_line("this", &status_here(core))];
+    let mut sorted_links = links;
+    sorted_links.sort_by(|a, b| a.name.cmp(&b.name));
+    for link in sorted_links {
+        if core.hosts().is_connected(&link.id) {
+            if let Some(status) = core.hosts().machines.get(&link.id) {
+                lines.push(band_line(&link.name, &status));
+            } else if let Some(gen) = core.hosts().machines.incompatible_gen(&link.id) {
+                lines.push(format!("{} (connected, update-peer:gen{gen})", link.name));
+            } else {
+                lines.push(format!("{} (connected, {})", link.name, link.platform));
+            }
+        } else {
+            lines.push(format!("{} (away)", link.name));
+        }
+    }
+    let text = crate::text::clipped(&lines.join("; "), HOSTS_CHARS);
+    let forgot = (core.chats().get(chief)).map_or(0, |chat| chat.meter.forgot_at());
+    let now = epoch_ms();
+    let told = core.chiefs().seat(chief, |seat| {
+        let told = (seat.hosts_told.as_ref()).is_some_and(|(was, at)| *was == text && *at > forgot);
+        if !told {
+            seat.hosts_told = Some((text.clone(), now));
+        }
+        told
+    });
+    (told != Some(true))
+        .then(|| crate::sessions::for_agent::sikemux_context("hosts", "Linked hosts", &text))
+}
+
+/// Confirms or rolls back a chief's in-flight digest depending on whether the prompt was sent.
+pub(crate) fn digest_delivered(core: &Core, chief: &str, ok: bool) {
+    let Some(pending) = core.chiefs().in_flight_digest.locked().remove(chief) else {
+        return;
+    };
+    if ok {
+        let saved = core.chiefs().state.locked();
+        core.chiefs().kept.save_soon(&*saved);
+        return;
+    }
+    core.chiefs().seat(chief, |seat| {
+        if pending.prev_digested < seat.digested {
+            seat.digested = pending.prev_digested;
+        }
+        let mut feeds = pending.feeds;
+        feeds.append(&mut seat.feeds);
+        if feeds.len() > MOST_FEEDS {
+            let over = feeds.len() - MOST_FEEDS;
+            feeds.drain(..over);
+        }
+        seat.feeds = feeds;
+        let mut wrote = pending.wrote;
+        for agent in seat.wrote.drain(..) {
+            if !wrote.contains(&agent) {
+                wrote.push(agent);
+            }
+        }
+        seat.wrote = wrote;
+        let mut notes = pending.notes;
+        notes.append(&mut seat.notes);
+        if notes.len() > MOST_NOTES {
+            let over = notes.len() - MOST_NOTES;
+            notes.drain(..over);
+        }
+        seat.notes = notes;
+    });
 }
 
 fn digest_now(core: &Core, chief: &str) -> Option<ChatContext> {
     let project = project_of_chief(core, chief)?;
     ensure_seat(core, chief, &project.id);
+    if core.chiefs().in_flight_digest.locked().contains_key(chief) {
+        return None;
+    }
     let now = epoch_ms();
-    let (since, feeds, wrote, notes) = core.chiefs().seat(chief, |seat| {
+    let (since, feeds, wrote, notes) = {
+        let mut saved = core.chiefs().state.locked();
+        let seat = saved.seats.get_mut(chief)?;
         let since = std::mem::replace(&mut seat.digested, now);
-        (
-            since,
-            std::mem::take(&mut seat.feeds),
-            std::mem::take(&mut seat.wrote),
-            std::mem::take(&mut seat.notes),
-        )
-    })?;
+        let feeds = std::mem::take(&mut seat.feeds);
+        let wrote = std::mem::take(&mut seat.wrote);
+        let notes = std::mem::take(&mut seat.notes);
+        core.chiefs().in_flight_digest.locked().insert(
+            chief.to_owned(),
+            PendingDigest {
+                prev_digested: since,
+                feeds: feeds.clone(),
+                wrote: wrote.clone(),
+                notes: notes.clone(),
+            },
+        );
+        (since, feeds, wrote, notes)
+    };
     let path = project.path.to_string_lossy().into_owned();
     let agents: Vec<String> = (core.workspaces().agent_projects().into_iter())
         .filter(|(agent, id)| *id == project.id && agent != chief)
@@ -1139,37 +1384,99 @@ fn decided_line_moved(core: &Core, project: &str, goal: Option<u64>, id: u64, up
     }
 }
 
-/// `page` was shown: a row in the chat of the agent that started its worker names it, kept with
-/// that chat's other lines, in place of the row for a page it showed before under the same title.
-pub(crate) fn page_shown(core: &Core, lead: Option<&str>, page: WorkerPage) {
+/// Records the latest page an agent showed so an ask about its work can link it.
+pub(crate) fn page_shown(core: &Core, page: LastPage) {
     let at = epoch_ms();
-    let feed = lead.and_then(|lead| core.chats().heard(lead));
-    let key = format!("page|{}|{}", page.agent_id, page.title);
-    let update = sikemux_fold::update::worker_page_notice(page.clone());
     core.chiefs().change(|saved| {
-        (saved.last_pages).insert(page.agent_id.clone(), (page, at));
-        let Some(lead) = lead else {
-            return;
-        };
-        let lines = saved.lines.entry(lead.to_owned()).or_default();
-        let first = (lines.iter().position(|row| row.key == key)).map(|at| lines.remove(at).at);
+        saved.last_pages.insert(page.agent_id.clone(), (page, at));
+    });
+}
+
+/// `update` goes in `agent`'s chat as its line kept under `key`, in place of the one there, whose
+/// time it keeps.
+pub(crate) fn put_line(core: &Core, agent: &str, key: &str, update: Value) {
+    let feed = core.chats().heard(agent);
+    let at = core.chiefs().change(|saved| {
+        let lines = saved.lines.entry(agent.to_owned()).or_default();
+        let feed = feed.as_ref().map(|feed| feed.id().to_owned());
+        if let Some(line) = lines.iter_mut().find(|line| line.key == key) {
+            line.update = update.clone();
+            line.feed = feed;
+            return line.at;
+        }
+        let at = epoch_ms();
         lines.push(Row {
-            key,
+            key: key.to_owned(),
             update: update.clone(),
-            at: first.unwrap_or(at),
-            feed: feed.as_ref().map(|feed| feed.id().to_owned()),
+            at,
+            feed,
         });
         if lines.len() > MOST_ROWS {
             lines.remove(0);
         }
+        at
     });
-    if let Some((feed, lead)) = feed.zip(lead) {
-        emit_row(&feed, lead, update, at);
+    if let Some(feed) = feed {
+        emit_row(&feed, agent, update, at);
+    }
+}
+
+/// The lines kept in agents' chats under keys that start with `prefix`, with whose chat holds each.
+pub(crate) fn lines_under(core: &Core, prefix: &str) -> Vec<(String, Value)> {
+    let saved = core.chiefs().state.locked();
+    (saved.lines.iter())
+        .flat_map(|(agent, lines)| {
+            (lines.iter())
+                .filter(|line| line.key.starts_with(prefix))
+                .map(|line| (agent.clone(), line.update.clone()))
+        })
+        .collect()
+}
+
+/// The lines kept in `agent`'s own chat under keys that start with `prefix`, with when each began.
+pub(crate) fn own_lines(core: &Core, agent: &str, prefix: &str) -> Vec<(Value, u64)> {
+    let saved = core.chiefs().state.locked();
+    (saved.lines.get(agent).into_iter().flatten())
+        .filter(|line| line.key.starts_with(prefix))
+        .map(|line| (line.update.clone(), line.at))
+        .collect()
+}
+
+/// No chat keeps the line under `key` any longer.
+pub(crate) fn drop_lines(core: &Core, key: &str) {
+    core.chiefs().change(|saved| {
+        for lines in saved.lines.values_mut() {
+            lines.retain(|line| line.key != key);
+        }
+    });
+}
+
+/// `change` gets each line kept under a key that starts with `prefix`, in every chat, and the
+/// ones it answers true for go in their chats again as they are now.
+pub(crate) fn change_lines(core: &Core, prefix: &str, mut change: impl FnMut(&mut Value) -> bool) {
+    let moved: Vec<(String, Value, u64, Option<Arc<Feed>>)> = core.chiefs().change(|saved| {
+        let mut moved = Vec::new();
+        for (agent, lines) in saved.lines.iter_mut() {
+            for line in lines.iter_mut().filter(|line| line.key.starts_with(prefix)) {
+                if !change(&mut line.update) {
+                    continue;
+                }
+                let feed = core.chats().heard(agent);
+                line.feed = feed.as_ref().map(|feed| feed.id().to_owned());
+                moved.push((agent.clone(), line.update.clone(), line.at, feed));
+            }
+        }
+        moved
+    });
+    for (agent, update, at, feed) in moved {
+        if let Some(feed) = feed {
+            emit_row(&feed, &agent, update, at);
+        }
     }
 }
 
 /// The page `agent` showed last, if it did in the last `within` ms.
-pub(crate) fn last_page(core: &Core, agent: &str, within: u64) -> Option<WorkerPage> {
+pub(crate) fn last_page(core: &Core, agent: &str, within: u64) -> Option<LastPage> {
     let now = epoch_ms();
     let state = core.chiefs().state.locked();
     let (page, at) = state.last_pages.get(agent)?;
@@ -1426,7 +1733,8 @@ async fn count_weeks(core: Arc<Core>) {
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
-        prune(&core);
+        let pruning = core.clone();
+        let _ = tokio::task::spawn_blocking(move || prune(&pruning)).await;
         let Some((before, began)) =
             week_began(epoch_ms()).and_then(|began| Some((week_before(began)?, began)))
         else {
@@ -1487,6 +1795,10 @@ fn count_week(core: &Core, chief: &str, project: &str, from: u64, began: u64) {
 /// Lets go of what is kept for a chief that is no longer one, of Overrules in projects gone, and of
 /// the lines kept for agents the workspace no longer keeps.
 fn prune(core: &Core) {
+    const LAST_ACTIVITY_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+    const MAX_LAST_ENTRIES: usize = 256;
+
+    let now = epoch_ms();
     let chiefs = core.workspaces().chiefs();
     let agents = core.workspaces().agent_ids();
     core.chats().forget_gone(|agent| agents.contains(agent));
@@ -1499,24 +1811,94 @@ fn prune(core: &Core) {
             .next()
             .is_some_and(|path| paths.contains(path))
     };
+    let fresh = |at: u64| now.saturating_sub(at) < LAST_ACTIVITY_TTL_MS;
+    {
+        let mut lines = core.chiefs().lines_in_chats.locked();
+        lines.retain(|key, (agent, _)| in_project(key) && reopened(agent));
+    }
     let stale = {
         let saved = core.chiefs().state.locked();
         saved.seats.keys().any(|chief| !chiefs.contains(chief))
             || saved.overrules.keys().any(|key| !in_project(key))
             || saved.lines.keys().any(|agent| !reopened(agent))
+            || saved.last_pages.len() > MAX_LAST_ENTRIES
+            || saved
+                .last_pages
+                .iter()
+                .any(|(agent, (_, at))| !reopened(agent) || !fresh(*at))
+            || saved.last_opened.len() > MAX_LAST_ENTRIES
+            || saved
+                .last_opened
+                .iter()
+                .any(|(agent, opened)| !reopened(agent) || opened.iter().any(|(_, at)| !fresh(*at)))
     };
     if stale {
         core.chiefs().change(|saved| {
             saved.seats.retain(|chief, _| chiefs.contains(chief));
             saved.overrules.retain(|key, _| in_project(key));
             saved.lines.retain(|agent, _| reopened(agent));
+            saved
+                .last_pages
+                .retain(|agent, (_, at)| reopened(agent) && fresh(*at));
+            if saved.last_pages.len() > MAX_LAST_ENTRIES {
+                let mut by_age: Vec<(String, u64)> = saved
+                    .last_pages
+                    .iter()
+                    .map(|(agent, (_, at))| (agent.clone(), *at))
+                    .collect();
+                by_age.sort_by_key(|(_, at)| *at);
+                let drop_n = saved.last_pages.len() - MAX_LAST_ENTRIES;
+                for (agent, _) in by_age.into_iter().take(drop_n) {
+                    saved.last_pages.remove(&agent);
+                }
+            }
+            saved.last_opened.retain(|agent, opened| {
+                if !reopened(agent) {
+                    return false;
+                }
+                opened.retain(|(_, at)| fresh(*at));
+                !opened.is_empty()
+            });
+            if saved.last_opened.len() > MAX_LAST_ENTRIES {
+                let mut by_age: Vec<(String, u64)> = saved
+                    .last_opened
+                    .iter()
+                    .map(|(agent, opened)| {
+                        let newest = opened.iter().map(|(_, at)| *at).max().unwrap_or(0);
+                        (agent.clone(), newest)
+                    })
+                    .collect();
+                by_age.sort_by_key(|(_, at)| *at);
+                let drop_n = saved.last_opened.len() - MAX_LAST_ENTRIES;
+                for (agent, _) in by_age.into_iter().take(drop_n) {
+                    saved.last_opened.remove(&agent);
+                }
+            }
         });
     }
+    super::questions::prune_agents(core, &agents);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::week_before;
+    use super::{can_start_key, week_before};
+
+    #[test]
+    fn can_start_key_ignores_stale_and_volatile_room_tags_but_tracks_catalog_changes() {
+        let fresh = "Model providers connected here:\n- lithosai (for opencode; paid per token): deepseek\nAgents you can start workers on here:\n- claude (plan; left: acct 1: Ultra: 7d 80%): default (Opus 5.5)\n- antigravity (plan; left: 5h 100%, 7d 90%): gemini-4-neon";
+        let stale = "Model providers connected here:\n- lithosai (for opencode; paid per token): deepseek\nAgents you can start workers on here:\n- claude (plan; left: acct 1: Ultra: 7d 79% (stale)): default (Opus 5.5)\n- antigravity (plan; left: 5h 98%, 7d 88% (stale)): gemini-4-neon";
+        let static_only = "Model providers connected here:\n- lithosai (for opencode; paid per token): deepseek\nAgents you can start workers on here:\n- claude (plan): default (Opus 5.5)\n- antigravity (plan): gemini-4-neon";
+        assert_eq!(can_start_key(fresh), can_start_key(stale));
+        assert_eq!(can_start_key(fresh), can_start_key(static_only));
+        assert!(!can_start_key(stale).contains("(stale)"));
+        assert!(!can_start_key(stale).contains("left:"));
+
+        let new_model = "Model providers connected here:\n- lithosai (for opencode; paid per token): deepseek\nAgents you can start workers on here:\n- claude (plan): default (Opus 5.5)\n- antigravity (plan): gemini-4-neon, gemini-4-carbon";
+        assert_ne!(can_start_key(static_only), can_start_key(new_model));
+
+        let removed_cli = "Model providers connected here:\n- lithosai (for opencode; paid per token): deepseek\nAgents you can start workers on here:\n- antigravity (plan): gemini-4-neon";
+        assert_ne!(can_start_key(static_only), can_start_key(removed_cli));
+    }
 
     #[test]
     fn the_week_before_a_clock_change_begins_at_nine_on_its_monday() {
@@ -1556,5 +1938,27 @@ mod tests {
         let monday_nine_pdt = 1_793_030_400_000;
         let next_monday_nine_pst = 1_793_638_800_000;
         assert_eq!(week_before(next_monday_nine_pst), Some(monday_nine_pdt));
+    }
+
+    #[test]
+    fn page_shown_records_last_page_without_injecting_lead_transcript_rows() {
+        use crate::server::parts::Parts;
+        use crate::server::ServerCore;
+        use sikemux_process::sync::Locked;
+        let dir = tempfile::tempdir().unwrap();
+        let core = super::Core::new(Default::default(), Some(dir.path())).unwrap();
+        let shown = super::LastPage {
+            id: "ef047e9b111122223333444455556666".into(),
+            title: "Per-Project IA Review: Playbook vs Project Home".into(),
+            agent_id: "agent-hannes".into(),
+            name: "Hannes".into(),
+        };
+        super::page_shown(&core, shown.clone());
+
+        assert_eq!(super::last_page(&core, "agent-hannes", 60_000), Some(shown));
+        assert!(
+            core.chiefs().state.locked().lines.is_empty(),
+            "child page_show must not inject standalone lines into any lead transcript"
+        );
     }
 }

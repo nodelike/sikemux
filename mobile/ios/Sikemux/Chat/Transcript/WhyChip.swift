@@ -15,13 +15,18 @@ enum WhyLink {
     static func chip(_ href: String, in chips: [WhyChip], palette: Palette) -> AttributedString {
         guard let chip = chips.first(where: { $0.href == href }) else { return AttributedString() }
         let (icon, key, title) = words(chip)
-        var run = FileGlyph.mark(icon: icon, size: 12, tint: palette.tertiary) + AttributedString(" \(key)")
+        var run =
+            AttributedString("\u{2009}") + FileGlyph.mark(icon: icon, size: 12, tint: palette.tertiary)
+            + AttributedString("\u{2009}\(key)")
+        run.font = Theme.ui(13, .medium)
         run.foregroundColor = palette.ink
         if !title.isEmpty {
             var when = AttributedString(" \(title)")
+            when.font = Theme.ui(13)
             when.foregroundColor = palette.secondary
             run += when
         }
+        run += AttributedString("\u{2009}")
         run.backgroundColor = palette.active
         if case .chat(let chat) = chip.open {
             var parts = URLComponents()
@@ -30,7 +35,7 @@ enum WhyLink {
             parts.queryItems = [URLQueryItem(name: "agent", value: chat.agent)]
             run.link = parts.url
         }
-        return run
+        return PillSpan.wrap(run)
     }
 
     /// The chips of an answer in `here`'s chat, where a chip of that same chat has nothing to open.

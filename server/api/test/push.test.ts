@@ -288,7 +288,7 @@ describe("PUT /v1/devices/{key}/push", () => {
         ),
       },
     );
-    expect(response.status).toBe(403);
+    expect(response.status).toBe(401);
   });
 
   it("refuses the other app's tokens, and Apple's sandbox unless allowed", async () => {
@@ -365,7 +365,7 @@ describe("DELETE /v1/devices/{key}/push", () => {
       await macToken("user_a"),
       { method: "DELETE" },
     );
-    expect(response.status).toBe(403);
+    expect(response.status).toBe(401);
     expect(await storedTokens()).toHaveLength(1);
   });
 });
@@ -573,6 +573,7 @@ describe("a host's push", () => {
         body: { data: { b: message.blob, c: message.collapseId, t: "alert" } },
       },
     ]);
+    await api?.pusher.flush();
     expect((await storedTokens())[0]?.last_ok_at).not.toBeNull();
   });
 
@@ -690,6 +691,7 @@ describe("a host's push", () => {
 
     fcm.replies.push(fcmError(429, "QUOTA_EXCEEDED"));
     expect(await pushed(peer, push(phone.key, { ref: 2 }))).toBe("sent");
+    await api?.pusher.flush();
     expect(await storedTokens()).toMatchObject([{ failures: 0 }]);
   });
 

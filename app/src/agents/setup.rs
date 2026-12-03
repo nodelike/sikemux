@@ -1,34 +1,41 @@
 //! Every agent Sikemux can set up here, as the core lists them, and installs and
-//! sign-ins run with the agent's own command where the person can watch it: in a
-//! sheet over Settings, or under the list of agents in the first-run setup.
+//! sign-ins run with the agent's own command where the person can watch it, in a box
+//! over the window.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
-use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    anchored, deferred, div, point, px, AnchoredPositionMode, AnyElement, Context, Div, Entity,
-    FocusHandle, Hsla, InteractiveElement, IntoElement, ParentElement, Stateful, Styled, Window,
+    div, px, size, AnyElement, Context, Entity, FocusHandle, IntoElement, ParentElement, Pixels,
+    Size, Styled, Window,
 };
 use sikemux_agents::agent_accounts::status::AgentStatus;
 use sikemux_agents::agent_accounts::status::FREE_MODELS;
 use sikemux_calls::agent_accounts::Account;
 use sikemux_calls::agent_accounts::Forget;
 use sikemux_calls::agent_accounts::Installed;
+use sikemux_calls::agent_updates::InstallAgent;
 use sikemux_calls::agent_updates::UpdateAgents;
 use sikemux_calls::agent_updates::Updating;
 use sikemux_calls::call;
 use sikemux_calls::params::NoParams;
+use sikemux_calls::plugins::SyncSignInHarnessParams;
 use sikemux_view::prefs::PreferenceChange;
 use sikemux_wire::protocol::{SessionId, TerminalSpawn};
 use tokio::sync::oneshot;
 
 use crate::core::{Ask, Target, TerminalAsk};
 use crate::hosts::Place;
-use crate::theme::{
-    self, Tokens, SPACE_2, SPACE_2H, SPACE_3, SPACE_4, TEXT_2XS_H, TEXT_SM, TEXT_XS,
-};
+use crate::theme::{self, Tokens, SPACE_2};
 use crate::ui;
+use crate::ui::dialog;
+use crate::ui::sign_in;
+use crate::ui::Clicks;
 use crate::workbench::Workbench;
+
+const BOX_WIDTH: f32 = 620.;
+const TERMINAL_WIDTH: f32 = 572.;
+const TERMINAL_HEIGHT: f32 = 220.;
 
 pub struct Found {
     pub kind: String,
@@ -68,6 +75,11 @@ impl Found {
             Some(Updating::Queued | Updating::Running { .. })
         )
     }
+
+    /// Whether Sikemux knows how to install it.
+    pub fn has_install(&self) -> bool {
+        self.install.is_some()
+    }
 }
 
 /// The agents on an account host, as its core lists them.
@@ -99,6 +111,7 @@ pub struct Sheet {
     /// The command the sheet runs, in /bin/sh on macOS and Linux and in the login shell on
     /// Windows; the sheet ends with its exit code.
     command: String,
+    env: HashMap<String, String>,
     session: Option<SessionId>,
     /// The core has listed its session, so its leaving the list means it ended.
     seen: bool,
@@ -124,6 +137,15 @@ impl Sheet {
             false => Doing::SigningIn,
         }
     }
+
+    /// Whether running it again may get further: it stopped short, or left the agent signed out.
+    fn can_run_again(&self) -> bool {
+        match &self.phase {
+            Phase::Failed(_) | Phase::Refused(_) => true,
+            Phase::Done(Some(AgentStatus::SignedOut)) => !self.install,
+            Phase::Running | Phase::Checking | Phase::Done(_) => false,
+        }
+    }
 }
 
 /// The agents found, once the core has said, the sheet while one shows, and the installs
@@ -143,6 +165,8 @@ pub struct Setup {
     following: bool,
     /// The last exits heard, for a command whose spawn reply came after its exit.
     exits: Vec<(SessionId, Option<u32>)>,
+    /// Open in-transcript sign-in cards waiting on a remote harness install `(host_id, kind) -> card_agent_id`.
+    card_waits: HashMap<(Option<String>, String), String>,
 }
 
 /// How an install running with no sheet is going.
@@ -240,6 +264,7 @@ impl Setup {
 /// the messages that waited for an install go once it ended.
 fn redraw(bench: &mut Workbench, cx: &mut Context<Workbench>) {
     bench.parts.redraw_stage(cx);
+    cx.notify();
     crate::chat::installs_moved(bench, cx);
 }
 
@@ -316,8 +341,7 @@ pub fn read(bench: &Workbench, cx: &mut Context<Workbench>) {
             let elsewhere = there
                 .into_iter()
                 .filter_map(|(host, listed)| {
-                    let mut found = found_of(bench, listed.ok()?);
-                    found.retain(|agent| agent.status != AgentStatus::Missing);
+                    let found = found_of(bench, listed.ok()?);
                     Some(Elsewhere { host, found })
                 })
                 .collect();
@@ -333,8 +357,9 @@ pub fn read(bench: &Workbench, cx: &mut Context<Workbench>) {
     .detach();
 }
 
-/// Each agent whose update waits or runs, by the host it is on, none for this one.
-fn updating_kinds(setup: &Setup) -> Vec<(Option<String>, String)> {
+/// Each agent whose install or update waits or runs, by the host it is on, none for this one,
+/// along with whether it was missing before it finished.
+fn updating_kinds(setup: &Setup) -> Vec<(Option<String>, String, bool)> {
     let here = (setup.found.iter().flatten()).map(|agent| (None, agent));
     let there = (setup.elsewhere.iter()).flat_map(|host| {
         host.found
@@ -343,17 +368,26 @@ fn updating_kinds(setup: &Setup) -> Vec<(Option<String>, String)> {
     });
     here.chain(there)
         .filter(|(_, agent)| agent.updating_now())
-        .map(|(host, agent)| (host, agent.kind.clone()))
+        .map(|(host, agent)| {
+            (
+                host,
+                agent.kind.clone(),
+                matches!(
+                    agent.status,
+                    AgentStatus::Missing | AgentStatus::Broken { .. }
+                ),
+            )
+        })
         .collect()
 }
 
-/// Says which updates finished since the last read, and how.
+/// Says which installs or updates finished since the last read, and how.
 fn tell_updated(
     bench: &mut Workbench,
-    was: Vec<(Option<String>, String)>,
+    was: Vec<(Option<String>, String, bool)>,
     cx: &mut Context<Workbench>,
 ) {
-    for (host, kind) in was {
+    for (host, kind, was_missing) in was {
         let found = match &host {
             None => bench.agent_setup.found.as_deref(),
             Some(host) => (bench.agent_setup.elsewhere.iter())
@@ -367,30 +401,83 @@ fn tell_updated(
         if agent.updating_now() {
             continue;
         }
+        let failed = match &agent.updating {
+            Some(Updating::Failed { reason }) => Some(reason.clone()),
+            _ => None,
+        };
+        let missing_now = matches!(
+            agent.status,
+            AgentStatus::Missing | AgentStatus::Broken { .. }
+        );
+        let ready_now = matches!(agent.status, AgentStatus::Ready { .. });
+        if let Some(card_agent_id) = bench
+            .agent_setup
+            .card_waits
+            .remove(&(host.clone(), kind.clone()))
+        {
+            bench
+                .chat_target(&card_agent_id)
+                .call_typed::<call::SyncSignInHarness>(SyncSignInHarnessParams {
+                    kind: kind.clone(),
+                    host_id: host.clone(),
+                    missing: missing_now,
+                    signed_in: ready_now,
+                    failed: failed.clone(),
+                });
+        }
         let on = host.map(|host| bench.host_name(&host));
         let agent_name = &agent.label;
-        let note = match (&agent.updating, &agent.version, on) {
-            (Some(Updating::Failed { .. }), _, None) => {
+        let note = match (&agent.updating, &agent.version, on, was_missing) {
+            (Some(Updating::Failed { .. }), _, None, true) => {
+                crate::toast::error(t!("{agent} did not install", agent = agent_name))
+            }
+            (Some(Updating::Failed { .. }), _, Some(host), true) => crate::toast::error(t!(
+                "{agent} did not install on {host}",
+                agent = agent_name,
+                host = host
+            )),
+            (Some(Updating::Failed { .. }), _, None, false) => {
                 crate::toast::error(t!("{agent} did not update", agent = agent_name))
             }
-            (Some(Updating::Failed { .. }), _, Some(host)) => crate::toast::error(t!(
+            (Some(Updating::Failed { .. }), _, Some(host), false) => crate::toast::error(t!(
                 "{agent} did not update on {host}",
                 agent = agent_name,
                 host = host
             )),
-            (_, Some(version), None) => crate::toast::success(t!(
+            (_, Some(version), None, true) => crate::toast::success(t!(
+                "{agent} {version} installed",
+                agent = agent_name,
+                version = version
+            )),
+            (_, Some(version), Some(host), true) => crate::toast::success(t!(
+                "{agent} {version} installed on {host}",
+                agent = agent_name,
+                version = version,
+                host = host
+            )),
+            (_, None, None, true) => {
+                crate::toast::success(t!("{agent} installed", agent = agent_name))
+            }
+            (_, None, Some(host), true) => crate::toast::success(t!(
+                "{agent} installed on {host}",
+                agent = agent_name,
+                host = host
+            )),
+            (_, Some(version), None, false) => crate::toast::success(t!(
                 "{agent} updated to {version}",
                 agent = agent_name,
                 version = version
             )),
-            (_, Some(version), Some(host)) => crate::toast::success(t!(
+            (_, Some(version), Some(host), false) => crate::toast::success(t!(
                 "{agent} updated to {version} on {host}",
                 agent = agent_name,
                 version = version,
                 host = host
             )),
-            (_, None, None) => crate::toast::success(t!("{agent} updated", agent = agent_name)),
-            (_, None, Some(host)) => crate::toast::success(t!(
+            (_, None, None, false) => {
+                crate::toast::success(t!("{agent} updated", agent = agent_name))
+            }
+            (_, None, Some(host), false) => crate::toast::success(t!(
                 "{agent} updated on {host}",
                 agent = agent_name,
                 host = host
@@ -415,6 +502,73 @@ fn follow_updates(bench: &mut Workbench, cx: &mut Context<Workbench>) {
             .await;
         let _ = bench.update(cx, |bench, cx| {
             bench.agent_setup.following = false;
+            read(bench, cx);
+        });
+    })
+    .detach();
+}
+
+/// Installs the agent `kind` on the host at `place` through the owner-only `installAgent` RPC.
+pub fn install(bench: &mut Workbench, place: Place, kind: String, cx: &mut Context<Workbench>) {
+    install_for_card(bench, place, kind, None, cx);
+}
+
+/// Installs `kind` on `place` and notifies an open sign-in card on `card_agent_id` once done.
+pub fn install_for_card(
+    bench: &mut Workbench,
+    place: Place,
+    kind: String,
+    card_agent_id: Option<String>,
+    cx: &mut Context<Workbench>,
+) {
+    let host_key = match &place {
+        Place::This => None,
+        Place::Account(host) => Some(host.clone()),
+    };
+    if let Some(card_agent_id) = card_agent_id {
+        bench
+            .agent_setup
+            .card_waits
+            .insert((host_key.clone(), kind.clone()), card_agent_id);
+    }
+    let label = bench.agent_name(&kind).to_owned();
+    let note = match &host_key {
+        Some(host) => crate::toast::info(t!(
+            "Installing {agent} on {host}…",
+            agent = label,
+            host = bench.host_name(host)
+        )),
+        None => crate::toast::info(t!("Installing {agent}…", agent = label)),
+    };
+    bench.notify(note, cx);
+    let asked = Target::new(&bench.asks, place).request_typed::<call::InstallAgent>(InstallAgent {
+        kind: kind.clone(),
+        arch: None,
+    });
+    cx.spawn(async move |bench, cx| {
+        let answer = asked.await;
+        let _ = bench.update(cx, |bench, cx| {
+            if let Err(error) = answer {
+                if let Some(card_agent_id) = bench
+                    .agent_setup
+                    .card_waits
+                    .remove(&(host_key.clone(), kind.clone()))
+                {
+                    bench
+                        .chat_target(&card_agent_id)
+                        .call_typed::<call::SyncSignInHarness>(SyncSignInHarnessParams {
+                            kind,
+                            host_id: host_key,
+                            missing: true,
+                            signed_in: false,
+                            failed: Some(error.clone()),
+                        });
+                }
+                bench.notify(
+                    crate::toast::error(t!("Could not install: {error}", error = error)),
+                    cx,
+                );
+            }
             read(bench, cx);
         });
     })
@@ -471,7 +625,8 @@ pub fn next_step(bench: &Workbench, agent: &Found) -> Option<(&'static str, Shee
                 .accounts
                 .current(&agent.kind)
                 .and_then(|profile| profile.config_path.clone());
-            signing_in(agent, folder.as_deref()).map(|sheet| (t!("Sign in"), sheet))
+            signing_in(&bench.reads.catalog, agent, folder.as_deref())
+                .map(|sheet| (t!("Sign in"), sheet))
         }
         _ => None,
     }
@@ -494,7 +649,14 @@ pub fn status_label(status: &AgentStatus) -> &'static str {
 
 /// `word` as the shell reads it back whole.
 fn quoted(word: &str) -> String {
-    format!("'{}'", word.replace('\'', "'\\''"))
+    #[cfg(windows)]
+    {
+        format!("'{}'", word.replace('\'', "''"))
+    }
+    #[cfg(not(windows))]
+    {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
 }
 
 pub fn installing(agent: &Found) -> Option<Sheet> {
@@ -509,41 +671,107 @@ pub fn installer(kind: &str, label: &str, command: String) -> Sheet {
         label: label.to_owned(),
         shown: command.clone(),
         command,
+        env: HashMap::new(),
         session: None,
         seen: false,
         phase: Phase::Running,
     }
 }
 
-/// The agent's own sign-in, on the account folder it runs on now.
-pub fn signing_in(agent: &Found, folder: Option<&str>) -> Option<Sheet> {
+/// Runs the agent's own sign-in in the sheet over the window, asking the core where its program
+/// is when nothing has yet. Says so when it cannot start.
+pub fn sign_in(
+    bench: &mut Workbench,
+    provider: &str,
+    folder: Option<String>,
+    cx: &mut Context<Workbench>,
+) {
+    if bench.agent_setup.found.is_some() {
+        return start_sign_in(bench, provider, folder.as_deref(), cx);
+    }
+    let starting = t!(
+        "Starting {agent}'s sign-in…",
+        agent = bench.agent_name(provider)
+    );
+    bench.notify(crate::toast::info(starting), cx);
+    let asked = Target::here(&bench.asks).request_typed::<call::AgentSetup>(NoParams {});
+    let provider = provider.to_owned();
+    cx.spawn(async move |bench, cx| {
+        let listed = asked.await;
+        let _ = bench.update(cx, |bench, cx| match listed {
+            Ok(listed) => {
+                bench.agent_setup.found = Some(found_of(bench, listed));
+                start_sign_in(bench, &provider, folder.as_deref(), cx);
+            }
+            Err(why) => bench.notify(crate::toast::error(why), cx),
+        });
+    })
+    .detach();
+}
+
+fn start_sign_in(
+    bench: &mut Workbench,
+    provider: &str,
+    folder: Option<&str>,
+    cx: &mut Context<Workbench>,
+) {
+    let mut found = bench.agent_setup.found.iter().flatten();
+    let sheet = found
+        .find(|found| found.kind == provider)
+        .and_then(|found| signing_in(&bench.reads.catalog, found, folder));
+    match sheet {
+        Some(sheet) => run(bench, sheet, cx),
+        None => {
+            let why = t!(
+                "{agent} can't be signed in from here. Sign in with its own command in a terminal.",
+                agent = bench.agent_name(provider)
+            );
+            bench.notify(crate::toast::error(why), cx);
+        }
+    }
+}
+
+/// The agent's own sign-in, on the account folder it runs on now. `None` for one Sikemux signs
+/// in, since the agent's own command would sign in the account it keeps itself.
+pub fn signing_in(
+    catalog: &crate::reads::Catalog,
+    agent: &Found,
+    folder: Option<&str>,
+) -> Option<Sheet> {
+    if folder.is_some() && catalog.by_hand(&agent.kind) {
+        return None;
+    }
     let args = agent.login.clone()?;
     let program = agent.program.clone().unwrap_or_else(|| agent.kind.clone());
     let shown = std::iter::once(agent.kind.clone())
         .chain(args.iter().cloned())
         .collect::<Vec<_>>()
         .join(" ");
-    let variable = sikemux_agents::launch::account_variable(&agent.kind);
+    let variable = catalog.account_variable(&agent.kind);
     let words: Vec<String> = std::iter::once(program)
         .chain(args)
         .map(|word| quoted(&word))
         .collect();
-    let account = match (variable, folder) {
-        (Some(variable), Some(folder)) => {
-            format!(
-                "{variable}={} ",
-                quoted(&sikemux_process::paths::account_dir(folder).to_string_lossy())
-            )
-        }
-        _ => String::new(),
-    };
-    let command = format!("{account}{}", words.join(" "));
+    let mut env = HashMap::new();
+    if let (Some(variable), Some(folder)) = (variable, folder) {
+        env.insert(
+            variable.to_owned(),
+            sikemux_process::paths::account_dir(folder)
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    #[cfg(windows)]
+    let command = format!("& {}", words.join(" "));
+    #[cfg(not(windows))]
+    let command = words.join(" ");
     Some(Sheet {
         install: false,
         kind: agent.kind.clone(),
         label: agent.label.clone(),
         shown,
         command,
+        env,
         session: None,
         seen: false,
         phase: Phase::Running,
@@ -570,14 +798,21 @@ pub fn install_behind(bench: &mut Workbench, kind: &str, cx: &mut Context<Workbe
     start(bench, sheet, cx);
 }
 
-/// Shows the install of `kind` that ran with no sheet in Settings › Agents, where its output
-/// says why it stopped.
-pub fn show_install(
-    bench: &mut Workbench,
-    kind: &str,
-    window: &mut Window,
-    cx: &mut Context<Workbench>,
-) {
+/// Stops the install of `kind` that runs with no sheet, and forgets it.
+pub fn cancel_behind(bench: &mut Workbench, kind: &str, cx: &mut Context<Workbench>) {
+    let Some(at) = (bench.agent_setup.behind.iter()).position(|each| each.kind == kind) else {
+        return;
+    };
+    let sheet = bench.agent_setup.behind.remove(at);
+    if let (Some(session), Phase::Running) = (sheet.session, &sheet.phase) {
+        let _ = bench.asks.send(Ask::Terminal(session, TerminalAsk::Kill));
+    }
+    redraw(bench, cx);
+}
+
+/// Shows the install of `kind` that ran with no sheet in the box over the window, where its
+/// output says why it stopped.
+pub fn show_install(bench: &mut Workbench, kind: &str, cx: &mut Context<Workbench>) {
     let Some(at) = bench
         .agent_setup
         .behind
@@ -588,7 +823,6 @@ pub fn show_install(
     };
     let sheet = bench.agent_setup.behind.remove(at);
     bench.agent_setup.sheet = Some(sheet);
-    bench.open_settings(crate::settings::Page::Agents, window, cx);
     redraw(bench, cx);
 }
 
@@ -612,25 +846,61 @@ fn sheet_startup(command: &str) -> (String, HashMap<String, String>) {
     )
 }
 
+#[cfg(any(windows, test))]
+fn windows_sheet_startup(command: &str) -> String {
+    format!(
+        "$ProgressPreference = 'SilentlyContinue'\n\
+         $ErrorActionPreference = 'Stop'\n\
+         $global:LASTEXITCODE = 0\n\
+         try {{\n\
+         {command}\n\
+         }} catch {{\n\
+         [Console]::Error.WriteLine($_)\n\
+         if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} else {{ exit 1 }}\n\
+         }}\n\
+         if (-not $?) {{ if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}\n\
+         if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n\
+         exit 0"
+    )
+}
+
 #[cfg(windows)]
 fn sheet_startup(command: &str) -> (String, HashMap<String, String>) {
-    (format!("{command}\nexit $?"), HashMap::new())
+    (windows_sheet_startup(command), HashMap::new())
+}
+
+/// What the box leaves its terminal, inside its edge.
+fn terminal_room() -> Size<Pixels> {
+    let edge = (theme::border() + SPACE_2) * 2.;
+    size(px(TERMINAL_WIDTH) - edge, px(TERMINAL_HEIGHT) - edge)
 }
 
 fn start(bench: &mut Workbench, sheet: Sheet, cx: &mut Context<Workbench>) {
-    let (startup, env) = sheet_startup(&sheet.command);
+    let (startup, mut env) = sheet_startup(&sheet.command);
+    env.extend(sheet.env);
     let spawn = TerminalSpawn {
-        cols: 100,
-        rows: 26,
         cwd: sikemux_process::paths::home().map(|home| home.to_string_lossy().into_owned()),
         startup: Some(startup),
         env,
         ..TerminalSpawn::default()
     };
     let (started, session) = oneshot::channel();
-    let _ = bench.asks.send(Ask::Spawn {
-        spawn: Box::new(spawn),
-        started,
+    let (window, this) = (bench.window, cx.weak_entity());
+    cx.defer(move |cx| {
+        let _ = window.update(cx, |_, window, cx| {
+            this.update(cx, |bench, _| {
+                // Output already printed at another width would wrap again, its top out of sight.
+                let (cols, rows) = crate::terminal::fit(bench, terminal_room(), window);
+                let _ = bench.asks.send(Ask::Spawn {
+                    spawn: Box::new(TerminalSpawn {
+                        cols,
+                        rows,
+                        ..spawn
+                    }),
+                    started,
+                });
+            })
+        });
     });
     let kind = sheet.kind;
     cx.spawn(async move |bench, cx| {
@@ -764,8 +1034,10 @@ fn ended(
         .and_then(|profile| profile.config_path.clone());
     let asks = bench.asks.clone();
     cx.spawn(async move |bench, cx| {
-        let forgot =
-            Target::here(&asks).request_typed::<call::ForgetAgentStatus>(Forget::default());
+        let forgot = Target::here(&asks).request_typed::<call::ForgetAgentStatus>(Forget {
+            provider: Some(kind.clone()),
+            config_path: config.clone(),
+        });
         let _ = forgot.await;
         let (status, _) = availability(&asks, &kind, config).await;
         let _ = bench.update(cx, |bench, cx| {
@@ -848,173 +1120,156 @@ fn state(sheet: &Sheet) -> String {
             label = label
         ),
         (Phase::Done(_), false) => t!(
-            "The sign-in finished. Start a {label} chat to use it.",
+            "The sign-in finished. Start a chat with {label} to use it.",
             label = label
         ),
     }
 }
 
-/// The running command's title, terminal, state and buttons.
+/// The sign-in box's words, terminal, state and buttons for the running command.
 fn body(
     bench: &Workbench,
     this: &Entity<Workbench>,
     cx: &mut Context<Workbench>,
-) -> Option<Stateful<Div>> {
+) -> Option<sign_in::Screen> {
     let sheet = bench.agent_setup.sheet.as_ref()?;
-    let t = Tokens::get(cx).clone();
-    let title = match sheet.install {
-        true => t!("Install {agent}", agent = sheet.label),
-        false => t!("Sign in to {agent}", agent = sheet.label),
-    };
-    let terminal: AnyElement = match sheet.session {
-        Some(session) => crate::terminal::pane(
-            bench,
-            this,
-            &crate::hosts::Place::This,
-            &session.to_string(),
-            cx,
+    let label = sheet.label.clone();
+    let (title, lede) = match sheet.install {
+        true => (
+            t!("Install {agent}", agent = label),
+            t!("Runs {agent}'s own installer on this host.", agent = label),
         ),
-        None => div().into_any_element(),
+        false => (
+            t!("Sign in to {agent}", agent = label),
+            t!("Runs {agent}'s own login.", agent = label),
+        ),
     };
-    let button = |id: &'static str,
-                  label: &'static str,
-                  run: fn(&mut Workbench, &mut Context<Workbench>)| {
+    let on = |run: fn(&mut Workbench, &mut Context<Workbench>)| {
         let this = this.clone();
-        ui::Button::new(id, label, ui::Variant::Outline)
-            .on_click(move |_, _, cx| this.update(cx, run))
+        move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| this.update(cx, run)
     };
-    let failed = matches!(sheet.phase, Phase::Failed(_) | Phase::Refused(_));
-    let running = matches!(sheet.phase, Phase::Running);
-    let body = div()
-        .id("agent-sheet")
-        .flex()
-        .flex_col()
-        .overflow_hidden()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(SPACE_3)
-                .px(SPACE_4)
-                .py(SPACE_2H)
-                .border_b(crate::theme::border())
-                .border_color(t.border)
-                .child(
-                    div()
-                        .text_size(crate::theme::ui_text(TEXT_SM))
-                        .text_color(t.text_primary)
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(theme::mono_font())
-                        .text_size(crate::theme::ui_text(TEXT_2XS_H))
-                        .text_color(t.text_tertiary)
-                        .child(sheet.shown.clone()),
-                ),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .bg(t.surface_sunken)
-                .child(terminal),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(SPACE_2)
-                .px(SPACE_4)
-                .py(SPACE_2H)
-                .border_t(crate::theme::border())
-                .border_color(t.border)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(crate::theme::ui_text(TEXT_XS))
-                        .text_color(t.text_secondary)
-                        .child(state(sheet)),
-                )
-                .when(failed, |foot| {
-                    foot.child(button("agent-sheet-again", t!("Try again"), again))
-                })
-                .child(button(
-                    "agent-sheet-close",
-                    if running { t!("Cancel") } else { t!("Close") },
-                    close,
-                )),
-        );
-    Some(body)
-}
-
-/// Just the running command's terminal, for a page that says the rest itself.
-pub fn terminal_pane(
-    bench: &Workbench,
-    this: &Entity<Workbench>,
-    cx: &mut Context<Workbench>,
-) -> Option<AnyElement> {
-    let session = bench.agent_setup.sheet.as_ref()?.session?;
-    Some(crate::terminal::pane(
-        bench,
-        this,
-        &crate::hosts::Place::This,
-        &session.to_string(),
-        cx,
-    ))
+    let t = Tokens::get(cx).clone();
+    let terminal = sheet.session.map(|session| {
+        div()
+            .flex_none()
+            .w(px(TERMINAL_WIDTH))
+            .h(px(TERMINAL_HEIGHT))
+            .p(SPACE_2)
+            .rounded(theme::radius_3())
+            .border(crate::theme::border())
+            .border_color(t.border)
+            .bg(t.surface_sunken)
+            .overflow_hidden()
+            .text_left()
+            .child(crate::terminal::pane(
+                bench,
+                this,
+                &Place::This,
+                &session.to_string(),
+                cx,
+            ))
+    });
+    let screen = sign_in::Screen::new("agent-sheet", ui::mark(&sheet.kind, 34., cx), title)
+        .lede(lede)
+        .children(terminal);
+    let screen = match &sheet.phase {
+        Phase::Running => screen.child(sign_in::waiting(
+            "agent-sheet-waiting",
+            match sheet.install {
+                true => t!("Installing…"),
+                false => t!("Finish signing in above"),
+            },
+            on(close),
+            cx,
+        )),
+        Phase::Checking => screen.child(sign_in::waiting(
+            "agent-sheet-checking",
+            state(sheet),
+            on(close),
+            cx,
+        )),
+        Phase::Failed(_) | Phase::Refused(_) | Phase::Done(_) if sheet.can_run_again() => screen
+            .child(sign_in::error(state(sheet), cx))
+            .child(
+                ui::Button::new("agent-sheet-again", t!("Try again"), ui::Variant::Primary)
+                    .wide()
+                    .on_click(on(again)),
+            )
+            .child(
+                sign_in::links()
+                    .child(sign_in::link("agent-sheet-close", t!("Close"), cx).clicks(on(close))),
+            ),
+        Phase::Failed(_) | Phase::Refused(_) | Phase::Done(_) => {
+            screen.child(sign_in::note(state(sheet), cx)).child(
+                ui::Button::new("agent-sheet-done", t!("Done"), ui::Variant::Primary)
+                    .wide()
+                    .on_click(on(close)),
+            )
+        }
+    };
+    Some(screen)
 }
 
 /// What takes the keys in the running command's terminal, once it has been drawn.
-pub fn terminal_focus(bench: &Workbench) -> Option<FocusHandle> {
+fn terminal_focus(bench: &Workbench) -> Option<FocusHandle> {
     let session = bench.agent_setup.sheet.as_ref()?.session?;
-    bench
-        .terminals
-        .focus_of(&crate::hosts::Place::This, session)
+    bench.terminals.focus_of(&Place::This, session)
 }
 
+/// The install or sign-in box over the window while one shows. Its terminal takes the keys
+/// once it is drawn, and Escape and Enter answer the box once the command has ended.
 pub fn sheet(
     bench: &Workbench,
     this: &Entity<Workbench>,
-    window: &Window,
     cx: &mut Context<Workbench>,
 ) -> Option<AnyElement> {
-    let t = Tokens::get(cx).clone();
-    let card = body(bench, this, cx)?
-        .w(px(760.))
-        .h(px(520.))
-        .bg(t.surface_overlay)
-        .border(crate::theme::border())
-        .border_color(t.border)
-        .rounded(theme::radius_4())
-        .shadow(t.shadow_float())
-        .occlude();
-    let size = window.viewport_size();
+    let screen = body(bench, this, cx)?;
+    let sheet = bench.agent_setup.sheet.as_ref()?;
+    let terminal = match sheet.phase {
+        Phase::Running => terminal_focus(bench),
+        _ => None,
+    };
+    let on = |run: fn(&mut Workbench, &mut Context<Workbench>)| -> dialog::Answer {
+        let this = this.clone();
+        Rc::new(move |_, cx| this.update(cx, run))
+    };
+    let yes = match &sheet.phase {
+        Phase::Running | Phase::Checking => Rc::new(|_: &mut Window, _: &mut gpui_kit::App| {}),
+        _ if sheet.can_run_again() => on(again),
+        _ => on(close),
+    };
     Some(
-        deferred(
-            anchored()
-                .position_mode(AnchoredPositionMode::Window)
-                .position(point(px(0.), px(0.)))
-                .child(
-                    div()
-                        .w(size.width)
-                        .h(size.height)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(Hsla {
-                            h: 0.,
-                            s: 0.,
-                            l: 0.,
-                            a: 0.55,
-                        })
-                        .child(card),
-                ),
-        )
-        .with_priority(1)
-        .into_any_element(),
+        dialog::floating(px(BOX_WIDTH), screen, yes, on(close))
+            .keys_to(terminal)
+            .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::windows_sheet_startup;
+
+    #[test]
+    fn windows_sheet_startup_suppresses_progress_and_exits_with_status() {
+        let command = "irm https://claude.ai/install.ps1 | iex";
+        let script = windows_sheet_startup(command);
+
+        let progress = script
+            .find("$ProgressPreference = 'SilentlyContinue'")
+            .expect("progress bar suppression must be set");
+        let body = script
+            .find(command)
+            .expect("install command must be embedded");
+        assert!(
+            progress < body,
+            "progress suppression must run before irm/Expand-Archive"
+        );
+        assert!(script.contains("$ErrorActionPreference = 'Stop'"));
+        assert!(script.contains("$global:LASTEXITCODE = 0"));
+        assert!(script.contains("try {\nirm https://claude.ai/install.ps1 | iex\n} catch {"));
+        assert!(script.contains("[Console]::Error.WriteLine($_)"));
+        assert!(script.contains("exit $LASTEXITCODE"));
+        assert!(script.contains("exit 1"));
+        assert!(script.ends_with("\nexit 0"));
+    }
 }

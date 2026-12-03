@@ -1,5 +1,4 @@
 import type {
-  OrgRole,
   OrgVaultCreate,
   OrgVaultEntry,
   OrgVaultEntryPut,
@@ -19,13 +18,14 @@ import { ApiFailure, badRequest, forbidden, notFound } from "../http.ts";
 import {
   ENTRY_COLUMNS,
   memberHosts,
-  opensOwnWrap,
   PROJECT_KINDS,
   PROJECT_MEMORY,
   PROJECT_MEMORY_DROPS,
   PROJECT_MEMORY_WAITING,
   toEntry,
+  type Member,
 } from "./state.ts";
+import { letIn, vouchedKeys } from "./vouches.ts";
 
 /**
  * The most entries of each project kind an org's vault holds, so they never crowd out the rest.
@@ -51,10 +51,21 @@ const MAX_OTHER_ENTRIES = {
   full: "An org keeps at most 100 model keys.",
 };
 
+/** How many of a plain member's hosts get an org's key in an hour. */
+const MEMBER_HOSTS_AN_HOUR = 5;
+
 export interface Asker {
   orgId: string;
   userId: string;
   hostKey: string;
+}
+
+/** Refuses a host whose Sikemux may seal the key for hosts nobody let in. */
+function requireApprovedOnly({ approvedOnly }: { approvedOnly?: boolean }) {
+  if (!approvedOnly)
+    throw forbidden(
+      "This computer's Sikemux is too old for the org's vault. Update Sikemux here first.",
+    );
 }
 
 function conflict(message: string): ApiFailure {
@@ -62,7 +73,7 @@ function conflict(message: string): ApiFailure {
 }
 
 /** The org's vault, locked until the transaction ends so its changes happen one at a time. */
-async function lockedVault(trx: Transaction<Tables>, orgId: string) {
+export async function lockedVault(trx: Transaction<Tables>, orgId: string) {
   const vault = await trx
     .selectFrom("org_vaults")
     .select("generation")
@@ -80,7 +91,7 @@ function atCurrent(current: number, generation: number) {
     );
 }
 
-async function requireHolder(
+export async function requireHolder(
   trx: Transaction<Tables>,
   { orgId, hostKey }: Asker,
   generation: number,
@@ -168,7 +179,7 @@ export async function keepEnded(
     .execute();
 }
 
-function auditOrg(
+export function auditOrg(
   trx: Transaction<Tables>,
   { orgId, userId, hostKey }: Asker,
   action: AuditAction,
@@ -186,8 +197,9 @@ function auditOrg(
 export async function createOrgVault(
   trx: Transaction<Tables>,
   asker: Asker,
-  { key }: OrgVaultCreate,
+  body: OrgVaultCreate,
 ): Promise<void> {
+  requireApprovedOnly(body);
   const made = await trx
     .insertInto("org_vaults")
     .values({ org_id: asker.orgId, created_by: asker.hostKey })
@@ -197,7 +209,7 @@ export async function createOrgVault(
   if (!made) throw conflict("The org already has a vault.");
   await trx
     .insertInto("org_vault_keys")
-    .values(wrapRows(asker, 1, [{ hostKey: asker.hostKey, wrapped: key }]))
+    .values(wrapRows(asker, 1, [{ hostKey: asker.hostKey, wrapped: body.key }]))
     .execute();
   await vaultChanged(trx, asker.orgId);
   await auditOrg(trx, asker, "org_vault.created", {});
@@ -227,36 +239,107 @@ async function requireOwnHosts(
 
 /**
  * A member's host holding the key seals it for other members' hosts: an owner's or admin's for
- * any, anyone else's only for its own account's. A host that has a wrap keeps it.
+ * any, anyone else's only for its own account's. A host that no host vouched for is left out, as is
+ * one past its member's allowance, and one that has a wrap keeps it.
  */
 export async function addOrgKeys(
   trx: Transaction<Tables>,
   asker: Asker,
-  role: OrgRole,
-  { generation, keys }: OrgVaultKeysAdd,
+  member: Member,
+  body: OrgVaultKeysAdd,
 ): Promise<void> {
+  requireApprovedOnly(body);
+  const { generation, keys, vouches } = body;
   atCurrent((await lockedVault(trx, asker.orgId)).generation, generation);
   await requireHolder(trx, asker, generation);
   await requireMemberHosts(trx, asker.orgId, keys);
-  if (role === "user") await requireOwnHosts(trx, asker, keys);
-  const added = await trx
-    .insertInto("org_vault_keys")
-    .values(wrapRows(asker, generation, keys))
-    .onConflict((oc) => oc.columns(["org_id", "host_key"]).doNothing())
-    .returning("host_key")
+  if (member.role === "user") await requireOwnHosts(trx, asker, keys);
+  await letIn(trx, asker, member, vouches ?? []);
+  const holders = await holdersAt(trx, asker.orgId, generation);
+  const fresh = (await vouchedKeys(trx, asker.orgId, keys)).filter(
+    (key) => !holders.has(key.hostKey),
+  );
+  const added = await withinAllowance(trx, asker.orgId, fresh);
+  if (added.length)
+    await trx
+      .insertInto("org_vault_keys")
+      .values(wrapRows(asker, generation, added))
+      .execute();
+  if (added.length || vouches?.length) await vaultChanged(trx, asker.orgId);
+  await auditAdded(trx, asker, generation, added);
+}
+
+async function holdersAt(
+  trx: Transaction<Tables>,
+  orgId: string,
+  generation: number,
+): Promise<Set<string>> {
+  const rows = await trx
+    .selectFrom("org_vault_keys")
+    .select("host_key")
+    .where("org_id", "=", orgId)
+    .where("generation", "=", generation)
     .execute();
-  if (!added.length) return;
-  await vaultChanged(trx, asker.orgId);
+  return new Set(rows.map((row) => row.host_key));
+}
+
+/**
+ * Those of `keys`, all for hosts without one, that stay within how many of a plain member's hosts
+ * get the key in an hour. Each that leaves has the key replaced, and the vault takes no write
+ * until then.
+ */
+async function withinAllowance(
+  trx: Transaction<Tables>,
+  orgId: string,
+  keys: OrgWrappedKey[],
+): Promise<OrgWrappedKey[]> {
+  if (!keys.length) return [];
+  const hosts = await memberHosts(trx, orgId)
+    .where(
+      "devices.key",
+      "in",
+      keys.map((key) => key.hostKey),
+    )
+    .where("org_users.role", "=", "user")
+    .execute();
+  const memberOf = new Map(hosts.map((host) => [host.key, host.user_id]));
+  if (!memberOf.size) return keys;
   const given = await trx
+    .selectFrom("audit")
+    .select(sql<string>`detail->>'member'`.as("member"))
+    .select((eb) => eb.fn.countAll<string>().as("count"))
+    .where("subject", "=", orgId)
+    .where("action", "=", "org_vault.key_added")
+    .where("at", ">", sql<Date>`now() - interval '1 hour'`)
+    .groupBy("member")
+    .execute();
+  const counts = new Map(given.map((row) => [row.member, Number(row.count)]));
+  return keys.filter(({ hostKey }) => {
+    const member = memberOf.get(hostKey);
+    if (member === undefined) return true;
+    const count = (counts.get(member) ?? 0) + 1;
+    counts.set(member, count);
+    return count <= MEMBER_HOSTS_AN_HOUR;
+  });
+}
+
+async function auditAdded(
+  trx: Transaction<Tables>,
+  asker: Asker,
+  generation: number,
+  added: OrgWrappedKey[],
+): Promise<void> {
+  if (!added.length) return;
+  const hosts = await trx
     .selectFrom("devices")
     .select(["key", "user_id", "name"])
     .where(
       "key",
       "in",
-      added.map((row) => row.host_key),
+      added.map((key) => key.hostKey),
     )
     .execute();
-  for (const host of given)
+  for (const host of hosts)
     await auditOrg(trx, asker, "org_vault.key_added", {
       generation,
       host: host.key,
@@ -265,32 +348,60 @@ export async function addOrgKeys(
     });
 }
 
-/** Every wrap is replaced by the new key's, so a host that left keeps only a key nothing is sealed under. */
+/**
+ * Every wrap is replaced by the new key's, so a host that left keeps only a key nothing is sealed
+ * under. A host that neither held the key nor was vouched for is left out, as is a new one
+ * past its member's allowance. Project entries that do
+ * not open on the asking host are dropped, so no member's write can keep the key from being
+ * replaced.
+ */
 export async function rotateOrgVault(
   trx: Transaction<Tables>,
   asker: Asker,
-  { from, keys, entries }: OrgVaultRotate,
+  member: Member,
+  body: OrgVaultRotate,
 ): Promise<void> {
+  requireApprovedOnly(body);
+  const { from, keys, entries, drops = [], vouches } = body;
   const { orgId, hostKey } = asker;
   if (!keys.some((key) => key.hostKey === hostKey))
     throw badRequest("The new key is sealed for this host too.");
   atCurrent((await lockedVault(trx, orgId)).generation, from);
   await requireHolder(trx, asker, from);
   await requireMemberHosts(trx, orgId, keys);
+  await letIn(trx, asker, member, vouches ?? []);
+  const holders = await holdersAt(trx, orgId, from);
+  const vouched = await vouchedKeys(trx, orgId, keys);
+  const added = await withinAllowance(
+    trx,
+    orgId,
+    vouched.filter((key) => !holders.has(key.hostKey)),
+  );
+  const kept = [...keys.filter((key) => holders.has(key.hostKey)), ...added];
   const current = await trx
     .selectFrom("org_vault_entries")
-    .select(["id", "revision"])
+    .select(["id", "kind", "revision"])
     .where("org_id", "=", orgId)
     .execute();
-  const revisions = new Map(current.map((row) => [row.id, row.revision]));
-  const named = new Set(entries.map((entry) => entry.id));
+  const listed = new Map(current.map((row) => [row.id, row]));
+  const given = [...entries, ...drops];
+  const named = new Set(given.map((entry) => entry.id));
   if (
-    named.size !== entries.length ||
-    entries.length !== current.length ||
-    entries.some((entry) => revisions.get(entry.id) !== entry.revision)
+    named.size !== given.length ||
+    given.length !== current.length ||
+    given.some((entry) => listed.get(entry.id)?.revision !== entry.revision)
   )
     throw conflict(
       "The entries are not every entry in the vault at its current revision.",
+    );
+  const dropped = new Set(drops.map((entry) => entry.id));
+  if (
+    current.some(
+      (row) => dropped.has(row.id) && !PROJECT_KINDS.includes(row.kind),
+    )
+  )
+    throw forbidden(
+      "Replacing the key removes only a shared project's entries.",
     );
   const next = from + 1;
   await trx
@@ -301,8 +412,15 @@ export async function rotateOrgVault(
   await trx.deleteFrom("org_vault_keys").where("org_id", "=", orgId).execute();
   await trx
     .insertInto("org_vault_keys")
-    .values(wrapRows(asker, next, keys))
+    .values(wrapRows(asker, next, kept))
     .execute();
+  if (drops.length)
+    await trx
+      .deleteFrom("org_vault_entries")
+      .where("org_id", "=", orgId)
+      .where("id", "in", [...dropped])
+      .execute();
+  await keepEnded(trx, orgId, drops);
   if (entries.length)
     await sql`
       update org_vault_entries
@@ -316,22 +434,27 @@ export async function rotateOrgVault(
   await vaultChanged(trx, orgId);
   await auditOrg(trx, asker, "org_vault.rotated", {
     generation: next,
-    hosts: keys.length,
+    hosts: kept.length,
     entries: entries.length,
+    dropped: drops.length,
   });
+  await auditAdded(trx, asker, next, added);
 }
 
 /**
  * For when no computer can open the vault any more: everything sealed under the old key is
- * dropped, and the asking host's key at the next generation is the only one. Refused when the
- * vault opens on the asking host, or while a computer that would seal the key for it may be online.
+ * dropped, with what any host vouched for, and the asking host's key at the next generation is the
+ * only one. Refused when the asking host sealed the key for itself, or while a computer that could
+ * let it in may be online.
  */
 export async function remakeOrgVault(
   trx: Transaction<Tables>,
   asker: Asker,
-  { from, key }: OrgVaultRemake,
+  body: OrgVaultRemake,
   presence: Presence,
 ): Promise<void> {
+  requireApprovedOnly(body);
+  const { from, key } = body;
   const { orgId, userId, hostKey } = asker;
   atCurrent((await lockedVault(trx, orgId)).generation, from);
   const holders = await memberHosts(trx, orgId)
@@ -341,10 +464,12 @@ export async function remakeOrgVault(
         .on("org_vault_keys.org_id", "=", orgId)
         .on("org_vault_keys.generation", "=", from),
     )
-    .select(["org_vault_keys.host_key", "org_vault_keys.wrapped_by"])
+    .select("org_vault_keys.wrapped_by")
     .orderBy("devices.created_at")
     .execute();
-  if (opensOwnWrap(hostKey, holders))
+  if (
+    holders.some((host) => host.key === hostKey && host.wrapped_by === hostKey)
+  )
     throw conflict(
       "The vault already opens on this host, so there is nothing to make again.",
     );
@@ -356,7 +481,7 @@ export async function remakeOrgVault(
   );
   if (awake)
     throw conflict(
-      `${awake.name} may be online, so the vault opens here shortly with nothing lost. Keep ${awake.name} awake and wait a moment.`,
+      `${awake.name} may be online and has the vault. Paste this host's code there and nothing is lost.`,
     );
   const dropped = await trx
     .deleteFrom("org_vault_entries")
@@ -368,6 +493,10 @@ export async function remakeOrgVault(
     .deleteFrom("org_vault_keys")
     .where("org_id", "=", orgId)
     .returning("host_key")
+    .execute();
+  await trx
+    .deleteFrom("org_vault_vouches")
+    .where("org_id", "=", orgId)
     .execute();
   const next = from + 1;
   await trx
@@ -389,6 +518,29 @@ export async function remakeOrgVault(
     entries: dropped.length,
     wraps: wraps.length,
   });
+}
+
+/**
+ * Refuses a write while a host that left still has a wrap, until an owner's or admin's host
+ * replaces the key, so nothing new is sealed under a key it holds and no write races that.
+ */
+async function requireNoneLeft(trx: Transaction<Tables>, orgId: string) {
+  const left = await trx
+    .selectFrom("org_vault_keys")
+    .select("host_key")
+    .where("org_id", "=", orgId)
+    .where(
+      "host_key",
+      "not in",
+      memberHosts(trx, orgId).clearSelect().select("devices.key"),
+    )
+    .executeTakeFirst();
+  if (left)
+    throw new ApiFailure(
+      503,
+      "unavailable",
+      "A computer that held the org's key left, so it is being replaced. An owner's or admin's computer does that once online.",
+    );
 }
 
 async function unmoved(
@@ -434,6 +586,7 @@ export async function putOrgEntry(
   const { orgId, hostKey } = asker;
   atCurrent((await lockedVault(trx, orgId)).generation, generation);
   await requireHolder(trx, asker, generation);
+  await requireNoneLeft(trx, orgId);
   await unmoved(trx, orgId, checked);
   const existing = await trx
     .selectFrom("org_vault_entries")

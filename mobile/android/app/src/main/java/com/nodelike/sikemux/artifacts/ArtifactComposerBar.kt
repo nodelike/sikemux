@@ -1,0 +1,387 @@
+package com.nodelike.sikemux.artifacts
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.nodelike.sikemux.chat.composer.Attachment
+import com.nodelike.sikemux.chat.composer.ReplyComposer
+import com.nodelike.sikemux.chat.composer.uploadAttachments
+import com.nodelike.sikemux.core.CallKind
+import com.nodelike.sikemux.core.CallState
+import com.nodelike.sikemux.core.ChatContext
+import com.nodelike.sikemux.core.DeviceAccess
+import com.nodelike.sikemux.core.DeviceView
+import com.nodelike.sikemux.core.Hub
+import com.nodelike.sikemux.core.PersonCall
+import com.nodelike.sikemux.core.PhoneCall
+import com.nodelike.sikemux.core.PromptChatParams
+import com.nodelike.sikemux.core.call
+import com.nodelike.sikemux.core.problemOf
+import com.nodelike.sikemux.design.PhoneIcons
+import com.nodelike.sikemux.design.SikemuxRadius
+import com.nodelike.sikemux.design.SikemuxSpace
+import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.haptics.Haptics
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+private const val ARTIFACT_URI = "sikemux://artifact/"
+private const val CALL_URI = "sikemux://call/"
+private const val CALL_TITLE_MAX = 240
+private const val SENT_BANNER_MS = 3_200L
+private const val NOT_CONNECTED = "The host is not connected."
+
+private data class ArtifactReplyTarget(
+    val agentId: String,
+    val name: String,
+    val linkedCall: PersonCall?,
+) {
+    val handle: String get() = name.trim().removePrefix("@")
+
+    val hint: String
+        get() =
+            when {
+                linkedCall != null && handle.isNotEmpty() -> "Message @$handle about this ask"
+                linkedCall != null -> "Message about this ask"
+                handle.isNotEmpty() -> "Message @$handle about this artifact"
+                else -> "Message about this artifact"
+            }
+}
+
+private data class SentBanner(
+    val agentId: String,
+    val label: String,
+)
+
+@Composable
+fun ArtifactComposerBar(
+    hub: Hub,
+    item: ArtifactItem,
+    desk: String?,
+    onOpenChat: ((core: String, agentId: String) -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    DisposableEffect(hub, item.core) {
+        val watch = hub.watch(item.core)
+        onDispose { watch.close() }
+    }
+    val snapshots by hub.snapshots.collectAsStateWithLifecycle()
+    val snapshot = snapshots[item.core]
+    val watchOnly = hub.device(item.core)?.access == DeviceAccess.WATCH
+    if (watchOnly) return
+
+    val target =
+        remember(snapshot?.view, snapshot?.isOpen, desk, item.id, item.agentId, item.agent) {
+            resolveTarget(snapshot?.view, snapshot?.isOpen == true, desk, item)
+        } ?: return
+
+    val isOpen = snapshot?.isOpen == true
+    val scope = rememberCoroutineScope()
+    var text by remember(item.key) { mutableStateOf("") }
+    var attachments by remember(item.key) { mutableStateOf<List<Attachment>>(emptyList()) }
+    var sending by remember(item.key) { mutableStateOf(false) }
+    var problem by remember(item.key) { mutableStateOf<String?>(null) }
+    var sentBanner by remember(item.key) { mutableStateOf<SentBanner?>(null) }
+
+    LaunchedEffect(sentBanner) {
+        if (sentBanner != null) {
+            delay(SENT_BANNER_MS)
+            sentBanner = null
+        }
+    }
+
+    val send: () -> Unit = {
+        val trimmed = text.trim()
+        val heldText = text
+        val heldAttachments = attachments
+        val hasPayload = trimmed.isNotEmpty() || heldAttachments.isNotEmpty()
+        if (!sending && hasPayload) {
+            val connection = hub.live(item.core).connection
+            if (connection == null) {
+                problem = NOT_CONNECTED
+                Haptics.errorReject()
+            } else {
+                sending = true
+                problem = null
+                text = ""
+                attachments = emptyList()
+                Haptics.sendMessage()
+                scope.launch {
+                    val outcome =
+                        sendArtifactReply(
+                            connection = connection,
+                            item = item,
+                            target = target,
+                            trimmed = trimmed,
+                            heldAttachments = heldAttachments,
+                            onUploadUpdate = { attachments = it },
+                        )
+                    sending = false
+                    if (outcome.problem == null) {
+                        val label = if (target.handle.isNotEmpty()) "Sent to @${target.handle}" else "Sent"
+                        sentBanner = SentBanner(target.agentId, label)
+                    } else {
+                        if (text.isEmpty()) text = heldText
+                        attachments = outcome.attachments
+                        problem = outcome.problem
+                        Haptics.errorReject()
+                    }
+                }
+            }
+        }
+    }
+
+    ArtifactComposerContent(
+        core = item.core,
+        target = target,
+        isOpen = isOpen,
+        text = text,
+        attachments = attachments,
+        sending = sending,
+        problem = problem,
+        sentBanner = sentBanner,
+        onText = { next ->
+            text = next
+            problem = null
+        },
+        onAttach = { picked ->
+            attachments = attachments + picked
+            problem = null
+        },
+        onRemoveAttachment = { id ->
+            attachments = attachments.filterNot { it.id == id }
+            problem = null
+        },
+        onProblem = { problem = it },
+        onSend = send,
+        onOpenChat = onOpenChat,
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun ArtifactComposerContent(
+    core: String,
+    target: ArtifactReplyTarget,
+    isOpen: Boolean,
+    text: String,
+    attachments: List<Attachment>,
+    sending: Boolean,
+    problem: String?,
+    sentBanner: SentBanner?,
+    onText: (String) -> Unit,
+    onAttach: (List<Attachment>) -> Unit,
+    onRemoveAttachment: (String) -> Unit,
+    onProblem: (String) -> Unit,
+    onSend: () -> Unit,
+    onOpenChat: ((core: String, agentId: String) -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier = modifier.fillMaxWidth()) {
+        AnimatedVisibility(visible = sentBanner != null, enter = fadeIn(), exit = fadeOut()) {
+            sentBanner?.let { banner ->
+                SentConfirmationPill(
+                    label = banner.label,
+                    onOpenChat = onOpenChat?.let { open -> { open(core, banner.agentId) } },
+                )
+            }
+        }
+        val canSend = isOpen && (text.isNotBlank() || attachments.isNotEmpty())
+        ReplyComposer(
+            text = text,
+            hint = target.hint,
+            canSend = canSend,
+            onText = onText,
+            onSend = onSend,
+            attachments = attachments,
+            onAttach = onAttach,
+            onRemoveAttachment = onRemoveAttachment,
+            onProblem = onProblem,
+            problem = problem ?: if (!isOpen) NOT_CONNECTED else null,
+            busy = sending,
+            enabled = isOpen,
+            floating = true,
+            modifier = Modifier.padding(start = SikemuxSpace.s3, end = SikemuxSpace.s3, bottom = SikemuxSpace.s2h),
+        )
+    }
+}
+
+@Composable
+private fun SentConfirmationPill(
+    label: String,
+    onOpenChat: (() -> Unit)?,
+) {
+    val palette = SikemuxTheme.palette
+    val shape = RoundedCornerShape(SikemuxRadius.control)
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .padding(start = SikemuxSpace.s3, end = SikemuxSpace.s3, bottom = SikemuxSpace.s2)
+                .shadow(
+                    elevation = 10.dp,
+                    shape = shape,
+                    ambientColor = Color.Black.copy(alpha = if (palette.isLight) 0.14f else 0.45f),
+                    spotColor = Color.Black.copy(alpha = if (palette.isLight) 0.18f else 0.6f),
+                ).clip(shape)
+                .background(palette.raised)
+                .border(1.dp, palette.borderStrong, shape)
+                .then(
+                    if (onOpenChat != null) {
+                        Modifier.clickable(role = Role.Button, onClick = onOpenChat)
+                    } else {
+                        Modifier
+                    },
+                ).padding(horizontal = SikemuxSpace.s3, vertical = SikemuxSpace.s1h),
+    ) {
+        Icon(
+            imageVector = PhoneIcons.Check,
+            contentDescription = null,
+            tint = palette.live,
+            modifier = Modifier.size(14.dp),
+        )
+        Text(
+            text = label,
+            style = SikemuxTheme.typography.ui(13f, FontWeight.Medium),
+            color = palette.ink,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (onOpenChat != null) {
+            Text(
+                text = "Open chat",
+                style = SikemuxTheme.typography.ui(12.5f, FontWeight.Medium),
+                color = palette.accent,
+            )
+        }
+    }
+}
+
+private data class ArtifactSendOutcome(
+    val attachments: List<Attachment>,
+    val problem: String?,
+)
+
+private suspend fun sendArtifactReply(
+    connection: uniffi.sikemux_mobile.ConnectionInterface,
+    item: ArtifactItem,
+    target: ArtifactReplyTarget,
+    trimmed: String,
+    heldAttachments: List<Attachment>,
+    onUploadUpdate: (List<Attachment>) -> Unit,
+): ArtifactSendOutcome {
+    val uploaded = uploadAttachments(connection, target.agentId, heldAttachments, onUploadUpdate)
+    val paths = uploaded.paths ?: return ArtifactSendOutcome(uploaded.attachments, uploaded.problem)
+    return try {
+        connection.call(
+            PhoneCall.PromptChat,
+            PromptChatParams(
+                agentId = target.agentId,
+                text = trimmed,
+                paths = paths.ifEmpty { null },
+                context = buildContexts(item, target.linkedCall),
+            ),
+        )
+        ArtifactSendOutcome(emptyList(), null)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (error: Exception) {
+        ArtifactSendOutcome(uploaded.attachments, problemOf(error))
+    }
+}
+
+private fun resolveTarget(
+    view: DeviceView?,
+    isOpen: Boolean,
+    desk: String?,
+    item: ArtifactItem,
+): ArtifactReplyTarget? {
+    val linked =
+        view?.calls?.firstOrNull { call ->
+            call.state == CallState.OPEN &&
+                call.kind != CallKind.LOOK &&
+                linkedPageIds(call).contains(item.id)
+        }
+    if (linked != null) {
+        return ArtifactReplyTarget(
+            agentId = linked.asker.agentId,
+            name = linked.asker.name,
+            linkedCall = linked,
+        )
+    }
+    val ownerId = desk?.takeIf { it.isNotBlank() } ?: item.agentId?.takeIf { it.isNotBlank() } ?: return null
+    val openChat = view?.chats?.firstOrNull { it.agentId == ownerId }
+    if (isOpen && view != null && openChat == null) return null
+    val name = openChat?.name?.takeIf { it.isNotBlank() } ?: item.agent.orEmpty()
+    return ArtifactReplyTarget(agentId = ownerId, name = name, linkedCall = null)
+}
+
+private fun linkedPageIds(call: PersonCall): Set<String> =
+    buildSet {
+        call.page?.id?.takeIf { it.isNotBlank() }?.let(::add)
+        call.morePages?.forEach { page -> page.id.takeIf { it.isNotBlank() }?.let(::add) }
+    }
+
+private fun buildContexts(
+    item: ArtifactItem,
+    linkedCall: PersonCall?,
+): List<ChatContext> =
+    buildList {
+        val title = item.title
+        add(
+            ChatContext(
+                uri = "$ARTIFACT_URI${item.id}",
+                title = title,
+                text = "Written over the artifact \"$title\" (page id ${item.id}).",
+            ),
+        )
+        if (linkedCall != null) add(callContext(linkedCall))
+    }
+
+private fun callContext(call: PersonCall): ChatContext {
+    val raw =
+        (call.title ?: call.headline ?: call.question)
+            .replace('\r', ' ')
+            .replace('\n', ' ')
+            .trim()
+            .ifEmpty { "Call" }
+    val title = if (raw.length > CALL_TITLE_MAX) "${raw.take(CALL_TITLE_MAX).trimEnd()}…" else raw
+    val text =
+        "$title\nOn your call ${call.id} \"$title\", which stays open."
+            .replace("</context", "&lt;/context")
+    return ChatContext(uri = "$CALL_URI${call.id}", title = title, text = text)
+}

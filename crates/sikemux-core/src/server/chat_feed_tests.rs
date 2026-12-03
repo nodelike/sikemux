@@ -254,6 +254,8 @@ async fn a_client_back_after_the_chat_moved_on_unwatched_gets_just_what_changed(
     said_turn(&feed, 0);
     let left_at = mark_of(&attached(&feed, &client, &mut frames, None));
     feed.unsubscribe(client.id);
+    assert!(!feed.unfolded(), "recent detach keeps the fold warm");
+    feed.drop_fold();
     assert!(feed.unfolded());
 
     said_turn(&feed, 1);
@@ -314,4 +316,339 @@ async fn a_listening_client_learns_of_turns_read_before_its_rows() {
         }
     }
     assert!(older.is_some(), "the client is told it can page back");
+}
+
+#[tokio::test]
+async fn end_turn_logs_live_model_and_strips_sikemux_routing_prefix() {
+    use sikemux_chat::server::chat::{complete_turn_for_test, idle};
+    use sikemux_workspace::server::activity_log::ReportedTokens;
+    use sikemux_workspace::server::workspace_state::WorkspaceParts;
+    use std::time::Duration;
+
+    let first_day = (sikemux_process::clock::epoch_ms() as i64).div_euclid(86_400_000);
+    let dir = tempfile::tempdir().unwrap();
+    let core = crate::server::Core::new(Default::default(), Some(dir.path())).unwrap();
+    let chat = idle(&core, "agent-1", "omp", "/repo");
+    chat.mark_ready(ChatStart {
+        session_id: "s1".into(),
+        capabilities: json!({}),
+        setup: json!({
+            "configOptions": [{
+                "id": "model",
+                "currentValue": "sikemux-local-3425/workbuddy/hy4flash-free"
+            }]
+        }),
+    });
+    complete_turn_for_test(
+        chat.clone(),
+        json!({
+            "stopReason": "end_turn",
+            "usage": { "inputTokens": 100, "outputTokens": 20 }
+        }),
+    );
+    chat.feed.set_start(ChatStart {
+        session_id: "s1".into(),
+        capabilities: json!({}),
+        setup: json!({
+            "configOptions": [{
+                "id": "model",
+                "currentValue": "anthropic/claude-sonnet-4"
+            }]
+        }),
+    });
+    complete_turn_for_test(
+        chat.clone(),
+        json!({
+            "stopReason": "end_turn",
+            "usage": { "inputTokens": 50, "outputTokens": 10 }
+        }),
+    );
+
+    let mut tokens: Vec<ReportedTokens> = Vec::new();
+    for _ in 0..100 {
+        tokens = core
+            .activity_log()
+            .reported_days(first_day, first_day + 2)
+            .into_iter()
+            .flat_map(|day| day.tokens)
+            .collect();
+        if tokens.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut models: Vec<(&str, i64, i64)> = tokens
+        .iter()
+        .map(|entry| (entry.model.as_str(), entry.input, entry.output))
+        .collect();
+    models.sort_unstable();
+    assert_eq!(
+        models,
+        vec![
+            ("anthropic/claude-sonnet-4", 50, 10),
+            ("workbuddy/hy4flash-free", 100, 20),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn replacing_a_feed_tells_listening_clients_to_reattach() {
+    let core = crate::server::Core::new(Default::default(), None).unwrap();
+    let (client, mut frames) = ClientConn::inside(&core, crate::server::access::Peer::Local);
+    let feed = Feed::new("agent".into(), PermissionMode::WorkspaceWrite, None);
+    feed.set_start(ChatStart {
+        session_id: "s".into(),
+        capabilities: json!({}),
+        setup: json!({}),
+    });
+    said_turn(&feed, 0);
+    let mark = mark_of(&attached(&feed, &client, &mut frames, None));
+    assert!(feed.has_subscriber(client.id));
+
+    feed.reattach_subscribers();
+    assert!(!feed.has_subscriber(client.id));
+
+    let mut gap = None;
+    while let Ok(frame) = frames.try_recv() {
+        let frame = sikemux_wire::protocol::read_frame_sync(&mut &frame[..])
+            .unwrap()
+            .unwrap();
+        if let Ok(ServerMessage::Event {
+            event: Event::Chat { seq, changes, .. },
+        }) = serde_json::from_slice(&frame.payload)
+        {
+            gap = Some((seq, changes));
+        }
+    }
+    assert_eq!(gap, Some((mark.seq + 2, json!([]))));
+}
+
+#[tokio::test]
+async fn reattaching_an_asleep_long_turn_sends_full_view_instead_of_mismatched_keep() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = crate::server::Core::new(Default::default(), None).unwrap();
+    let (client, mut frames) = ClientConn::inside(&core, crate::server::access::Peer::Local);
+    let feed = Feed::new(
+        "agent".into(),
+        PermissionMode::WorkspaceWrite,
+        Some(dir.path()),
+    );
+    feed.set_start(ChatStart {
+        session_id: "s".into(),
+        capabilities: json!({}),
+        setup: json!({}),
+    });
+    feed.prompted(
+        None,
+        "build the connector",
+        &[],
+        &[],
+        sikemux_chat::server::chat::Whose::PERSON,
+        None,
+    );
+    feed.emit(ChatEventKind::TurnStarted, json!({}));
+    let blob = "x".repeat(60_000);
+    for n in 0..24 {
+        feed.emit(
+            ChatEventKind::SessionUpdate,
+            json!({
+                "sessionId": "s",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": format!("call-{n}"),
+                    "title": format!("Read file {n}"),
+                    "rawInput": { "data": blob },
+                },
+            }),
+        );
+    }
+    feed.emit(
+        ChatEventKind::SessionUpdate,
+        text("agent_message_chunk", None, "All done and verified."),
+    );
+    feed.emit(
+        ChatEventKind::TurnCompleted,
+        json!({ "stopReason": "end_turn" }),
+    );
+
+    let initial = attached(&feed, &client, &mut frames, None);
+    let left_at = mark_of(&initial);
+    let ChatAttachment::Live { view, .. } = initial else {
+        panic!("initial attach sends the view");
+    };
+    let live_view: sikemux_view::chat::ChatView = serde_json::from_value(view).unwrap();
+    assert_eq!(live_view.rows.len(), 2);
+
+    feed.unsubscribe(client.id);
+    assert!(feed.rest() > 0);
+    assert!(feed.unfolded());
+
+    let reopened = attached(&feed, &client, &mut frames, Some(left_at.clone()));
+    let ChatAttachment::Live { view, .. } = reopened else {
+        panic!("reattaching a mid-turn reloaded asleep chat must send Live, not Resumed");
+    };
+    let view: sikemux_view::chat::ChatView = serde_json::from_value(view).unwrap();
+    assert!(
+        !view.rows.is_empty(),
+        "reopened asleep chat must show its tail rows"
+    );
+    let text_shown: String = view
+        .rows
+        .iter()
+        .flat_map(|row| row.parts.iter())
+        .filter_map(|part| match part {
+            sikemux_view::chat::ChatPart::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(text_shown.contains("All done and verified."));
+    let before = view
+        .older_before
+        .expect("earlier part of the turn pages back");
+    let page = feed.history(feed.id(), before, 20).unwrap();
+    assert!(!page.rows.is_empty());
+
+    feed.outlive_chat();
+    let feed_id = feed.id().to_owned();
+    drop(feed);
+
+    let kept = Feed::kept(
+        "agent".into(),
+        PermissionMode::WorkspaceWrite,
+        dir.path(),
+        &feed_id,
+    );
+    kept.set_start(ChatStart {
+        session_id: "s".into(),
+        capabilities: json!({}),
+        setup: json!({}),
+    });
+    assert!(kept.rest() > 0);
+    let unshelved = attached(&kept, &client, &mut frames, Some(left_at));
+    assert!(
+        matches!(unshelved, ChatAttachment::Live { .. }),
+        "reattaching an unshelved mid-turn chat with a prior mark must send Live"
+    );
+}
+
+#[tokio::test]
+async fn prompt_chat_steers_mid_turn_when_requested_and_supported() {
+    use sikemux_calls::chat::PromptChatParams;
+    use sikemux_chat::server::chat::calls::prompt_chat;
+    use sikemux_chat::server::chat::queue::Queued;
+    use sikemux_chat::server::chat::{ChatCommand, Origin, Steered, Whose};
+    use sikemux_chat::server::chat_state::ChatParts;
+    use sikemux_wire::protocol::ChatLaunch;
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = crate::server::Core::new(Default::default(), Some(dir.path())).unwrap();
+    let launch = |agent_id: &str| ChatLaunch {
+        agent_id: agent_id.into(),
+        provider: "antigravity".into(),
+        cwd: "/repo".into(),
+        program: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::WorkspaceWrite,
+        model: None,
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+
+    let mut steerable = core
+        .chats()
+        .insert(&core, launch("steerable"), Origin::default(), None)
+        .unwrap();
+    steerable.chat.mark_ready(ChatStart {
+        session_id: "s1".into(),
+        capabilities: json!({ "steering": true }),
+        setup: json!({}),
+    });
+    steerable.chat.start_prompted();
+    steerable.chat.feed.enqueue(Queued::new(
+        Some("q1".into()),
+        "earlier queued".into(),
+        Vec::new(),
+        Vec::new(),
+        Whose::PERSON,
+    ));
+
+    let driver = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        while let Some(command) = steerable.queue.recv().await {
+            match command {
+                ChatCommand::Steer { text, reply, .. } => {
+                    seen.push(("steer", text));
+                    let _ = reply.send(Ok(Steered::Injected));
+                }
+                ChatCommand::Prompt { text, .. } => {
+                    seen.push(("prompt", text));
+                }
+                _ => {}
+            }
+            if seen.len() == 2 {
+                break;
+            }
+        }
+        seen
+    });
+
+    prompt_chat(
+        &core,
+        PromptChatParams {
+            steer: true,
+            ..PromptChatParams::new("steerable".into(), "isnt the bottom one redundant?".into())
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!steerable.chat.feed.has_queued());
+
+    prompt_chat(
+        &core,
+        PromptChatParams::new("steerable".into(), "wait behind turn".into()),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        driver.await.unwrap(),
+        vec![
+            (
+                "steer",
+                "earlier queued\n\nisnt the bottom one redundant?".into()
+            ),
+            ("prompt", "wait behind turn".into()),
+        ]
+    );
+
+    let mut unsteerable = core
+        .chats()
+        .insert(&core, launch("unsteerable"), Origin::default(), None)
+        .unwrap();
+    unsteerable.chat.mark_ready(ChatStart {
+        session_id: "s2".into(),
+        capabilities: json!({ "steering": false }),
+        setup: json!({}),
+    });
+    unsteerable.chat.start_prompted();
+
+    prompt_chat(
+        &core,
+        PromptChatParams {
+            steer: true,
+            ..PromptChatParams::new("unsteerable".into(), "fallback to prompt".into())
+        },
+    )
+    .await
+    .unwrap();
+
+    match unsteerable.queue.recv().await {
+        Some(ChatCommand::Prompt { text, .. }) => assert_eq!(text, "fallback to prompt"),
+        other => panic!("expected Prompt fallback, got {}", other.is_some()),
+    }
 }

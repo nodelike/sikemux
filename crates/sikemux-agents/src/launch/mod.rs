@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 use sikemux_process::paths::account_dir;
 use sikemux_process::user_environment::shell_var;
 
+use crate::sessions::roots::environment_path;
+
 pub use sikemux_wire::protocol::PermissionMode;
 
 /// One agent, as the person set it up: which program, which account and which
@@ -66,10 +68,11 @@ impl AgentSpec {
         let account = account_environment(&self.provider, self.config_path.as_deref());
         let account_dir = account.as_ref().map(|(_, dir)| PathBuf::from(dir));
         env.extend(account);
-        env.extend(providers);
         if let Some(path) = sikemux_process::user_environment::var("PATH") {
             env.insert("PATH".into(), path);
         }
+        env.extend(crate::custom_agents::env_for(&self.provider));
+        env.extend(providers);
         AgentLaunch {
             program,
             args: Vec::new(),
@@ -120,7 +123,7 @@ pub fn account_environment(provider: &str, config_path: Option<&str>) -> Option<
     let variable = account_variable(provider)?;
     let directory = match config_path.map(str::trim).filter(|path| !path.is_empty()) {
         Some(path) => account_dir(path).to_string_lossy().into_owned(),
-        None => shell_var(variable)?,
+        None => environment_path(variable)?.to_string_lossy().into_owned(),
     };
     Some((variable.to_owned(), directory))
 }

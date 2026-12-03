@@ -16,10 +16,10 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::WindowExt;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    canvas, deferred, div, AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, Entity,
-    ExternalPaths, FocusHandle, Image, InteractiveElement, IntoElement, MouseButton,
+    canvas, deferred, div, px, AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context,
+    Entity, ExternalPaths, FocusHandle, Image, InteractiveElement, IntoElement, MouseButton,
     NavigationDirection, ParentElement, Pixels, Render, SharedString, StyleRefinement, Styled,
-    Subscription, Task, WeakEntity, Window,
+    Subscription, Task, WeakEntity, Window, WindowControlArea,
 };
 use sikemux_view::device::DeviceView;
 use sikemux_view::prefs::Preferences;
@@ -35,7 +35,6 @@ use crate::motion;
 use crate::overlays::{Layer, Overlays};
 use crate::pickers::finder::ProjectFiles;
 use crate::reads::{Read, Reads};
-use crate::search::SearchPane;
 use crate::theme::{self, Tokens, TEXT_SM};
 use crate::toast;
 use crate::{agents, home, rail, tabs, terminal};
@@ -80,6 +79,8 @@ pub struct Workbench {
     pub hosts_page: crate::hosts::page::Page,
     pub battery: Option<Battery>,
     pub agent_setup: crate::agents::setup::Setup,
+    /// A connector's sign-in, while it is open over the window.
+    pub connector_sign_in: Option<crate::connector_sign_in::Signing>,
     pub overlays: Overlays,
     /// The question over the window while a phone waits to connect.
     pub pairing: crate::pairing::RemotePairing,
@@ -92,10 +93,14 @@ pub struct Workbench {
     /// What the core last said each project's Playbook holds, by the project's folder, for its
     /// Playbook tab and its chats; none while the first read is out.
     pub(crate) playbooks: HashMap<String, Option<sikemux_view::playbook::Playbook>>,
+    pub(crate) pages: crate::pages::Pages,
+    /// The search over the tab rail's mods.
+    pub(crate) mod_search: crate::agents::searched::Search,
     pub shown: crate::screens::experience::Shown,
     pub(crate) picture: crate::picture::AccountPicture,
     /// From asking the core to sign in until the browser is done or gives up.
     pub signing_in: bool,
+    pub(crate) adding_account: Option<crate::pairing::AddAccount>,
     /// Where remote access stands, once the core has said.
     pub remote: Option<RemoteStatus>,
     pub accounts: crate::accounts::Accounts,
@@ -147,7 +152,7 @@ pub struct Workbench {
     /// person chose for that kind.
     pub launcher_choice: Option<String>,
     /// The plan limits are to be read once the core lists its agents, as the app starts.
-    usage_wanted: bool,
+    pub(crate) usage_wanted: bool,
     pub pinch: Option<crate::text_size::Pinch>,
     pub calendar: crate::activity_view::Calendar,
     /// The rail's filter of recent chats, while it shows.
@@ -157,13 +162,13 @@ pub struct Workbench {
     pub asks: mpsc::UnboundedSender<Ask>,
     pub terminals: terminal::Terminals,
     pub editors: Entity<crate::editor::Editors>,
-    /// The Search pane of the project whose Search tab was last in front.
-    pub search: Option<Entity<SearchPane>>,
-    /// The mod panes of the strip in front, by view.
+    /// The pages of the mods on the desks of the host in front, by mod.
     pub mod_panes: HashMap<String, Entity<crate::mod_pane::ModPane>>,
     /// Settings, while they take the stage's place.
     pub settings: Entity<crate::settings::Settings>,
     pub feeds: crate::hosts::Feeds,
+    pub rooms: crate::rooms::Rooms,
+    pub(crate) view_rev: u64,
     /// The stage's tabs while they move between one another.
     pub(crate) track: crate::track::Slide<String>,
     pub(crate) trust: Trust,
@@ -176,10 +181,12 @@ pub struct Workbench {
     pub desks: Entity<crate::desk::Desks>,
     pub(crate) desk_news: crate::desk::DeskNews,
     pub sims: Entity<crate::sim::pane::Simulators>,
+    pub desktop: Arc<sikemux_desktop::DesktopManager>,
     _sim_news: Subscription,
     /// What the person has done on the cards of the calls that wait on them.
     pub calls: Entity<crate::calls::Cards>,
     _calls_go: Subscription,
+    pub(crate) vault_cards: crate::chat::vault_cards::VaultCards,
     pub(crate) _older: Option<Task<()>>,
 }
 
@@ -235,7 +242,7 @@ pub(crate) const LIMITS_EVERY: Duration = Duration::from_secs(5 * 60);
 impl Workbench {
     pub fn new(link: Link, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let Link { mut updates, asks } = link;
-        let _ = asks.send(Ask::Remote(crate::core::RemoteAsk::Status));
+        crate::chat::clip::preload(cx);
         cx.defer_in(window, |bench, _, cx| crate::accounts::read(bench, cx));
         cx.set_decoded_image_budget(PICTURE_BUDGET);
         // The window's close button hides the app as ⌘H does, so the Dock, a link or
@@ -263,7 +270,7 @@ impl Workbench {
             while power.recv().await.is_some() {
                 let read = |bench: &mut Self, cx: &mut Context<Self>| {
                     bench.battery = crate::battery::read();
-                    cx.notify();
+                    bench.parts.redraw(&bench.parts.bar, cx);
                 };
                 if this.update(cx, read).is_err() {
                     break;
@@ -277,6 +284,7 @@ impl Workbench {
                 while let Ok(update) = updates.try_recv() {
                     batch.push(update);
                 }
+                let batch = coalesce_updates(batch);
                 if this
                     .update(cx, |this, cx| {
                         batch.into_iter().for_each(|update| this.apply(update, cx))
@@ -292,11 +300,16 @@ impl Workbench {
         for read in Read::FROM_THE_START {
             here.watch_plain(read);
         }
-        cx.spawn(async move |this, cx| loop {
+        cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor()
                 .timer(Self::until_next_minute())
                 .await;
-            if this.update(cx, |_, cx| cx.notify()).is_err() {
+            let ticked = this.update_in(cx, |bench, window, cx| {
+                if window.is_visible() {
+                    bench.parts.redraw_set(PartSet::BAR | PartSet::AGENTS, cx);
+                }
+            });
+            if ticked.is_err() {
                 break;
             }
         })
@@ -324,9 +337,16 @@ impl Workbench {
                 bench.publish_on_screen();
                 match window.is_window_active() {
                     true => crate::accounts::check_on_return(bench, cx),
-                    false => bench.voice.update(cx, |voice, cx| voice.abandon_hold(cx)),
+                    false => {
+                        bench.voice.update(cx, |voice, cx| voice.abandon_hold(cx));
+                        crate::track::cancel_active(cx);
+                    }
                 }
                 crate::terminal::keep_blinking(bench, cx);
+                if cfg!(target_os = "windows") {
+                    bench.parts.redraw(&bench.parts.bar, cx);
+                    cx.notify();
+                }
             }),
             cx.observe_window_visibility(window, |bench, _, _, cx| {
                 crate::terminal::keep_blinking(bench, cx)
@@ -337,6 +357,18 @@ impl Workbench {
                 }
             }),
         ];
+        if cfg!(target_os = "windows") {
+            let mut frame_state = (window.is_maximized(), window.is_fullscreen());
+            cx.observe_window_bounds(window, move |bench, window, cx| {
+                let next = (window.is_maximized(), window.is_fullscreen());
+                if next != frame_state {
+                    frame_state = next;
+                    bench.parts.redraw(&bench.parts.bar, cx);
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         let rails = crate::rail::Rails::new(cx);
         for edge in [crate::rail::Rail::Side, crate::rail::Rail::Agents] {
             cx.on_blur(&rails.keyed(edge).focus, window, move |bench, _, cx| {
@@ -345,6 +377,14 @@ impl Workbench {
             .detach();
         }
         let sims = cx.new(crate::sim::pane::Simulators::new);
+        struct DesktopHost;
+        impl sikemux_desktop::Host for DesktopHost {
+            fn data_dir(&self) -> Option<PathBuf> {
+                sikemux_process::paths::data_dir()
+            }
+            fn emit(&self, _event: &str, _payload: serde_json::Value) {}
+        }
+        let desktop = Arc::new(sikemux_desktop::DesktopManager::new(Arc::new(DesktopHost)));
         let desks = cx.new(|cx| crate::desk::Desks::new(window, cx));
         let calls = cx.new(|_| crate::calls::Cards::default());
         let mut bench = Self {
@@ -360,15 +400,19 @@ impl Workbench {
             hosts_page: crate::hosts::page::Page::new(window, cx),
             battery: crate::battery::read(),
             agent_setup: Default::default(),
+            connector_sign_in: None,
             overlays: Overlays::default(),
             project_settings: HashMap::new(),
             playbooks: HashMap::new(),
+            pages: crate::pages::Pages::new(window, cx),
+            mod_search: crate::agents::searched::Search::new(t!("Find a mod"), window, cx),
             kept_running_told: false,
             open_waits: Vec::new(),
             pairing: crate::pairing::RemotePairing::new(cx),
             shown: Default::default(),
             picture: crate::picture::AccountPicture::default(),
             signing_in: false,
+            adding_account: None,
             remote: None,
             accounts: Default::default(),
             badge: 0,
@@ -389,6 +433,8 @@ impl Workbench {
             skeleton: crate::skeleton::Skeleton::default(),
             space: None,
             feeds: Default::default(),
+            rooms: crate::rooms::Rooms::default(),
+            view_rev: 0,
             track: crate::track::Slide::default(),
             trust: Trust::default(),
             skills_offered: HashSet::new(),
@@ -410,7 +456,6 @@ impl Workbench {
             asks,
             terminals: terminal::Terminals::default(),
             editors: cx.new(|_| crate::editor::Editors::default()),
-            search: None,
             mod_panes: HashMap::new(),
             settings: cx.new(|_| crate::settings::Settings::default()),
             window: window.window_handle(),
@@ -420,10 +465,12 @@ impl Workbench {
             desks,
             _sim_news: cx.subscribe(&sims, Self::hear_sims),
             sims,
+            desktop,
             _calls_go: cx.subscribe(&calls, |bench, _, go: &crate::calls::GoWith, cx| {
                 bench.go_with(&go.0, cx)
             }),
             calls,
+            vault_cards: crate::chat::vault_cards::VaultCards::new(cx),
             _older: None,
         };
         bench.parts.stage_follows(&bench.sims, cx);
@@ -493,6 +540,7 @@ impl Workbench {
     /// and the hint in it, its pane, its mods' panes and its desk, then who waits for the keys.
     fn settle_front(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.compose(window, cx);
+        self.follow_question_drafts(window, cx);
         self.hint(window, cx);
         self.make_front_pane(window, cx);
         self.mod_panes(cx);
@@ -525,6 +573,9 @@ impl Workbench {
     }
 
     pub fn notify(&self, note: Notification, cx: &mut Context<Self>) {
+        if crate::updates::is_restarting() {
+            return;
+        }
         let window = self.window;
         cx.defer(move |cx| {
             let _ = window.update(cx, |_, window, cx| window.push_notification(note, cx));
@@ -586,12 +637,6 @@ impl Workbench {
     /// This host's view, as its core sends it, whichever host is in front.
     pub fn this_view(&self) -> Option<&DeviceView> {
         self.feeds.this.view.as_ref()
-    }
-
-    /// The words on a Pro feature while the account has Pro's features free, none otherwise.
-    pub fn pro_free(&self) -> Option<SharedString> {
-        let account = self.this_view()?.account.as_deref()?;
-        account.pro_given.then(|| t!("Pro, free for now").into())
     }
 
     pub fn projects(&self) -> &[ProjectInfo] {
@@ -656,7 +701,8 @@ impl Workbench {
     /// agent alone while smart accounts places it, so the core picks the account, else the
     /// launcher.
     pub fn new_chat_launcher(&self, launcher: &LauncherInfo) -> String {
-        let placed = self.accounts.smart() && self.accounts.of(&launcher.provider).len() > 1;
+        let placed = self.accounts.smart_for(&launcher.provider)
+            && self.accounts.of(&launcher.provider).len() > 1;
         match placed {
             true => launcher.provider.clone(),
             false => launcher.id.clone(),
@@ -690,7 +736,7 @@ impl Workbench {
     pub fn usage_peak(&self, launcher: &str) -> Option<f64> {
         let usage = self.usage_of(launcher)?.usage.as_ref()?;
         let now = crate::ui::time::now_ms();
-        (usage.windows.iter())
+        (usage.deciding())
             .map(|window| window.used_at(now))
             .reduce(f64::max)
     }
@@ -742,10 +788,98 @@ impl Workbench {
     pub fn focused_agent(&self) -> Option<&str> {
         self.chats.focused.as_ref().map(|(agent, _)| agent.as_str())
     }
+
+    pub fn redraw(&self, set: PartSet, cx: &mut Context<Self>) {
+        self.parts.redraw_set(set, cx);
+        if set.contains(PartSet::SHELL) {
+            cx.notify();
+        }
+    }
+
+    pub fn redraw_all(&self, cx: &mut Context<Self>) {
+        self.redraw(PartSet::ALL, cx);
+    }
+
+    pub fn redraw_composer(&self, owner: &str, cx: &mut App) {
+        if let Some(composing) = self.composing(owner) {
+            cx.notify(composing.view.entity_id());
+        }
+    }
+
+    pub(crate) fn redraw_composers(&self, cx: &mut App) {
+        for (_, composing) in self.composers() {
+            cx.notify(composing.view.entity_id());
+        }
+    }
 }
 
-/// One part of the window, drawn as a view of its own so that it draws again only when the
-/// store changes everywhere or names this part.
+/// Drops earlier `Update::View` frames for the same `Place` within one drained batch.
+fn coalesce_updates(batch: Vec<crate::core::Update>) -> Vec<crate::core::Update> {
+    if batch.len() < 2 {
+        return batch;
+    }
+    let mut last_view: HashMap<Place, usize> = HashMap::new();
+    let mut view_count = 0usize;
+    for (index, update) in batch.iter().enumerate() {
+        if let crate::core::Update::View(place, _) = update {
+            view_count += 1;
+            last_view.insert(place.clone(), index);
+        }
+    }
+    if view_count == last_view.len() {
+        return batch;
+    }
+    batch
+        .into_iter()
+        .enumerate()
+        .filter(|(index, update)| match update {
+            crate::core::Update::View(place, _) => last_view.get(place) == Some(index),
+            _ => true,
+        })
+        .map(|(_, update)| update)
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PartSet(u8);
+
+impl PartSet {
+    pub const NONE: Self = Self(0);
+    pub const BAR: Self = Self(1 << 0);
+    pub const SIDE: Self = Self(1 << 1);
+    pub const AGENTS: Self = Self(1 << 2);
+    pub const STAGE: Self = Self(1 << 3);
+    pub const FINDER: Self = Self(1 << 4);
+    pub const OVER: Self = Self(1 << 5);
+    pub const SHELL: Self = Self(1 << 6);
+    pub const ALL_PARTS: Self = Self(0b0011_1111);
+    pub const ALL: Self = Self(0b0111_1111);
+
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl std::ops::BitOr for PartSet {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for PartSet {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+/// One part of the window, drawn as a view of its own so that it draws again only when a store
+/// it subscribes to changes or its part is named for redraw.
 pub struct Part {
     bench: WeakEntity<Workbench>,
     draw: fn(&mut Workbench, &mut Window, &mut Context<Workbench>) -> AnyElement,
@@ -768,8 +902,8 @@ impl Render for Part {
     }
 }
 
-/// The window's parts. A plain `cx.notify()` on the store draws them all again; output that
-/// touches one part, such as a terminal's, draws only that one.
+/// The window's parts. Each part redraws only when targeted or when one of its own observed stores
+/// notifies, rather than on every shell notification.
 #[derive(Clone)]
 pub struct Parts {
     pub bar: Entity<Part>,
@@ -788,11 +922,11 @@ impl Parts {
         let mut part =
             |draw: fn(&mut Workbench, &mut Window, &mut Context<Workbench>) -> AnyElement,
              column: bool| {
-                cx.new(|cx| Part {
+                cx.new(|_| Part {
                     bench: bench.downgrade(),
                     draw,
                     column,
-                    stores: vec![cx.observe(&bench, |_, _, cx| cx.notify())],
+                    stores: Vec::new(),
                 })
             };
         Self {
@@ -865,6 +999,27 @@ impl Parts {
         cx.notify(part.entity_id());
     }
 
+    pub fn redraw_set(&self, set: PartSet, cx: &mut App) {
+        if set.contains(PartSet::BAR) {
+            self.redraw(&self.bar, cx);
+        }
+        if set.contains(PartSet::SIDE) {
+            self.redraw(&self.side, cx);
+        }
+        if set.contains(PartSet::AGENTS) {
+            self.redraw(&self.agents, cx);
+        }
+        if set.contains(PartSet::STAGE) {
+            self.redraw(&self.stage, cx);
+        }
+        if set.contains(PartSet::FINDER) {
+            self.redraw(&self.finder, cx);
+        }
+        if set.contains(PartSet::OVER) {
+            self.redraw(&self.over, cx);
+        }
+    }
+
     /// Draws the stage again whenever `store` says it changed.
     pub fn stage_follows<T: 'static>(&self, store: &Entity<T>, cx: &mut App) {
         self.stage.update(cx, |part, cx| {
@@ -885,6 +1040,7 @@ impl Render for Workbench {
         use crate::keymap::SHELL;
         self.settle_limits();
         self.follow_question_drafts(window, cx);
+        crate::chat::vault_cards::sync(self, window, cx);
         let asked = self.asked(window, cx);
         #[cfg(feature = "drive")]
         if asked.is_some() {
@@ -953,7 +1109,17 @@ impl Render for Workbench {
             .text_color(t.text_secondary)
             .child(self.draw_skeleton([side_tuck, tab_tuck], cx))
             // Web pages cover all GPUI draws but deferred layers, so what floats goes here.
-            .child(deferred(
+            .child(deferred({
+                let reconnecting = crate::boot::reconnecting(self, cx);
+                let stopped = crate::boot::stopped(self, cx);
+                let required = crate::updates::required(self, cx);
+                let opening = crate::boot::opening(self, cx);
+                let stuck = crate::boot::stuck(self, cx);
+                let boot_covered = reconnecting.is_some()
+                    || stopped.is_some()
+                    || required.is_some()
+                    || opening.is_some()
+                    || stuck.is_some();
                 div()
                     .absolute()
                     .inset_0()
@@ -965,11 +1131,15 @@ impl Render for Workbench {
                     })
                     .children(asked)
                     .children(crate::overlays::dialogs(self, cx))
-                    .children(crate::boot::reconnecting(self, cx))
-                    .children(crate::boot::stopped(self, cx))
-                    .children(crate::updates::required(self, cx))
-                    .children(crate::boot::opening(self, cx))
-                    .children(crate::boot::stuck(self, cx))
+                    .children(crate::settings::account_dialog(self, &cx.entity(), cx))
+                    .children(crate::agents::setup::sheet(self, &cx.entity(), cx))
+                    .children(crate::connector_sign_in::dialog(self, &cx.entity(), cx))
+                    .children(crate::pairing::sign_in_box(self, cx))
+                    .children(reconnecting)
+                    .children(stopped)
+                    .children(required)
+                    .children(opening)
+                    .children(stuck)
                     .when(self.overlays.in_layer(Layer::Finder), |above| {
                         above.child(
                             parts
@@ -985,7 +1155,38 @@ impl Render for Workbench {
                                 .clone()
                                 .cached(StyleRefinement::default().absolute().inset_0()),
                         )
-                    }),
-            ))
+                    })
+                    .when(
+                        cfg!(target_os = "windows") && boot_covered && !self.over_shown(),
+                        |above| {
+                            above.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .right_0()
+                                    .h(px(crate::tabs::bar_height()))
+                                    .flex()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .h_full()
+                                            .window_control_area(WindowControlArea::Drag),
+                                    )
+                                    .child(crate::tabs::window_controls(window, cx)),
+                            )
+                        },
+                    )
+                    .when(cfg!(target_os = "windows") && self.over_shown(), |above| {
+                        above.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .h(px(crate::tabs::bar_height()))
+                                .child(crate::tabs::window_controls(window, cx)),
+                        )
+                    })
+            }))
     }
 }

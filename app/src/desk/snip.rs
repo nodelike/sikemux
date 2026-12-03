@@ -1,5 +1,5 @@
-//! Snip mode on a desk's pages: each box the person drags over the page in front goes to the
-//! project's front chat as a picture at its draft's caret, with what the page holds there.
+//! Snip mode on a desk's pages: each box dragged or element clicked on the page in front goes to
+//! the project's front chat as a picture at its draft's caret, with what the page holds there.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use gpui_kit::{Context, Window};
 use serde_json::Value;
-use sikemux_browser::snip::{self, Snip, Snipped};
+use sikemux_browser::snip::{self, Snip, SnipMode, Snipped};
 use sikemux_browser::BrowserManager;
 use tokio::sync::{mpsc, Notify};
 
@@ -22,8 +22,9 @@ use crate::workbench::Workbench;
 /// take a box, as while it loads.
 const RETRY: Duration = Duration::from_secs(1);
 
-/// One desk's snip mode, which ends when this is dropped.
+/// One desk's active review overlay mode (snip or pin), which ends when dropped.
 pub(crate) struct Snipper {
+    mode: SnipMode,
     on: Arc<AtomicBool>,
     poke: Arc<Notify>,
 }
@@ -36,16 +37,34 @@ impl Drop for Snipper {
 }
 
 impl Desks {
-    pub(crate) fn snipping(&self, agent: &str) -> bool {
-        self.snips.contains_key(agent)
+    pub(crate) fn snip_mode(&self, agent: &str) -> Option<SnipMode> {
+        self.snips.get(agent).map(|snipper| snipper.mode)
     }
 
-    fn toggle_snipping(&mut self, agent: &str, cx: &mut Context<Self>) {
-        if self.snips.remove(agent).is_none() {
+    pub(crate) fn snipping(&self, agent: &str) -> bool {
+        self.snip_mode(agent) == Some(SnipMode::Snip)
+    }
+
+    pub(crate) fn pinning(&self, agent: &str) -> bool {
+        self.snip_mode(agent) == Some(SnipMode::Pin)
+    }
+
+    pub(crate) fn stop_review_mode(&mut self, agent: &str, cx: &mut Context<Self>) {
+        if self.snips.remove(agent).is_some() {
+            cx.notify();
+        }
+    }
+
+    fn toggle_review_mode(&mut self, agent: &str, mode: SnipMode, cx: &mut Context<Self>) {
+        let same = self.snip_mode(agent) == Some(mode);
+        self.snips.remove(agent);
+        if !same {
             let Some(engine) = self.engine.clone() else {
+                cx.notify();
                 return;
             };
             let snipper = Snipper {
+                mode,
                 on: Arc::new(AtomicBool::new(true)),
                 poke: Arc::new(Notify::new()),
             };
@@ -59,6 +78,7 @@ impl Desks {
             super::spawn(waiting(
                 engine,
                 agent.to_owned(),
+                mode,
                 accent,
                 snipper.on.clone(),
                 snipper.poke.clone(),
@@ -77,11 +97,11 @@ impl Desks {
     }
 }
 
-/// Keeps the page in front of `agent`'s desk waiting for boxes while `on`, and tells the window
-/// each one. A poke starts the wait again on whatever page is in front then.
+/// Keeps the page in front of `agent`'s desk waiting for review actions while `on`.
 async fn waiting(
     engine: Arc<BrowserManager>,
     agent: String,
+    mode: SnipMode,
     accent: String,
     on: Arc<AtomicBool>,
     poke: Arc<Notify>,
@@ -101,7 +121,7 @@ async fn waiting(
         armed = shown;
         let flash = taken.take();
         let waited = tokio::select! {
-            waited = snip::wait(&engine, &agent, flash.as_ref(), &accent) => Some(waited),
+            waited = snip::wait(&engine, &agent, mode, flash.as_ref(), &accent) => Some(waited),
             () = poke.notified() => None,
         };
         match waited {
@@ -113,6 +133,12 @@ async fn waiting(
             }
             Some(Ok(Snipped::Pinned { tab_id, pin })) => {
                 let _ = told.send(Heard::Pinned(agent.clone(), tab_id, pin));
+            }
+            Some(Ok(Snipped::DraftPinned { tab_id, pin })) => {
+                let _ = told.send(Heard::DraftPinned(agent.clone(), tab_id, pin));
+            }
+            Some(Ok(Snipped::ElementPicked { tab_id, element })) => {
+                let _ = told.send(Heard::ElementPicked(agent.clone(), tab_id, element));
             }
             Some(Ok(Snipped::Ended)) => {
                 let _ = told.send(Heard::SnipEnded(agent));
@@ -131,8 +157,17 @@ async fn waiting(
 
 impl Workbench {
     pub(crate) fn toggle_snip(&mut self, agent: &str, cx: &mut Context<Self>) {
-        self.desks
-            .update(cx, |desks, cx| desks.toggle_snipping(agent, cx));
+        self.desks.update(cx, |desks, cx| {
+            desks.toggle_review_mode(agent, SnipMode::Snip, cx)
+        });
+        self.parts.redraw_stage(cx);
+    }
+
+    pub(crate) fn toggle_pin_mode(&mut self, agent: &str, cx: &mut Context<Self>) {
+        self.desks.update(cx, |desks, cx| {
+            desks.toggle_review_mode(agent, SnipMode::Pin, cx)
+        });
+        self.parts.redraw_stage(cx);
     }
 
     /// Snip mode on the front agent's pages, on or off.

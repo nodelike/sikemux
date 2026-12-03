@@ -44,6 +44,7 @@ impl Preview {
                 size,
                 opener: None,
                 private,
+                store: crate::ProfileStore::Default,
             },
             events.clone(),
         )?;
@@ -138,4 +139,8 @@ impl TabEvents for PreviewEvents {
     }
 
     fn health(&self, _stall: Option<TabStall>) {}
+
+    fn accepts_auth_challenges(&self) -> bool {
+        false
+    }
 }

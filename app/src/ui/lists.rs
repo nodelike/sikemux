@@ -307,6 +307,7 @@ impl RenderOnce for Row {
             )
             .children(self.detail.map(|detail| {
                 let mut detail = meta(detail, cx)
+                    .line_height(crate::theme::ui_text(18.))
                     .min_w_0()
                     .overflow_hidden()
                     .whitespace_nowrap()
@@ -345,7 +346,7 @@ impl RenderOnce for Row {
 /// or what it says when it has none.
 #[derive(IntoElement)]
 pub struct Group {
-    label: &'static str,
+    label: SharedString,
     actions: Option<AnyElement>,
     toolbar: Option<AnyElement>,
     empty: SharedString,
@@ -357,9 +358,9 @@ pub struct Group {
 }
 
 impl Group {
-    pub fn new(label: &'static str, empty: impl Into<SharedString>) -> Self {
+    pub fn new(label: impl Into<SharedString>, empty: impl Into<SharedString>) -> Self {
         Self {
-            label,
+            label: label.into(),
             actions: None,
             toolbar: None,
             empty: empty.into(),
@@ -428,7 +429,7 @@ impl RenderOnce for Group {
             .pb(SPACE_1H)
             .pl(SPACE_2)
             .rounded(radius_2())
-            .child(caps(self.label, cx).flex_none())
+            .child(caps(&self.label, cx).flex_none())
             .when((folded || self.counted) && count > 0, |heading| {
                 heading.child(
                     mono(count.to_string(), TEXT_2XS, cx)
@@ -581,10 +582,11 @@ impl RenderOnce for Tab {
         let t = Tokens::get(cx).clone();
         let (over, keep_over) = motion::hovered(&self.id, window, cx);
         let closing = self.on_close.clone().filter(|_| over);
+        let chosen = crate::see_through::chosen_surface(&t);
         let (rest, rest_ink) = match (self.active, self.glided) {
-            (true, false) => (t.surface_chosen, t.text_primary),
-            (true, true) => (t.surface_chosen.opacity(0.), t.text_primary),
-            (false, _) => (crate::see_through::pill(t.surface, cx), t.text_tertiary),
+            (true, false) => (chosen, t.text_primary),
+            (true, true) => (chosen.opacity(0.), t.text_primary),
+            (false, _) => (t.surface, t.text_tertiary),
         };
         let hovered = ElementId::NamedChild(Arc::new(self.id.clone()), "hover".into());
         let lit = motion::follow(
@@ -594,7 +596,12 @@ impl RenderOnce for Tab {
             window,
             cx,
         );
-        let tint = motion::blend(rest, t.surface_hover, lit);
+        let hover_target = match self.active {
+            true => rest,
+            false if t.surface.a >= 1. => t.surface_hover,
+            false => crate::see_through::over_tier(t.surface_hover, t.surface),
+        };
+        let tint = motion::blend(rest, hover_target, lit);
         let ink = motion::blend(rest_ink, t.text_secondary, lit);
         let close_id = ElementId::NamedChild(Arc::new(self.id.clone()), "close".into());
         let label = self.label.clone();

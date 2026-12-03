@@ -1,8 +1,8 @@
 name: Nightly soak
 run-name: Soak v${{ inputs.version }}
 
-# Release starts this once a nightly reaches the staff feed. The nightly feed takes the same
-# build after it has run on staff machines for a while, unless `scripts/nightly.sh pull` stopped it.
+# Release starts this once a nightly reaches the staff feed. After soaking on staff machines and
+# passing a Sentry crash/rollback check, the nightly feed moves to it unless it was pulled.
 on:
   workflow_dispatch:
     inputs:
@@ -13,7 +13,7 @@ on:
       minutes:
         description: How long it runs on staff machines first
         type: number
-        default: 30
+        default: 15
 
 permissions:
   contents: read
@@ -34,6 +34,7 @@ jobs:
     needs: soak
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    environment: release
     # Only one moves the feed at a time; of those waiting, only the newest build goes.
     concurrency:
       group: nightly-feed
@@ -46,6 +47,31 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Check Sentry before promoting
+        env:
+          SENTRY_READ_TOKEN: ${{ secrets.SENTRY_READ_TOKEN }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [[ -z "$SENTRY_READ_TOKEN" ]]; then
+            echo "SENTRY_READ_TOKEN is not set; skipping Sentry check" >>"$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          count() {
+            curl -fsS -G -H "Authorization: Bearer $SENTRY_READ_TOKEN" \
+              "https://de.sentry.io/api/0/organizations/nodelike/events/" \
+              --data-urlencode "field=count()" --data-urlencode "query=$1" \
+              --data-urlencode "project=-1" --data-urlencode "statsPeriod=24h" |
+              jq -r '.data[0]["count()"] // 0'
+          }
+          crashes="$(count "release:sikemux@$VERSION !logger:update")"
+          failed="$(count "logger:update tags[update.to]:$VERSION tags[update.result]:failed")"
+          rolled_back="$(count "logger:update tags[update.to]:$VERSION tags[update.result]:\"rolled back\"")"
+          echo "Sentry check for v$VERSION: $crashes crashes, $failed failed updates, $rolled_back rollbacks" >>"$GITHUB_STEP_SUMMARY"
+          if (( crashes > 0 || failed > 0 || rolled_back > 0 )); then
+            echo "::error::Holding nightly promotion for v$VERSION ($crashes crashes, $failed failed updates, $rolled_back rollbacks)"
+            exit 1
+          fi
 
       - name: Point the nightly feed at the build
         env:

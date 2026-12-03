@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use chrono::{Datelike, NaiveDate};
-use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     canvas, div, point, px, quad, relative, size, App, BorderStyle, Bounds, Div, Entity,
     FontWeight, Hsla, InteractiveElement, IntoElement, MouseMoveEvent, ParentElement, Pixels,
@@ -20,13 +19,11 @@ use sikemux_calls::activity_log::ActivitySummary;
 use sikemux_calls::activity_log::ActivityTotals;
 
 use crate::home::METRICS;
-use crate::theme::{
-    Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_3, TEXT_2XS, TEXT_3XS, TEXT_XL, TEXT_XS,
-};
+use crate::theme::{Tokens, SPACE_1, SPACE_2, SPACE_3, TEXT_3XS, TEXT_XS};
+use crate::ui;
 use crate::ui::numbers::{compact, money, whole};
 use crate::ui::Toggle;
 use crate::workbench::Workbench;
-use crate::{theme, ui};
 
 /// What the activity calendar shows: the measure picked above it, and the day under the pointer,
 /// counted from the Unix epoch.
@@ -86,111 +83,6 @@ pub(crate) fn is_empty(totals: &ActivityTotals) -> bool {
 /// Tokens the agents read and wrote, leaving out what they read again from cache.
 pub(crate) fn burnt(totals: &ActivityTotals) -> f64 {
     (totals.input + totals.cache_write + totals.output) as f64
-}
-
-pub(crate) fn overview(totals: &ActivityTotals, cx: &App) -> impl IntoElement {
-    let t = Tokens::get(cx).clone();
-    let tokens = burnt(totals);
-    let cost = totals.cost_usd;
-    let quiet = t.text_tertiary;
-    let stats = [
-        (
-            t!("Agent time"),
-            None,
-            crate::ui::time::total(totals.agent_ms as f64),
-            vec![(turns(totals.turns as f64), quiet)],
-        ),
-        (
-            t!("Sessions"),
-            None,
-            whole(totals.sessions as f64),
-            vec![(
-                t!("{count} resumed", count = whole(totals.resumed as f64)),
-                quiet,
-            )],
-        ),
-        (
-            t!("Tokens"),
-            None,
-            compact(tokens),
-            vec![
-                (
-                    t!("{tokens} read", tokens = compact(totals.cache_read as f64)),
-                    quiet,
-                ),
-                (
-                    t!(
-                        "{tokens} write",
-                        tokens = compact(totals.cache_write as f64)
-                    ),
-                    t.warn,
-                ),
-            ],
-        ),
-        (
-            t!("Cost"),
-            Some(t!("API est.")),
-            if cost > 0. { money(cost) } else { "—".into() },
-            vec![match cost > 0. {
-                true => (
-                    t!(
-                        "{cost} on writes",
-                        cost = format!("${}", whole(totals.costs.cache_write))
-                    ),
-                    quiet,
-                ),
-                false => (t!("not priced yet").into(), quiet),
-            }],
-        ),
-        (
-            t!("Commits"),
-            None,
-            whole(totals.commits as f64),
-            vec![(
-                t!(
-                    "{count} by agents",
-                    count = whole(totals.agent_commits as f64)
-                ),
-                quiet,
-            )],
-        ),
-    ];
-    div().flex().children(stats.into_iter().enumerate().map(
-        |(index, (label, badge, value, detail))| {
-            div()
-                .flex_auto()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(SPACE_1)
-                .py(SPACE_1)
-                .px(SPACE_3)
-                .when(index == 0, |stat| stat.pl_0())
-                .when(index > 0, |stat| {
-                    stat.border_l(crate::theme::border()).border_color(t.border)
-                })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(SPACE_1H)
-                        .text_color(t.text_tertiary)
-                        .child(ui::text(label, TEXT_XS, FontWeight::MEDIUM))
-                        .children(badge.map(|badge| ui::text(badge, TEXT_3XS, FontWeight::MEDIUM))),
-                )
-                .child(
-                    ui::text(value, TEXT_XL, FontWeight::SEMIBOLD)
-                        .line_height(crate::theme::ui_text(22.))
-                        .font_features(theme::tabular())
-                        .text_color(t.text_primary),
-                )
-                .child(div().children(detail.into_iter().map(|(line, ink)| {
-                    ui::mono(line, TEXT_2XS, cx)
-                        .whitespace_nowrap()
-                        .text_color(ink)
-                })))
-        },
-    ))
 }
 
 /// The calendar of a year's days, coloured by the measure picked above it.
@@ -468,13 +360,6 @@ pub(crate) fn readout(streaks: &ActivityStreaks) -> String {
         readout.push_str(&t!("{count} days running", count = current));
     }
     readout
-}
-
-fn turns(count: f64) -> String {
-    match count == 1. {
-        true => t!("1 turn").to_owned(),
-        false => t!("{count} turns", count = whole(count)),
-    }
 }
 
 /// A day's measure as the calendar reads it out.

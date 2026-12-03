@@ -1,17 +1,15 @@
 import { afterAll, beforeAll, beforeEach, expect, it } from "vitest";
 
+import { sweepClerk } from "../src/account/clerk-sweeper.ts";
 import type { Database } from "../src/db.ts";
 import { registerDevice } from "../src/devices/register.ts";
 import { approveHost } from "../src/host/codes.ts";
-import {
-  bodySha256,
-  registrationMessage,
-  requestMessage,
-} from "../src/devices/signature.ts";
+import { registrationMessage } from "../src/devices/signature.ts";
 import {
   caller,
   challenge,
   emptyTables,
+  hostAuthorization,
   migratedDatabase,
   newDevice,
   registered,
@@ -20,7 +18,8 @@ import {
   signText,
   type TestDevice,
 } from "./accounts.ts";
-import { body, macCodes, testApp } from "./support.ts";
+import { FakeClerk } from "./clerk.ts";
+import { body, log, macCodes, testApp } from "./support.ts";
 import { macToken, sessionToken } from "./tokens.ts";
 
 const MAYA = "user_maya";
@@ -52,24 +51,16 @@ const SIGN_IN = {
   redirectUri: "http://127.0.0.1:53682/callback",
 };
 
-let skew = 0;
-
-function signedGet(
+function signed(
   app: ReturnType<typeof testApp>,
   host: TestDevice,
   path: string,
+  method = "GET",
 ) {
-  const time = String(Math.floor(Date.now() / 1000) - skew++);
-  const message = requestMessage(
-    "host",
-    "GET",
-    path,
-    time,
-    bodySha256(new Uint8Array()),
-  );
   return app.request(path, {
+    method,
     headers: {
-      authorization: `SikemuxHost ${host.key}.${time}.${signText(host, message)}`,
+      authorization: hostAuthorization(host, method, path),
     },
   });
 }
@@ -127,11 +118,182 @@ it("keeps a code good when Clerk could not be reached", async () => {
   expect((await sign()).status).toBe(200);
 });
 
+it("refuses a Mac sign-in until a host removal has signed the account out and its codes ran out", async () => {
+  const clerk = new FakeClerk();
+  const app = testApp(database, undefined, { clerk });
+  const mac = await signInMac(app, MAYA);
+  macCodes.set("code_before", await macToken(MAYA));
+  const { nonce } = await body(
+    await post(app, "/v1/mac-sign-ins", { ...SIGN_IN, code: "code_before" }),
+    "MacSignInState",
+  );
+  clerk.failing = true;
+  const removed = await app.request(`/v1/devices/${mac.key}`, {
+    method: "DELETE",
+    headers: { authorization: `Bearer ${await sessionToken(MAYA)}` },
+  });
+  expect(removed.status).toBe(204);
+
+  const trade = async () => {
+    const code = `code_${crypto.randomUUID()}`;
+    macCodes.set(code, await macToken(MAYA));
+    return post(app, "/v1/mac-sign-ins", { ...SIGN_IN, code });
+  };
+  const stuck = await trade();
+  expect(stuck.status).toBe(401);
+  expect((await body(stuck, "ApiError")).error.message).toBe(
+    "This account was just signed out somewhere. Try again in 11 minutes.",
+  );
+  expect(stuck.headers.get("retry-after")).toBe("660");
+  const device = newDevice();
+  const finish = await post(app, "/v1/mac-sign-ins/finish", {
+    key: device.key,
+    name: "Studio Mac",
+    platform: "macos",
+    channel: "stable",
+    nonce,
+    signature: signText(device, registrationMessage(nonce, MAYA, device.key)),
+  });
+  expect(finish.status).toBe(401);
+
+  clerk.failing = false;
+  await database.pool.query(
+    "update host_removal_sign_outs set clerk_retry_at = now()",
+  );
+  await sweepClerk(database.db, clerk, null, log);
+  expect((await trade()).status).toBe(401);
+
+  await database.pool.query(
+    "update host_removal_sign_outs set done_at = now() - interval '12 minutes'",
+  );
+  expect((await trade()).status).toBe(200);
+});
+
+it("refuses a Mac sign-in after a phone's removal ended its session, until its codes ran out", async () => {
+  const clerk = new FakeClerk();
+  const app = testApp(database, undefined, { clerk });
+  const phone = await registered(app, MAYA, "client", {
+    sessionId: "sess_phone",
+  });
+  const removed = await app.request(`/v1/devices/${phone.key}`, {
+    method: "DELETE",
+    headers: { authorization: `Bearer ${await sessionToken(MAYA)}` },
+  });
+  expect(removed.status).toBe(204);
+  expect(clerk.revoked).toEqual(["sess_phone"]);
+
+  macCodes.set("code_after", await macToken(MAYA));
+  const refused = await post(app, "/v1/mac-sign-ins", {
+    ...SIGN_IN,
+    code: "code_after",
+  });
+  expect(refused.status).toBe(401);
+  expect(refused.headers.get("retry-after")).toBe("660");
+
+  await database.pool.query(
+    "update removed_devices set clerk_revoked_at = now() - interval '12 minutes'",
+  );
+  expect((await signInMac(app, MAYA)).response.status).toBe(201);
+});
+
+it("lets no session approve a `sikemux login` code while the wait runs, and a host still can", async () => {
+  const clerk = new FakeClerk();
+  const app = testApp(database, undefined, { clerk });
+  const mac = await signInMac(app, MAYA);
+  const phone = await registered(app, MAYA, "client", {
+    sessionId: "sess_phone",
+  });
+  const fresh = await sessionToken(MAYA, { claims: { fva: [0, -1] } });
+  await caller(app)(`/v1/devices/${phone.key}`, fresh, { method: "DELETE" });
+
+  const box = newDevice();
+  const { userCode } = await body(
+    await post(app, "/v1/host-sign-ins", {
+      key: box.key,
+      name: "Build box",
+      platform: "linux",
+      channel: "stable",
+    }),
+    "HostSignIn",
+  );
+  const fromSession = await caller(app)(
+    `/v1/host-sign-ins/${userCode}/approve`,
+    fresh,
+    { method: "POST" },
+  );
+  expect(fromSession.status).toBe(401);
+  const fromHost = await signed(
+    app,
+    mac,
+    `/v1/host-sign-ins/${userCode}/approve-from-host`,
+    "POST",
+  );
+  expect(fromHost.status).toBe(200);
+});
+
+it("finishes no `sikemux login` code a session approved before a removal while the wait runs, and one a host approved", async () => {
+  const clerk = new FakeClerk();
+  const app = testApp(database, undefined, { clerk });
+  const mac = await signInMac(app, MAYA);
+  const phone = await registered(app, MAYA, "client", {
+    sessionId: "sess_phone",
+  });
+  const fresh = await sessionToken(MAYA, { claims: { fva: [0, -1] } });
+  const started = async () => {
+    const box = newDevice();
+    const sign = await body(
+      await post(app, "/v1/host-sign-ins", {
+        key: box.key,
+        name: "Build box",
+        platform: "linux",
+        channel: "stable",
+      }),
+      "HostSignIn",
+    );
+    return { box, ...sign };
+  };
+  const bySession = await started();
+  expect(
+    (
+      await caller(app)(
+        `/v1/host-sign-ins/${bySession.userCode}/approve`,
+        fresh,
+        { method: "POST" },
+      )
+    ).status,
+  ).toBe(204);
+  const byHost = await started();
+  expect(
+    (
+      await signed(
+        app,
+        mac,
+        `/v1/host-sign-ins/${byHost.userCode}/approve-from-host`,
+        "POST",
+      )
+    ).status,
+  ).toBe(200);
+  await caller(app)(`/v1/devices/${phone.key}`, fresh, { method: "DELETE" });
+
+  const finish = async ({ box, code }: Awaited<ReturnType<typeof started>>) => {
+    const { nonce } = await body(
+      await post(app, "/v1/host-sign-ins/poll", { code }),
+      "HostSignInState",
+    );
+    return post(app, "/v1/host-sign-ins/finish", {
+      code,
+      nonce,
+      signature: signText(box, registrationMessage(nonce ?? "", MAYA, box.key)),
+    });
+  };
+  expect((await finish(bySession)).status).toBe(401);
+  expect((await finish(byHost)).status).toBe(201);
+});
+
 it("adds a Mac only with the challenge its traded code got", async () => {
   const app = testApp(database);
-  const refreshed = await macToken(MAYA);
   const device = newDevice();
-  const nonce = await challenge(app, refreshed);
+  const nonce = await challenge(app, await sessionToken(MAYA));
   const fromToken = await post(app, "/v1/mac-sign-ins/finish", {
     key: device.key,
     name: "Studio Mac",
@@ -154,6 +316,8 @@ it("adds a Mac only with the challenge its traded code got", async () => {
     method: "POST",
     json: await registration(app, device, MAYA, session, {
       nonce: state.nonce,
+      role: "client",
+      platform: "ios",
     }),
   });
   expect(throughBearer.status).toBe(400);
@@ -198,7 +362,7 @@ it("lets a removed Mac reach nothing", async () => {
   const app = testApp(database);
   const mac = await signInMac(app, MAYA);
   expect(mac.response.status).toBe(201);
-  expect((await signedGet(app, mac, "/v1/devices")).status).toBe(200);
+  expect((await signed(app, mac, "/v1/devices")).status).toBe(200);
 
   const removed = await caller(app)(
     `/v1/devices/${mac.key}`,
@@ -207,8 +371,8 @@ it("lets a removed Mac reach nothing", async () => {
   );
   expect(removed.status).toBe(204);
 
-  expect((await signedGet(app, mac, "/v1/devices")).status).toBe(401);
-  expect((await signedGet(app, mac, "/v1/vault/uses")).status).toBe(401);
+  expect((await signed(app, mac, "/v1/devices")).status).toBe(401);
+  expect((await signed(app, mac, "/v1/vault/uses")).status).toBe(401);
 });
 
 it("holds no Mac sign-in after a phone removed with no Clerk signs in again", async () => {
@@ -227,4 +391,128 @@ it("holds no Mac sign-in after a phone removed with no Clerk signs in again", as
     sessionId: "sess_phone_again",
   });
   expect((await signInMac(app, MAYA)).response.status).toBe(201);
+});
+
+async function phoneRemovedThenBack(
+  app: ReturnType<typeof testApp>,
+  clerk: FakeClerk,
+  { clerkFails }: { clerkFails: boolean },
+) {
+  const phone = await registered(app, MAYA, "client", {
+    sessionId: "sess_phone",
+  });
+  clerk.failing = clerkFails;
+  await caller(app)(`/v1/devices/${phone.key}`, await sessionToken(MAYA), {
+    method: "DELETE",
+  });
+  clerk.failing = false;
+  await registered(app, MAYA, "client", {
+    device: phone,
+    sessionId: "sess_phone_again",
+  });
+}
+
+async function tradeCode(app: ReturnType<typeof testApp>) {
+  const code = `code_${crypto.randomUUID()}`;
+  macCodes.set(code, await macToken(MAYA));
+  return post(app, "/v1/mac-sign-ins", { ...SIGN_IN, code });
+}
+
+it("keeps a Mac sign-in waiting out a removed phone's session after the phone signs in again", async () => {
+  const clerk = new FakeClerk();
+  const app = testApp(database, undefined, { clerk });
+  await phoneRemovedThenBack(app, clerk, { clerkFails: true });
+
+  const owed = await tradeCode(app);
+  expect(owed.status).toBe(401);
+  expect((await body(owed, "ApiError")).error.message).toBe(
+    "This account was just signed out somewhere. Try again in 11 minutes.",
+  );
+  await database.pool.query("update ended_sessions set clerk_retry_at = now()");
+  await sweepClerk(database.db, clerk, null, log);
+  expect(clerk.revoked).toEqual(["sess_phone"]);
+  expect((await tradeCode(app)).status).toBe(401);
+
+  await database.pool.query(
+    "update ended_sessions set ended_at = now() - interval '12 minutes'",
+  );
+  expect((await tradeCode(app)).status).toBe(200);
+});
+
+it("keeps a Mac sign-in waiting after a phone Clerk signed out comes back within a code's life", async () => {
+  const clerk = new FakeClerk();
+  const app = testApp(database, undefined, { clerk });
+  await phoneRemovedThenBack(app, clerk, { clerkFails: false });
+  expect((await tradeCode(app)).status).toBe(401);
+});
+
+it("finishes `sikemux login` codes a Mac signed in just before a removed phone's return approves", async () => {
+  const clerk = new FakeClerk();
+  const app = testApp(database, undefined, { clerk });
+  const mac = await signInMac(app, MAYA);
+  await phoneRemovedThenBack(app, clerk, { clerkFails: true });
+
+  const approvedAndFinished = async () => {
+    const box = newDevice();
+    const { code, userCode } = await body(
+      await post(app, "/v1/host-sign-ins", {
+        key: box.key,
+        name: "Build box",
+        platform: "linux",
+        channel: "stable",
+      }),
+      "HostSignIn",
+    );
+    const approved = await signed(
+      app,
+      mac,
+      `/v1/host-sign-ins/${userCode}/approve-from-host`,
+      "POST",
+    );
+    expect(approved.status).toBe(200);
+    const { nonce } = await body(
+      await post(app, "/v1/host-sign-ins/poll", { code }),
+      "HostSignInState",
+    );
+    return post(app, "/v1/host-sign-ins/finish", {
+      code,
+      nonce,
+      signature: signText(box, registrationMessage(nonce ?? "", MAYA, box.key)),
+    });
+  };
+  expect((await approvedAndFinished()).status).toBe(201);
+  await database.pool.query("update ended_sessions set clerk_retry_at = now()");
+  await sweepClerk(database.db, clerk, null, log);
+  expect((await approvedAndFinished()).status).toBe(201);
+});
+
+it("lets a Mac's sign-in token of any age reach nothing", async () => {
+  const app = testApp(database);
+  const mac = await signInMac(app, MAYA);
+  const token = await macToken(MAYA);
+  const call = caller(app);
+  const refusals = [
+    await call("/v1/devices", token),
+    await call("/v1/devices/challenge", token, { method: "POST" }),
+    await call("/v1/devices", token, {
+      method: "POST",
+      json: await registration(
+        app,
+        newDevice(),
+        MAYA,
+        await sessionToken(MAYA),
+      ),
+    }),
+    await call(`/v1/devices/${newDevice().key}/join`, token, {
+      method: "POST",
+      json: { host: mac.key },
+    }),
+    await call("/v1/vault/uses", token),
+  ];
+  for (const refused of refusals) {
+    expect(refused.status).toBe(401);
+    expect((await body(refused, "ApiError")).error.message).toBe(
+      "Update Sikemux to sign in.",
+    );
+  }
 });

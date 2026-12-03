@@ -34,6 +34,12 @@ pub struct CatalogAgent {
     /// It keeps each sign-in in its own folder, so the person can hold
     /// several accounts.
     pub accounts: bool,
+    /// Only the person chooses among its accounts; the app never switches them itself.
+    #[serde(default)]
+    pub accounts_by_hand: bool,
+    /// The environment variable naming its account folder when it keeps accounts.
+    #[serde(default)]
+    pub account_variable: Option<String>,
     /// The app can read how much of its plan is used.
     pub usage: bool,
     /// It runs free models with no account or key, so it works before any sign-in.
@@ -64,6 +70,12 @@ pub struct CatalogAgent {
     pub login: Option<Vec<String>>,
     /// The chat driver that runs it; none when it has no chat.
     pub chat: Option<ChatDriver>,
+    /// The person added it themselves, so they can take it away again.
+    #[serde(default)]
+    pub custom: bool,
+    /// The arguments its program starts its chat with, as an ACP agent.
+    #[serde(default)]
+    pub args: Vec<String>,
 }
 
 impl CatalogAgent {

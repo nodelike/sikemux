@@ -4,6 +4,8 @@
 //! and `sudo sikemux update` installs it itself. Only the person turns
 //! updates off, from Sikemux or as root, since agents run as them too.
 
+#[cfg(all(unix, any(target_os = "linux", test)))]
+pub(crate) mod overlay;
 #[cfg(target_os = "linux")]
 pub mod root;
 

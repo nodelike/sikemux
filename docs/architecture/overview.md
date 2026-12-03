@@ -172,7 +172,8 @@ core's browser calls by running them on it.
   where the stage ends. GTK runs on a thread of its own. Our GPUI's X11 window cuts native
   child windows where its menus draw, and lets the pointer through where they take it. Before
   GTK starts, `choose_page_rendering` turns off WebKit's DMA-BUF renderer where the X server
-  has no DRI3 or there is no render node, since pages would stay blank there.
+  has no DRI3 or there is no render node, since pages would stay blank there, and where
+  NVIDIA's own driver is loaded, since pages would show black there.
 - **Pages agents show** (`page_view/`) draw inline in a chat reply, in a view of their own
   that keeps no storage and never navigates.
 
@@ -202,6 +203,7 @@ any `NSView`, and `document.rs` draws PDFs in PDFKit and office files in Quick L
 | `sikemux-repo`       | A project's repository: who wrote which lines, committing, landing and pushing, collisions, the check, the code host and CI, places and deploys, the person's calls, language servers, skills. It asks above through `RepoAbove`     |
 | `sikemux-board`      | The board: cards and goals, their decisions and rules, hand-offs, and the agent a trigger's card starts. What it asks of the features above it goes through `BoardAbove`                                                             |
 | `sikemux-hostkit`    | What an app and the `sikemux` command do around the core without linking it: starting it and keeping it on their build, the login item, the CLI's paths, and crash, panic and hang reports                                           |
+| `sikemux-release`    | What a release's signature must say (product, version, channel, newer than what runs) before any updater installs it                                                                                                                 |
 | `sikemux-trust`      | On Windows, the tokens and process starts that keep the person's other programs out of a High core                                                                                                                                   |
 | `sikemux-buildinfo`  | Which build this is: the commit, the time and a fingerprint of the core's sources, for the `sikemux` command and the app's program                                                                                                   |
 | `sikemux-drivers`    | The agents a chat runs on, each driven over its own protocol (Claude Code, Codex, Pi, Muse, ACP), and what a driver and its chat say to each other                                                                                   |
@@ -216,7 +218,6 @@ any `NSView`, and `document.rs` draws PDFs in PDFKit and office files in Quick L
 | `sikemux-browser`    | The browser engine (see [The browser engine](#the-browser-engine))                                                                                                                                                                   |
 | `sikemux-simulator`  | The iOS Simulator for agents and the desk: the device helper and the agents' tools                                                                                                                                                   |
 | `sikemux-linked`     | Reaching the account's other hosts as a device of the person's own                                                                                                                                                                   |
-| `sikemux-web-device` | The web app as a device on the account, reading a host's look over iroh with the look-only ticket                                                                                                                                    |
 | `sikemux-markdown`   | Parses markdown into the block tree the transcript draws; `sikemux-markdown-wasm` builds it for the web                                                                                                                              |
 | `sikemux-plugin-api` | The contract between the core and a plugin: a method name and JSON in, JSON or a stream out                                                                                                                                          |
 | `sikemux-keychain`   | Secrets in the system keychain, for the plugins that sign in                                                                                                                                                                         |

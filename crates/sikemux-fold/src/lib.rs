@@ -8,7 +8,7 @@ mod event;
 mod find;
 pub mod pickers;
 mod prompt;
-pub use prompt::{is_agent_letter, sent_spans, SentNames};
+pub use prompt::{is_agent_letter, is_envelope_title, sent_spans, SentNames};
 mod kinds;
 mod left_out;
 mod own;
@@ -40,9 +40,9 @@ use sikemux_view::chat::{
     ChatTrigger, ClosedCard, Compactions, ContentBlock, ContextUsage, EndedTasks, FailureKind,
     GifRef, GuestMessage, KeptRule, LetterKind, MoveReason, NoticeSeverity, NoticeState,
     OverruledDecision, PermissionAsk, PermissionKind, PermissionOption, PlanEntry, QueuedMessage,
-    RestoredPart, Retrying, RuleChange, SentContext, SessionEnded, StopReason, SubagentCard,
-    SubagentState, TaskNotice, TaskState, TaskUsage, ToolCall, ToolDetail, ToolStatus, TurnStart,
-    Unsourced, UsageCost, WhyChip, WorkerPage, WorkflowAgent, WHY_URI,
+    RestoredPart, Retrying, RuleChange, SentContext, SessionEnded, SignInCard, StopReason,
+    SubagentCard, SubagentState, TaskNotice, TaskState, TaskUsage, ToolCall, ToolDetail,
+    ToolStatus, TurnStart, Unsourced, UsageCost, WhyChip, WorkflowAgent, CHIEF_ROLE, WHY_URI,
 };
 use sikemux_view::shown::TurnShown;
 use sikemux_view::turn::TurnState;
@@ -52,7 +52,7 @@ pub use event::{ChatEvent, ChatEventKind};
 pub use find::{found_in, matches, searchable, Found, Query};
 pub use left_out::restored_parts;
 pub use send::{with_trees, PageOf, PAGE_BYTES, TAIL_TURNS};
-pub use team::AgentNeed;
+pub use team::{first_words, CALM_HEADING, REPORT_OPENING};
 pub use update::UpdateKind;
 use update::{finished_compaction, stamped_at};
 
@@ -108,6 +108,14 @@ pub trait AgentBook: Send + Sync {
     fn hired(&self, task: &str) -> Option<(String, String)>;
     /// The model the agent runs on, once it has started.
     fn model(&self, agent_id: &str) -> Option<String>;
+    /// Names of agents this chat has started (open or closed), for resolving bare names in its replies.
+    fn started_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Resolves `@name` to any agent this project has had (open or closed), for drawing its pill.
+    fn mention(&self, _name: &str) -> Option<sikemux_view::chat::NamedAgent> {
+        None
+    }
 }
 
 pub type Agents = std::sync::Arc<dyn AgentBook>;
@@ -117,13 +125,63 @@ pub type Agents = std::sync::Arc<dyn AgentBook>;
 const MAX_IMAGE_DATA_CHARS: usize = 2 * 1024 * 1024;
 const MAX_COMMANDS: usize = 256;
 
+/// A gap longer than this between chunks starts a new burst, so pauses while
+/// thinking or between steps do not count as writing time.
+const MAX_BURST_GAP_MS: u64 = 2_000;
+/// Bursts shorter than this arrived all at once rather than streaming, so they
+/// are excluded from the writing rate.
+const MIN_BURST_MS: u64 = 100;
+
+#[derive(Clone, Copy)]
+struct Burst {
+    kind: &'static str,
+    started: u64,
+    ended: u64,
+    chars: u64,
+}
+
 /// What streamed into an answer and when, which its speed is worked out from.
 #[derive(Clone, Copy, Default)]
 struct Stream {
-    started: u64,
-    ended: u64,
-    /// UTF-16 units, as clients count characters.
+    /// UTF-16 units from completed streamed bursts.
     chars: u64,
+    ms: u64,
+    active: Option<Burst>,
+}
+
+impl Stream {
+    fn push(&mut self, kind: &'static str, at: u64, until: u64, chars: u64) {
+        let until = until.max(at);
+        if let Some(burst) = self.active.as_mut() {
+            if burst.kind == kind && at.saturating_sub(burst.ended) <= MAX_BURST_GAP_MS {
+                burst.ended = burst.ended.max(until);
+                burst.chars += chars;
+                return;
+            }
+        }
+        self.close();
+        self.active = Some(Burst {
+            kind,
+            started: at,
+            ended: until,
+            chars,
+        });
+    }
+
+    fn close(&mut self) {
+        if let Some(burst) = self.active.take() {
+            let span = burst.ended.saturating_sub(burst.started);
+            if span >= MIN_BURST_MS {
+                self.chars += burst.chars;
+                self.ms += span;
+            }
+        }
+    }
+
+    fn totals(mut self) -> (u64, u64) {
+        self.close();
+        (self.chars, self.ms)
+    }
 }
 
 /// What clients were last sent of a part.
@@ -131,6 +189,8 @@ struct Stream {
 struct Side {
     /// Bytes of its text already sent.
     sent: usize,
+    /// Bytes of its text already scanned for `@name` mentions.
+    named_scanned: usize,
     /// The tree of the text still being written, as its clients hold it.
     doc: Option<Doc>,
 }
@@ -143,18 +203,22 @@ struct Row {
     v: u64,
     /// About what it holds, as of the last flush.
     bytes: usize,
-    /// A message a person sent, which the agent's echo never adds to.
+    /// A message the agent's echo never adds to: one the person sent, or a letter shown apart.
     local: bool,
     /// What a message to the agent held as it came, before its context and
     /// letters were read out of it.
     raw: Vec<ChatPart>,
     sent_context: Vec<SentContext>,
     stream: Option<Stream>,
+    /// The agent's turn ended with it, rather than being stopped or failing.
+    finished: bool,
     sides: Vec<Side>,
     /// Opened since the last flush, so it goes out whole.
     fresh: bool,
     /// Parts added or replaced since the last flush.
     parts: Vec<usize>,
+    /// How many parts left it, so no part takes the id of one that did.
+    left: usize,
     fields: BTreeSet<&'static str>,
 }
 
@@ -178,6 +242,7 @@ impl Row {
                 team: None,
                 from_event: Some(index),
                 chips: Vec::new(),
+                named: Vec::new(),
                 left_out: Vec::new(),
                 ask: None,
             },
@@ -188,9 +253,11 @@ impl Row {
             raw: Vec::new(),
             sent_context: Vec::new(),
             stream: None,
+            finished: false,
             sides: Vec::new(),
             fresh: true,
             parts: Vec::new(),
+            left: 0,
             fields: BTreeSet::new(),
         }
     }
@@ -200,6 +267,12 @@ impl Row {
         self.msg.parts.push(part);
         self.sides.push(Side::default());
         self.touch_part(at);
+    }
+
+    fn close_stream(&mut self) {
+        if let Some(stream) = self.stream.as_mut() {
+            stream.close();
+        }
     }
 
     fn touch_part(&mut self, at: usize) {
@@ -215,8 +288,38 @@ impl Row {
         self.fields.insert(field);
     }
 
-    fn next_part_id(&self) -> String {
-        format!("{}.{}", self.msg.id, self.msg.parts.len())
+    /// The id the next part takes. The text before it is finished then, so a
+    /// lone dash or blank there goes rather than draw as an empty bullet.
+    fn open_part(&mut self) -> String {
+        self.drop_said_nothing();
+        format!("{}.{}", self.msg.id, self.msg.parts.len() + self.left)
+    }
+
+    /// Takes the part at `at` out, so those after it move up one place.
+    fn drop_part(&mut self, at: usize) {
+        self.msg.parts.remove(at);
+        self.sides.remove(at);
+        self.parts.retain(|part| *part != at);
+        for part in &mut self.parts {
+            *part -= usize::from(*part > at);
+        }
+        self.left += 1;
+        self.set("parts");
+    }
+
+    /// Antigravity says "-" between tool calls, and any agent whose answer goes to
+    /// its lead ends a quiet turn on one; markdown would draw it as an empty bullet.
+    fn drop_said_nothing(&mut self) {
+        let Some(ChatPart::Text { text, .. }) = self.msg.parts.last() else {
+            return;
+        };
+        if !matches!(text.trim(), "" | "-") {
+            return;
+        }
+        self.msg.parts.pop();
+        self.sides.pop();
+        self.parts.clear();
+        self.fresh = true;
     }
 }
 
@@ -380,8 +483,6 @@ pub struct Fold {
     dropped: Option<String>,
     /// The main rows from this position on may have new folds or meta.
     settle_from: Option<usize>,
-    /// What other agents need of the person now, and the run that says so for each.
-    needs: team::Needs,
     /// The number of the change it takes in now.
     seq: u64,
     /// The change that last said whether a turn runs.
@@ -394,6 +495,8 @@ pub struct Fold {
     /// Where a finished edit's lines sit in its file, so they carry the file's numbers.
     place: Option<Place>,
     agents: Option<Agents>,
+    /// Bare names of agents this chat has itself started or messaged.
+    reached_agents: HashSet<String>,
     /// The label each process run was started under, by its id, so a row names a run by it.
     runs: HashMap<String, String>,
     /// How many bytes each row's JSON is as a client opening the chat is sent it, by row id,
@@ -402,6 +505,8 @@ pub struct Fold {
     /// Decisions the agent recorded during the running turn, which go under its reply when the
     /// turn ends, as part of it, by the event that brought each and when it came.
     decided_in_turn: Vec<(u64, Option<u64>, AgentNotice)>,
+    /// Rebuilt from mid-turn events, so the first row's id may differ from what clients hold.
+    cut_start: bool,
 }
 
 /// A call's row worked out afresh, still counting the calls it stands for.
@@ -665,6 +770,7 @@ impl Fold {
 
     pub fn know_agents(&mut self, agents: Agents) {
         self.agents = Some(agents);
+        self.resolve_named_all();
     }
 
     /// Names again the agents the running calls reach, as one the core has just hired.
@@ -686,9 +792,13 @@ impl Fold {
     }
 
     /// A call made whole for its row: its paths against the chat's folder, its agents by name.
-    fn settled_call(&self, call: sikemux_view::chat::ToolCall) -> sikemux_view::chat::ToolCall {
+    fn settled_call(
+        &self,
+        call: sikemux_view::chat::ToolCall,
+        output: Option<&Value>,
+    ) -> sikemux_view::chat::ToolCall {
         let mut call = tools::root_call(self.folder.as_deref(), call);
-        row::name_agents(&mut call, self.agents.as_ref());
+        row::name_agents(&mut call, self.agents.as_ref(), output);
         call
     }
 
@@ -714,23 +824,41 @@ impl Fold {
             head_dirty: BTreeSet::new(),
             dropped: None,
             settle_from: None,
-            needs: team::Needs::default(),
             seq: 1,
             running_v: 0,
             offers_effort: false,
             folder: None,
             place: None,
             agents: None,
+            reached_agents: HashSet::new(),
             runs: HashMap::new(),
             sent_bytes: RefCell::default(),
             decided_in_turn: Vec::new(),
+            cut_start: false,
         }
+    }
+
+    pub fn set_cut_start(&mut self) {
+        self.cut_start = true;
     }
 
     /// Shows an effort picker from the start, as agents that offer effort on
     /// every model do.
     pub fn offer_effort(&mut self) {
         self.offers_effort = true;
+        self.read_pickers();
+    }
+
+    /// Lets go of the session, capabilities and setup of the chat's last agent.
+    pub fn leave_agent(&mut self) {
+        self.offers_effort = false;
+        self.head.connection = ChatConnection::Connecting;
+        self.head.session_id = None;
+        self.head.capabilities = Default::default();
+        self.head.setup = Value::Object(Map::new());
+        for field in ["connection", "sessionId", "capabilities", "setup"] {
+            self.set_head(field);
+        }
         self.read_pickers();
     }
 
@@ -844,6 +972,19 @@ impl Fold {
         self.set_head("queued");
     }
 
+    /// The letters among `waiting`, the messages the mailbox holds for the agent.
+    pub fn set_mail(&mut self, waiting: &[String]) {
+        let mail: Vec<AgentLetter> = waiting
+            .iter()
+            .filter_map(|text| prompt::agent_letters(text))
+            .flatten()
+            .collect();
+        if self.head.mail != mail {
+            self.head.mail = mail;
+            self.set_head("mail");
+        }
+    }
+
     pub fn set_guests(&mut self, guests: Vec<GuestMessage>) {
         if self.head.guests != guests {
             self.head.guests = guests;
@@ -876,6 +1017,10 @@ impl Fold {
         if self.head.chief != chief {
             self.head.chief = chief;
             self.set_head("chief");
+        }
+        if chief && self.head.title.as_deref() != Some(CHIEF_ROLE) {
+            self.head.title = Some(CHIEF_ROLE.to_owned());
+            self.set_head("title");
         }
     }
 
@@ -1095,7 +1240,7 @@ impl Fold {
             }
             ChatEventKind::PermissionRequest => {
                 if let Some(mut ask) = permission_ask(payload) {
-                    ask.tool_call = self.settled_call(ask.tool_call);
+                    ask.tool_call = self.settled_call(ask.tool_call, None);
                     let folder = self.folder.as_deref();
                     if let Some(diff) = ask.diff.as_mut() {
                         diff.path = tools::rooted(folder, std::mem::take(&mut diff.path));
@@ -1254,6 +1399,9 @@ impl Fold {
             return;
         };
         let gone: Vec<Row> = self.main.rows.drain(at..).collect();
+        if self.main.rows.is_empty() {
+            self.cut_start = false;
+        }
         for row in &gone {
             self.main.bytes -= row.bytes;
             self.forget_row(&None, row);
@@ -1277,7 +1425,6 @@ impl Fold {
         self.set_head("plan");
         self.set_head("stopReason");
         self.drop_suggestion();
-        self.needs_moved();
         self.settle_from = Some(
             self.settle_from
                 .map_or(at, |from| from.min(at))
@@ -1503,7 +1650,9 @@ impl Fold {
                 );
             }
             UpdateKind::SessionInfoUpdate => {
-                if let Some(title) = text_of(update.get("title")) {
+                if let Some(title) = text_of(update.get("title"))
+                    .filter(|title| !self.head.chief && !is_envelope_title(title))
+                {
                     self.head.title = Some(title.to_owned());
                     self.set_head("title");
                 }
@@ -1719,18 +1868,8 @@ impl Fold {
             return;
         }
         // A task can end while the reply streams; its notice must not cut the reply's markdown in two.
-        let mut open = row.msg.parts.len().saturating_sub(1);
-        while open > 0
-            && matches!(
-                row.msg.parts.get(open),
-                Some(
-                    ChatPart::Notice { .. } | ChatPart::Tasks { .. } | ChatPart::AgentNotice { .. }
-                )
-            )
-        {
-            open -= 1;
-        }
-        let appended = match (text, row.msg.parts.get_mut(open)) {
+        let open = trailing_open_part(&row.msg.parts);
+        let appended = match (text, open.and_then(|at| row.msg.parts.get_mut(at))) {
             (Some(more), Some(ChatPart::Text { text, .. })) if part_kind == TEXT_PART => {
                 text.push_str(more);
                 true
@@ -1743,11 +1882,14 @@ impl Fold {
         };
         if appended {
             let more = text.unwrap_or_default();
-            if let Some(doc) = row.sides.get_mut(open).and_then(|side| side.doc.as_mut()) {
+            if let Some(doc) = open
+                .and_then(|at| row.sides.get_mut(at))
+                .and_then(|side| side.doc.as_mut())
+            {
                 doc.push(more);
             }
         } else {
-            let id = row.next_part_id();
+            let id = row.open_part();
             let part = match text {
                 Some(text) if part_kind == THOUGHT_PART => ChatPart::Thought {
                     id,
@@ -1770,13 +1912,11 @@ impl Fold {
         }
         if stream {
             let chars = units(text.unwrap_or_default());
-            let stream = row.stream.get_or_insert(Stream {
-                started: at,
-                ended: until,
-                chars: 0,
-            });
-            stream.ended = until;
-            stream.chars += chars;
+            row.stream
+                .get_or_insert_default()
+                .push(part_kind, at, until, chars);
+        } else if text.is_none() {
+            row.close_stream();
         }
         transcript.touch(position);
         self.note_main_change(within, position);
@@ -1801,7 +1941,8 @@ impl Fold {
             transcript.push(Row::new(new_id, ChatRole::Assistant, index))
         };
         let row = transcript.rows.get_mut(position)?;
-        let id = row.next_part_id();
+        row.close_stream();
+        let id = row.open_part();
         row.push_part(part(id));
         let place = (row.msg.id.clone(), row.msg.parts.len() - 1);
         transcript.touch(position);
@@ -1818,6 +1959,12 @@ impl Fold {
         fresh: bool,
         at: u64,
     ) -> bool {
+        if let Some(last) = self
+            .transcript(within)
+            .and_then(|transcript| transcript.rows.last_mut())
+        {
+            last.close_stream();
+        }
         let id = text_of(update.get("toolCallId"))
             .unwrap_or_default()
             .to_owned();
@@ -1886,6 +2033,7 @@ impl Fold {
                     page: None,
                     app: None,
                     gif: None,
+                    sent: None,
                     failure: None,
                     started_at: (!ended).then_some(at),
                     ended_at: None,
@@ -1966,6 +2114,7 @@ impl Fold {
                 page: None,
                 app: None,
                 gif: Some(gif),
+                sent: None,
                 failure: None,
                 started_at: None,
                 ended_at: None,
@@ -2130,6 +2279,7 @@ impl Fold {
             self.runs.insert(id, label);
         }
         let call = self.shown_call(raw);
+        self.note_reached(&call, raw);
         let detail = tools::detail(&settled);
         let id = call.tool_call_id.clone();
         if detail.diff.is_some() || detail.output.is_some() {
@@ -2138,6 +2288,7 @@ impl Fold {
         if let Some(place) = self.tools.get_mut(&(within.clone(), id)) {
             place.raw = None;
         }
+        let shown = (settled.page.clone()).filter(|_| within.is_none());
         self.replace_tool(within, row, part, |part| {
             if let ChatPart::Tool {
                 tool,
@@ -2145,6 +2296,7 @@ impl Fold {
                 output,
                 page,
                 app,
+                sent,
                 failure,
                 ended_at,
                 ..
@@ -2155,10 +2307,14 @@ impl Fold {
                 *output = settled.output.as_ref().map(tools::output_summary);
                 *page = settled.page;
                 *app = settled.app;
+                *sent = settled.sent;
                 *failure = settled.failure;
                 ended_at.get_or_insert(at);
             }
         });
+        if let Some(page) = shown {
+            self.earlier_cards_leave(&page.id, &page.title, (row, part));
+        }
     }
 
     fn restate_tool(
@@ -2188,16 +2344,31 @@ impl Fold {
             if restated.path.is_some() {
                 tool.path = restated.path;
             }
-            if restated.raw_input.is_some() {
+            let raw_changed = restated.raw_input.is_some();
+            if raw_changed {
                 tool.raw_input = restated.raw_input;
                 tool.description = restated.description;
             }
             let times = tool.row.times;
+            let prev = (
+                tool.row.agents.clone(),
+                tool.row.target.clone(),
+                tool.row.subject.clone(),
+                tool.row.activity.clone(),
+                tool.row.model.clone(),
+            );
             let mut call = std::mem::take(tool).with_row();
             row::name_run(&mut call, &runs);
             call.row.times = times;
             *tool = tools::root_call(folder.as_deref(), call);
-            row::name_agents(tool, agents.as_ref());
+            row::name_agents(tool, agents.as_ref(), None);
+            if !raw_changed && tool.row.agents.is_empty() && !prev.0.is_empty() {
+                tool.row.agents = prev.0;
+                tool.row.target = prev.1;
+                tool.row.subject = prev.2;
+                tool.row.activity = prev.3;
+                tool.row.model = prev.4;
+            }
         });
     }
 
@@ -2262,7 +2433,13 @@ impl Fold {
     fn shown_call(&self, raw: &Map<String, Value>) -> sikemux_view::chat::ToolCall {
         let mut call = tools::call(raw);
         row::name_run(&mut call, &self.runs);
-        self.settled_call(call)
+        let output = matches!(
+            call.row.family,
+            sikemux_view::chat::ToolFamily::Agents | sikemux_view::chat::ToolFamily::Waiting
+        )
+        .then(|| tools::printed(raw.get("rawOutput"), raw.get("content")))
+        .flatten();
+        self.settled_call(call, output.as_ref())
     }
 
     /// A subagent's card counts its calls and names the last one; a change to
@@ -2395,6 +2572,14 @@ impl Fold {
             return false;
         };
         if self.cards.contains_key(session) {
+            self.patch_card(session, |card| {
+                if card.state != SubagentState::Running {
+                    card.state = SubagentState::Running;
+                    if let Some(can_stop) = update.get("canStop").and_then(Value::as_bool) {
+                        card.can_stop = can_stop;
+                    }
+                }
+            });
             return false;
         }
         let card = SubagentCard {
@@ -2614,14 +2799,21 @@ impl Fold {
     }
 
     /// A row of its own between the turns, holding only `part`.
-    fn push_between(&mut self, index: u64, at: Option<u64>, part: impl FnOnce(String) -> ChatPart) {
+    fn push_between(
+        &mut self,
+        index: u64,
+        at: Option<u64>,
+        part: impl FnOnce(String) -> ChatPart,
+    ) -> Option<(String, usize)> {
         let id = self.row_id(index, &None);
         let mut row = Row::new(id, ChatRole::Assistant, index);
         row.msg.opens_turn = Some(TurnStart { at });
-        let part_id = row.next_part_id();
+        let part_id = row.open_part();
         row.push_part(part(part_id));
+        let place = (row.msg.id.clone(), row.msg.parts.len() - 1);
         let position = self.main.push(row);
         self.note_main_change(&None, position);
+        Some(place)
     }
 
     /// Claude Code tells itself a background task ended in a tag the person
@@ -2671,11 +2863,20 @@ impl Fold {
     }
 
     fn agent_notice(&mut self, index: u64, update: &Value) {
+        let letter =
+            (update.get("letter")).and_then(|letter| AgentLetter::deserialize(letter).ok());
+        if let Some(letter) = letter {
+            self.push_letter(index, stamped_at(update), letter);
+            return;
+        }
         let Some(title) = text_of(update.get("title")) else {
             return;
         };
         // The stopped task's own line already says so.
         if title == "Task stopped by user" {
+            return;
+        }
+        if update.get("workerPage").is_some() {
             return;
         }
         let severity = match text_of(update.get("severity")) {
@@ -2705,16 +2906,19 @@ impl Fold {
             decided: update
                 .get("decided")
                 .and_then(|decided| serde_json::from_value(decided.clone()).ok()),
-            worker_page: update
-                .get("workerPage")
-                .and_then(|page| serde_json::from_value(page.clone()).ok()),
             closed_card: update
                 .get("closedCard")
                 .and_then(|closed| serde_json::from_value(closed.clone()).ok()),
+            sign_in: update
+                .get("signIn")
+                .and_then(|card| serde_json::from_value(card.clone()).ok()),
         };
-        if let Some(page) = notice.worker_page.as_ref() {
-            if self.worker_page_again(page) {
+        if let Some(card) = notice.sign_in.as_ref() {
+            if self.sign_in_again(card) {
                 return;
+            }
+            if card.open() {
+                self.earlier_sign_ins_leave(&card.agent_id);
             }
         }
         if let Some(overruled) = notice.overruled.as_ref() {
@@ -2726,8 +2930,8 @@ impl Fold {
             (self.decided_in_turn).push((index, stamped_at(update), notice));
             return;
         }
-        if let Some(undone) = notice.rule.as_ref().filter(|rule| rule.undone) {
-            if self.kept_rule_undone(undone, &notice.title) {
+        if let Some(updated) = notice.rule.as_ref() {
+            if self.kept_rule_updated(updated, &notice.title) {
                 return;
             }
         }
@@ -2769,8 +2973,8 @@ impl Fold {
             || notice.rule.as_ref().is_some_and(|rule| rule.undone)
             || notice.week.is_some()
             || notice.rule_change.is_some()
-            || notice.worker_page.is_some()
-            || notice.closed_card.is_some();
+            || notice.closed_card.is_some()
+            || notice.sign_in.is_some();
         if own_line && !self.head.running {
             let at = stamped_at(update);
             self.push_between(index, at, |id| ChatPart::AgentNotice { id, notice });
@@ -2784,15 +2988,103 @@ impl Fold {
         );
     }
 
-    /// A worker showed a page again under a title it showed before: the row for that one shows
-    /// this one instead of a new row. Answers whether the chat held that row.
-    fn worker_page_again(&mut self, page: &WorkerPage) -> bool {
+    fn push_letter(&mut self, index: u64, at: Option<u64>, mut letter: AgentLetter) {
+        if letter.kind == LetterKind::Answer && !letter.question.is_empty() {
+            letter.question_tree = Some(send::read(&letter.question));
+        } else {
+            letter.tree = Some(send::read(&letter.text));
+        }
+        let mut row = Row::new(self.row_id(index, &None), ChatRole::User, index);
+        row.local = true;
+        row.msg.sent_at = at;
+        row.msg.letters = vec![letter];
+        let position = self.main.push(row);
+        self.note_main_change(&None, position);
+    }
+
+    /// The chat shows one card of a page, its newest version, where it was last shown: every
+    /// other card of page `id`, or of one titled the same, leaves.
+    fn earlier_cards_leave(&mut self, id: &str, title: &str, kept: (&str, usize)) {
+        let mut tools = Vec::new();
+        for (position, row) in self.main.rows.iter().enumerate() {
+            for (at, part) in row.msg.parts.iter().enumerate() {
+                if (row.msg.id.as_str(), at) == kept {
+                    continue;
+                }
+                if let ChatPart::Tool {
+                    page: Some(page), ..
+                } = part
+                {
+                    if page.id == id || page.title == title {
+                        tools.push((position, at));
+                    }
+                }
+            }
+        }
+        for &(position, at) in &tools {
+            let Some(row) = self.main.rows.get_mut(position) else {
+                continue;
+            };
+            if let Some(ChatPart::Tool { page, .. }) = row.msg.parts.get_mut(at) {
+                *page = None;
+            }
+            row.touch_part(at);
+            self.main.touch(position);
+            self.note_main_change(&None, position);
+        }
+    }
+
+    fn drop_main_part(&mut self, position: usize, at: usize) {
+        let Some(row) = self.main.rows.get_mut(position) else {
+            return;
+        };
+        row.drop_part(at);
+        let id = row.msg.id.clone();
+        let moves =
+            |within: &Within, row: &str, part: usize| within.is_none() && row == id && part > at;
+        for place in self.tools.values_mut() {
+            if moves(&place.within, &place.row, place.part) {
+                place.part -= 1;
+            }
+        }
+        for place in self.cards.values_mut() {
+            if moves(&place.within, &place.row, place.part) {
+                place.part -= 1;
+            }
+        }
+        if let Some((row, part)) = self.turn_tasks.as_mut() {
+            if moves(&None, row, *part) {
+                *part -= 1;
+            }
+        }
+        self.main.touch(position);
+        self.note_main_change(&None, position);
+    }
+
+    /// An agent that asks again has one open sign-in card, where it asked last.
+    fn earlier_sign_ins_leave(&mut self, agent: &str) {
+        let mut earlier = Vec::new();
+        for (position, row) in self.main.rows.iter().enumerate() {
+            for (at, part) in row.msg.parts.iter().enumerate() {
+                if matches!(part, ChatPart::AgentNotice { notice, .. }
+                    if notice.sign_in.as_ref().is_some_and(|card| card.agent_id == agent && card.open()))
+                {
+                    earlier.push((position, at));
+                }
+            }
+        }
+        for &(position, at) in earlier.iter().rev() {
+            self.drop_main_part(position, at);
+        }
+    }
+
+    /// A sign-in card moved on: the row that holds it shows it as it is now. Answers whether the
+    /// chat held that row.
+    fn sign_in_again(&mut self, card: &SignInCard) -> bool {
         let found = (self.main.rows.iter().enumerate().rev()).find_map(|(position, held)| {
             let part = held.msg.parts.iter().position(|part| {
                 matches!(part, ChatPart::AgentNotice { notice, .. }
-                if notice.worker_page.as_ref().is_some_and(|shown| {
-                    shown.agent_id == page.agent_id && shown.title == page.title
-                }))
+                if notice.sign_in.as_ref().is_some_and(|shown| shown.id == card.id))
             })?;
             Some((position, part))
         });
@@ -2803,7 +3095,7 @@ impl Fold {
             return false;
         };
         if let Some(ChatPart::AgentNotice { notice, .. }) = held.msg.parts.get_mut(part) {
-            notice.worker_page = Some(page.clone());
+            notice.sign_in = Some(Box::new(card.clone()));
         }
         held.touch_part(part);
         self.main.touch(position);
@@ -2870,14 +3162,14 @@ impl Fold {
         true
     }
 
-    /// The person removed a rule kept from their words: its line in the chat says so, rather
-    /// than a new line. Answers whether the chat held that line.
-    fn kept_rule_undone(&mut self, undone: &KeptRule, title: &str) -> bool {
+    /// The person removed or re-scoped a rule/fact kept from their words: its line in the chat
+    /// updates in place rather than appending a new line. Answers whether the chat held that line.
+    fn kept_rule_updated(&mut self, updated: &KeptRule, title: &str) -> bool {
         let found = (self.main.rows.iter().enumerate().rev()).find_map(|(position, held)| {
             let part = held.msg.parts.iter().position(|part| {
                 matches!(part, ChatPart::AgentNotice { notice, .. }
                 if notice.rule.as_ref().is_some_and(|rule| {
-                    (&rule.project, rule.id) == (&undone.project, undone.id) && !rule.undone
+                    (&rule.project, rule.id) == (&updated.project, updated.id) && !rule.undone
                 }))
             })?;
             Some((position, part))
@@ -2890,7 +3182,11 @@ impl Fold {
         };
         if let Some(ChatPart::AgentNotice { notice, .. }) = held.msg.parts.get_mut(part) {
             if let Some(rule) = notice.rule.as_mut() {
-                rule.undone = true;
+                rule.undone = updated.undone;
+                rule.store = updated.store;
+                rule.org = updated.org.clone();
+                rule.waiting = updated.waiting;
+                rule.sensitive = updated.sensitive;
                 notice.title = title.to_owned();
             }
         }
@@ -2958,7 +3254,9 @@ impl Fold {
                         false,
                     );
                 }
-                false => self.push_between(index, at, |id| ChatPart::AgentNotice { id, notice }),
+                false => {
+                    self.push_between(index, at, |id| ChatPart::AgentNotice { id, notice });
+                }
             }
         }
     }
@@ -2968,6 +3266,7 @@ impl Fold {
     fn end_turn(&mut self, stop_reason: Option<StopReason>, at: u64) {
         let was_running = self.head.running;
         self.settle_transcript(&None, at, false);
+        self.prefix_bare_agents();
         self.place_decided();
         if was_running {
             if let Some(last) = self
@@ -2976,8 +3275,9 @@ impl Fold {
                 .last_mut()
                 .filter(|row| row.msg.role == ChatRole::Assistant)
             {
-                drop_said_nothing(last);
+                last.drop_said_nothing();
                 last.msg.ended_at = Some(at);
+                last.finished = stop_reason == Some(StopReason::EndTurn);
                 last.set("endedAt");
                 let position = self.main.rows.len() - 1;
                 self.main.touch(position);
@@ -3009,6 +3309,295 @@ impl Fold {
         }
     }
 
+    fn note_reached(&mut self, call: &sikemux_view::chat::ToolCall, raw: &Map<String, Value>) {
+        let args = row::arguments(call.raw_input.as_ref());
+        let tool = tools::sikemux_tool_of(&call.title, call.raw_input.as_ref(), &args);
+        if matches!(tool.as_ref(), "agent_spawn" | "agent_send") {
+            for target in call.row.target.split(',') {
+                if let Some(rest) = target.trim().strip_prefix('@') {
+                    let name = rest.split_once(" on ").map_or(rest, |(name, _)| name);
+                    if !name.is_empty() && name != "Chief" {
+                        self.reached_agents.insert(name.to_owned());
+                    }
+                }
+            }
+        }
+        for name in tools::reached_agent_names(raw) {
+            if name != "Chief" {
+                self.reached_agents.insert(name);
+            }
+        }
+    }
+
+    /// Prefixes bare names of agents this chat itself started or messaged in the assistant
+    /// replies of the finished turn, outside code and links, so every client draws their pill.
+    fn prefix_bare_agents(&mut self) {
+        let mut names: Vec<String> = self.reached_agents.iter().cloned().collect();
+        if let Some(agents) = &self.agents {
+            for name in agents.started_names() {
+                if name != "Chief" && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        if names.is_empty() {
+            return;
+        }
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let start = (self
+            .main
+            .rows
+            .iter()
+            .rposition(|row| row.msg.role == ChatRole::User))
+        .map_or(0, |at| at + 1);
+        let mut first_changed = None;
+        for pos in start..self.main.rows.len() {
+            let Some(row) = self.main.rows.get_mut(pos) else {
+                continue;
+            };
+            if row.msg.role != ChatRole::Assistant || row.local {
+                continue;
+            }
+            let mut changed = Vec::new();
+            for (part, held) in row.msg.parts.iter_mut().enumerate() {
+                let ChatPart::Text { text, .. } = held else {
+                    continue;
+                };
+                if let Some(rewritten) = sikemux_markdown::prefix_bare_names(text, &refs) {
+                    *text = rewritten;
+                    changed.push(part);
+                }
+            }
+            if !changed.is_empty() {
+                row.msg.named.clear();
+                for side in &mut row.sides {
+                    side.named_scanned = 0;
+                }
+                for part in changed {
+                    row.touch_part(part);
+                }
+                self.main.touch(pos);
+                first_changed.get_or_insert(pos);
+            }
+        }
+        if let Some(first) = first_changed {
+            self.note_main_change(&None, first);
+        }
+    }
+
+    /// Resolves every `@name` in dirty assistant rows against this project's open and closed
+    /// agents so pills keep drawing and opening their chats even after an agent closes.
+    fn resolve_named(&mut self) {
+        let Some(agents) = self.agents.clone() else {
+            return;
+        };
+        let touched = self.main.touched.clone();
+        for id in &touched {
+            let Some(pos) = self.main.position(id) else {
+                continue;
+            };
+            let Some(row) = self.main.rows.get_mut(pos) else {
+                continue;
+            };
+            if !row.msg.letters.is_empty() {
+                let mut changed = false;
+                for letter in &row.msg.letters {
+                    for text in [letter.question.as_str(), letter.text.as_str()] {
+                        if !text.contains('@') {
+                            continue;
+                        }
+                        for word in at_words(text) {
+                            if row
+                                .msg
+                                .named
+                                .iter()
+                                .any(|agent| agent.name.eq_ignore_ascii_case(word))
+                            {
+                                continue;
+                            }
+                            if let Some(agent) = agents.mention(word) {
+                                if !row.msg.named.contains(&agent) {
+                                    row.msg.named.push(agent);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    row.set("named");
+                    self.main.touch(pos);
+                }
+                continue;
+            }
+            if row.msg.role != ChatRole::Assistant || row.local {
+                continue;
+            }
+            let streaming = row.msg.ended_at.is_none();
+            let part_count = row.msg.parts.len();
+            let mut changed = false;
+            for (at, (part, side)) in row.msg.parts.iter().zip(row.sides.iter_mut()).enumerate() {
+                match part {
+                    ChatPart::Text { text, .. } => {
+                        if side.named_scanned > text.len() {
+                            side.named_scanned = 0;
+                        }
+                        if side.named_scanned == text.len() {
+                            continue;
+                        }
+                        let Some(slice) = text.get(side.named_scanned..) else {
+                            continue;
+                        };
+                        side.named_scanned = if streaming && at + 1 == part_count {
+                            trailing_at_start(text).unwrap_or(text.len())
+                        } else {
+                            text.len()
+                        };
+                        if !slice.contains('@') {
+                            continue;
+                        }
+                        for word in at_words(slice) {
+                            if row
+                                .msg
+                                .named
+                                .iter()
+                                .any(|agent| agent.name.eq_ignore_ascii_case(word))
+                            {
+                                continue;
+                            }
+                            if let Some(agent) = agents.mention(word) {
+                                if !row.msg.named.contains(&agent) {
+                                    row.msg.named.push(agent);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    ChatPart::Tool { tool, .. } if !tool.row.agents.is_empty() => {
+                        for word in tool
+                            .row
+                            .target
+                            .split(", ")
+                            .map(|name| name.trim_start_matches('@'))
+                            .filter(|name| !name.is_empty())
+                        {
+                            if row
+                                .msg
+                                .named
+                                .iter()
+                                .any(|agent| agent.name.eq_ignore_ascii_case(word))
+                            {
+                                continue;
+                            }
+                            if let Some(agent) = agents.mention(word) {
+                                if !row.msg.named.contains(&agent) {
+                                    row.msg.named.push(agent);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if changed {
+                row.set("named");
+                self.main.touch(pos);
+            }
+        }
+    }
+
+    fn resolve_named_all(&mut self) {
+        let Some(agents) = self.agents.clone() else {
+            return;
+        };
+        for pos in 0..self.main.rows.len() {
+            let Some(row) = self.main.rows.get_mut(pos) else {
+                continue;
+            };
+            if !row.msg.letters.is_empty() {
+                let mut changed = false;
+                for letter in &row.msg.letters {
+                    for text in [letter.question.as_str(), letter.text.as_str()] {
+                        if !text.contains('@') {
+                            continue;
+                        }
+                        for word in at_words(text) {
+                            if row
+                                .msg
+                                .named
+                                .iter()
+                                .any(|agent| agent.name.eq_ignore_ascii_case(word))
+                            {
+                                continue;
+                            }
+                            if let Some(agent) = agents.mention(word) {
+                                if !row.msg.named.contains(&agent) {
+                                    row.msg.named.push(agent);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    row.set("named");
+                    self.main.touch(pos);
+                }
+                continue;
+            }
+            if row.msg.role != ChatRole::Assistant || row.local {
+                continue;
+            }
+            let streaming = row.msg.ended_at.is_none();
+            let part_count = row.msg.parts.len();
+            let mut mentioned = Vec::new();
+            let mut seen = HashSet::new();
+            for (at, (part, side)) in row.msg.parts.iter().zip(row.sides.iter_mut()).enumerate() {
+                match part {
+                    ChatPart::Text { text, .. } => {
+                        side.named_scanned = if streaming && at + 1 == part_count {
+                            trailing_at_start(text).unwrap_or(text.len())
+                        } else {
+                            text.len()
+                        };
+                        if !text.contains('@') {
+                            continue;
+                        }
+                        for word in at_words(text) {
+                            if seen.insert(word) {
+                                if let Some(agent) = agents.mention(word) {
+                                    mentioned.push(agent);
+                                }
+                            }
+                        }
+                    }
+                    ChatPart::Tool { tool, .. } if !tool.row.agents.is_empty() => {
+                        for word in tool
+                            .row
+                            .target
+                            .split(", ")
+                            .map(|name| name.trim_start_matches('@'))
+                            .filter(|name| !name.is_empty())
+                        {
+                            if seen.insert(word) {
+                                if let Some(agent) = agents.mention(word) {
+                                    mentioned.push(agent);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if row.msg.named != mentioned {
+                row.msg.named = mentioned;
+                row.set("named");
+                self.main.touch(pos);
+            }
+        }
+    }
+
     pub fn tool_detail(&self, tool_call_id: &str) -> Option<ToolDetail> {
         self.details.get(tool_call_id).cloned()
     }
@@ -3022,6 +3611,23 @@ impl Fold {
             .map(|row| restored_parts(&row.msg))
             .unwrap_or_default()
     }
+}
+
+fn trailing_at_start(text: &str) -> Option<usize> {
+    let trimmed = text.trim_end_matches(char::is_alphanumeric);
+    trimmed.strip_suffix('@').map(str::len)
+}
+
+/// The `@Word` tokens in `text`, without their leading `@`.
+fn at_words(text: &str) -> impl Iterator<Item = &str> {
+    text.match_indices('@').filter_map(|(at, _)| {
+        let rest = text.get(at + 1..)?;
+        let end = rest
+            .find(|ch: char| !ch.is_alphanumeric())
+            .unwrap_or(rest.len());
+        let word = rest.get(..end)?;
+        (word.chars().count() >= 2).then_some(word)
+    })
 }
 
 /// What the person wrote in a prompt of `text` sent with the files at `paths`, as their row in
@@ -3047,6 +3653,7 @@ pub fn call_answered(text: &str, paths: &[String]) -> Option<AgentLetter> {
 
 fn sent_row(text: &str, paths: &[String]) -> Row {
     let mut row = Row::new(String::new(), ChatRole::User, 0);
+    row.local = true;
     row.msg.attachments = paths.to_vec();
     row.raw.push(ChatPart::Text {
         id: String::new(),
@@ -3058,22 +3665,6 @@ fn sent_row(text: &str, paths: &[String]) -> Row {
     row
 }
 
-/// A turn's last text that says nothing goes, and the row goes out again whole.
-/// An agent whose answer is sent to its lead ends on a lone dash to send nothing,
-/// and markdown would draw that dash as an empty bullet.
-fn drop_said_nothing(row: &mut Row) {
-    let Some(ChatPart::Text { text, .. }) = row.msg.parts.last() else {
-        return;
-    };
-    if !matches!(text.trim(), "" | "-") {
-        return;
-    }
-    row.msg.parts.pop();
-    row.sides.pop();
-    row.parts.clear();
-    row.fresh = true;
-}
-
 fn answer_in(row: &Row) -> Option<&AgentLetter> {
     (row.msg.letters.iter()).find(|letter| letter.kind == LetterKind::Answer)
 }
@@ -3083,6 +3674,7 @@ fn answer_in(row: &Row) -> Option<&AgentLetter> {
 /// are read out. A row read again goes out whole.
 fn read_sent(row: &mut Row, commands: &[ChatCommandInfo]) {
     let mut context = row.sent_context.clone();
+    let mut linked = Vec::new();
     let mut parts = Vec::new();
     for part in &row.raw {
         match part {
@@ -3100,8 +3692,13 @@ fn read_sent(row: &mut Row, commands: &[ChatCommandInfo]) {
                 context.push(sent.with_text(resource.text.as_deref().unwrap_or_default()));
             }
             ChatPart::Text { text, .. } => {
-                let (rest, found) = prompt::split_sent_context(text);
+                let (mut rest, found) = prompt::split_sent_context(text);
                 context.extend(found);
+                if !row.local {
+                    let (said, paths) = prompt::split_file_links(&rest);
+                    rest = said;
+                    linked.extend(paths);
+                }
                 if !rest.is_empty() {
                     parts.push(ChatPart::Text {
                         id: String::new(),
@@ -3121,6 +3718,9 @@ fn read_sent(row: &mut Row, commands: &[ChatCommandInfo]) {
             _ => "",
         })
         .collect();
+    if !row.local {
+        row.msg.attachments = linked;
+    }
     let commands: Vec<String> = (commands.iter())
         .map(|command| command.name.clone())
         .collect();
@@ -3144,17 +3744,13 @@ fn read_sent(row: &mut Row, commands: &[ChatCommandInfo]) {
     let only_text = parts
         .iter()
         .all(|part| matches!(part, ChatPart::Text { .. }));
-    let (lettered, linked) = prompt::split_trailing_file_links(&whole);
     let mut letters = only_text
-        .then(|| prompt::agent_letters(lettered))
+        .then(|| prompt::agent_letters(&whole))
         .flatten()
         .unwrap_or_default();
     let answer = (letters.iter_mut()).find(|letter| letter.kind == LetterKind::Answer);
     if let Some(answer) = answer.filter(|answer| answer.attachments.is_empty()) {
-        answer.attachments = match row.msg.attachments.is_empty() {
-            true => linked,
-            false => row.msg.attachments.clone(),
-        };
+        answer.attachments = row.msg.attachments.clone();
         answer.text = prompt::without_image_tags(&answer.text, answer.attachments.len());
     }
     for (at, part) in parts.iter_mut().enumerate() {
@@ -3169,4 +3765,18 @@ fn read_sent(row: &mut Row, commands: &[ChatCommandInfo]) {
     row.msg.context = context;
     row.msg.letters = letters;
     row.fresh = true;
+}
+
+pub(crate) fn trailing_open_part(parts: &[ChatPart]) -> Option<usize> {
+    let index = parts.iter().rposition(|part| {
+        !matches!(
+            part,
+            ChatPart::Notice { .. } | ChatPart::Tasks { .. } | ChatPart::AgentNotice { .. }
+        )
+    })?;
+    matches!(
+        parts.get(index),
+        Some(ChatPart::Text { .. } | ChatPart::Thought { .. })
+    )
+    .then_some(index)
 }

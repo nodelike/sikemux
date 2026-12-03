@@ -1,8 +1,6 @@
 use crate::ui::keyed::{self, KeyedRows};
 use crate::ui::Clicks;
 use crate::workbench::actions;
-use sikemux_view::layout::At;
-use sikemux_view::layout::OpenTab;
 use sikemux_view::prefs::PreferenceChange;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -11,6 +9,7 @@ use std::time::Duration;
 use gpui_kit::component::button::{Button as KitButton, ButtonVariants};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     div, px, Anchor, AnyElement, App, ClickEvent, Context, Div, DragMoveEvent, Entity, FontWeight,
     InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
@@ -19,7 +18,7 @@ use gpui_kit::{
 use sikemux_calls::hosts::Found as HostFound;
 use sikemux_calls::hosts::HostRow;
 use sikemux_calls::hosts::Reach as HostReach;
-use sikemux_view::device::AccountInfo;
+use sikemux_view::device::{AccountInfo, AccountOrg};
 use sikemux_view::host_stats::AlertLevel;
 use sikemux_view::layout::PaneKind;
 use sikemux_view::prefs::{Preferences, ProjectSort, TabRailPage, TabRailScope};
@@ -32,8 +31,8 @@ use crate::hosts::install_pane::{SetUp, Words};
 use crate::hosts::HostChoice;
 use crate::icons::Icon;
 use crate::theme::{
-    radius_1, radius_2, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_4, TEXT_2XS,
-    TEXT_3XS, TEXT_SM, TEXT_XS, TEXT_XS_H,
+    radius_1, radius_2, radius_3, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_4,
+    TEXT_2XS, TEXT_3XS, TEXT_SM, TEXT_XS, TEXT_XS_H,
 };
 use crate::ui::{Button, Group, IconButton, Row, Tone, Variant};
 use crate::workbench::{Strip, Workbench};
@@ -126,8 +125,10 @@ impl Rails {
             all_harnesses: false,
             tag: None,
             folded_teams: HashSet::new(),
+            folded_teams_rev: 0,
             folded_groups: Vec::new(),
             seen: Default::default(),
+            derived: Default::default(),
             scroll,
             glide: Default::default(),
             frame: Rc::default(),
@@ -197,10 +198,12 @@ pub struct Rails {
     pub(crate) tag: Option<String>,
     /// The leads whose teams the agent rail folds away.
     pub(crate) folded_teams: std::collections::HashSet<String>,
+    pub(crate) folded_teams_rev: u64,
     /// The rail groups folded away, by key, such as `pinned`.
     pub(crate) folded_groups: Vec<String>,
     /// The agent rows the rail drew last, for telling the rows that have just arrived.
     pub(crate) seen: std::cell::RefCell<crate::agents::RailSeen>,
+    pub(crate) derived: std::cell::RefCell<Option<crate::agents::DerivedAgents>>,
     /// The tab rail's list of agents and chats, whose foot brings older chats into view.
     pub(crate) scroll: gpui_kit::ScrollHandle,
     /// Where the rail's agent rows were drawn, for the chosen surface to glide between them.
@@ -224,6 +227,7 @@ pub fn side_rail(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoEle
     let listed = bench.folded();
     let projects: Vec<_> = (listed.iter())
         .filter(|folded| space.is_none_or(|space| bench.space_of(folded) == Some(&space.id)))
+        .filter(|folded| !bench.left_off_rail(folded))
         .map(|folded| project_tree(bench, folded, cx).into_any_element())
         .collect();
     let empty = match space {
@@ -294,37 +298,10 @@ pub fn side_rail(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoEle
                         ))
                         .child(this_host(bench, cx))
                         .children(hosts(bench, cx)),
-                )
-                .child(
-                    Group::new(t!("Mods"), t!("no mods"))
-                        .actions(actions(
-                            None,
-                            [IconButton::new(
-                                "add-mod",
-                                Icon::Plus,
-                                t!("Make a mod with an agent"),
-                            )
-                            .on_click(cx.listener(|bench, _, _, cx| bench.ask_for_mod(None, cx)))],
-                            cx,
-                        ))
-                        .children(mods(bench, cx)),
-                )
-                .child(
-                    Group::new(t!("Terminals"), t!("no terminals"))
-                        .actions(actions(
-                            None,
-                            [
-                                IconButton::new("add-terminal", Icon::Plus, t!("New terminal"))
-                                    .on_click(
-                                        cx.listener(|bench, _, _, cx| bench.new_loose_terminal(cx)),
-                                    ),
-                            ],
-                            cx,
-                        ))
-                        .children(terminals(bench, cx)),
                 ),
         )
         .children(crate::updates::rail_chip(bench, cx))
+        .children(add_account_bar(bench, cx))
         .child(account(bench, cx))
 }
 
@@ -354,10 +331,14 @@ pub(crate) fn project_glyph(size: f32, cx: &App) -> gpui_kit::Svg {
     ui::icon(Icon::Folder, size).text_color(Tokens::get(cx).live)
 }
 
-/// The laptop a host's row is marked with: a linked host's colour, else an SSH one's.
-pub(crate) fn host_glyph(size: f32, linked: bool, cx: &App) -> gpui_kit::Svg {
-    let t = Tokens::get(cx);
-    ui::icon(Icon::Laptop, size).text_color(if linked { t.host } else { t.ssh })
+/// The host icon a host's row is marked with: a linked host's colour, else an SSH one's.
+pub(crate) fn host_glyph(
+    size: f32,
+    kind: sikemux_view::device::HostKind,
+    linked: bool,
+    cx: &App,
+) -> gpui_kit::Svg {
+    crate::hosts::host_glyph(size, kind, linked, cx)
 }
 
 fn this_host(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
@@ -370,9 +351,12 @@ fn this_host(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement
     let row = Row::new("this-host", t!("This host"))
         .mark(
             16.,
-            ui::icon(Icon::Laptop, crate::theme::ROW_GLYPH)
-                .text_color(t.text_secondary)
-                .group_hover(ui::ROW, move |style| style.text_color(t.text_primary)),
+            ui::icon(
+                crate::hosts::host_icon(bench.this_host_kind()),
+                crate::theme::ROW_GLYPH,
+            )
+            .text_color(t.text_secondary)
+            .group_hover(ui::ROW, move |style| style.text_color(t.text_primary)),
         )
         .quiet()
         .chosen(
@@ -433,9 +417,9 @@ pub(crate) fn this_host_menu(
     }
 }
 
-/// A host's row with its menu on a right-click and on a ⋯ that shows while the pointer is
-/// over the row, as main's host rows have it.
-fn with_menu(
+/// A row with its menu on a right-click and on a ⋯ that shows while the pointer is over the
+/// row.
+pub(crate) fn with_menu(
     id: SharedString,
     menu: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
     row: Row,
@@ -447,11 +431,11 @@ fn with_menu(
     div()
         .id(id.clone())
         .relative()
-        .group(HOST_ROW)
+        .group(MENU_ROW)
         .context_menu(ui::menu(move |popup, window, cx| menu(popup, window, cx)))
-        .child(row.hover_padding(HOST_ROW, 32.))
+        .child(row.hover_padding(MENU_ROW, 32.))
         .child(
-            ui::hover_actions(HOST_ROW).top_0().bottom_0().child(
+            ui::hover_actions(MENU_ROW).top_0().bottom_0().child(
                 KitButton::new(SharedString::from(format!("{id}-more")))
                     .ghost()
                     .compact()
@@ -468,7 +452,7 @@ fn with_menu(
 }
 
 /// The hover group of a host's row, whose ⋯ shows on hover.
-const HOST_ROW: &str = "host-row";
+const MENU_ROW: &str = "menu-row";
 
 /// "Require approval for new devices" on `host`, this one when none, ticked while it does.
 fn approval_item(
@@ -569,7 +553,17 @@ fn hosts(bench: &Workbench, cx: &mut Context<Workbench>) -> Vec<AnyElement> {
                         bench.choose_host(crate::hosts::HostChoice::Account(key.clone()), cx)
                     }))
                 })
-                .mark(16., host_glyph(crate::theme::ROW_GLYPH, linked, cx))
+                .mark(
+                    16.,
+                    host_glyph(
+                        crate::theme::ROW_GLYPH,
+                        host.id
+                            .as_deref()
+                            .map_or(host.kind, |key| bench.host_kind_by_key(key)),
+                        linked,
+                        cx,
+                    ),
+                )
                 .quiet()
                 .when_some(
                     {
@@ -806,110 +800,6 @@ pub(crate) fn account_host_menu(
     )
 }
 
-/// The mods of the host in front that show in the project in front, each opening in a tab of its
-/// own, with the few words its page shows beside its name.
-fn mods(bench: &Workbench, cx: &mut Context<Workbench>) -> Vec<AnyElement> {
-    let ink = Tokens::get(cx).text_secondary;
-    let front = bench
-        .tab()
-        .and_then(|tab| tabs::first_view(&tab.pane))
-        .filter(|(kind, _)| *kind == PaneKind::Mod)
-        .map(|(_, target)| target.clone());
-    let settings_open = bench.settings.read(cx).is_open();
-    let project = bench.project().map(|project| project.name.clone());
-    bench
-        .mods_here()
-        .map(|shown| {
-            let (id, name) = (shown.id.clone(), shown.name.clone());
-            let row = Row::new(SharedString::from(format!("mod-{id}")), name.clone())
-                .mark(16., ui::picture(crate::mods::icon(shown), 13., ink))
-                .quiet()
-                .chosen(!settings_open && front.as_ref() == Some(&id))
-                .when_some(shown.badge.clone(), |row, badge| row.detail(badge))
-                .when(shown.problem.is_some(), |row| {
-                    row.status(Some(ui::dot(Tone::Failed, cx)))
-                })
-                .when(shown.problem.is_none() && shown.note.is_some(), |row| {
-                    row.status(Some(ui::dot(Tone::Pending, cx)))
-                })
-                .on_click(cx.listener(move |bench, _, _, _| bench.open_mod(&id, &name)));
-            let (bench, shown, project) = (cx.weak_entity(), shown.clone(), project.clone());
-            with_menu(
-                SharedString::from(format!("mod-{}-menu", shown.id)),
-                move |popup, _, _| {
-                    let pinned = shown.project.is_some();
-                    let pin = match (pinned, &project) {
-                        (true, _) => t!("Show in every project").to_owned(),
-                        (false, Some(project)) => t!("Show only in {project}", project = project),
-                        (false, None) => t!("Show only in this project").to_owned(),
-                    };
-                    let (pinning, editing, removing) =
-                        (bench.clone(), bench.clone(), bench.clone());
-                    let (id, edited, removed) = (shown.id.clone(), shown.clone(), shown.clone());
-                    popup
-                        .item(
-                            PopupMenuItem::new(pin)
-                                .icon(Icon::Pin)
-                                .on_click(move |_, _, cx| {
-                                    let _ =
-                                        pinning.update(cx, |bench, _| bench.pin_mod(&id, pinned));
-                                }),
-                        )
-                        .item(
-                            PopupMenuItem::new(t!("Edit with an agent"))
-                                .icon(Icon::Sparkle)
-                                .on_click(move |_, _, cx| {
-                                    let edited = Some(edited.clone());
-                                    let _ = editing
-                                        .update(cx, |bench, cx| bench.ask_for_mod(edited, cx));
-                                }),
-                        )
-                        .separator()
-                        .item(PopupMenuItem::new(t!("Remove")).icon(Icon::Trash).on_click(
-                            move |_, _, cx| {
-                                let _ =
-                                    removing.update(cx, |bench, cx| bench.remove_mod(&removed, cx));
-                            },
-                        ))
-                },
-                row,
-                cx,
-            )
-        })
-        .collect()
-}
-
-/// Terminals started outside every project, each opening in the terminals' strip.
-fn terminals(bench: &Workbench, cx: &mut Context<Workbench>) -> Vec<AnyElement> {
-    let live = Tokens::get(cx).live;
-    let front = (bench.strip() == Some(Strip::Terminals))
-        .then(|| bench.tab().and_then(|tab| tabs::first_view(&tab.pane)))
-        .flatten()
-        .filter(|(kind, _)| *kind == PaneKind::Terminal)
-        .map(|(_, target)| target.clone());
-    bench
-        .loose_terminals()
-        .into_iter()
-        .map(|session| {
-            let id = session.id.to_string();
-            let name = session.rail_name.clone().unwrap_or_default();
-            let row = Row::new(SharedString::from(format!("terminal-{id}")), name.clone())
-                .chosen(!bench.settings.read(cx).is_open() && front.as_ref() == Some(&id))
-                .on_click(cx.listener(move |bench, _, _, _| {
-                    bench.open_here(OpenTab::new(
-                        At::terminals(),
-                        PaneKind::Terminal,
-                        id.clone(),
-                    ));
-                }))
-                .mark(16., ui::icon(Icon::Terminal, 13.).text_color(live))
-                .quiet();
-            let keyed = bench.rails.keyed(Rail::Side);
-            keyed.row(format!("terminal-{}", session.id), name, row, cx)
-        })
-        .collect()
-}
-
 fn masthead(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
     let t = Tokens::get(cx).clone();
     let (release, channel) = split_version(&bench.connection.version);
@@ -1066,6 +956,17 @@ fn project_tree(
         Some(shared) => ui::org_mark(&shared.name, &shared.org, 14.).into_any_element(),
         None => project_glyph(13., cx).into_any_element(),
     };
+    let status = rollup(bench, folded, cx);
+    let copy_note = crate::copies::copy_note(bench, folded, cx);
+    let clone_note = crate::copies::clone_note(bench, folded, cx);
+    let where_held = crate::copies::where_held(bench, folded, cx);
+    let faces_budget = project_faces_budget(
+        bench.rail_width(Rail::Side),
+        status.is_some(),
+        copy_note.is_some(),
+        clone_note.is_some(),
+        where_held.as_ref().map_or(0., |(_, width)| *width),
+    );
     let go = {
         let (front, identity) = (front, folded.identity.clone());
         cx.listener(move |bench, _, _, cx| {
@@ -1086,11 +987,11 @@ fn project_tree(
     .padding_right(4.)
     .when(close.is_some(), |row| row.hover_padding(PROJECT_ROW, 28.))
     .on_click(go)
-    .child(faces(&agents, cx))
-    .children(crate::copies::copy_note(bench, folded, cx))
-    .children(crate::copies::clone_note(bench, folded, cx))
-    .children(crate::copies::where_held(folded, cx))
-    .status(rollup(bench, folded, cx))
+    .children(faces(&agents, faces_budget, cx))
+    .children(copy_note)
+    .children(clone_note)
+    .children(where_held.map(|(badge, _)| badge))
+    .status(status)
     .into_any_element();
     let row = crate::drag::project(
         row,
@@ -1117,8 +1018,8 @@ fn project_tree(
     })
 }
 
-/// The surface the project tree lights: the tab rail's page while it is open, unless the
-/// tab in front is a surface the tab rail has no page for, such as Git.
+/// The surface the project tree lights: the tab rail's page while it is open, unless it
+/// lists no surface or the tab in front is a surface the tab rail has no page for, such as Git.
 fn lit_surface(bench: &Workbench) -> Option<PaneKind> {
     let front = bench
         .tab()
@@ -1128,7 +1029,7 @@ fn lit_surface(bench: &Workbench) -> Option<PaneKind> {
     if !(bench.rails.tab_open && paged) {
         return front;
     }
-    Some(crate::pane_kind::listed_on(bench.rails.page))
+    crate::pane_kind::listed_on(bench.rails.page).or(front)
 }
 
 /// The hover group of a project's row, whose × shows on hover.
@@ -1145,11 +1046,18 @@ fn project_menu(
     let bench_entity = cx.weak_entity();
     let front = bench.front_copy(folded).cloned();
     let own = (folded.own.as_ref()).map(|own| own.id.clone());
-    let clones: Vec<String> = (folded.own.iter().chain(&folded.clones))
-        .map(|project| project.id.clone())
-        .collect();
+    let clones: Vec<String> = folded.here().map(|project| project.id.clone()).collect();
     let identity = folded.identity.clone();
-    let current = bench.space_of(folded).map(str::to_owned);
+    let chosen = (bench.space_of(folded))
+        .filter(|_| {
+            folded.own.is_none()
+                || (folded.here()).any(|project| project.space.is_some() && !project.space_followed)
+        })
+        .map(str::to_owned);
+    let unchosen = bench.this_view().map_or_else(
+        || t!("No Space").into(),
+        |view| crate::space_editor::unchosen_label(&view.workspace, folded.here()),
+    );
     let copies = crate::copies::copy_menu(bench, folded, cx);
     let spaces: Vec<(String, String, Option<Icon>)> =
         bench.this_view().map_or(Vec::new(), |view| {
@@ -1176,8 +1084,8 @@ fn project_menu(
             Some(front) => {
                 let front = front.clone();
                 popup.item(
-                    PopupMenuItem::new(t!("Playbook"))
-                        .icon(Icon::Book)
+                    PopupMenuItem::new(t!("Project Home"))
+                        .icon(Icon::Home)
                         .on_click(act(Rc::new(move |bench: &mut Workbench| {
                             bench.open_copy_settings(&front)
                         }))),
@@ -1210,7 +1118,7 @@ fn project_menu(
         popup = popup.separator();
         for (space, name, glyph) in &spaces {
             let mut item = PopupMenuItem::new(name.clone())
-                .checked(current.as_ref() == Some(space))
+                .checked(chosen.as_ref() == Some(space))
                 .on_click(move_to(Some(space.clone())));
             if let Some(glyph) = glyph {
                 item = item.icon(*glyph);
@@ -1231,76 +1139,237 @@ fn project_menu(
             );
         }
         popup.separator().item(
-            PopupMenuItem::new(t!("No Space"))
+            PopupMenuItem::new(unchosen.clone())
                 .icon(Icon::Move)
-                .checked(current.is_none())
+                .checked(chosen.is_none())
                 .on_click(move_to(None)),
         )
     }
 }
 
-/// Up to five agents' faces, each overlapping the one before by 6px, then how many more.
-fn faces(agents: &[AgentRow], cx: &App) -> impl IntoElement {
-    let shown = agents.len().min(5);
-    let more = agents.len() - shown;
-    let t = Tokens::get(cx);
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(3.))
-        .child(
-            div()
-                .relative()
-                .flex_none()
-                .h(px(20.))
-                .w(px(if shown == 0 {
-                    0.
-                } else {
-                    20. + 14. * (shown - 1) as f32
-                }))
-                .children(agents.iter().take(shown).enumerate().map(|(index, agent)| {
-                    ui::mark_box(20., agent.mark(20., cx))
-                        .absolute()
-                        .left(px(14. * index as f32))
-                })),
-        )
-        .when(more > 0, |faces| {
-            faces.child(
-                ui::text(format!("+{more}"), TEXT_3XS, FontWeight::MEDIUM)
-                    .font_features(crate::theme::tabular())
-                    .text_color(t.text_tertiary),
-            )
-        })
+const FACE_SIZE: f32 = 20.;
+const FACE_STEP: f32 = 14.;
+const CHIEF_FACE_STEP: f32 = 18.;
+const MAX_PROJECT_FACES: usize = 5;
+const MIN_PROJECT_TITLE_WIDTH: f32 = 76.;
+
+fn face_step(prev_chief: bool, curr_chief: bool) -> f32 {
+    if prev_chief || curr_chief {
+        CHIEF_FACE_STEP
+    } else {
+        FACE_STEP
+    }
 }
 
-/// How a project's open agents stand together on every host that holds it: amber while the core
-/// says it needs the person, else as each core rolls its agents up; none while all are idle.
+fn faces_stack_width(agents: &[AgentRow], shown: usize) -> f32 {
+    let mut prev_chief: Option<bool> = None;
+    let mut width = 0.;
+    for agent in agents.iter().take(shown) {
+        width = match prev_chief {
+            Some(prev) => width + face_step(prev, agent.chief),
+            None => FACE_SIZE,
+        };
+        prev_chief = Some(agent.chief);
+    }
+    width
+}
+
+fn faces_more_width(more: usize) -> f32 {
+    if more == 0 {
+        return 0.;
+    }
+    let digits = (more.checked_ilog10().unwrap_or(0) + 1) as f32;
+    3. + 6.5 * (1. + digits)
+}
+
+fn project_faces_budget(
+    rail_width: f32,
+    has_status: bool,
+    has_copy_note: bool,
+    has_clone_note: bool,
+    where_held_width: f32,
+) -> f32 {
+    let row_width = (rail_width - 20.).max(0.);
+    let left = 6. + 16. + 8.;
+    let right = if has_status { 28. } else { 4. };
+    let mut reserved = left + right + MIN_PROJECT_TITLE_WIDTH;
+    if has_copy_note {
+        reserved += 8. + 72.;
+    }
+    if has_clone_note {
+        reserved += 8. + 72.;
+    }
+    if where_held_width > 0. {
+        reserved += 8. + where_held_width;
+    }
+    (row_width - reserved - 8.).max(0.)
+}
+
+fn visible_faces(agents: &[AgentRow], max_width: f32) -> usize {
+    let cap = agents.len().min(MAX_PROJECT_FACES);
+    for shown in (1..=cap).rev() {
+        let width =
+            faces_stack_width(agents, shown) + faces_more_width(agents.len().saturating_sub(shown));
+        if width <= max_width {
+            return shown;
+        }
+    }
+    0
+}
+
+/// Up to five agents' faces, trimmed to keep the project name readable; `@Chief`'s bare mark
+/// stays clear of neighboring faces while other faces overlap by 6px.
+fn faces(agents: &[AgentRow], max_width: f32, cx: &App) -> Option<AnyElement> {
+    let shown = visible_faces(agents, max_width);
+    if shown == 0 {
+        return None;
+    }
+    let more = agents.len().saturating_sub(shown);
+    let t = Tokens::get(cx);
+    let mut x = 0.;
+    let mut prev_chief: Option<bool> = None;
+    let mut marks = Vec::with_capacity(shown);
+    for agent in agents.iter().take(shown) {
+        if let Some(prev) = prev_chief {
+            x += face_step(prev, agent.chief);
+        }
+        prev_chief = Some(agent.chief);
+        marks.push(
+            ui::mark_box(FACE_SIZE, agent.mark(FACE_SIZE, cx))
+                .absolute()
+                .top_0()
+                .left(px(x)),
+        );
+    }
+    Some(
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(3.))
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .h(px(FACE_SIZE))
+                    .w(px(x + FACE_SIZE))
+                    .children(marks),
+            )
+            .when(more > 0, |faces| {
+                faces.child(
+                    ui::text(format!("+{more}"), TEXT_3XS, FontWeight::MEDIUM)
+                        .font_features(crate::theme::tabular())
+                        .text_color(t.text_tertiary),
+                )
+            })
+            .into_any_element(),
+    )
+}
+
+/// How a project's open agents stand together on every host that holds it: at work while any of
+/// them works, else amber while the core says it needs the person, else done; none while all idle.
 fn rollup(bench: &Workbench, folded: &Folded, cx: &App) -> Option<gpui_kit::AnyElement> {
     let key = format!("project:{}", folded.key());
+    let working = (folded.copies.iter()).any(|copy| {
+        bench.view_at(&copy.place).is_some_and(|view| {
+            (view.inbox.projects.get(&copy.project)).is_some_and(|rolled| rolled.working)
+        })
+    });
+    if working {
+        return ui::status_mark(&key, AgentStatus::Working, cx);
+    }
     let needs_you = (folded.copies.iter())
         .filter_map(|copy| bench.project_on(&copy.place, &copy.project))
         .any(|project| project.standing == ProjectStanding::NeedsYou);
     if needs_you {
         return ui::status_mark(&key, AgentStatus::Blocked, cx);
     }
-    let group = (folded.copies.iter())
-        .filter_map(|copy| {
-            let view = bench.view_at(&copy.place)?;
-            Some(view.inbox.projects.get(&copy.project)?.group)
+    let done = (folded.copies.iter()).any(|copy| {
+        bench.view_at(&copy.place).is_some_and(|view| {
+            (view.inbox.projects.get(&copy.project))
+                .is_some_and(|rolled| rolled.group == AgentGroup::Done)
         })
-        .filter(|group| *group != AgentGroup::Blocked)
-        .min();
-    let status = match group {
-        Some(AgentGroup::Working) => AgentStatus::Working,
-        Some(AgentGroup::Done) => AgentStatus::Done,
-        _ => return None,
-    };
-    ui::status_mark(&key, status, cx)
+    });
+    done.then(|| ui::status_mark(&key, AgentStatus::Done, cx))
+        .flatten()
 }
 
-/// The project's surfaces and its Playbook, hung off a spine with a tick to each, the one in
-/// front lit.
+/// Quiet tail on the active project's Changes tree row (`5 ↑2 ↓1`), clicking syncs when ahead/behind.
+fn changes_tail(bench: &Workbench, cx: &Context<Workbench>) -> Option<AnyElement> {
+    let git = bench.project()?.git.as_ref()?;
+    let files = match bench.feeds.in_front().git_status.as_ref() {
+        Some(Ok(status)) => status.files.len() as u32,
+        _ => git.files,
+    };
+    let (ahead, behind) = match bench.feeds.in_front().git_status.as_ref() {
+        Some(Ok(status)) => (
+            u32::try_from(status.ahead).unwrap_or(0),
+            u32::try_from(status.behind).unwrap_or(0),
+        ),
+        _ => (git.ahead, git.behind),
+    };
+    if files == 0 && ahead == 0 && behind == 0 {
+        return None;
+    }
+    let t = Tokens::get(cx).clone();
+    let can_sync = ahead > 0 || behind > 0;
+    let tip = if can_sync {
+        t!("Sync: pull, then push")
+    } else {
+        t!("Open Changes")
+    };
+    Some(
+        div()
+            .id("surface-changes-tail")
+            .ml_auto()
+            .flex_none()
+            .h(px(17.))
+            .px(px(5.))
+            .rounded(radius_1())
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .cursor_pointer()
+            .text_size(crate::theme::ui_text(TEXT_3XS))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.text_tertiary)
+            .hover(move |style| style.bg(t.surface_hover).text_color(t.text_secondary))
+            .tooltip(ui::tooltip(tip))
+            .clicks(cx.listener(move |bench, _, _, cx| {
+                cx.stop_propagation();
+                if can_sync {
+                    bench.sync_git(cx);
+                } else {
+                    bench.open_git(cx);
+                }
+            }))
+            .when(files > 0, |tail| tail.child(files.to_string()))
+            .when(ahead > 0, |tail| {
+                tail.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .text_color(t.live)
+                        .child(ui::icon(Icon::ArrowUp, 9.).text_color(t.live))
+                        .child(ahead.to_string()),
+                )
+            })
+            .when(behind > 0, |tail| {
+                tail.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .text_color(t.warn)
+                        .child(ui::icon(Icon::ArrowDown, 9.).text_color(t.warn))
+                        .child(behind.to_string()),
+                )
+            })
+            .into_any_element(),
+    )
+}
+
+/// The project's surfaces, its pages and its Playbook, hung off a spine with a tick to each, the
+/// one in front lit.
 fn surfaces(
     workbench: &Workbench,
     front: Option<PaneKind>,
@@ -1308,58 +1377,308 @@ fn surfaces(
 ) -> impl IntoElement {
     let keyed = workbench.rails.keyed(Rail::Side);
     let bench = cx.entity().downgrade();
-    let surfaces = crate::pane_kind::SURFACES
-        .into_iter()
-        .enumerate()
-        .map(|(index, surface)| {
-            let (kind, command) = (surface.kind, surface.command);
-            let bench = bench.clone();
-            let row = tree_row(
-                SharedString::from(format!("surface-{index}")),
-                crate::pane_kind::of(kind).icon,
-                surface.label,
-                Some(kind) == front,
-                false,
-                keymap::hint(command, cx),
-                cx,
-            )
-            .clicks(move |_, window, cx| {
-                if let Some(page) = crate::pane_kind::page_of(kind) {
-                    let _ = bench.update(cx, |bench, cx| {
-                        if bench.rails.tab_open {
-                            bench.show_rail_page(page, cx);
-                        }
-                    });
-                }
-                keymap::dispatch(command, window, cx);
-            });
-            keyed.row(
-                format!("surface-{index}"),
-                crate::i18n::tr(surface.label),
-                row,
-                cx,
-            )
+    let mut rows: Vec<AnyElement> = Vec::new();
+    for (index, surface) in crate::pane_kind::SURFACES.into_iter().enumerate() {
+        let (kind, command) = (surface.kind, surface.command);
+        let bench = bench.clone();
+        let git_tail = (kind == PaneKind::Git)
+            .then(|| changes_tail(workbench, cx))
+            .flatten();
+        let keys = if git_tail.is_some() {
+            None
+        } else {
+            keymap::hint(command, cx)
+        };
+        let row = tree_row(
+            SharedString::from(format!("surface-{index}")),
+            crate::pane_kind::of(kind).icon,
+            surface.label,
+            Some(kind) == front,
+            false,
+            keys,
+            cx,
+        )
+        .children(git_tail)
+        .clicks(move |_, window, cx| {
+            if let Some(page) = crate::pane_kind::page_of(kind) {
+                let _ = bench.update(cx, |bench, cx| {
+                    if bench.rails.tab_open {
+                        bench.show_rail_page(page, cx);
+                    }
+                });
+            }
+            keymap::dispatch(command, window, cx);
         });
+        rows.push(
+            keyed
+                .row(
+                    format!("surface-{index}"),
+                    crate::i18n::tr(surface.label),
+                    row,
+                    cx,
+                )
+                .into_any_element(),
+        );
+        if kind == PaneKind::Agent {
+            rows.push(rooms_section(workbench, front, cx).into_any_element());
+        }
+    }
+    let pages = crate::workbench::actions::FocusPages::ID;
+    let pages = tree_row(
+        "surface-pages".into(),
+        Icon::Presentation,
+        n!("Artifacts"),
+        false,
+        false,
+        keymap::hint(pages, cx),
+        cx,
+    )
+    .clicks(move |_, window, cx| keymap::dispatch(pages, window, cx));
+    let pages = keyed.row("surface-pages", t!("Artifacts"), pages, cx);
     let playbook = crate::workbench::actions::FocusPlaybook::ID;
     let playbook = tree_row(
         "surface-playbook".into(),
-        Icon::Book,
-        n!("Playbook"),
+        Icon::Home,
+        n!("Home"),
         front == Some(PaneKind::ProjectSettings),
         true,
         keymap::hint(playbook, cx),
         cx,
     )
     .clicks(move |_, window, cx| keymap::dispatch(playbook, window, cx));
-    let playbook = keyed.row("surface-playbook", t!("Playbook"), playbook, cx);
+    let playbook = keyed.row("surface-playbook", t!("Home"), playbook, cx);
     div()
         .flex()
         .flex_col()
         .ml(px(13.5))
         .py(SPACE_0)
         .pr(SPACE_1H)
-        .children(surfaces)
+        .children(rows)
+        .child(pages)
         .child(playbook)
+}
+
+/// Collapsible `Rooms` section under the active project in the left rail (Option 1).
+fn rooms_section(
+    workbench: &Workbench,
+    front: Option<PaneKind>,
+    cx: &Context<Workbench>,
+) -> impl IntoElement {
+    let t = Tokens::get(cx).clone();
+    let keyed = workbench.rails.keyed(Rail::Side);
+    let bench = cx.entity().downgrade();
+    let project_id = workbench
+        .project()
+        .map(|project| project.id.clone())
+        .unwrap_or_default();
+    let project_path = workbench
+        .project()
+        .map(|project| project.path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let place = workbench.place();
+    let collapsed = workbench.rooms.is_collapsed(&project_id);
+    let front_topic = (front == Some(PaneKind::Room))
+        .then(|| workbench.front_room_topic())
+        .flatten();
+    let summaries = workbench.room_summaries();
+    let any_unread = summaries.iter().any(|room| {
+        let normalized = crate::rooms::normalize_topic(&room.topic);
+        let active = front_topic.as_deref() == Some(normalized.as_str());
+        let key = crate::rooms::RoomKey::new(place.clone(), project_path.clone(), &normalized);
+        !active && workbench.rooms.is_unread(&key, room.latest_seq)
+    });
+
+    let toggle_id = project_id.clone();
+    let toggle_bench = bench.clone();
+    let header_lit = front == Some(PaneKind::Room) && collapsed;
+    let header = tree_row(
+        "surface-rooms".into(),
+        Icon::Message,
+        n!("Rooms"),
+        header_lit,
+        false,
+        None,
+        cx,
+    )
+    .child(
+        div()
+            .ml_auto()
+            .flex()
+            .items_center()
+            .gap(SPACE_1H)
+            .when(collapsed && any_unread, |tail| {
+                tail.child(div().size(px(6.)).rounded_full().bg(t.accent))
+            })
+            .child(
+                ui::icon(
+                    if collapsed {
+                        Icon::Chevron
+                    } else {
+                        Icon::ChevronDown
+                    },
+                    10.,
+                )
+                .text_color(t.text_tertiary)
+                .opacity(0.65),
+            ),
+    )
+    .clicks(move |_, _, cx| {
+        let project_id = toggle_id.clone();
+        let _ = toggle_bench.update(cx, |bench, cx| {
+            bench.rooms.toggle_collapsed(&project_id);
+            bench.parts.redraw(&bench.parts.side, cx);
+        });
+    });
+    let header = keyed.row("surface-rooms", t!("Rooms"), header, cx);
+
+    let children: Vec<AnyElement> = if collapsed {
+        Vec::new()
+    } else if summaries.is_empty() {
+        let topic = "#general".to_owned();
+        let active = front_topic.as_deref() == Some("#general");
+        vec![room_tree_row(
+            "room-general".into(),
+            &topic,
+            active,
+            false,
+            false,
+            None,
+            bench.clone(),
+            cx,
+        )]
+    } else {
+        summaries
+            .iter()
+            .enumerate()
+            .map(|(ix, room)| {
+                let normalized = crate::rooms::normalize_topic(&room.topic);
+                let active = front_topic.as_deref() == Some(normalized.as_str());
+                let key =
+                    crate::rooms::RoomKey::new(place.clone(), project_path.clone(), &normalized);
+                let unread = !active && workbench.rooms.is_unread(&key, room.latest_seq);
+                let score = room
+                    .scoreboard
+                    .as_ref()
+                    .and_then(crate::rooms::rail_score_tail);
+                room_tree_row(
+                    SharedString::from(format!("room-{ix}-{}", room.topic)),
+                    &normalized,
+                    active,
+                    unread,
+                    room.paused,
+                    score,
+                    bench.clone(),
+                    cx,
+                )
+            })
+            .collect()
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .child(header)
+        .when(!children.is_empty(), |col| col.children(children))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn room_tree_row(
+    id: SharedString,
+    topic: &str,
+    active: bool,
+    unread: bool,
+    paused: bool,
+    score: Option<String>,
+    bench: gpui_kit::WeakEntity<Workbench>,
+    cx: &Context<Workbench>,
+) -> AnyElement {
+    let t = Tokens::get(cx).clone();
+    let display = crate::rooms::topic_name(topic).to_owned();
+    let open_topic = topic.to_owned();
+    let name_color = if active {
+        t.accent
+    } else if unread {
+        t.text_primary
+    } else {
+        t.text_tertiary
+    };
+    let hash_color = if active {
+        t.accent
+    } else {
+        t.text_tertiary.opacity(0.75)
+    };
+    let label = SharedString::from(topic.to_owned());
+    div()
+        .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(label)
+        .test_support()
+        .relative()
+        .h(px(23.))
+        .pl(px(25.))
+        .pr(SPACE_2)
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .rounded(radius_2())
+        .cursor_pointer()
+        .when(active, |row| row.bg(t.surface_chosen))
+        .when(!active, |row| {
+            row.hover(move |style| style.bg(t.surface_hover).text_color(t.text_primary))
+        })
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                .w(px(1.))
+                .bg(t.tree_spine),
+        )
+        .child(
+            ui::text("#", TEXT_XS_H, FontWeight::MEDIUM)
+                .font_family(crate::theme::mono_font())
+                .text_color(hash_color)
+                .flex_none(),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(crate::theme::ui_text(TEXT_XS_H))
+                .font_weight(if active || unread {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(name_color)
+                .child(display),
+        )
+        .when(paused, |row| {
+            row.child(ui::icon(Icon::Pause, 10.).text_color(t.warn).flex_none())
+        })
+        .when(!paused, |row| {
+            row.when_some(score, |row, score| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .font_family(crate::theme::mono_font())
+                        .font_features(crate::theme::tabular())
+                        .text_size(crate::theme::ui_text(TEXT_3XS))
+                        .text_color(if active { t.accent } else { t.text_secondary })
+                        .child(score),
+                )
+            })
+            .when(unread, |row| {
+                row.child(div().flex_none().size(px(6.)).rounded_full().bg(t.accent))
+            })
+        })
+        .clicks(move |_, _, cx| {
+            let topic = open_topic.clone();
+            let _ = bench.update(cx, |bench, cx| bench.open_room(&topic, cx));
+        })
+        .into_any_element()
 }
 
 /// One row of a project's tree; the `tail` ends the spine.
@@ -1486,13 +1805,28 @@ fn space_switch(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
         match id {
             Some(space) => {
                 let bench = cx.entity();
-                let icon = spaces
+                let (icon, name, profile) = spaces
                     .iter()
                     .find(|known| known.id == space)
-                    .map(|known| known.icon.clone())
+                    .map(|known| {
+                        (
+                            known.icon.clone(),
+                            known.name.clone(),
+                            known.browser_profile.clone(),
+                        )
+                    })
                     .unwrap_or_default();
                 chip.context_menu(ui::menu(move |popup, window, cx| {
-                    space_menu(popup, window, cx, &bench, &space, &icon)
+                    space_menu(
+                        popup,
+                        window,
+                        cx,
+                        &bench,
+                        &space,
+                        &name,
+                        &icon,
+                        profile.as_deref(),
+                    )
                 }))
                 .into_any_element()
             }
@@ -1546,13 +1880,16 @@ fn space_switch(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
 }
 
 /// What a right click on a space offers, as the Mac's space switch does.
+#[allow(clippy::too_many_arguments)]
 fn space_menu(
     popup: PopupMenu,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
     bench: &Entity<Workbench>,
     space: &str,
+    space_name: &str,
     icon: &str,
+    profile_id: Option<&str>,
 ) -> PopupMenu {
     let item = |label: &'static str,
                 icon: Icon,
@@ -1568,6 +1905,26 @@ fn space_menu(
         let (bench, space, worn) = (bench.downgrade(), space.to_owned(), icon.to_owned());
         move |submenu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
             crate::space_editor::icon_choices(submenu, bench.clone(), &space, &worn)
+        }
+    };
+    let profiles = {
+        let (bench, space_id, space_name, current) = (
+            bench.downgrade(),
+            space.to_owned(),
+            space_name.to_owned(),
+            profile_id.map(str::to_owned),
+        );
+        move |submenu: PopupMenu, _: &mut Window, cx: &mut Context<PopupMenu>| {
+            crate::browser_profiles::profile_picker_menu(
+                submenu,
+                bench.clone(),
+                crate::browser_profiles::PickerMode::Space {
+                    space_id: space_id.clone(),
+                    space_name: space_name.clone(),
+                    current_profile_id: current.clone(),
+                },
+                cx,
+            )
         }
     };
     let mut popup = popup
@@ -1587,6 +1944,13 @@ fn space_menu(
         }));
     }
     popup
+        .submenu_with_icon(
+            Some(Icon::Globe.into()),
+            t!("Browser Profile"),
+            window,
+            cx,
+            ui::menu(profiles),
+        )
         .separator()
         .item(item(t!("New Space…"), Icon::Plus, |bench, _, cx| {
             bench.new_space(None, cx)
@@ -1669,6 +2033,10 @@ fn account(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
         ),
     ];
     let sign_out = act(|bench, _, _| bench.sign_out());
+    let add_account = act(|bench, _, cx| bench.start_add_account(cx));
+    let orgs: Vec<AccountOrg> = sikemux_corekit::accounts::shown_orgs(Some(account))
+        .cloned()
+        .collect();
     let menu_width = px(bench.rail_width(Rail::Side)) - SPACE_2H * 2. - px(2.);
     let menu = ui::menu_button(
         "account-menu",
@@ -1676,6 +2044,19 @@ fn account(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
         row,
         move |mut popup, _, _| {
             popup = popup.min_w(menu_width).max_w(menu_width);
+            if !orgs.is_empty() {
+                let orgs = orgs.clone();
+                popup = popup.item(
+                    PopupMenuItem::element(move |_, cx| orgs_menu_block(&orgs, cx)).disabled(true),
+                );
+            }
+            let add_account = add_account.clone();
+            popup = popup
+                .item(
+                    add_account_item()
+                        .on_click(move |event, window, cx| add_account(event, window, cx)),
+                )
+                .separator();
             for (label, icon, trailing, act) in items.iter().cloned() {
                 popup = popup.item(
                     account_item(label, icon, trailing)
@@ -1692,6 +2073,196 @@ fn account(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
     foot(&t)
         .child(div().flex_1().min_w_0().child(menu))
         .into_any_element()
+}
+
+fn orgs_menu_block(orgs: &[AccountOrg], cx: &App) -> Div {
+    let t = Tokens::get(cx);
+    let active = orgs.iter().filter(|org| org.active).count();
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(SPACE_1)
+        .pt(px(2.))
+        .pb(px(4.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .pb(px(2.))
+                .child(
+                    div()
+                        .text_size(crate::theme::ui_text(TEXT_3XS))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_tertiary)
+                        .child(t!("Orgs").to_uppercase()),
+                )
+                .when(active > 0, |header| {
+                    header.child(
+                        div()
+                            .text_size(crate::theme::ui_text(TEXT_3XS))
+                            .text_color(t.text_tertiary)
+                            .child(t!("{count} active", count = active)),
+                    )
+                }),
+        )
+        .children(orgs.iter().map(|org| {
+            let status = if org.active {
+                ui::dot(Tone::Ok, cx).into_any_element()
+            } else {
+                ui::plan_lapsed_mark(10., cx).into_any_element()
+            };
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(SPACE_2)
+                .py(px(3.))
+                .child(ui::org_mark(&org.name, &org.id, 18.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(crate::theme::ui_text(TEXT_SM))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_primary)
+                        .child(org.name.clone()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(SPACE_1H)
+                        .child(status)
+                        .child(
+                            div()
+                                .text_size(crate::theme::ui_text(TEXT_2XS))
+                                .text_color(t.text_tertiary)
+                                .child(ui::org_role_name(org.role)),
+                        ),
+                )
+        }))
+}
+
+fn add_account_item() -> PopupMenuItem {
+    PopupMenuItem::element(|_, cx| {
+        let t = Tokens::get(cx);
+        div()
+            .id("add-account")
+            .aria_label(t!("Add an account"))
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(SPACE_2H)
+            .py(SPACE_1H)
+            .text_size(crate::theme::ui_text(TEXT_SM))
+            .text_color(t.text_primary)
+            .child(ui::icon(Icon::Plus, 15.).text_color(t.accent))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(t!("Add an account")),
+            )
+    })
+}
+
+fn add_account_bar(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement> {
+    let state = bench.adding_account.as_ref()?;
+    let t = Tokens::get(cx).clone();
+    let label = if state.busy {
+        t!("Starting sign-in…")
+    } else {
+        t!("Waiting for sign-in…")
+    };
+    let has_link = state.link.is_some();
+    let copied = state.copied;
+    let bar = div()
+        .id("rail-add-account-waiting")
+        .flex_none()
+        .mx(SPACE_2H)
+        .mb(SPACE_2)
+        .px(SPACE_2H)
+        .py(SPACE_2)
+        .rounded(radius_3())
+        .bg(t.surface_overlay)
+        .border(crate::theme::border())
+        .border_color(t.border_strong)
+        .shadow(t.shadow_float())
+        .flex()
+        .flex_col()
+        .gap(SPACE_1H)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(SPACE_2)
+                .child(ui::working(13., t.accent))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(crate::theme::ui_text(TEXT_XS))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_primary)
+                        .child(label),
+                ),
+        )
+        .child(
+            div()
+                .pl(px(21.))
+                .flex()
+                .items_center()
+                .gap(SPACE_2)
+                .when(has_link, |actions| {
+                    actions
+                        .child(
+                            div()
+                                .id("rail-add-account-copy")
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_size(crate::theme::ui_text(TEXT_2XS))
+                                .text_color(if copied { t.live } else { t.text_secondary })
+                                .hover(|style| {
+                                    style.text_color(if copied { t.live } else { t.text_primary })
+                                })
+                                .when(copied, |el| {
+                                    el.child(ui::icon(Icon::Check, 11.).text_color(t.live))
+                                })
+                                .child(if copied {
+                                    t!("Copied")
+                                } else {
+                                    t!("Copy link")
+                                })
+                                .clicks(
+                                    cx.listener(|bench, _, _, cx| bench.copy_add_account_link(cx)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(crate::theme::ui_text(TEXT_2XS))
+                                .text_color(t.text_tertiary)
+                                .child("·"),
+                        )
+                })
+                .child(
+                    div()
+                        .id("rail-add-account-cancel")
+                        .text_size(crate::theme::ui_text(TEXT_2XS))
+                        .text_color(t.text_tertiary)
+                        .hover(|style| style.text_color(t.text_primary))
+                        .child(t!("Cancel"))
+                        .clicks(cx.listener(|bench, _, _, cx| bench.cancel_add_account(cx))),
+                ),
+        );
+    Some(bar.into_any_element())
 }
 
 /// The rail's last band, under a line, that holds the account row.
@@ -1814,11 +2385,15 @@ fn sign_in(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
             .detail(t!("Cancel"))
             .on_click(cx.listener(|bench, _, _, cx| {
                 bench.cancel_sign_in();
-                cx.notify();
+                bench.redraw(
+                    crate::workbench::PartSet::SIDE
+                        | crate::workbench::PartSet::STAGE
+                        | crate::workbench::PartSet::SHELL,
+                    cx,
+                );
             })),
         false => Row::new("account", t!("Sign in")).on_click(cx.listener(|bench, _, _, cx| {
-            bench.sign_in();
-            cx.notify();
+            bench.sign_in(cx);
         })),
     };
     div().flex_1().min_w_0().child(
@@ -1912,7 +2487,14 @@ impl Workbench {
         *open = !*open;
         self.rails.peeking = None;
         self.keep_rails(cx);
-        cx.notify();
+        let toggled = match rail {
+            Rail::Side => crate::workbench::PartSet::SIDE,
+            Rail::Agents => crate::workbench::PartSet::AGENTS,
+        };
+        self.redraw(
+            crate::workbench::PartSet::BAR | crate::workbench::PartSet::SHELL | toggled,
+            cx,
+        );
     }
 
     /// How wide `rail` is drawn, which a narrow window can make less than the width kept.
@@ -2066,7 +2648,8 @@ impl Workbench {
             None => folded.push(key.to_owned()),
         }
         self.keep_rails(cx);
-        cx.notify();
+        self.redraw_rail(Rail::Agents, cx);
+        self.parts.redraw_stage(cx);
     }
 
     /// Opens both rails when either is closed, else closes both.
@@ -2076,7 +2659,13 @@ impl Workbench {
         self.rails.tab_open = open;
         self.rails.peeking = None;
         self.keep_rails(cx);
-        cx.notify();
+        self.redraw(
+            crate::workbench::PartSet::BAR
+                | crate::workbench::PartSet::SIDE
+                | crate::workbench::PartSet::AGENTS
+                | crate::workbench::PartSet::SHELL,
+            cx,
+        );
     }
 
     /// Shows a closed rail over the stage while the pointer is at its edge or over it, and puts

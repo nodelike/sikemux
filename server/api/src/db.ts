@@ -15,6 +15,7 @@ import type {
   SubscriptionStatus,
   ApnsEnvironment,
   Channel,
+  FollowedChannel,
   DeviceRole,
   HookHeader,
   HookMethod,
@@ -42,6 +43,8 @@ export type FoldWhy =
   "invite" | "share" | "browser" | "domain" | "address" | "seat";
 
 /** The tables the API reads and writes. Each one arrives with the migration that creates it. */
+export type OrgLogoMime = "image/png" | "image/jpeg" | "image/webp";
+
 export interface Tables {
   users: {
     id: string;
@@ -59,6 +62,8 @@ export interface Tables {
     admitted_at: ColumnType<Date | null, Date | undefined, Date>;
     frozen_at: ColumnType<Date | null, never, Date | null>;
     new_kept_at: ColumnType<Date | null, never, Date>;
+    strip_attempts: ColumnType<number, never, number>;
+    strip_retry_at: ColumnType<Date | null, never, Date | null>;
   };
   address_proofs: {
     id: Generated<string>;
@@ -131,13 +136,23 @@ export interface Tables {
     ended_at: Date | null;
     could_sign_in: Generated<boolean>;
   };
+  host_removal_sign_outs: {
+    id: Generated<string>;
+    user_id: string;
+    kept_session: string | null;
+    removed_at: CreatedAt;
+    clerk_attempts: Generated<number>;
+    clerk_retry_at: Generated<Date>;
+    done_at: Date | null;
+  };
   ended_sessions: {
     session_id: string;
     user_id: string;
     made_at: Date;
-    ended_at: ColumnType<Date | null, never, Date>;
+    ended_at: ColumnType<Date | null, Date | null | undefined, Date>;
     clerk_attempts: Generated<number>;
     clerk_retry_at: Generated<Date>;
+    cause: Generated<"work_address" | "device_removed">;
   };
   removed_devices: {
     key: string;
@@ -162,6 +177,13 @@ export interface Tables {
     name: string;
     platform: Platform;
     channel: Channel | null;
+    /** The releases the host last said it follows, and when. */
+    followed_channel: ColumnType<
+      FollowedChannel | null,
+      never,
+      FollowedChannel | null
+    >;
+    followed_at: ColumnType<Date | null, never, Date | null>;
     created_at: CreatedAt;
     updated_at: ColumnType<Date, never, Date>;
     last_seen_at: ColumnType<Date | null, never, Date | null>;
@@ -217,6 +239,7 @@ export interface Tables {
       Date | null | undefined,
       Date | null
     >;
+    approved_by_host: Generated<boolean>;
     requested_from: string | null;
     created_at: CreatedAt;
     expires_at: Date;
@@ -247,17 +270,6 @@ export interface Tables {
     channel: UpdateChannel;
     assigned_at: CreatedAt;
     withdrawn_at: ColumnType<Date | null, never, Date | null>;
-  };
-  update_rollbacks: {
-    id: Generated<string>;
-    update_id: string;
-    platform: UpdatePlatform;
-    runtime_version: string;
-    channel: UpdateChannel;
-    directive: Buffer;
-    signature: string;
-    commit_time: Date;
-    assigned_at: CreatedAt;
   };
   shares: {
     id: string;
@@ -370,6 +382,16 @@ export interface Tables {
     wrapped_by: string;
     created_at: ColumnType<Date, never, Date>;
   };
+  org_vault_vouches: {
+    org_id: string;
+    host_key: string;
+    member: string;
+    by_key: string;
+    by_member: string;
+    at: ColumnType<string, number, number>;
+    signature: string;
+    introduction: string | null;
+  };
   org_vault_entries: {
     id: string;
     org_id: string;
@@ -415,6 +437,37 @@ export interface Tables {
     stored_by: string;
     stored_at: CreatedAt;
   };
+  pages: {
+    id: string;
+    user_id: string;
+    stored_as: string | null;
+    size: ColumnType<string, number, number>;
+    viewer_check: string;
+    anyone: boolean;
+    title: string | null;
+    shared_by: string | null;
+    views: ColumnType<number, never, number>;
+    expires_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+    ended_at: ColumnType<Date | null, never, Date | null>;
+    stored_by: string;
+    created_at: CreatedAt;
+    updated_at: ColumnType<Date, never, Date>;
+  };
+  page_uploads: {
+    stored_as: string;
+    page_id: string;
+    user_id: string;
+    stored_by: string;
+    viewer_check: string;
+    anyone: boolean;
+    title: string | null;
+    shared_by: string | null;
+    page_expires_at: ColumnType<Date | null, Date | null | undefined, never>;
+    manifest_size: ColumnType<string, number, never>;
+    assets: ColumnType<Array<{ id: string; size: number }>, string, never>;
+    expires_at: ColumnType<Date, Date, never>;
+    created_at: CreatedAt;
+  };
   mod_documents: {
     user_id: string;
     mod_id: string;
@@ -442,6 +495,16 @@ export interface Tables {
     rule_adding: Generated<OrgRuleAdding>;
     asking: Generated<boolean>;
     daily_questions: Generated<number>;
+    preview_seats: ColumnType<
+      number | null,
+      number | null | undefined,
+      number | null
+    >;
+  };
+  team_audience: {
+    only_row: Generated<boolean>;
+    audience: Generated<"staff" | "nightly" | "everyone">;
+    vaults_open: Generated<boolean>;
   };
   org_users: {
     id: Generated<string>;
@@ -464,6 +527,8 @@ export interface Tables {
     id: Generated<string>;
     org_id: string;
     role: OrgRole;
+    email: ColumnType<string | null, string | null | undefined, string | null>;
+    sent_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
     token_hash: string;
     invited_by: string;
     created_at: CreatedAt;
@@ -482,6 +547,12 @@ export interface Tables {
     team_id: string;
     member_id: string;
     added_at: CreatedAt;
+  };
+  org_logos: {
+    org_id: string;
+    id: Generated<string>;
+    mime: OrgLogoMime;
+    bytes: Buffer;
   };
   org_domains: {
     id: Generated<string>;
@@ -538,15 +609,7 @@ export interface Tables {
     provider_updated_at: Date;
     seats_cut_to: Generated<number | null>;
     seats_cut_at: Generated<Date | null>;
-    paused_for_seat_at: Generated<Date | null>;
-    seat_pause_asked_for: Generated<Date | null>;
     cancel_asked_at: Generated<Date | null>;
-    kept_without_refund_at: Generated<Date | null>;
-    resume_asked_at: Generated<Date | null>;
-    resume_asked_for: Generated<Date | null>;
-    /** An interval, only ever reckoned with in SQL. */
-    paid_left: Generated<string | null>;
-    resumes_at: Generated<Date | null>;
   };
   invoice_refunds: {
     provider_refund_id: string;
@@ -567,14 +630,6 @@ export interface Tables {
     at: Date;
     refund_requested_at: Date | null;
     refunded_at: Date | null;
-    kept_refund: ColumnType<
-      string | null,
-      number | null | undefined,
-      number | null
-    >;
-    kept_refunded_at: Generated<Date | null>;
-    kept_refund_refused_at: Generated<Date | null>;
-    kept_refund_check_at: Generated<Date | null>;
   };
   billing_events: {
     provider: string;
@@ -587,12 +642,6 @@ export interface Tables {
     provider_id: string;
     created_at: CreatedAt;
   };
-  plan_gifts: {
-    user_id: string;
-    plan: "pro";
-    given_at: CreatedAt;
-    ends_at: Date;
-  };
   billing_held_sales: {
     provider: string;
     provider_subscription_id: string;
@@ -602,20 +651,13 @@ export interface Tables {
   billing_calls: {
     id: Generated<string>;
     provider: string;
-    action:
-      | "cancel_now"
-      | "cancel_at_period_end"
-      | "keep_cancel"
-      | "refund"
-      | "settle_seat_pause";
+    action: "cancel_now" | "cancel_at_period_end" | "keep_cancel" | "refund";
     subscription: ColumnType<
       Record<string, unknown> | null,
       string | null,
       never
     >;
     provider_payment_id: string | null;
-    user_id: string | null;
-    refund_amount: ColumnType<string | null, number | null, never>;
     attempts: ColumnType<number, never, number>;
     retry_at: ColumnType<Date, never, Date>;
     created_at: CreatedAt;
@@ -641,7 +683,7 @@ export interface Database {
 export function openDatabase(url: string, log: Logger): Database {
   const pool = new pg.Pool({
     connectionString: url,
-    max: 20,
+    max: 40,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 3_000,
     application_name: "sikemux-api",

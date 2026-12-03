@@ -13,24 +13,28 @@ The root `AGENTS.md` applies here too.
   `scripts/generate-notch-icons.mjs`, which needs the root's `pnpm install`. Both are build
   output, not committed. The app compiles the notch's
   `IconView.swift` by path rather than copying it.
-- The Android app is in `mobile/app` (Expo) with the core's Rust client bridged in
-  `mobile/native`. `mobile/` is its own pnpm workspace: never add it to the root install,
-  scripts or checks.
-- TypeScript the Android app and the share page both use lives in `shared/`, imported as
-  `@shared/*`. It is plain source, not a package: each workspace that imports it resolves
-  its packages from its own install, and its tests run under the phone's vitest.
+- The Android app is native Kotlin + Jetpack Compose in `mobile/android`; read
+  `mobile/android/AGENTS.md` before working there. `mobile/android/scripts/build-core.sh`
+  builds `crates/sikemux-mobile` for Android (`cargo-ndk`), generates its UniFFI Kotlin
+  bindings, writes `Wire.generated.kt` with `scripts/generate-wire-types.mjs`, and writes
+  `PhoneIcons.generated.kt` with `scripts/generate-android-icons.mjs` (which needs the root's
+  `pnpm install`). All generated files live under `mobile/android/app/build/generated/` and are
+  never committed.
+- `shared/` holds TypeScript shared with the web share page (`server/app`), imported as
+  `@shared/*`. `mobile/scripts/check-shared-imports.mjs` (run by the root `pnpm lint`) checks
+  that it stays free of DOM-only packages outside `shared/` and `server/protocol`.
+- Phone contract tests live in `mobile/test/*.node-test.mjs` and run with `node --test` in both
+  root `pnpm check` and `Mobile CI`.
 - Phone builds need rustup's Rust first on `PATH` as well; Homebrew's has no phone
   targets.
 - Teammates do not boot simulators. The lead runs the app on one simulator after merging
   their work, always through `sim attach`, never `simctl boot` or Xcode.
-- The bindings UniFFI and `uniffi-bindgen-react-native` generate are build output; do not
-  commit or hand-edit them.
+- The bindings UniFFI generates are build output; do not commit or hand-edit them.
 - A new phone screen is mocked up in `mobile/design/screens.src.html` before it is built; run
-  `pnpm design` in `mobile/` to view it. Once a screen is built, its showcase pictures are the
-  record, and the design file is not kept in step with it.
-- sikemux.com's screenshots come from here. `pnpm shots` in the site runs the phone showcase
-  (`mobile/showcase/`) and cuts the feature cards from the Mac pictures already in the
-  site, which stay as they are until the GPUI app has a showcase of its own.
+  `node mobile/design/build.mjs --serve` to view it. Once a screen is built, its showcase
+  pictures are the record, and the design file is not kept in step with it.
+- Phone showcase fixtures live in `mobile/showcase/`; `node mobile/showcase/export.mjs` writes
+  the JSON dataset consumed by both native phone apps in showcase mode.
 - Phone stables wait days in store review, so the core keeps serving the store builds that
   `mobile/store-versions.json` lists, live and in review; CI's `node scripts/check-phone-compat.mjs`
   fails when main breaks one. Code kept only for one carries `phone-compat:` and that version (plus

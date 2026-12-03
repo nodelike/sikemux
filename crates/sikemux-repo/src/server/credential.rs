@@ -92,9 +92,6 @@ async fn answer(
         Asker::Core => {
             let mut fetch = false;
             if let Some(grant) = grant {
-                if let Some(found) = super::edits::workflows::granted(core, grant, remote).await {
-                    return Ok(Some(found));
-                }
                 if let Some(found) = super::outbox::minted(core, grant, remote).await {
                     return Ok(Some(found));
                 }

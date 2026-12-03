@@ -6,9 +6,10 @@ publish = false
 description = "What the core shares with the browser, simulator and voice crates: HTTP clients, pinned downloads, the async runtime, page building and the CLI endpoint's protocol"
 
 [dependencies]
-base64 = "0.22"
+base64.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 hex = "0.4"
+pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["form", "gzip", "json", "query", "rustls-no-provider", "stream"] }
 serde = { version = "1", features = ["derive", "rc"] }
@@ -19,6 +20,7 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-threa
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 workspace-hack = { version = "0.1", path = "../workspace-hack" }
+zstd = { version = "0.14.3", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

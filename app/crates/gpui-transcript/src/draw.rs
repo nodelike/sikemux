@@ -1,6 +1,6 @@
 use gpui_clicks::Clicks;
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::panic::Location;
 use std::rc::Rc;
@@ -10,22 +10,27 @@ use std::time::{Duration, Instant};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     canvas, combine_highlights, div, img, point, px, relative, rgb, rgba, size, svg, AnyElement,
-    App, AvailableSpace, Bounds, ClipboardItem, DispatchPhase, Div, Element, ElementId, Font,
-    FontStyle, FontWeight, GlobalElementId, HighlightStyle, HitboxBehavior, Hsla,
-    InspectorElementId, InteractiveElement, InteractiveText, IntoElement, LayoutId, MouseButton,
-    ParentElement, Pixels, Point, ScrollEvent, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement, StrikethroughStyle, Styled, StyledText, TextAlign, TextLayout,
-    UnderlineStyle, Window,
+    App, AvailableSpace, Bounds, ClipboardItem, Corners, DispatchPhase, Div, Element, ElementId,
+    Font, FontStyle, FontWeight, Global, GlobalElementId, HighlightStyle, HitboxBehavior, Hsla,
+    ImageSource, ImgResourceLoader, InspectorElementId, InteractiveElement, InteractiveText,
+    IntoElement, LayoutId, LetterSpacing, MouseButton, MouseDownEvent, MouseUpEvent, ObjectFit,
+    ParentElement, Pixels, Point, RenderImage, Resource, ScrollEvent, ScrollHandle, SharedString,
+    Size, Stateful, StatefulInteractiveElement, StrikethroughStyle, Styled, StyledText, TextAlign,
+    TextLayout, TextRun, TextStyle, UnderlineStyle, Window,
 };
 
-use crate::markdown::{superscript, Kind, Markdown, Marks, Node, Picture, Piece, Rich};
-use crate::select::{Key, Selecting, Shown};
+use crate::markdown::{
+    superscript, CodeMetrics, Kind, Markdown, Marks, Node, Picture, Piece, Prefixes, Rich,
+};
+use crate::select::{edge_step, Key, Mark, Selecting, Shown};
 
 /// Where a long code block is scrolled to, and whose the gesture under way is.
 #[derive(Default)]
 struct CodeScroll {
     handle: ScrollHandle,
     latch: crate::scroll_latch::ScrollLatch,
+    /// A selection is being dragged from inside the block.
+    selecting: Rc<Cell<bool>>,
 }
 
 /// A fenced code block, for a host that draws its own.
@@ -63,8 +68,10 @@ pub struct Reply {
     pub pointed: bool,
     /// The parts already in the reader's reply, which keep their button showing.
     pub chosen: Rc<[usize]>,
-    /// The room to the right of the text that holds the button.
+    /// The room reserved to the right of the text for the button.
     pub gutter: Pixels,
+    /// How much of `gutter` hangs past the text column's right edge into the outer margin.
+    pub outset: Pixels,
     pub on_hover: OnPartHover,
     pub on_point: OnButtonHover,
     pub button: PartButton,
@@ -72,8 +79,8 @@ pub struct Reply {
 
 /// Hears the pointer come onto a part, or leave it.
 pub type OnPartHover = Rc<dyn Fn(usize, bool, &mut Window, &mut App)>;
-/// Hears the pointer come onto the hovered part's button, or leave it.
-pub type OnButtonHover = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+/// Hears the pointer come onto a part's reply button, or leave it.
+pub type OnButtonHover = Rc<dyn Fn(usize, bool, &mut Window, &mut App)>;
 /// Draws a part's button from its place, its words as markdown, and whether it is chosen.
 pub type PartButton = Rc<dyn Fn(usize, String, bool, &mut Window, &mut App) -> AnyElement>;
 /// Styled runs over a code block's text, in bytes from its start.
@@ -86,8 +93,8 @@ pub type CodeIcon = Rc<dyn Fn(Option<&str>, &str, Pixels, &mut App) -> Option<An
 /// What a code block without a file name is called, from its language and code, and whether
 /// its lines are numbered.
 pub type CodeTitle = Rc<dyn Fn(Option<&str>, &str) -> (SharedString, bool)>;
-/// Draws a picture from its address and its alt text.
-pub type DrawImage = Rc<dyn Fn(&str, &str, &mut Window, &mut App) -> AnyElement>;
+/// Draws a picture from its markdown node.
+pub type DrawImage = Rc<dyn Fn(&Picture, &mut Window, &mut App) -> AnyElement>;
 
 /// What a name the message wrote turned out to be, once the host looked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,12 +164,12 @@ pub struct CodeCard {
 impl Default for CodeCard {
     fn default() -> Self {
         CodeCard {
-            ground: rgb(0x131317).into(),
-            edge: rgb(0x22222a).into(),
+            ground: rgb(0x060607).into(),
+            edge: rgb(0x1e1e21).into(),
             radius: px(12.),
             gutter: rgb(0x3b3a44).into(),
             pill: rgb(0x1e1e25).into(),
-            pill_edge: rgb(0x2a2a32).into(),
+            pill_edge: rgb(0x1e1e21).into(),
             button: rgb(0xb4b1c0).into(),
             hover: rgba(0xffffff0f).into(),
             held: rgba(0xffffff17).into(),
@@ -186,6 +193,7 @@ pub struct Style {
     pub table_size: Pixels,
     pub gap: Pixels,
     pub ink: Hsla,
+    pub strong_ink: Option<Hsla>,
     pub ink_dim: Hsla,
     pub ink_faint: Hsla,
     pub accent: Hsla,
@@ -256,6 +264,7 @@ impl Default for Style {
             table_size: px(13.5),
             gap: px(10.),
             ink: rgb(0xe7e5ef).into(),
+            strong_ink: None,
             ink_dim: rgb(0x8b8898).into(),
             ink_faint: rgb(0x736f80).into(),
             accent: rgb(0xa277ff).into(),
@@ -265,9 +274,9 @@ impl Default for Style {
             selection: rgba(0xa277ff4d).into(),
             found: rgba(0xa277ff47).into(),
             found_current: rgba(0xa277ffff).into(),
-            line: rgba(0x24242bcc).into(),
-            line_soft: rgb(0x19191e).into(),
-            table_ground: rgba(0x19191eb8).into(),
+            line: rgba(0x1e1e21cc).into(),
+            line_soft: rgb(0x151517).into(),
+            table_ground: rgba(0x151517b8).into(),
             table_head: rgba(0xe7e5ef0a).into(),
             radius: px(5.),
             link: rgb(0xa277ff).into(),
@@ -301,6 +310,7 @@ const TALL: usize = 12;
 pub struct Pen {
     style: Rc<Style>,
     selecting: Option<Rc<Selecting>>,
+    width: Option<Pixels>,
 }
 
 impl Pen {
@@ -312,7 +322,18 @@ impl Pen {
         Pen {
             style,
             selecting: selecting.map(Rc::new),
+            width: None,
         }
+    }
+
+    pub(crate) fn within(mut self, width: Option<Pixels>) -> Pen {
+        self.width = width;
+        self
+    }
+
+    /// How wide the transcript was last drawn.
+    pub fn width(&self) -> Option<Pixels> {
+        self.width
     }
 
     pub fn style(&self) -> &Style {
@@ -340,7 +361,15 @@ impl Pen {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        self.blocks_with(style, id, doc, doc.blocks().to_vec(), window, cx)
+        self.draw_blocks(
+            style,
+            id.into(),
+            doc,
+            doc.blocks().to_vec(),
+            doc.prefixes(),
+            window,
+            cx,
+        )
     }
 
     /// Draws only `blocks` of `doc`, such as the ones `Markdown::cut` keeps of a long text.
@@ -353,10 +382,34 @@ impl Pen {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        let id = id.into();
+        let same_prefix = blocks.len() <= doc.blocks().len()
+            && blocks
+                .iter()
+                .zip(doc.blocks())
+                .all(|(a, b)| Rc::ptr_eq(a, b));
+        let prefixes = if same_prefix {
+            doc.prefixes()
+        } else {
+            Rc::new(Prefixes::from_blocks(&blocks))
+        };
+        self.draw_blocks(style, id.into(), doc, blocks, prefixes, window, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_blocks(
+        &self,
+        style: &Rc<Style>,
+        id: ElementId,
+        doc: &Markdown,
+        blocks: Vec<Rc<Node>>,
+        prefixes: Rc<Prefixes>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
         let blocks = Blocks {
             scope: Arc::new(id.clone()),
             blocks,
+            prefixes,
             style: style.clone(),
             selecting: self.selecting.clone(),
             doc: self
@@ -387,10 +440,12 @@ impl Pen {
             .enumerate()
             .map(|(ix, block)| blocks.draw(ix, block, window, cx))
             .collect();
+        let inset = blocks.reply_inset();
         root.children(children)
             .on_children_prepainted(move |bounds, _, _| {
                 for (block, bounds) in blocks.blocks.iter().zip(&bounds) {
                     block.size.set(Some(bounds.size));
+                    block.inset.set(inset);
                 }
                 if let Some(first) = bounds.first() {
                     blocks.width.set(Some(first.size.width));
@@ -407,6 +462,7 @@ impl Pen {
 struct Blocks {
     scope: Arc<ElementId>,
     blocks: Vec<Rc<Node>>,
+    prefixes: Rc<Prefixes>,
     style: Rc<Style>,
     selecting: Option<Rc<Selecting>>,
     doc: usize,
@@ -417,23 +473,19 @@ struct Blocks {
 }
 
 impl Blocks {
+    fn reply_inset(&self) -> Pixels {
+        self.style.reply.as_ref().map_or(px(0.), |reply| {
+            reply.gutter - reply.outset.clamp(px(0.), reply.gutter)
+        })
+    }
+
     fn draw(&self, ix: usize, block: &Node, window: &mut Window, cx: &mut App) -> AnyElement {
         let tasks = match self.style.on_task {
-            Some(_) => self
-                .blocks
-                .iter()
-                .take(ix)
-                .map(|block| tasks_in(block))
-                .sum(),
+            Some(_) => self.prefixes.tasks_before.get(ix).copied().unwrap_or(0),
             None => 0,
         };
         let parts = match self.style.reply {
-            Some(_) => self
-                .blocks
-                .iter()
-                .take(ix)
-                .map(|block| parts_in(block))
-                .sum(),
+            Some(_) => self.prefixes.parts_before.get(ix).copied().unwrap_or(0),
             None => 0,
         };
         let mut draw = Draw {
@@ -448,6 +500,7 @@ impl Blocks {
             underlined: false,
             align: TextAlign::Left,
             capitals: false,
+            text_scale: 1.,
         };
         draw.block(block, ix, window, cx)
     }
@@ -460,10 +513,16 @@ impl Blocks {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        let mut element = self.draw(ix, block, window, cx);
+        let mut element = div()
+            .w(width)
+            .flex()
+            .flex_col()
+            .child(self.draw(ix, block, window, cx))
+            .into_any_element();
         let space = size(AvailableSpace::Definite(width), AvailableSpace::MinContent);
         let height = element.layout_as_root(space, window, cx).height;
         block.size.set(Some(size(width, height)));
+        block.inset.set(self.reply_inset());
         element
     }
 }
@@ -501,12 +560,16 @@ impl Element for Tall {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let blocks = &self.0;
         let width = blocks.width.get().unwrap_or_default();
+        let inset = blocks.reply_inset();
         let laid: Vec<_> = blocks
             .blocks
             .iter()
             .enumerate()
             .map(|(ix, block)| {
-                let fresh = block.size.get().is_some_and(|size| size.width == width);
+                let fresh = block
+                    .size
+                    .get()
+                    .is_some_and(|size| size.width == width && block.inset.get() == inset);
                 (!fresh).then(|| blocks.laid_out(ix, block, width, window, cx))
             })
             .collect();
@@ -551,16 +614,27 @@ impl Element for Tall {
         let view = window.content_mask().bounds;
         let mut top = bounds.top();
         let mut shown = Vec::new();
+        let mut resized = false;
         for ((ix, block), laid) in blocks.blocks.iter().enumerate().zip(laid.iter_mut()) {
-            let height = block.size.get().map_or(px(0.), |size| size.height);
-            if top + height >= view.top() && top <= view.bottom() {
+            let before = block.size.get().map_or(px(0.), |size| size.height);
+            if top + before >= view.top() && top <= view.bottom() {
                 let mut element = laid
                     .take()
                     .unwrap_or_else(|| blocks.laid_out(ix, block, width, window, cx));
                 element.prepaint_at(point(bounds.left(), top), window, cx);
                 shown.push(element);
+                let after = block.size.get().map_or(before, |size| size.height);
+                if after != before {
+                    resized = true;
+                }
+                top += after + blocks.style.gap;
+            } else {
+                top += before + blocks.style.gap;
             }
-            top += height + blocks.style.gap;
+        }
+        if resized {
+            let view = window.current_view();
+            cx.defer(move |cx| cx.notify(view));
         }
         shown
     }
@@ -615,9 +689,8 @@ impl LayoutBudget {
 struct Code {
     id: ElementId,
     text: SharedString,
-    /// Where each line starts.
-    starts: Vec<usize>,
-    looks: Looks,
+    metrics: Rc<CodeMetrics>,
+    looks: CodeRuns,
     shown: Option<(Key, Rc<RefCell<Vec<Shown>>>)>,
     /// A transcript's frame budget for new parts; without one every part is laid out at once.
     budget: Option<Rc<LayoutBudget>>,
@@ -626,16 +699,23 @@ struct Code {
 impl Code {
     /// Part `chunk` as text to lay out, with the lines it holds and where it starts in the block.
     fn part(&self, chunk: usize) -> Option<(StyledText, std::ops::Range<usize>, usize, usize)> {
-        let lines = chunk * CODE_CHUNK..((chunk + 1) * CODE_CHUNK).min(self.starts.len());
-        let start = *self.starts.get(lines.start)?;
-        let end = self
-            .starts
+        let starts = &self.metrics.starts;
+        let lines = chunk * CODE_CHUNK..((chunk + 1) * CODE_CHUNK).min(starts.len());
+        let start = *starts.get(lines.start)?;
+        let end = starts
             .get(lines.end)
             .map_or(self.text.len(), |next| next - 1);
-        let looks = self.looks.iter().filter_map(|(range, look)| {
-            let (from, to) = (range.start.max(start), range.end.min(end));
-            (from < to).then(|| (from - start..to - start, *look))
-        });
+        let first = self.looks.partition_point(|(range, _)| range.end <= start);
+        let looks = self
+            .looks
+            .get(first..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|(range, _)| range.start < end)
+            .filter_map(|(range, look)| {
+                let (from, to) = (range.start.max(start), range.end.min(end));
+                (from < to).then(|| (from - start..to - start, *look))
+            });
         let text = StyledText::new(SharedString::from(self.text.get(start..end)?.to_owned()))
             .with_highlights(looks);
         Some((text, lines, start, end))
@@ -697,22 +777,23 @@ impl Code {
         };
         let (first, last) = (*visible.start(), *visible.end());
         let reach = last - first + 1;
-        let parts = self.starts.len().div_ceil(CODE_CHUNK);
+        let parts = self.metrics.starts.len().div_ceil(CODE_CHUNK);
         laid.retain(|chunk| *chunk + reach >= first && *chunk <= last + reach);
         let near = (1..=reach).flat_map(|away| [last.checked_add(away), first.checked_sub(away)]);
         for chunk in near.flatten().filter(|chunk| *chunk < parts) {
-            let warm = laid.contains(&chunk);
-            if !warm && !budget.has_room() {
+            if !budget.has_room() {
+                laid.remove(&chunk);
                 continue;
             }
+            let warm = laid.contains(&chunk);
             let began = Instant::now();
             let Some((text, _lines, ..)) = self.part(chunk) else {
                 continue;
             };
             text.into_any_element().layout_as_root(space, window, cx);
+            budget.spend(began.elapsed());
             if !warm {
                 laid.insert(chunk);
-                budget.spend(began.elapsed());
                 #[cfg(feature = "counts")]
                 {
                     crate::counts::add(&crate::counts::NEW_CODE_LINES, _lines.len() as u64);
@@ -764,9 +845,8 @@ impl Element for Code {
         let font = window.text_system().resolve_font(&style.font());
         let advance = (window.text_system().advance(font, font_size, 'm'))
             .map_or(font_size * 0.6, |advance| advance.width);
-        let widest = self.text.split('\n').map(|line| line.chars().count()).max();
-        let width = advance * widest.unwrap_or(0) as f32;
-        let height = line_height * self.starts.len() as f32;
+        let width = advance * self.metrics.widest as f32;
+        let height = line_height * self.metrics.starts.len() as f32;
         let layout =
             window.request_measured_layout(gpui::Style::default(), move |known, _, _, _| {
                 size(known.width.unwrap_or(width), known.height.unwrap_or(height))
@@ -784,7 +864,7 @@ impl Element for Code {
         cx: &mut App,
     ) -> Vec<AnyElement> {
         let line_height = *line_height;
-        let starts = &self.starts;
+        let starts = &self.metrics.starts;
         let view = window.content_mask().bounds;
         let line_at = |y: Pixels| {
             let line = ((y - bounds.top()) / line_height).max(0.) as usize;
@@ -847,6 +927,8 @@ struct Draw<'a> {
     align: TextAlign,
     /// Draws the text's letters as capitals, for a heading set as a label.
     capitals: bool,
+    /// Current text size relative to `style.text_size`, so inline icons match heading and table text.
+    text_scale: f32,
 }
 
 impl Draw<'_> {
@@ -876,11 +958,7 @@ impl Draw<'_> {
                     .get(ix)
                     .is_some_and(|block| std::ptr::eq(&**block, node));
                 let number = (style.numbered_sections && *level == 2 && top_level).then(|| {
-                    let before = blocks
-                        .iter()
-                        .take(ix)
-                        .filter(|block| matches!(block.kind, Kind::Heading(2)))
-                        .count();
+                    let before = self.on.prefixes.h2_before.get(ix).copied().unwrap_or(0);
                     format!("{:02}", before + 1)
                 });
                 let room = match (style.editorial, *level) {
@@ -888,9 +966,11 @@ impl Draw<'_> {
                     (true, 3) => style.text_size * 0.4,
                     _ => style.text_size * (scale * 0.4),
                 };
-                self.capitals = label;
+                let outer_capitals = std::mem::replace(&mut self.capitals, label);
+                let outer_scale = std::mem::replace(&mut self.text_scale, scale);
                 let words = self.flow(node, window, cx);
-                self.capitals = false;
+                self.text_scale = outer_scale;
+                self.capitals = outer_capitals;
                 div()
                     .when(ix > 0, |heading| heading.pt(room))
                     .text_size(style.text_size * scale)
@@ -941,10 +1021,21 @@ impl Draw<'_> {
                 .child(self.flow(node, window, cx))
                 .into_any_element(),
             Kind::Details { summary, open } => self.details(node, summary, *open, window, cx),
-            Kind::Image { src, alt } => self.pictures(
+            Kind::Image {
+                src,
+                alt,
+                dark,
+                light,
+                width,
+                height,
+            } => self.pictures(
                 vec![Picture {
                     src: src.clone(),
                     alt: alt.clone(),
+                    dark: dark.clone(),
+                    light: light.clone(),
+                    width: *width,
+                    height: *height,
                     link: None,
                 }],
                 window,
@@ -965,10 +1056,10 @@ impl Draw<'_> {
                 None if style.editorial && self.leads(node, ix) => {
                     let size = style.text_size * 1.07;
                     self.quotable(node, 0, window, cx, move |draw, window, cx| {
-                        div()
-                            .text_size(size)
-                            .child(draw.flow(node, window, cx))
-                            .into_any_element()
+                        let outer_scale = std::mem::replace(&mut draw.text_scale, 1.07);
+                        let content = draw.flow(node, window, cx);
+                        draw.text_scale = outer_scale;
+                        div().text_size(size).child(content).into_any_element()
                     })
                 }
                 None => self.quotable(node, 0, window, cx, |draw, window, cx| {
@@ -1005,26 +1096,36 @@ impl Draw<'_> {
         let line = self.on.style.text_size * self.on.style.line_height;
         let on_hover = reply.on_hover.clone();
         let on_point = reply.on_point.clone();
+        let outset = reply.outset.clamp(px(0.), reply.gutter);
+        let part_id = self.id("part");
+        let reply_id = self.id("reply");
         div()
-            .id(self.id("part"))
+            .id(part_id)
             .relative()
-            .mr(-reply.gutter)
+            .min_w_0()
+            .mr(-outset)
             .pr(reply.gutter)
             .on_hover(move |hovered, window, cx| on_hover(place, *hovered, window, cx))
             .child(drawn)
             .children(button.map(|button| {
                 div()
-                    .id(self.id("reply"))
-                    .on_hover(move |over, window, cx| on_point(*over, window, cx))
                     .absolute()
                     .top_0()
                     .right_0()
-                    .w(reply.gutter)
                     .h(line)
                     .flex()
                     .items_center()
                     .justify_end()
-                    .child(button)
+                    .child(
+                        div()
+                            .id(reply_id)
+                            .block_mouse_except_scroll()
+                            .on_hover(move |over, window, cx| on_point(place, *over, window, cx))
+                            .min_w(reply.gutter)
+                            .flex()
+                            .justify_end()
+                            .child(button),
+                    )
             }))
             .into_any_element()
     }
@@ -1079,8 +1180,18 @@ impl Draw<'_> {
             .into_iter()
             .map(|picture| {
                 let image = match &style.image {
-                    Some(image) => image(&picture.src, &picture.alt, window, cx),
-                    None => img(picture.src.clone()).max_w_full().into_any_element(),
+                    Some(image) => image(&picture, window, cx),
+                    None => match ImageSource::from(picture.src.clone()) {
+                        ImageSource::Resource(resource) => LazyImage {
+                            resource,
+                            explicit: (
+                                picture.width.map(|w| px(w as f32)),
+                                picture.height.map(|h| px(h as f32)),
+                            ),
+                        }
+                        .into_any_element(),
+                        source => img(source).max_w_full().into_any_element(),
+                    },
                 };
                 let Some(href) = picture.link else {
                     return image;
@@ -1126,7 +1237,7 @@ impl Draw<'_> {
             let span = selecting.span?;
             span.range((selecting.ix, place.0, place.1, place.2), rich.text.len())
         });
-        let found: Vec<(Range<usize>, bool)> = on
+        let found: Vec<(Range<usize>, Mark)> = on
             .selecting
             .as_ref()
             .map(|selecting| {
@@ -1134,7 +1245,7 @@ impl Draw<'_> {
                     .hits
                     .iter()
                     .filter(|hit| hit.text == place)
-                    .map(|hit| (hit.range.clone(), hit.current))
+                    .map(|hit| (hit.range.clone(), hit.mark))
                     .collect()
             })
             .unwrap_or_default();
@@ -1146,17 +1257,25 @@ impl Draw<'_> {
         &mut self,
         rich: &Rich,
         colours: Option<CodeRuns>,
-    ) -> ((usize, usize, u32), Looks) {
+    ) -> ((usize, usize, u32), CodeRuns) {
         let (place, own) = self.marked(rich);
         let looks = match colours {
-            Some(colours) => combine_highlights(colours.iter().cloned(), own).collect(),
-            None => own,
+            Some(colours) if own.is_empty() => colours,
+            Some(colours) => combine_highlights(colours.iter().cloned(), own)
+                .collect::<Vec<_>>()
+                .into(),
+            None => own.into(),
         };
         (place, looks)
     }
 
     /// A code block's text, its lines drawn as they show.
-    fn code(&mut self, rich: &Rich, colours: Option<CodeRuns>) -> AnyElement {
+    fn code(
+        &mut self,
+        rich: &Rich,
+        metrics: Rc<CodeMetrics>,
+        colours: Option<CodeRuns>,
+    ) -> AnyElement {
         let (place, looks) = self.code_looks(rich, colours);
         let selecting = self.on.selecting.as_ref();
         let shown = selecting.map(|selecting| {
@@ -1165,9 +1284,7 @@ impl Draw<'_> {
         });
         Code {
             id: self.id("lines"),
-            starts: std::iter::once(0)
-                .chain(rich.text.match_indices('\n').map(|(at, _)| at + 1))
-                .collect(),
+            metrics,
             text: rich.text.clone(),
             looks,
             shown,
@@ -1179,7 +1296,7 @@ impl Draw<'_> {
     /// A code block's text wrapped to the block's width, laid out whole.
     fn wrapped(&mut self, rich: &Rich, colours: Option<CodeRuns>) -> AnyElement {
         let (place, looks) = self.code_looks(rich, colours);
-        let text = StyledText::new(rich.text.clone()).with_highlights(looks);
+        let text = StyledText::new(rich.text.clone()).with_highlights(looks.iter().cloned());
         let layout = text.layout().clone();
         self.recorded(place, layout, rich.text.len(), text.into_any_element())
     }
@@ -1214,11 +1331,15 @@ impl Draw<'_> {
         let on = self.on;
         let style = &*on.style;
         let (place, own) = self.marked(rich);
-        let mono = rich
+        let chips = chips_in(rich, &style.chips, style.link_chip.as_ref());
+        let mono: Vec<Range<usize>> = rich
             .marks
             .iter()
-            .filter(|(_, marks)| marks.has(Marks::CODE));
-        let chips = chips_in(rich, &style.chips, style.link_chip.as_ref());
+            .filter(|(range, marks)| {
+                marks.has(Marks::CODE) && !chips.iter().any(|(chip, _)| overlap(chip, range))
+            })
+            .map(|(range, _)| range.clone())
+            .collect();
         let files: Vec<(Range<usize>, SharedString, FileKind)> = match &style.file_of {
             Some(file_of) => rich
                 .paths
@@ -1261,16 +1382,12 @@ impl Draw<'_> {
             Some(colours) => combine_highlights(colours.iter().cloned(), own).collect(),
             None => own,
         };
-        let icon_size = style.text_size * FILE_ICON_EMS;
+        let text_size = style.text_size * self.text_scale;
+        let icon_size = text_size * FILE_ICON_EMS;
         let mut gaps: Vec<(usize, Pixels)> = match &style.file_icon {
             Some(_) => files
                 .iter()
-                .map(|(range, _, _)| {
-                    (
-                        range.start,
-                        icon_size + style.text_size * FILE_ICON_SPACE_EMS,
-                    )
-                })
+                .map(|(range, _, _)| (range.start, icon_size + text_size * FILE_ICON_SPACE_EMS))
                 .collect(),
             None => Vec::new(),
         };
@@ -1287,45 +1404,54 @@ impl Draw<'_> {
         gaps.extend(
             link_icons
                 .iter()
-                .map(|(at, _)| (*at, icon_size + style.text_size * FILE_ICON_SPACE_EMS)),
+                .map(|(at, _)| (*at, icon_size + text_size * FILE_ICON_SPACE_EMS)),
         );
         gaps.extend(chips.iter().map(|(range, chip)| (range.start, chip.width)));
         gaps.sort_by_key(|(at, _)| *at);
         gaps.dedup_by_key(|(at, _)| *at);
         #[cfg(feature = "counts")]
         crate::counts::add(&crate::counts::TEXTS, 1);
+        let literal = literal_ranges(rich, &chips, &files);
         let words = match self.capitals {
-            true => SharedString::from(rich.text.to_ascii_uppercase()),
+            true => uppercase_outside(&rich.text, &literal),
             false => rich.text.clone(),
         };
-        let text = StyledText::new(words)
-            .with_highlights(looks)
-            .with_font_family_overrides(
-                mono.map(|(range, _)| (range.clone(), style.mono.family.clone())),
-            )
-            .with_gaps(gaps);
-        let layout = text.layout().clone();
         let links: Vec<&(Range<usize>, SharedString)> = rich
             .links
             .iter()
             .filter(|(range, _)| !files.iter().any(|(file, _, _)| file == range))
             .filter(|(range, _)| !chips.iter().any(|(chip, _)| overlap(chip, range)))
             .collect();
-        let inner = if links.is_empty() {
-            text.into_any_element()
+        let clickable = (!links.is_empty()).then(|| ClickableLinks {
+            id: self.id("text"),
+            ranges: links.iter().map(|(range, _)| range.clone()).collect(),
+            hrefs: links.iter().map(|(_, href)| href.clone()).collect(),
+            on_link: style.on_link.clone(),
+        });
+        let (layout, inner) = if literal.is_empty() {
+            let text = StyledText::new(words)
+                .with_highlights(looks)
+                .with_font_family_overrides(
+                    mono.into_iter()
+                        .map(|range| (range, style.mono.family.clone())),
+                )
+                .with_gaps(gaps);
+            let layout = text.layout().clone();
+            (layout, wrap_links(text, clickable))
         } else {
-            let ranges = links.iter().map(|(range, _)| range.clone()).collect();
-            let links: Rc<[SharedString]> = links.iter().map(|(_, href)| href.clone()).collect();
-            let on_link = style.on_link.clone();
-            InteractiveText::new(self.id("text"), text)
-                .on_click(ranges, move |ix, window, cx| {
-                    match (&on_link, links.get(ix)) {
-                        (Some(on_link), Some(href)) => on_link(href, window, cx),
-                        (None, Some(href)) => cx.open_url(href),
-                        _ => {}
-                    }
-                })
-                .into_any_element()
+            let text = StyledText::new(words.clone()).with_gaps(gaps);
+            let layout = text.layout().clone();
+            let inner = StyledRuns {
+                text: Some(text),
+                words,
+                looks,
+                mono,
+                mono_family: style.mono.family.clone(),
+                plain_tracking: literal,
+                links: clickable,
+            }
+            .into_any_element();
+            (layout, inner)
         };
         let file_icon = style.file_icon.clone().filter(|_| !files.is_empty());
         let inner = if file_icon.is_none() && link_icons.is_empty() {
@@ -1390,17 +1516,31 @@ impl Draw<'_> {
                 .child(inner)
                 .child(
                     canvas(
-                        move |_, window, cx| {
+                        move |bounds, window, cx| {
                             let line = layout.line_height();
                             chips
                                 .iter()
                                 .filter_map(|(range, chip)| {
                                     let at = layout.gap_origin(range.start)?;
-                                    let mut drawn = (chip.draw)(window, cx);
+                                    let available = (bounds.right() - at.x).max(px(0.));
+                                    let width = if bounds.size.width > px(0.)
+                                        && chip.width > available + px(1.)
+                                    {
+                                        available
+                                    } else {
+                                        chip.width
+                                    };
+                                    let mut drawn = div()
+                                        .size_full()
+                                        .font_weight(FontWeight::NORMAL)
+                                        .not_italic()
+                                        .letter_spacing(0.)
+                                        .child((chip.draw)(window, cx))
+                                        .into_any_element();
                                     drawn.prepaint_as_root(
                                         point(at.x, at.y),
                                         size(
-                                            AvailableSpace::Definite(chip.width),
+                                            AvailableSpace::Definite(width),
                                             AvailableSpace::Definite(line),
                                         ),
                                         window,
@@ -1543,6 +1683,7 @@ impl Draw<'_> {
         let [Piece::Text(code)] = node.flow() else {
             return div().into_any_element();
         };
+        let metrics = node.code_metrics();
         let id = self.id("code");
         let colours = style
             .code
@@ -1559,7 +1700,15 @@ impl Draw<'_> {
                     .any(|known| lang.eq_ignore_ascii_case(known))
             });
         if let Some((fences, lang)) = fences {
-            let lines = self.lines(id.clone(), code, colours, (false, false), window, cx);
+            let lines = self.lines(
+                id.clone(),
+                code,
+                metrics,
+                colours,
+                (false, false),
+                window,
+                cx,
+            );
             let copy = self.copy_button(code.text.clone(), window, cx);
             return (fences.draw)(
                 Fence {
@@ -1602,7 +1751,7 @@ impl Draw<'_> {
             Some((folder, file)) if name.is_some() => (Some(folder.to_owned()), file.to_owned()),
             _ => (None, title.to_string()),
         };
-        let numbered = numbered && !wrapped && code.text.contains('\n');
+        let numbered = numbered && !wrapped && metrics.starts.len() > 1;
         let card = &style.card;
         let head = div()
             .h(px(38.))
@@ -1638,16 +1787,18 @@ impl Draw<'_> {
             .border_color(card.edge)
             .overflow_hidden()
             .child(head)
-            .child(self.lines(id, code, colours, (wrapped, numbered), window, cx))
+            .child(self.lines(id, code, metrics, colours, (wrapped, numbered), window, cx))
             .into_any_element()
     }
 
     /// A code block's text in its colours, scrolling once it is long. It scrolls only by a
     /// gesture that starts over it, so a chat scrolled past it keeps moving.
+    #[allow(clippy::too_many_arguments)]
     fn lines(
         &mut self,
         id: ElementId,
         code: &Rich,
+        metrics: Rc<CodeMetrics>,
         colours: Option<CodeRuns>,
         (wrapped, numbered): (bool, bool),
         window: &mut Window,
@@ -1655,7 +1806,11 @@ impl Draw<'_> {
     ) -> AnyElement {
         let style = self.on.style.clone();
         let gutter = numbered.then(|| {
-            let count = code.text.lines().count();
+            let count = if code.text.is_empty() {
+                0
+            } else {
+                metrics.starts.len()
+            };
             let key = ElementId::NamedChild(Arc::new(id.clone()), "gutter".into());
             let numbers = window.use_keyed_state(key, cx, |_, _| (0, SharedString::default()));
             if numbers.read(cx).0 != count {
@@ -1681,7 +1836,7 @@ impl Draw<'_> {
         }
         let text = match wrapped {
             true => self.wrapped(code, colours),
-            false => self.code(code, colours),
+            false => self.code(code, metrics, colours),
         };
         let lines = div()
             .id(id)
@@ -1712,8 +1867,39 @@ impl Draw<'_> {
             .child(
                 canvas(
                     |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
-                    move |_, hitbox, window, _| {
+                    move |_, hitbox, window, cx| {
                         let view = window.current_view();
+                        let selecting = scroll.read(cx).selecting.clone();
+                        let room = handle.max_offset().x;
+                        if selecting.get() && room > px(0.) {
+                            let bounds = hitbox.bounds;
+                            let step =
+                                edge_step(window.mouse_position().x, bounds.left(), bounds.right());
+                            let was = handle.offset();
+                            let x = (was.x - step).clamp(-room, px(0.));
+                            if x != was.x {
+                                handle.set_offset(point(x, was.y));
+                                window.request_animation_frame();
+                            }
+                        }
+                        let pressed = hitbox.clone();
+                        window.on_mouse_event({
+                            let selecting = selecting.clone();
+                            move |event: &MouseDownEvent, phase, window, _| {
+                                if phase == DispatchPhase::Capture
+                                    && event.button == MouseButton::Left
+                                {
+                                    selecting.set(pressed.is_hovered(window));
+                                }
+                            }
+                        });
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, _| {
+                            if phase == DispatchPhase::Capture && event.button == MouseButton::Left
+                            {
+                                selecting.set(false);
+                            }
+                        });
+                        let handle = handle.clone();
                         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                             if phase != DispatchPhase::Bubble {
                                 return;
@@ -1908,6 +2094,12 @@ impl Draw<'_> {
             .text_size(px(10.))
             .text_color(style.ink_faint)
             .invisible();
+        let table_scale = if style.text_size > px(0.) {
+            f32::from(style.table_size) / f32::from(style.text_size)
+        } else {
+            1.
+        };
+        let outer_scale = std::mem::replace(&mut self.text_scale, table_scale);
         let rows: Vec<_> = rows
             .into_iter()
             .enumerate()
@@ -1947,6 +2139,7 @@ impl Draw<'_> {
                 .children(cells)
             })
             .collect();
+        self.text_scale = outer_scale;
         div()
             .id(self.id("table"))
             .group("table")
@@ -2011,7 +2204,7 @@ impl Draw<'_> {
 fn highlights(
     rich: &Rich,
     selected: Option<Range<usize>>,
-    found: &[(Range<usize>, bool)],
+    found: &[(Range<usize>, Mark)],
     style: &Style,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
     let ranges = rich
@@ -2051,11 +2244,11 @@ fn highlights(
                 None if chosen || hit.is_some() => HighlightStyle::default(),
                 None => return None,
             };
-            if let Some((_, current)) = hit {
-                look.background_color = Some(if *current {
-                    style.found_current
-                } else {
-                    style.found
+            if let Some((_, mark)) = hit {
+                look.background_color = Some(match mark {
+                    Mark::Found => style.found,
+                    Mark::Current => style.found_current,
+                    Mark::Passage(strength) => style.found.opacity(*strength),
                 });
             }
             if chosen {
@@ -2066,8 +2259,8 @@ fn highlights(
         .collect()
 }
 
-/// Where the text wrote each chip's words, outside code, longer words first where two would
-/// share letters.
+/// Where the text wrote each chip's words, outside code (except a bare `@` mention that fills an
+/// inline-code span), longer words first where two would share letters.
 fn chips_in(
     rich: &Rich,
     chips: &[Chip],
@@ -2082,16 +2275,17 @@ fn chips_in(
     if chips.is_empty() {
         return linked;
     }
-    let code: Vec<&Range<usize>> = rich
+    let code: Vec<(&Range<usize>, Marks)> = rich
         .marks
         .iter()
         .filter(|(_, marks)| marks.has(Marks::CODE))
-        .map(|(range, _)| range)
+        .map(|(range, marks)| (range, *marks))
         .collect();
     let mut longest: Vec<&Chip> = chips.iter().collect();
     longest.sort_by_key(|chip| std::cmp::Reverse(chip.written.len()));
     let mut found = linked;
     for chip in longest {
+        let bare_mention = chip.written.starts_with('@');
         for (at, written) in rich.text.match_indices(chip.written.as_ref()) {
             let range = at..at + written.len();
             let Some((before, after)) = rich
@@ -2112,8 +2306,11 @@ fn chips_in(
                     '/' => after.get(1..).is_some_and(|rest| rest.starts_with('@')),
                     letter => !letter.is_alphanumeric(),
                 });
-            let taken = code.iter().any(|code| overlap(code, &range))
-                || found.iter().any(|(held, _)| overlap(held, &range));
+            let in_code = code.iter().any(|(code, marks)| {
+                overlap(code, &range)
+                    && !(bare_mention && **code == range && !marks.has(Marks::LINK))
+            });
+            let taken = in_code || found.iter().any(|(held, _)| overlap(held, &range));
             if apart && !taken {
                 found.push((range, chip.clone()));
             }
@@ -2133,6 +2330,256 @@ fn mention_before_slash(text: &str) -> bool {
 
 fn overlap(a: &Range<usize>, b: &Range<usize>) -> bool {
     a.start < b.end && b.start < a.end
+}
+
+struct ClickableLinks {
+    id: ElementId,
+    ranges: Vec<Range<usize>>,
+    hrefs: Rc<[SharedString]>,
+    on_link: Option<OnLink>,
+}
+
+fn wrap_links(text: StyledText, links: Option<ClickableLinks>) -> AnyElement {
+    match links {
+        None => text.into_any_element(),
+        Some(links) => {
+            let hrefs = links.hrefs;
+            let on_link = links.on_link;
+            InteractiveText::new(links.id, text)
+                .on_click(links.ranges, move |ix, window, cx| {
+                    match (&on_link, hrefs.get(ix)) {
+                        (Some(on_link), Some(href)) => on_link(href, window, cx),
+                        (None, Some(href)) => cx.open_url(href),
+                        _ => {}
+                    }
+                })
+                .into_any_element()
+        }
+    }
+}
+
+/// Defers `StyledText` run construction until layout so runs inside a tracked heading can keep
+/// heading tracking on prose while clearing letter-spacing on chips, code, paths, and bare URLs.
+struct StyledRuns {
+    text: Option<StyledText>,
+    words: SharedString,
+    looks: Looks,
+    mono: Vec<Range<usize>>,
+    mono_family: SharedString,
+    plain_tracking: Vec<Range<usize>>,
+    links: Option<ClickableLinks>,
+}
+
+impl IntoElement for StyledRuns {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for StyledRuns {
+    type RequestLayoutState = AnyElement;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, AnyElement) {
+        let Some(text) = self.text.take() else {
+            let mut empty = div().into_any_element();
+            return (empty.request_layout(window, cx), empty);
+        };
+        let base = window.text_style();
+        let text = if base.letter_spacing.0 != 0. && !self.plain_tracking.is_empty() {
+            let runs = build_runs(
+                &self.words,
+                &base,
+                &self.looks,
+                &self.mono,
+                &self.mono_family,
+                &self.plain_tracking,
+            );
+            text.with_runs(runs)
+        } else {
+            let family = self.mono_family.clone();
+            text.with_highlights(std::mem::take(&mut self.looks))
+                .with_font_family_overrides(
+                    std::mem::take(&mut self.mono)
+                        .into_iter()
+                        .map(move |range| (range, family.clone())),
+                )
+        };
+        let mut element = wrap_links(text, self.links.take());
+        (element.request_layout(window, cx), element)
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        element: &mut AnyElement,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        element.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        element: &mut AnyElement,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        element.paint(window, cx);
+    }
+}
+
+/// Ranges whose literal casing and unspaced tracking must not be altered by a parent heading:
+/// chips, inline code, file/folder paths, and bare URLs.
+fn literal_ranges(
+    rich: &Rich,
+    chips: &[(Range<usize>, Chip)],
+    files: &[(Range<usize>, SharedString, FileKind)],
+) -> Vec<Range<usize>> {
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    ranges.extend(chips.iter().map(|(range, _)| range.clone()));
+    ranges.extend(
+        rich.marks
+            .iter()
+            .filter(|(_, marks)| marks.has(Marks::CODE))
+            .map(|(range, _)| range.clone()),
+    );
+    ranges.extend(rich.paths.iter().map(|(range, _)| range.clone()));
+    ranges.extend(files.iter().map(|(range, _, _)| range.clone()));
+    ranges.extend(rich.links.iter().filter_map(|(range, href)| {
+        let shown = rich.text.get(range.clone())?;
+        (shown == href.as_ref() || shown.starts_with("http://") || shown.starts_with("https://"))
+            .then(|| range.clone())
+    }));
+    merge_ranges(ranges, rich.text.len())
+}
+
+fn merge_ranges(mut ranges: Vec<Range<usize>>, len: usize) -> Vec<Range<usize>> {
+    ranges.retain_mut(|range| {
+        range.start = range.start.min(len);
+        range.end = range.end.min(len);
+        range.start < range.end
+    });
+    ranges.sort_by_key(|range| (range.start, range.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => {
+                last.end = last.end.max(range.end);
+            }
+            _ => merged.push(range),
+        }
+    }
+    merged
+}
+
+/// Uppercases ASCII prose outside `kept` while keeping byte offsets identical.
+fn uppercase_outside(text: &str, kept: &[Range<usize>]) -> SharedString {
+    if kept.is_empty() {
+        return SharedString::from(text.to_ascii_uppercase());
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for range in kept {
+        let start = text.floor_char_boundary(range.start.min(text.len()));
+        let end = text.floor_char_boundary(range.end.min(text.len()));
+        if at < start {
+            if let Some(prose) = text.get(at..start) {
+                out.push_str(&prose.to_ascii_uppercase());
+            }
+        }
+        if start < end {
+            if let Some(verbatim) = text.get(start..end) {
+                out.push_str(verbatim);
+            }
+        }
+        at = at.max(end);
+    }
+    if at < text.len() {
+        if let Some(tail) = text.get(at..) {
+            out.push_str(&tail.to_ascii_uppercase());
+        }
+    }
+    SharedString::from(out)
+}
+
+fn build_runs(
+    text: &str,
+    base: &TextStyle,
+    highlights: &[(Range<usize>, HighlightStyle)],
+    mono: &[Range<usize>],
+    mono_family: &SharedString,
+    plain_tracking: &[Range<usize>],
+) -> Vec<TextRun> {
+    let mut edges: Vec<usize> =
+        Vec::with_capacity(2 + (highlights.len() + mono.len() + plain_tracking.len()) * 2);
+    edges.push(0);
+    edges.push(text.len());
+    for (range, _) in highlights {
+        edges.push(range.start);
+        edges.push(range.end);
+    }
+    for range in mono.iter().chain(plain_tracking) {
+        edges.push(range.start);
+        edges.push(range.end);
+    }
+    for edge in &mut edges {
+        *edge = text.floor_char_boundary((*edge).min(text.len()));
+    }
+    edges.sort_unstable();
+    edges.dedup();
+
+    let inside =
+        |outer: &Range<usize>, start: usize, end: usize| outer.start <= start && end <= outer.end;
+
+    edges
+        .windows(2)
+        .filter_map(|edge| {
+            let &[start, end] = edge else {
+                return None;
+            };
+            if start >= end {
+                return None;
+            }
+            let mut style = base.clone();
+            if let Some((_, look)) = highlights
+                .iter()
+                .find(|(range, _)| inside(range, start, end))
+            {
+                style = style.highlight(*look);
+            }
+            let mut run = style.to_run(end - start);
+            if mono.iter().any(|range| inside(range, start, end)) {
+                run.font.family = mono_family.clone();
+            }
+            if plain_tracking.iter().any(|range| inside(range, start, end)) {
+                run.font.letter_spacing = LetterSpacing::default();
+            }
+            Some(run)
+        })
+        .collect()
 }
 
 /// The text's looks with the words under each chip shrunk to nothing and unseen.
@@ -2164,6 +2611,9 @@ fn highlight(marks: Marks, style: &Style) -> HighlightStyle {
     let mut highlight = HighlightStyle::default();
     if marks.has(Marks::STRONG) {
         highlight.font_weight = Some(FontWeight::SEMIBOLD);
+        if let Some(ink) = style.strong_ink {
+            highlight.color = Some(ink);
+        }
     }
     if marks.has(Marks::EMPHASIS) {
         highlight.font_style = Some(FontStyle::Italic);
@@ -2198,20 +2648,6 @@ fn highlight(marks: Marks, style: &Style) -> HighlightStyle {
 
 fn spaced(row: Div) -> Div {
     row.letter_spacing(0.06)
-}
-
-/// The parts of `node` a reply can quote: its paragraphs of words and its lists' items.
-fn parts_in(node: &Node) -> usize {
-    match node.kind {
-        Kind::Paragraph => usize::from(node.pictures().is_none()),
-        Kind::Bullets | Kind::Numbers(_) => node.children.len(),
-        _ => node.children.iter().map(parts_in).sum(),
-    }
-}
-
-fn tasks_in(node: &Node) -> usize {
-    let own = usize::from(matches!(node.kind, Kind::Item(Some(_))));
-    own + node.children.iter().map(tasks_in).sum::<usize>()
 }
 
 /// A task's words, without those of any list under it.
@@ -2250,5 +2686,624 @@ fn task_box(checked: bool, style: &Style) -> Div {
             .child("✓")
     } else {
         tick.border_color(style.ink_faint)
+    }
+}
+
+#[derive(Default)]
+struct LazyImageSizes(HashMap<Resource, Size<Pixels>>);
+
+impl Global for LazyImageSizes {}
+
+struct LazyImage {
+    resource: Resource,
+    explicit: (Option<Pixels>, Option<Pixels>),
+}
+
+impl IntoElement for LazyImage {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+fn is_svg_resource(resource: &Resource) -> bool {
+    let raw = match resource {
+        Resource::Uri(uri) => uri.as_ref(),
+        Resource::Path(path) => path.to_str().unwrap_or_default(),
+        Resource::Embedded(name) => name.as_ref(),
+    };
+    let clean = raw.split(['?', '#']).next().unwrap_or(raw);
+    clean
+        .rsplit('.')
+        .next()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+}
+
+fn fit_image_size(
+    explicit: (Option<Pixels>, Option<Pixels>),
+    natural: Option<Size<Pixels>>,
+    avail_w: Option<Pixels>,
+) -> Size<Pixels> {
+    let clamp = |mut w: Pixels, mut h: Pixels| {
+        if let Some(max) = avail_w {
+            if w > max && w > px(0.) {
+                h *= f32::from(max) / f32::from(w);
+                w = max;
+            }
+        }
+        size(w, h)
+    };
+    match (explicit, natural) {
+        ((Some(w), Some(h)), _) => clamp(w, h),
+        ((Some(w), None), Some(nat)) if nat.width > px(0.) => {
+            let h = w * (f32::from(nat.height) / f32::from(nat.width));
+            clamp(w, h)
+        }
+        ((None, Some(h)), Some(nat)) if nat.height > px(0.) => {
+            let w = h * (f32::from(nat.width) / f32::from(nat.height));
+            clamp(w, h)
+        }
+        ((None, None), Some(nat)) if nat.width > px(0.) && nat.height > px(0.) => {
+            clamp(nat.width, nat.height)
+        }
+        _ => size(px(0.), px(0.)),
+    }
+}
+
+fn visible_in_mask(bounds: Bounds<Pixels>, window: &Window) -> bool {
+    let mask = window.content_mask().bounds;
+    let scale = window.scale_factor();
+    if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
+        let clipped = bounds.intersect(&mask);
+        clipped.size.width * scale >= px(1.) && clipped.size.height * scale >= px(1.)
+    } else {
+        bounds.origin.y >= mask.top()
+            && bounds.origin.y <= mask.bottom()
+            && bounds.origin.x >= mask.left()
+            && bounds.origin.x <= mask.right()
+    }
+}
+
+impl Element for LazyImage {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<Arc<RenderImage>>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let natural = cx
+            .try_global::<LazyImageSizes>()
+            .and_then(|sizes| sizes.0.get(&self.resource).copied());
+        let explicit = self.explicit;
+        let layout = window.request_measured_layout(
+            gpui::Style::default(),
+            move |known, available, _, _| {
+                let avail_w = known.width.or(match available.width {
+                    AvailableSpace::Definite(w) => Some(w),
+                    _ => None,
+                });
+                let target = fit_image_size(explicit, natural, avail_w);
+                size(
+                    known.width.unwrap_or(target.width),
+                    known.height.unwrap_or(target.height),
+                )
+            },
+        );
+        (layout, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        if !visible_in_mask(bounds, window) {
+            return None;
+        }
+        let Some(Ok(data)) = window.use_asset::<ImgResourceLoader>(&self.resource, cx) else {
+            return None;
+        };
+        let scale = if is_svg_resource(&self.resource) {
+            2.0
+        } else {
+            1.0
+        };
+        let pixels = data.size(0);
+        let natural = size(
+            px(pixels.width.0 as f32 / scale),
+            px(pixels.height.0 as f32 / scale),
+        );
+        let sizes = cx.default_global::<LazyImageSizes>();
+        if sizes.0.len() >= 4096 && !sizes.0.contains_key(&self.resource) {
+            sizes.0.clear();
+        }
+        if sizes.0.insert(self.resource.clone(), natural) != Some(natural) {
+            let view = window.current_view();
+            cx.defer(move |cx| cx.notify(view));
+        }
+        (bounds.size.width > px(0.) && bounds.size.height > px(0.)).then_some(data)
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        image: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(data) = image.as_ref() else {
+            return;
+        };
+        if data.frame_count() == 0 {
+            return;
+        }
+        let image_bounds = ObjectFit::Contain.get_bounds(bounds, data.size(0));
+        if window
+            .paint_image(
+                bounds,
+                image_bounds,
+                Corners::default(),
+                data.clone(),
+                0,
+                false,
+            )
+            .is_ok()
+        {
+            cx.decoded_image_drawn::<ImgResourceLoader>(&self.resource, data);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Markdown;
+    use serde_json::json;
+
+    fn chip(written: &str) -> Chip {
+        Chip {
+            written: SharedString::from(written.to_owned()),
+            width: px(60.),
+            draw: Rc::new(|_, _| div().into_any_element()),
+        }
+    }
+
+    fn paragraph(inline: serde_json::Value) -> Rich {
+        let doc = Markdown::new(&json!([{ "t": "p", "c": inline }]), 0);
+        match doc.blocks()[0].flow() {
+            [Piece::Text(rich)] => rich.clone(),
+            other => panic!("expected a single text flow, got {} pieces", other.len()),
+        }
+    }
+
+    #[test]
+    fn bare_inline_code_agent_mention_renders_as_chip_without_code_background() {
+        let rich = paragraph(json!([
+            { "t": "code", "v": "@Netero" },
+            " is centering the content column across the ",
+            { "t": "code", "v": "app.sikemux.com" },
+            " Rail screens."
+        ]));
+        let chips = vec![chip("@Netero")];
+        let found = chips_in(&rich, &chips, None);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, 0..7);
+        assert_eq!(found[0].1.written.as_ref(), "@Netero");
+
+        let style = Style::default();
+        let looks = hide_chip_words(highlights(&rich, None, &[], &style), &found);
+        let netero = looks.iter().find(|(range, _)| *range == (0..7)).unwrap();
+        assert_eq!(netero.1.background_color, None);
+        let host = looks
+            .iter()
+            .find(|(range, _)| rich.text.get(range.clone()) == Some("app.sikemux.com"))
+            .unwrap();
+        assert_eq!(host.1.background_color, Some(style.mark_ground));
+    }
+
+    #[test]
+    fn styled_and_punctuated_inline_code_mentions_render_as_chips() {
+        let rich = paragraph(json!([
+            { "t": "strong", "c": [{ "t": "code", "v": "@Netero" }] },
+            " and (",
+            { "t": "code", "v": "@Setsuna" },
+            ")/",
+            { "t": "code", "v": "@Netero" },
+            "'s change"
+        ]));
+        let chips = vec![chip("@Netero"), chip("@Setsuna")];
+        let matched: Vec<&str> = chips_in(&rich, &chips, None)
+            .into_iter()
+            .filter_map(|(range, _)| rich.text.get(range))
+            .collect();
+        assert_eq!(matched, vec!["@Netero", "@Setsuna", "@Netero"]);
+    }
+
+    #[test]
+    fn real_code_spans_links_and_non_mentions_stay_code() {
+        let rich = paragraph(json!([
+            { "t": "code", "v": "email@Netero.com" },
+            " ",
+            { "t": "code", "v": "@Netero/pkg" },
+            " ",
+            { "t": "code", "v": "@scope/pkg" },
+            " ",
+            { "t": "code", "v": "let x = @Netero" },
+            " ",
+            { "t": "code", "v": "@Unknown" },
+            " ",
+            { "t": "a", "href": "https://example.com", "c": [{ "t": "code", "v": "@Netero" }] },
+            " ",
+            { "t": "code", "v": "+foo.rs" },
+        ]));
+        let chips = vec![chip("@Netero"), chip("+foo.rs")];
+        assert!(chips_in(&rich, &chips, None).is_empty());
+    }
+
+    #[gpui::test]
+    fn clipped_images_past_budget_do_not_oscillate_tall_preview(cx: &mut gpui::TestAppContext) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("sikemux-tall-img-{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut paths = Vec::new();
+        for i in 0..8 {
+            let path = dir.join(format!("pic-{i}.svg"));
+            let svg = format!(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1000 1000\"><rect width=\"1000\" height=\"1000\" fill=\"#{:02x}4080\"/></svg>",
+                20 + i * 25
+            );
+            std::fs::write(&path, svg).unwrap();
+            paths.push(path);
+        }
+
+        // Each 1000x1000 SVG rasterizes at 2x (2000x2000 = 32 MB with texture), so 2+ exceed budget.
+        cx.update(|cx| cx.set_decoded_image_budget(40 * 1024 * 1024));
+
+        let mut blocks = vec![
+            json!({
+                "t": "div",
+                "align": "center",
+                "c": [
+                    { "t": "p", "c": [{ "t": "img", "src": "0", "alt": "top" }] },
+                    { "t": "p", "c": ["Hero subtitle"] },
+                    { "t": "p", "c": [{ "t": "img", "src": "1", "alt": "hero" }] }
+                ]
+            }),
+            json!({ "t": "h", "l": 2, "c": ["Every agent you already pay for"] }),
+            json!({
+                "t": "div",
+                "align": "center",
+                "c": [{
+                    "t": "p",
+                    "c": [
+                        { "t": "img", "src": "2", "alt": "a" },
+                        { "t": "img", "src": "3", "alt": "b" },
+                        { "t": "img", "src": "4", "alt": "c" }
+                    ]
+                }]
+            }),
+        ];
+        for i in 5..8 {
+            blocks.push(json!({ "t": "h", "l": 3, "c": [format!("Feature {i}")] }));
+            blocks.push(
+                json!({ "t": "p", "c": [{ "t": "img", "src": format!("{i}"), "alt": "f" }] }),
+            );
+        }
+        for i in 0..6 {
+            blocks.push(json!({ "t": "p", "c": [format!("Trailing paragraph {i}")] }));
+        }
+        let doc = Rc::new(Markdown::new(&json!(blocks), 0));
+        let renders = Arc::new(AtomicUsize::new(0));
+
+        struct Preview {
+            doc: Rc<Markdown>,
+            select: crate::DocSelect,
+            scroll: ScrollHandle,
+            paths: Vec<std::path::PathBuf>,
+            renders: Arc<AtomicUsize>,
+        }
+
+        impl gpui::Render for Preview {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let count = self.renders.fetch_add(1, Ordering::Relaxed);
+                assert!(count < 40, "render loop did not settle (renders={count})");
+                let paths = self.paths.clone();
+                let style = Rc::new(Style {
+                    image: Some(Rc::new(move |pic: &Picture, _, _| {
+                        let ix: usize = pic.src.parse().unwrap();
+                        LazyImage {
+                            resource: Resource::Path(Arc::from(paths[ix].as_path())),
+                            explicit: (
+                                pic.width.map(|w| px(w as f32)),
+                                pic.height.map(|h| px(h as f32)),
+                            ),
+                        }
+                        .into_any_element()
+                    })),
+                    gap: px(14.),
+                    ..Style::default()
+                });
+                let pen = self.select.pen(style, &self.doc, None);
+                div()
+                    .id("pages")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(
+                        div()
+                            .mx_auto()
+                            .max_w(px(860.))
+                            .px(px(28.))
+                            .py(px(24.))
+                            .child(pen.markdown("doc", &self.doc, window, cx)),
+                    )
+            }
+        }
+
+        let (preview, cx) = cx.add_window_view({
+            let (paths, renders) = (paths.clone(), renders.clone());
+            move |_, _| Preview {
+                doc,
+                select: crate::DocSelect::default(),
+                scroll: ScrollHandle::new(),
+                paths,
+                renders,
+            }
+        });
+        cx.simulate_resize(size(px(1200.), px(900.)));
+        cx.run_until_parked();
+
+        let scroll = preview.read_with(cx, |p, _| p.scroll.clone());
+        let initial_max = scroll.max_offset().y;
+        assert!(initial_max > px(0.));
+
+        // Scroll partway into Block 0 / Block 2 (clipped images both above and below the viewport).
+        scroll.set_offset(point(px(0.), px(-900.)));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        let settled = scroll.max_offset().y;
+        for _ in 0..6 {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            assert_eq!(
+                scroll.max_offset().y,
+                settled,
+                "max scroll height oscillated across frames"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn editorial_h3_keeps_exact_case_and_zero_tracking_on_chips_paths_and_code() {
+        let doc = Markdown::new(
+            &json!([{
+                "t": "h",
+                "l": 3,
+                "c": [
+                    "1. OpenCode Mobile (",
+                    { "t": "code", "v": "@Chiaotzu" },
+                    " checked both X posts + pulled ",
+                    {
+                        "t": "path",
+                        "href": "~/proj/pers/harnesses/opencode",
+                        "c": [{ "t": "code", "v": "~/proj/pers/harnesses/opencode" }]
+                    },
+                    " and ",
+                    { "t": "path", "href": "src/MyFile.rs", "c": ["src/MyFile.rs"] },
+                    " via ",
+                    { "t": "code", "v": "camelCaseFn" },
+                    " ",
+                    { "t": "a", "href": "https://example.com/MyRepo", "c": ["https://example.com/MyRepo"] },
+                    " ",
+                    { "t": "a", "href": "https://example.com", "c": ["see docs"] },
+                    ")"
+                ]
+            }]),
+            0,
+        );
+        let rich = match doc.blocks()[0].flow() {
+            [Piece::Text(rich)] => rich.clone(),
+            other => panic!("expected a single text flow, got {} pieces", other.len()),
+        };
+        let chips = chips_in(&rich, &[chip("@Chiaotzu")], None);
+        let files = vec![(
+            rich.paths[0].0.clone(),
+            rich.paths[0].1.clone(),
+            FileKind::Folder,
+        )];
+        let literal = literal_ranges(&rich, &chips, &files);
+        let words = uppercase_outside(&rich.text, &literal);
+        assert_eq!(words.len(), rich.text.len());
+        assert_eq!(
+            words.as_ref(),
+            "1. OPENCODE MOBILE (@Chiaotzu CHECKED BOTH X POSTS + PULLED ~/proj/pers/harnesses/opencode AND src/MyFile.rs VIA camelCaseFn https://example.com/MyRepo SEE DOCS)"
+        );
+
+        let style = Style {
+            editorial: true,
+            ..Style::default()
+        };
+        let looks = hide_chip_words(highlights(&rich, None, &[], &style), &chips);
+        let mono: Vec<Range<usize>> = rich
+            .marks
+            .iter()
+            .filter(|(range, marks)| {
+                marks.has(Marks::CODE) && !chips.iter().any(|(chip, _)| overlap(chip, range))
+            })
+            .map(|(range, _)| range.clone())
+            .collect();
+
+        for tracking in [0.16, -0.015] {
+            let base = TextStyle {
+                font_weight: FontWeight::SEMIBOLD,
+                letter_spacing: LetterSpacing(tracking),
+                ..TextStyle::default()
+            };
+            let runs = build_runs(&words, &base, &looks, &mono, &style.mono.family, &literal);
+            let mut offset = 0;
+            for run in &runs {
+                let slice = words.get(offset..offset + run.len).unwrap_or_default();
+                offset += run.len;
+                let expected = if matches!(
+                    slice,
+                    "@Chiaotzu"
+                        | "~/proj/pers/harnesses/opencode"
+                        | "src/MyFile.rs"
+                        | "camelCaseFn"
+                        | "https://example.com/MyRepo"
+                ) {
+                    0.
+                } else {
+                    tracking
+                };
+                assert_eq!(
+                    run.font.letter_spacing.0, expected,
+                    "unexpected letter_spacing on run {slice:?}"
+                );
+            }
+            assert_eq!(offset, words.len());
+        }
+    }
+
+    #[gpui::test]
+    fn h3_heading_chip_has_no_trailing_tracking_gap_and_isolated_text_style(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let doc = Rc::new(Markdown::new(
+            &json!([{
+                "t": "h",
+                "l": 3,
+                "c": [
+                    "1. OpenCode Mobile (",
+                    { "t": "code", "v": "@Chiaotzu" },
+                    " checked both X posts + pulled ",
+                    {
+                        "t": "path",
+                        "href": "~/proj/pers/harnesses/opencode",
+                        "c": [{ "t": "code", "v": "~/proj/pers/harnesses/opencode" }]
+                    },
+                    ")"
+                ]
+            }]),
+            0,
+        ));
+        let chip_text_style: Rc<RefCell<Option<TextStyle>>> = Rc::new(RefCell::new(None));
+        let chip_width = px(80.);
+
+        struct HeadingView {
+            doc: Rc<Markdown>,
+            select: crate::DocSelect,
+            chip_width: Pixels,
+            chip_text_style: Rc<RefCell<Option<TextStyle>>>,
+        }
+
+        impl gpui::Render for HeadingView {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let style_slot = self.chip_text_style.clone();
+                let style = Rc::new(Style {
+                    editorial: true,
+                    chips: Rc::from([Chip {
+                        written: "@Chiaotzu".into(),
+                        width: self.chip_width,
+                        draw: Rc::new(move |_, _| {
+                            let style_slot = style_slot.clone();
+                            canvas(
+                                move |_, window, _| {
+                                    *style_slot.borrow_mut() = Some(window.text_style());
+                                },
+                                |_, (), _, _| {},
+                            )
+                            .size_full()
+                            .into_any_element()
+                        }),
+                    }]),
+                    ..Style::default()
+                });
+                let pen = self.select.pen(style, &self.doc, None);
+                div()
+                    .w(px(900.))
+                    .child(pen.markdown("doc", &self.doc, window, cx))
+            }
+        }
+
+        let (view, cx) = cx.add_window_view({
+            let chip_text_style = chip_text_style.clone();
+            move |_, _| HeadingView {
+                doc,
+                select: crate::DocSelect::default(),
+                chip_width,
+                chip_text_style,
+            }
+        });
+        cx.simulate_resize(size(px(900.), px(200.)));
+        cx.run_until_parked();
+
+        let captured = chip_text_style
+            .borrow()
+            .clone()
+            .expect("chip should prepaint inside H3");
+        assert_eq!(captured.letter_spacing.0, 0.);
+        assert_eq!(captured.font_weight, FontWeight::NORMAL);
+        assert_eq!(captured.font_style, FontStyle::Normal);
+
+        let (gap_start, after_chip) = view.read_with(cx, |view, _| {
+            let shown = view.select.shown.borrow();
+            let heading = shown.first().expect("heading text layout recorded");
+            let rich = match view.doc.blocks()[0].flow() {
+                [Piece::Text(rich)] => rich,
+                _ => panic!("expected heading text"),
+            };
+            let start = rich.text.find("@Chiaotzu").expect("chip start");
+            let end = start + "@Chiaotzu".len();
+            (
+                heading.layout.gap_origin(start).expect("chip gap origin"),
+                heading
+                    .layout
+                    .position_for_index(end)
+                    .expect("position right after hidden chip"),
+            )
+        });
+        let hidden_run_width = after_chip.x - (gap_start.x + chip_width);
+        assert!(
+            hidden_run_width < px(2.),
+            "hidden chip run should not add spurious letter-spacing width, got {hidden_run_width:?}"
+        );
     }
 }

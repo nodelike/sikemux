@@ -17,6 +17,7 @@ pub mod moving_face;
 pub mod numbers;
 mod pane;
 pub mod path;
+mod pinned_foot;
 mod select;
 pub mod selectable;
 pub mod shimmer;
@@ -25,6 +26,7 @@ pub(crate) mod slice_state;
 mod state_mark;
 mod stepper;
 pub mod time;
+pub mod welcome_dots;
 pub mod yolo;
 
 pub use controls::{
@@ -41,14 +43,14 @@ pub use gpui_clicks::Clicks;
 pub(crate) use lists::relist;
 pub use lists::{close_button, gives_way, hover_actions, tab_height, Group, Row, Tab, ROW};
 pub use model_name::model_name;
-pub use pane::{floating_panel, notice_bar, pane, pane_frame, PaneHeader, AGENT_INSET};
-pub use select::{select, Pick};
+pub use pane::{floating_panel, notice_bar, pane, pane_frame, pane_title, PaneHeader, AGENT_INSET};
+pub(crate) use pinned_foot::pinned_foot;
+pub use select::{select, select_across, Pick};
 pub use state_mark::{status_mark, turn_mark, turn_time};
 pub use stepper::stepper;
 
 use std::f32::consts::TAU;
 
-use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     canvas, div, img, point, px, svg, AnyElement, App, Context, Div, ElementId, FontWeight,
     HighlightStyle, Hsla, InteractiveElement, IntoElement, ParentElement, PathBuilder, Render,
@@ -124,12 +126,21 @@ pub fn picture(glyph: Icon, size: f32, tint: Hsla) -> AnyElement {
 /// A project's chief's mark in place of a face: Sikemux's purple S, filling three quarters of a
 /// `size` box as the notch island draws it. The S fills only 265 of its glyph's 420-wide box.
 pub fn chief_mark(size: f32) -> AnyElement {
-    mark_box(size, mark("sikemux", size * 0.75 * 420. / 265.)).into_any_element()
+    mark_box(
+        size,
+        mark_tinted("sikemux", size * 0.75 * 420. / 265., theme::sikemux_brand()),
+    )
+    .into_any_element()
 }
 
 /// An agent's mark at `size`, in its brand colour.
-pub fn mark(provider: &str, size: f32) -> AnyElement {
-    picture(icons::agent(provider), size, theme::brand(provider))
+pub fn mark(provider: &str, size: f32, cx: &App) -> AnyElement {
+    mark_tinted(provider, size, theme::brand(provider, cx))
+}
+
+/// An agent's mark at `size`, in an already-resolved `tint`.
+pub fn mark_tinted(provider: &str, size: f32, tint: Hsla) -> AnyElement {
+    picture(icons::agent(provider), size, tint)
 }
 
 /// How a CI run, job or check went, as GitHub draws it: a filled circle with its
@@ -215,7 +226,7 @@ pub fn agent_mark(
     let Some((face, image)) =
         face.and_then(|face| crate::faces::image(face, group, cx).map(|image| (face, image)))
     else {
-        return mark(provider, size);
+        return mark(provider, size, cx);
     };
     match moving_face::moves(group, cx) {
         true => moving_face::face(id, face, group, image, size),
@@ -240,7 +251,7 @@ pub fn still_mark(
             .size(px(size))
             .flex_none()
             .into_any_element(),
-        None => mark(provider, size),
+        None => mark(provider, size, cx),
     }
 }
 
@@ -299,20 +310,26 @@ pub fn org_mark(name: &str, id: &str, size: f32) -> Div {
         .child(letter)
 }
 
+pub fn org_role_name(role: sikemux_view::device::OrgRole) -> &'static str {
+    match role {
+        sikemux_view::device::OrgRole::Owner => t!("Owner"),
+        sikemux_view::device::OrgRole::Admin => t!("Admin"),
+        sikemux_view::device::OrgRole::User => t!("Member"),
+    }
+}
+
 /// The mark of an org whose Team plan has lapsed.
 pub fn plan_lapsed_mark(size: f32, cx: &App) -> Svg {
     icon(Icon::Pause, size).text_color(Tokens::get(cx).warn)
 }
 
-/// A page's site icon, or a filled square in its place while the page has none.
-pub fn favicon(icon: Option<std::sync::Arc<gpui_kit::Image>>, size: f32, cx: &App) -> AnyElement {
-    match icon {
-        Some(icon) => img(icon).size(px(size)).flex_none().into_any_element(),
-        None => div()
-            .size(px(size))
+/// A page's site icon, or a globe while the page has none.
+pub fn favicon(site: Option<std::sync::Arc<gpui_kit::Image>>, size: f32, cx: &App) -> AnyElement {
+    match site {
+        Some(site) => img(site).size(px(size)).flex_none().into_any_element(),
+        None => icon(Icon::Globe, size)
+            .text_color(Tokens::get(cx).text_tertiary)
             .flex_none()
-            .rounded(theme::radius_1())
-            .bg(Tokens::get(cx).text_disabled)
             .into_any_element(),
     }
 }
@@ -401,18 +418,6 @@ pub fn caps(value: &str, cx: &App) -> Div {
         .text_color(Tokens::get(cx).text_tertiary)
 }
 
-/// PRO in the accent, marking a way in that needs the Pro plan.
-pub fn pro_mark(cx: &App) -> Div {
-    let accent = Tokens::get(cx).accent;
-    caps("Pro", cx)
-        .px(theme::SPACE_1H)
-        .rounded(theme::radius_1())
-        .border(crate::theme::border())
-        .border_color(accent.opacity(0.45))
-        .bg(accent.opacity(0.1))
-        .text_color(accent)
-}
-
 /// `value` with the letters a search for `query` found in it in the primary ink at semibold,
 /// as every list that narrows to what is typed shows why a row is there.
 pub fn found(value: impl Into<SharedString>, query: &str, cx: &App) -> StyledText {
@@ -469,7 +474,7 @@ pub fn panel(cx: &App) -> Div {
         .flex()
         .flex_col()
         .overflow_hidden()
-        .when(!crate::see_through::clear(cx), |panel| panel.bg(t.surface))
+        .bg(t.surface)
         .border(crate::theme::border())
         .border_color(t.border)
         .rounded(theme::radius_3())

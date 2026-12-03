@@ -5,7 +5,8 @@ use std::path::Path;
 use std::process::ExitStatus;
 
 /// Windows lets only Developer Mode or an administrator make symbolic links, so a folder falls
-/// back to a junction and a file to a hard link, which anyone may make.
+/// back to a junction and a file to a hard link, which anyone may make when they can write the
+/// target's attributes on the same volume.
 pub fn symlink(target: &Path, link: &Path) -> io::Result<()> {
     let folder = target.is_dir();
     let linked = match folder {
@@ -21,7 +22,62 @@ pub fn symlink(target: &Path, link: &Path) -> io::Result<()> {
     }
 }
 
+/// Links `binary` into `link`. Under a restricted Windows token (or across volumes), hard-linking
+/// a binary inside `Program Files` returns access denied, so this keeps one user-owned mirror in
+/// `mirror_dir` and hard-links every shim to that single copy.
+pub fn link_shim(binary: &Path, mirror_dir: &Path, link: &Path) -> io::Result<()> {
+    match symlink(binary, link) {
+        Ok(()) => Ok(()),
+        Err(error) if matches!(error.raw_os_error(), Some(ACCESS_DENIED | NOT_SAME_DEVICE)) => {
+            let mirror = ensure_shim_mirror(binary, mirror_dir)?;
+            fs::hard_link(&mirror, link)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub fn is_shim_linked(path: &Path, binary: &Path, mirror_dir: &Path) -> bool {
+    if fs::read_link(path).is_ok_and(|target| target == binary) || is_hard_link_of(path, binary) {
+        return true;
+    }
+    let mirror = mirror_dir.join(SHIM_MIRROR);
+    same_file_stamp(&mirror, binary) && is_hard_link_of(path, &mirror)
+}
+
+fn ensure_shim_mirror(binary: &Path, mirror_dir: &Path) -> io::Result<std::path::PathBuf> {
+    fs::create_dir_all(mirror_dir)?;
+    let mirror = mirror_dir.join(SHIM_MIRROR);
+    if same_file_stamp(&mirror, binary) {
+        return Ok(mirror);
+    }
+    let fresh = mirror_dir.join(format!("{SHIM_MIRROR}.{}", std::process::id()));
+    let _ = fs::remove_file(&fresh);
+    fs::copy(binary, &fresh)?;
+    if let Ok(meta) = fs::metadata(binary) {
+        if let Ok(modified) = meta.modified() {
+            if let Ok(file) = fs::OpenOptions::new().write(true).open(&fresh) {
+                let _ = file.set_modified(modified);
+            }
+        }
+    }
+    if fs::rename(&fresh, &mirror).is_err() {
+        let _ = fs::remove_file(&mirror);
+        fs::rename(&fresh, &mirror)?;
+    }
+    Ok(mirror)
+}
+
+fn same_file_stamp(copy: &Path, source: &Path) -> bool {
+    let (Ok(copy), Ok(source)) = (fs::metadata(copy), fs::metadata(source)) else {
+        return false;
+    };
+    copy.len() == source.len() && copy.modified().ok() == source.modified().ok()
+}
+
 const PRIVILEGE_NOT_HELD: i32 = 1314;
+const ACCESS_DENIED: i32 = 5;
+const NOT_SAME_DEVICE: i32 = 17;
+const SHIM_MIRROR: &str = ".sikemux-shim.exe";
 
 pub const PATH_LIST_SEPARATOR: char = ';';
 

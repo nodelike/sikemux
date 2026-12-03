@@ -68,7 +68,7 @@ struct TestCore {
 impl TestCore {
     fn start() -> Self {
         persons_account();
-        sikemux_process::user_environment::search_path_only_from_now();
+        sikemux_process::user_environment::stand_ins_only_from_now();
         let dir = tempfile::tempdir().expect("temp dir");
         let socket = dir.path().join("core.sock");
         let config = ServerConfig {
@@ -114,6 +114,7 @@ impl Drop for TestCore {
                     protocol: PROTOCOL.into(),
                     version: PROTOCOL_VERSION,
                     newest: None,
+                    compress: Vec::new(),
                 },
                 ClientMessage::Request {
                     request_id: 1,
@@ -1067,6 +1068,33 @@ async fn an_opencode_command_waits_for_the_persons_answer() {
     client
         .ask(ask::AcpPermissionReply {
             agent_id: "opencode-b".into(),
+            request_id: request,
+            option_id: Some(allow),
+        })
+        .await
+        .expect("reply");
+    chat.turn_ended().await;
+    assert!(chat.text().ends_with("allowed"), "{}", chat.text());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_opencode_starts_through_sikemux_waits_for_the_persons_answer() {
+    let home = tempfile::tempdir().expect("home");
+    let core = TestCore::start();
+    let (client, mut chat) = core.connect("opencode-k").await;
+    client
+        .acp_start(ChatLaunch {
+            permission_mode: PermissionMode::WorkspaceWrite,
+            ..opencode_launch("opencode-k", home.path())
+        })
+        .await
+        .expect("start");
+
+    prompt(&client, "opencode-k", &message_id(), "start").await;
+    let (request, allow) = allow_once(&until_asked(&mut chat).await);
+    client
+        .ask(ask::AcpPermissionReply {
+            agent_id: "opencode-k".into(),
             request_id: request,
             option_id: Some(allow),
         })

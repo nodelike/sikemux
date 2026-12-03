@@ -5,6 +5,7 @@ import SwiftUI
 struct Transcript<Footer: View>: View {
     @Environment(\.palette) private var palette
     @Environment(\.crew) private var crew
+    @State private var failure: Failure?
     let rows: ChatRows
     /// Counts each change to the rows, so a redraw that changed nothing is skipped.
     let drawn: Int
@@ -14,8 +15,8 @@ struct Transcript<Footer: View>: View {
     var hasEarlier = false
     var earlier = Feed.Earlier.idle
     var loadEarlier: () -> Void = {}
-    /// The worktree the chat runs in, said above its first row.
-    var worktree: AgentWorktree?
+    /// Changes when non-head inputs to `footer` change, so streaming tokens skip reconfiguring the footer.
+    var footerKey: AnyHashable = AnyHashable(0)
     /// What the screen adds to each row's look: what it sent, the strip it opened, what can be edited.
     var look: (ChatMessage, inout RowLook) -> Void = { _, _ in }
     @ViewBuilder var footer: () -> Footer
@@ -23,9 +24,12 @@ struct Transcript<Footer: View>: View {
     var body: some View {
         let shown = shownRows()
         let crew = crew?.writtenBy(context.agentId)
+        let headerKey = TranscriptHeaderKey(
+            hasEarlier: hasEarlier, earlier: earlier, lost: rows.head.earlierLost)
         return TranscriptList(
             order: shown.order, entries: shown.entries, drawn: drawn, touched: touched, scroll: scroll,
             hasEarlier: hasEarlier && earlier == .idle, loadEarlier: loadEarlier,
+            headerKey: headerKey, footerKey: footerKey,
             environment: { [palette, context, crew] view in
                 AnyView(view.environment(\.palette, palette).environment(\.crew, crew).environment(context))
             },
@@ -38,11 +42,12 @@ struct Transcript<Footer: View>: View {
         )
         .environment(\.openURL, OpenURLAction { url in opened(url) })
         .sheet(item: Bindable(context).picture) { picture in ImageViewer(picture: picture) }
+        .failureAlert($failure)
     }
 
     private func opened(_ url: URL) -> OpenURLAction.Result {
         if let agent = WhyLink.agent(url) ?? AgentChip.agent(url) {
-            if let core = context.core { Router.shared.push(.chat(core: core, agent: agent)) }
+            if let core = context.core { AgentChat.open(core: core, agent: agent) { failure = $0 } }
             return .handled
         }
         guard let path = TranscriptLink.filePath(url) else { return .systemAction }
@@ -60,7 +65,10 @@ struct Transcript<Footer: View>: View {
         }
         let liveId = rows.running ? messages.last?.id : nil
         var order: [String] = []
+        order.reserveCapacity(messages.count)
         var entries: [String: RowEntry] = [:]
+        entries.reserveCapacity(messages.count)
+        var prevWasTeamLetter = false
         for (index, message) in messages.enumerated() {
             let run = runs[message.id]
             let fold = ShownRows.fold(message, { folds.isOpen(Folds.work($0), false) }, run)
@@ -78,10 +86,17 @@ struct Transcript<Footer: View>: View {
                 look.teamOpen = folds.isOpen(Folds.team(run.id), false)
                 look.teamAll = folds.isOpen(Folds.teamAll(run.id), false)
             }
-            if index == 0, !hasEarlier { look.worktree = worktree }
             if message.plainlySent {
                 look.followsOwn = index > 0 && messages[index - 1].plainlySent
                 look.followedByOwn = index + 1 < messages.count && messages[index + 1].plainlySent
+            }
+            let hasPlainLetter =
+                !fold.hidden && (message.letters?.contains { $0.kind != .answer && $0.trigger == nil } ?? false)
+            if hasPlainLetter {
+                look.followsTeamLetter = prevWasTeamLetter
+                prevWasTeamLetter = true
+            } else if !fold.hidden {
+                prevWasTeamLetter = false
             }
             self.look(message, &look)
             order.append(message.id)

@@ -25,10 +25,10 @@ workspace-members = [
     "gpui-transcript",
     "sikemux-client",
     "sikemux-app",
+    "sikemux-desktop-helper",
     "sikemux-gpui",
     "sikemux-linked",
     "sikemux-mobile",
-    "sikemux-web-device",
     "sikemux-wire",
     "textmate-highlight",
 ]

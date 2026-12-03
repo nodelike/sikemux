@@ -9,7 +9,7 @@ on:
   push:
     tags: ["mobile-v*"]
   workflow_run:
-    workflows: [CI]
+    workflows: [CI, "Mobile CI"]
     types: [completed]
     branches: [main]
   workflow_dispatch:
@@ -73,7 +73,6 @@ jobs:
         with:
           name: phone-plan
           path: |
-            mobile/app/app.json
             mobile/ios/project.yml
             mobile/RELEASE_NOTES.md
           if-no-files-found: error
@@ -84,7 +83,42 @@ jobs:
         if: steps.plan.outputs.version != ''
         env:
           VERSION: ${{ steps.plan.outputs.version }}
-        run: node mobile/app/scripts/play-release.mjs notes "$VERSION"
+        run: node mobile/scripts/play-release.mjs notes "$VERSION"
+
+  # GitHub refuses the publish job's token a tag on a commit whose workflow files no branch has, and
+  # main's can change while the nightly builds, so this branch has them until the tag is made. A
+  # commit main's workflows have already moved past is refused here, before it builds.
+  keep-workflows:
+    name: Keep the nightly's workflow files on a branch
+    needs: plan
+    if: needs.plan.outputs.version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Move mobile-nightly-build to the commit
+        if: needs.plan.outputs.channel == 'nightly'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          refs="repos/$GITHUB_REPOSITORY/git/refs"
+          gh api --silent -X PATCH "$refs/heads/mobile-nightly-build" -f "sha=$SHA" -F force=true ||
+            gh api --silent -X POST "$refs" -f "ref=refs/heads/mobile-nightly-build" -f "sha=$SHA" || {
+              echo "::error::GitHub refused mobile-nightly-build on $SHA, so it would refuse this nightly's tag; the next commit that passes CI gets one"
+              exit 1
+            }
+
+      # Each store keeps a build number for good once it has taken it, so the number is claimed
+      # before either builds, and a run that fails later never hands it to the next one.
+      - name: Claim the nightly's build number
+        if: needs.plan.outputs.channel == 'nightly'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.plan.outputs.sha }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: gh api --silent -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/mobile-claim-$VERSION" -f "sha=$SHA"
 
   # No job that installs or builds the dependencies holds a signing key, and no job that holds one
   # runs them or anything they built: the builds come out unsigned, and the jobs on the release
@@ -93,18 +127,14 @@ jobs:
     name: Build Android
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    needs: plan
+    needs: [plan, keep-workflows]
     if: needs.plan.outputs.version != ''
     env:
-      APP_VARIANT: production
       SIKEMUX_MOBILE_VERSION: ${{ needs.plan.outputs.version }}
       SIKEMUX_MOBILE_CHANNEL: ${{ needs.plan.outputs.channel }}
-      # The account sheet shows which commit the build's own code came from.
-      EXPO_PUBLIC_COMMIT: ${{ needs.plan.outputs.commit }}
-      # Published builds report crashes, under the release the app names itself.
-      EXPO_PUBLIC_SENTRY: "1"
+      SIKEMUX_MOBILE_COMMIT: ${{ needs.plan.outputs.commit }}
+      SIKEMUX_MOBILE_SENTRY: "1"
       SENTRY_RELEASE: sikemux-mobile@${{ needs.plan.outputs.version }}+${{ needs.plan.outputs.build }}
-      SENTRY_DIST: ${{ needs.plan.outputs.build }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -121,75 +151,80 @@ jobs:
       - name: Setup pnpm
         uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
         with:
-          package_json_file: mobile/package.json
           run_install: false
 
       - name: Setup Node
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 22
+          cache: pnpm
+
+      - name: Install the codegen dependencies
+        run: pnpm install --frozen-lockfile
 
       - name: Setup Android
         uses: ./.github/actions/setup-android
 
-      - name: Install phone dependencies
-        working-directory: mobile
-        run: pnpm install --frozen-lockfile
-
-      # Gradle would otherwise download React Native's NDK mid-build, and that download fails often.
-      - name: Install the NDK React Native builds with
-        working-directory: mobile/app
+      - name: Ensure the pinned Android NDK is installed
         run: |
-          ndk="$(sed -n 's/^ndkVersion = "\(.*\)"$/\1/p' node_modules/react-native/gradle/libs.versions.toml)"
-          for _ in 1 2 3; do
-            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$ndk" >/dev/null && break
-            sleep 20
-          done
+          ndk="$(sed -n 's/^[[:space:]]*ndkVersion = "\(.*\)"$/\1/p' mobile/android/app/build.gradle.kts)"
+          if [[ ! -d "$ANDROID_HOME/ndk/$ndk" ]]; then
+            for _ in 1 2 3; do
+              yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$ndk" >/dev/null && break
+              sleep 20
+            done
+          fi
           test -d "$ANDROID_HOME/ndk/$ndk"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk" >>"$GITHUB_ENV"
 
-      - name: Build the Rust client
-        working-directory: mobile
-        run: pnpm native:android:release
+      - name: Restore Mobile CI's Gradle cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-android-${{ hashFiles('mobile/android/gradle/wrapper/gradle-wrapper.properties', 'mobile/android/gradle/libs.versions.toml', 'mobile/android/build.gradle.kts', 'mobile/android/app/build.gradle.kts') }}
+          restore-keys: |
+            gradle-android-
 
-      - name: Check the phone app
-        working-directory: mobile
-        run: pnpm check
+      - name: Build the Rust client and Android codegen
+        run: mobile/android/scripts/build-core.sh --profile mobile --abis arm64-v8a,x86_64
 
-      - name: Generate the Android project
-        working-directory: mobile/app
-        run: node scripts/run.mjs prebuild android production
-
-      # Without the upload keystore, plugins/release-signing.js leaves both unsigned. Each build
-      # sends Sentry its source maps, ProGuard mapping and native symbols.
-      - name: Build the unsigned APK and app bundle
-        working-directory: mobile/app/android
+      - name: Check and build the unsigned APK and app bundle
+        working-directory: mobile/android
         env:
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          BUILD: ${{ needs.plan.outputs.build }}
         run: |
-          # The generated project gives Gradle 512 MB of metaspace, which a release build outgrows.
-          # The file has no newline at its end, so the setting starts on a line of its own.
-          sed -i '/^org.gradle.jvmargs=/d' gradle.properties
-          printf '\norg.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=2g\n' >>gradle.properties
-          grep -x 'org.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=2g' gradle.properties
-          # The generated wrapper gives up on downloading Gradle after 10 seconds, too short from a runner.
-          sed -i 's/^networkTimeout=.*/networkTimeout=120000/' gradle/wrapper/gradle-wrapper.properties
-          # Maven Central and the plugin portal now and then answer "not found" for files they hold, and
-          # no Gradle download is cached between runs, so the build's plugins are fetched first, with retries.
           ./gradlew help --no-daemon || ./gradlew help --no-daemon --refresh-dependencies ||
             ./gradlew help --no-daemon --refresh-dependencies
-          # The Rust client is built for arm64-v8a and x86_64 only. The APK people sideload is for
-          # phones, so arm64 alone; Play hands each device its own part of the bundle.
-          ./gradlew assembleRelease -PreactNativeArchitectures=arm64-v8a --no-daemon
-          ./gradlew bundleRelease -PreactNativeArchitectures=arm64-v8a,x86_64 --no-daemon
-          mkdir -p "$RUNNER_TEMP/unsigned"
-          cp app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/unsigned/app.apk"
-          cp app/build/outputs/bundle/release/app-release.aab "$RUNNER_TEMP/unsigned/app.aab"
+          ./gradlew :app:ktlintCheck :app:detekt :app:checkArchitecture :app:testProdDebugUnitTest :app:verifyPlayManifest --no-daemon
+          ./gradlew :app:testProdPlayUnitTest --no-daemon
+          release_uuid="$(cat /proc/sys/kernel/random/uuid)"
+          play_uuid="$(cat /proc/sys/kernel/random/uuid)"
+          ./gradlew :app:assembleProdRelease -PversionName="$VERSION" -PversionCode="$BUILD" -PabiFilters=arm64-v8a -PsentryProguardUuid="$release_uuid" --no-daemon
+          ./gradlew :app:bundleProdPlay -PversionName="$VERSION" -PversionCode="$BUILD" -PabiFilters=arm64-v8a,x86_64 -PsentryProguardUuid="$play_uuid" --no-daemon
+          mkdir -p "$RUNNER_TEMP/unsigned" "$RUNNER_TEMP/mappings"
+          cp app/build/outputs/apk/prod/release/app-prod-arm64-v8a-release-unsigned.apk "$RUNNER_TEMP/unsigned/app.apk"
+          cp app/build/outputs/bundle/prodPlay/app-prod-play.aab "$RUNNER_TEMP/unsigned/app.aab"
+          cp app/build/outputs/mapping/prodRelease/mapping.txt "$RUNNER_TEMP/mappings/$release_uuid.txt"
+          cp app/build/outputs/mapping/prodPlay/mapping.txt "$RUNNER_TEMP/mappings/$play_uuid.txt"
+
+      - name: Check APK size and 16 KB ELF alignment
+        run: node mobile/android/scripts/check-apk-size.mjs "$RUNNER_TEMP/unsigned/app.apk"
 
       - name: Keep the unsigned APK and app bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-unsigned
           path: ${{ runner.temp }}/unsigned/*
+          if-no-files-found: error
+
+      - name: Keep the R8 mapping files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-mappings
+          path: ${{ runner.temp }}/mappings/*.txt
           if-no-files-found: error
 
   android-sign:
@@ -255,26 +290,39 @@ jobs:
           done
           ls -l dist >>"$GITHUB_STEP_SUMMARY"
 
-      # Over-the-air updates for a runtime no release was built for are not published, so each
-      # release says which runtime its build has.
-      - name: Record the build's runtime version
-        env:
-          VERSION: ${{ needs.plan.outputs.version }}
-        run: |
-          runtime="$(unzip -p "dist/Sikemux_${VERSION}_android.apk" assets/fingerprint)"
-          if [[ ! "$runtime" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::The APK carries no runtime version"
-            exit 1
-          fi
-          printf '%s\n' "$runtime" >dist/runtime-android.txt
-          echo "Runtime version $runtime" >>"$GITHUB_STEP_SUMMARY"
-
       - name: Keep the APK and app bundle on the run
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sikemux-android-${{ needs.plan.outputs.version }}
           path: dist/*
           if-no-files-found: error
+
+      - name: Fetch android-mappings
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-mappings
+          path: ${{ runner.temp }}/mappings
+
+      # Each variant embeds its own proguardUuid; uploading both mappings lets Sentry deobfuscate APK and Play crashes.
+      - name: Send the R8 mappings to Sentry
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+        run: |
+          cli="$RUNNER_TEMP/sentry-cli"
+          curl -fsSL --retry 3 -o "$cli" https://github.com/getsentry/sentry-cli/releases/download/3.8.1/sentry-cli-Linux-x86_64
+          echo "f08a638e6e979a3c4f9c230bdd496dd88e7a0a0847d3e704ad8a733b189bb029  $cli" | sha256sum -c -
+          chmod +x "$cli"
+          shopt -s nullglob
+          mappings=("$RUNNER_TEMP/mappings"/*.txt)
+          (( ${#mappings[@]} == 2 )) || { echo "::error::Expected 2 R8 mapping files, found ${#mappings[@]}"; exit 1; }
+          for mapping in "${mappings[@]}"; do
+            uuid="$(basename "$mapping" .txt)"
+            [[ "$uuid" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || {
+              echo "::error::Unexpected mapping filename: $mapping"
+              exit 1
+            }
+            "$cli" --url https://de.sentry.io proguard upload --org nodelike --project sikemux-mobile --require-one --uuid "$uuid" "$mapping"
+          done
 
   android-publish:
     name: Publish Android
@@ -285,7 +333,6 @@ jobs:
     if: ${{ !cancelled() && needs.android-sign.result == 'success' }}
     permissions:
       contents: write
-      actions: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -310,6 +357,25 @@ jobs:
           name: sikemux-android-${{ needs.plan.outputs.version }}
           path: dist
 
+      - name: Write the Android update manifest
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          BUILD: ${{ needs.plan.outputs.build }}
+          COMMIT: ${{ needs.plan.outputs.commit }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          notes="$(node mobile/scripts/play-release.mjs notes "$VERSION")"
+          manifest="dist/${CHANNEL}-android.json"
+          node mobile/android/scripts/write-nightly-manifest.mjs \
+            --version "$VERSION" \
+            --version-code "$BUILD" \
+            --commit "$COMMIT" \
+            --apk-url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/Sikemux_${VERSION}_android.apk" \
+            --apk "dist/Sikemux_${VERSION}_android.apk" \
+            --notes "$notes" \
+            --out "$manifest"
+
       - name: Publish the APK
         env:
           GH_TOKEN: ${{ github.token }}
@@ -323,30 +389,30 @@ jobs:
           # A pushed tag is already there; a nightly from main gets its tag made here.
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then flags+=(--verify-tag); else flags+=(--target "$SHA"); fi
           [[ "$CHANNEL" == "nightly" ]] && flags+=(--prerelease)
-          notes="$(node mobile/app/scripts/play-release.mjs notes "$VERSION")
+          notes="$(node mobile/scripts/play-release.mjs notes "$VERSION")
 
           Built from $(git rev-parse --short HEAD). Install the APK on your Android phone. A copy installed from Google Play cannot update this one, or the other way round: to switch, uninstall first."
+          manifest="dist/${CHANNEL}-android.json"
+          assets=("dist/Sikemux_${VERSION}_android.apk" "$manifest")
           # A re-run after a later step failed finds the release already made.
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "dist/Sikemux_${VERSION}_android.apk" dist/runtime-android.txt --clobber
+            gh release upload "$TAG" "${assets[@]}" --clobber
           else
-            gh release create "$TAG" "dist/Sikemux_${VERSION}_android.apk" dist/runtime-android.txt \
+            gh release create "$TAG" "${assets[@]}" \
               --title "Sikemux for Android $VERSION" --notes "$notes" "${flags[@]}"
           fi
-
-      # Updates pushed to main while this release was building were skipped, as no release had
-      # their runtime yet. Publishing main again now lets this build take them.
-      - name: Publish main's update for this build
-        if: needs.plan.outputs.channel == 'nightly'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SHA: ${{ needs.plan.outputs.sha }}
-        run: |
-          main="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
-          if [[ "$main" == "$SHA" ]]; then
-            echo "main is this release's own commit, so there is no update to publish" >>"$GITHUB_STEP_SUMMARY"
+          if [[ "$CHANNEL" == "nightly" ]]; then
+            gh release upload nightly dist/nightly-android.json --clobber
+            gh api --silent -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/mobile-claim-$VERSION" || true
           else
-            gh workflow run mobile-update.yml --ref main
+            if gh release view mobile-stable >/dev/null 2>&1; then
+              gh release upload mobile-stable dist/stable-android.json --clobber
+            else
+              gh release create mobile-stable dist/stable-android.json \
+                --title "Sikemux for Android stable feed" \
+                --notes "Rolling Android stable update feed." \
+                --target "$SHA" --latest=false
+            fi
           fi
 
       # Last, because Google Play never takes the same version code twice: everything that can be
@@ -355,13 +421,13 @@ jobs:
         env:
           PLAY_SERVICE_ACCOUNT: ${{ secrets.PLAY_SERVICE_ACCOUNT }}
           VERSION: ${{ needs.plan.outputs.version }}
-        run: node mobile/app/scripts/play-release.mjs upload "$VERSION" "dist/Sikemux_${VERSION}_android.aab"
+        run: node mobile/scripts/play-release.mjs upload "$VERSION" "dist/Sikemux_${VERSION}_android.aab"
 
   ios-build:
     name: Build iOS
     runs-on: macos-26
     timeout-minutes: 90
-    needs: plan
+    needs: [plan, keep-workflows]
     if: needs.plan.outputs.channel == 'nightly'
     steps:
       - name: Checkout

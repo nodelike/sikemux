@@ -14,8 +14,9 @@ pub use sikemux_calls::memory::{
     KeepSeededParams, MemoryEntryParams, MemoryParams, MemoryUpdateParams,
 };
 pub use sikemux_calls::memory::{MemoryAddParams, NewMemory};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -40,18 +41,23 @@ use crate::text::to_keep;
 
 mod brief;
 mod check;
+mod dream;
+pub(crate) mod index;
 pub(crate) mod moving;
 mod now_check;
 mod org;
+mod personal_sync;
 mod promote;
 mod record;
 mod removed;
 mod seed;
 mod waiting;
 
-pub(crate) use brief::{brief, for_chat};
+pub(crate) use brief::{after_compaction, brief, for_chat};
 pub(crate) use check::settle;
+pub(crate) use dream::{check_stale, dream_now, dream_state, dream_stop, dream_undo};
 pub(crate) use now_check::{set_aside, why as set_aside_why, SetAside};
+pub(crate) use personal_sync::{sync_personal, COLLECTION as PERSONAL_SYNC_COLLECTION};
 pub(crate) use promote::{promote, promote_all};
 pub(crate) use record::{
     free_elsewhere, free_here, is_copy, kept_here, merge_in, mirror, moving_to,
@@ -73,6 +79,19 @@ const MAX_ABOUT: usize = 12;
 const MAX_ABOUT_CHARS: usize = 200;
 const MAX_CHECK_CHARS: usize = 1000;
 const NOT_SHARED: &str = "This project is not shared with an org";
+const MAX_CHANGES: usize = 128;
+const MAX_DELTA_LINES: usize = 12;
+const MAX_DELTA_CHARS: usize = 1_400;
+const DEFAULT_RULES_LIMIT: usize = 50;
+const DEFAULT_KNOWLEDGE_LIMIT: usize = 25;
+const DEFAULT_DECISIONS_LIMIT: usize = 20;
+
+struct MemoryChange {
+    rev: u64,
+    /// `None` for personal store changes (apply to every project).
+    project: Option<String>,
+    line: String,
+}
 
 /// What one store keeps. Kept even once empty, so `next` never goes back.
 #[derive(Clone, Serialize, Deserialize)]
@@ -140,6 +159,12 @@ struct Held {
     /// Entries given a new number when the org's store came to hold their old one, old to new.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     renumbered: BTreeMap<u64, u64>,
+    /// Retired personal entries kept as tombstones for cross-host sync (`sync_id -> retired_at`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    tombstones: BTreeMap<String, u64>,
+    /// Reversible log of background memory consolidation ("Dreaming") runs.
+    #[serde(default, skip_serializing_if = "dream::DreamLog::is_empty")]
+    dream_log: dream::DreamLog,
 }
 
 impl Held {
@@ -167,6 +192,8 @@ impl Held {
             kept_for: None,
             was: BTreeSet::new(),
             renumbered: BTreeMap::new(),
+            tombstones: BTreeMap::new(),
+            dream_log: dream::DreamLog::default(),
         }
     }
 
@@ -205,6 +232,13 @@ impl Held {
         self.refused.extend(from.refused);
         self.was.extend(from.was);
         self.renumbered.extend(from.renumbered);
+        for (sid, at) in from.tombstones {
+            self.tombstones
+                .entry(sid)
+                .and_modify(|prev| *prev = (*prev).max(at))
+                .or_insert(at);
+        }
+        self.dream_log.take_in(from.dream_log);
     }
 }
 
@@ -225,6 +259,8 @@ struct State {
     said_again: HashMap<String, (Option<u64>, HashSet<u64>)>,
     /// The project stores saved since their home last sent them to the linked hosts.
     saved: BTreeSet<String>,
+    /// Whether the person's own store changed locally since personal sync was last woken.
+    personal_dirty: bool,
     /// The lowest id no linked host has given an entry yet, so one kept here never takes the id
     /// of a linked host's own note.
     free_elsewhere: u64,
@@ -345,6 +381,14 @@ pub(crate) struct Memory {
     org_sync: Arc<tokio::sync::Notify>,
     /// What this host's owner or admin answered of entries waiting on an org's list.
     answers: Mutex<waiting::Answers>,
+    /// Monotonic memory revision incremented whenever rules, knowledge, or decisions change.
+    rev: AtomicU64,
+    /// Recent compact change log used to emit cache-safe `memory-delta` updates mid-session.
+    changes: Mutex<VecDeque<MemoryChange>>,
+    /// In-memory SQLite FTS5/BM25 index over Rules, Knowledge, and Standing Decisions.
+    index: index::MemoryIndex,
+    /// In-flight dreaming consolidation runs keyed by project store key.
+    dreaming: Mutex<HashMap<String, dream::RunningDream>>,
 }
 
 impl Memory {
@@ -374,18 +418,45 @@ impl Memory {
             told_renumbered: Mutex::default(),
             org_sync: Arc::default(),
             answers: Mutex::default(),
+            rev: AtomicU64::new(1),
+            changes: Mutex::default(),
+            index: index::MemoryIndex::default(),
+            dreaming: Mutex::default(),
         }
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.rev.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn record_change(&self, project: Option<String>, line: String) -> u64 {
+        let rev = self.rev.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut changes = self.changes.locked();
+        changes.push_back(MemoryChange { rev, project, line });
+        while changes.len() > MAX_CHANGES {
+            changes.pop_front();
+        }
+        rev
     }
 
     /// Hands the store's file to be written on a thread of its own, and
     /// answers it, to wait for with [`Kept::flush`].
     fn save(&self, state: &mut State, key: &str) -> Option<Arc<Kept>> {
+        self.save_inner(state, key, true)
+    }
+
+    fn save_synced(&self, state: &mut State, key: &str) -> Option<Arc<Kept>> {
+        self.save_inner(state, key, false)
+    }
+
+    fn save_inner(&self, state: &mut State, key: &str, notify_personal: bool) -> Option<Arc<Kept>> {
         self.wake.now();
         let State {
             held,
             files,
             promoting,
             saved,
+            personal_dirty,
             shared,
             ..
         } = state;
@@ -398,7 +469,11 @@ impl Memory {
                 }
                 self.org_sync.notify_one();
             }
-            Store::Personal => {}
+            Store::Personal => {
+                if notify_personal {
+                    *personal_dirty = true;
+                }
+            }
         }
         let held = &*held;
         let file = files
@@ -517,6 +592,7 @@ impl crate::server::part::Part for Memory {
         vec![
             crate::server::part::on_wake(core, |core| &core.memory().wake, woke),
             tokio::spawn(org::serve(core.clone())),
+            tokio::spawn(dream::serve(core.clone())),
         ]
     }
 
@@ -535,7 +611,137 @@ pub(crate) fn shares_changed(core: &Core) {
 
 fn woke(core: &Arc<Core>) {
     crate::server::hosts::record::memory_changed(core, record::saved_since(core));
+    if record::personal_dirty(core) {
+        core.mods().personal_changed();
+    }
     settle(core);
+}
+
+/// Current global memory revision counter (rules, knowledge, and project decisions).
+pub(crate) fn revision(core: &Core) -> u64 {
+    core.memory().revision()
+}
+
+/// Records a decision change from the board so cache-safe mid-session deltas and FTS5 indexes
+/// advance automatically.
+pub(crate) fn decision_changed(core: &Core, project: &str, line: String) {
+    let key = core.memory().state.locked().key_of(project);
+    core.memory().record_change(Some(key), line);
+    core.changed(What::Read(Topic::Playbook));
+}
+
+/// Returns `(current_rev, delta)` for `project` since `since_rev`, emitting only the lines that
+/// changed mid-session so the pinned system prompt stays byte-identical for prompt-cache hits.
+pub(crate) fn delta_since(core: &Core, project: &str, since_rev: u64) -> (u64, Option<String>) {
+    let now = core.memory().revision();
+    if since_rev == 0 || since_rev >= now {
+        return (now, None);
+    }
+    let key = core.memory().state.locked().key_of(project);
+    let lines: Vec<String> = {
+        let changes = core.memory().changes.locked();
+        changes
+            .iter()
+            .filter(|change| {
+                change.rev > since_rev
+                    && change
+                        .project
+                        .as_deref()
+                        .is_none_or(|owner| owner == key || owner == project)
+            })
+            .map(|change| format!("- {}", change.line))
+            .collect()
+    };
+    if lines.is_empty() {
+        return (now, None);
+    }
+    let mut kept = Vec::new();
+    let mut chars = 0usize;
+    for line in lines.iter().rev().take(MAX_DELTA_LINES).rev() {
+        let len = line.chars().count() + 1;
+        if chars + len > MAX_DELTA_CHARS && !kept.is_empty() {
+            break;
+        }
+        chars += len;
+        kept.push(line.as_str());
+    }
+    let omitted = lines.len().saturating_sub(kept.len());
+    let mut text = format!(
+        "Memory updates since your session started (rev #{since_rev} -> #{now}):\n{}",
+        kept.join("\n")
+    );
+    if omitted > 0 {
+        text.push_str(&format!(
+            "\n- ({omitted} older updates omitted; call memory_list to inspect)"
+        ));
+    }
+    (now, Some(text))
+}
+
+/// Runs a ranked SQLite FTS5 / BM25 search over active rules, fresh knowledge, and standing
+/// decisions for `project`.
+pub(crate) fn search_index(
+    core: &Core,
+    project: &str,
+    kind: Option<index::EntryKind>,
+    query: &str,
+    limit: usize,
+) -> Vec<index::SearchHit> {
+    let rev = core.memory().revision();
+    let key = core.memory().state.locked().key_of(project);
+    core.memory().index.search(
+        &key,
+        rev,
+        || collect_index_docs(core, project),
+        kind,
+        query,
+        limit,
+    )
+}
+
+fn collect_index_docs(core: &Core, project: &str) -> Vec<index::IndexedDoc> {
+    let mut docs = Vec::new();
+    {
+        let state = core.memory().state.locked();
+        for held in state.applying(project) {
+            for rule in &held.rules {
+                if rule.superseded_by.is_some()
+                    || (rule.learned.agent.is_some() && rule.stale.is_some())
+                {
+                    continue;
+                }
+                docs.push(index::IndexedDoc {
+                    kind: index::EntryKind::Rule,
+                    id: rule.id,
+                    text: rule.text.clone(),
+                    about: String::new(),
+                    why: String::new(),
+                });
+            }
+            for known in &held.knowledge {
+                if known.superseded_by.is_some() || known.stale.is_some() {
+                    continue;
+                }
+                docs.push(index::IndexedDoc {
+                    kind: index::EntryKind::Knowledge,
+                    id: known.id,
+                    text: known.text.clone(),
+                    about: known.about.join(" "),
+                    why: String::new(),
+                });
+            }
+        }
+    }
+    for decision in goal::standing(core, project) {
+        docs.push(index::IndexedDoc {
+            kind: index::EntryKind::Decision,
+            id: decision.id,
+            text: decision.says(),
+            about: String::new(),
+            why: decision.why.unwrap_or_default(),
+        });
+    }
+    docs
 }
 
 /// Clients read what is kept again, and the inbox moves when knowledge went
@@ -652,12 +858,75 @@ fn add(core: &Core, project: &str, new: NewMemory, learned: Learned) -> Result<u
         return Err(format!("Sikemux already keeps that, as #{id}"));
     }
     let id = state.next_id(&key);
+    let mut superseded_keys: Vec<String> = Vec::new();
+    let supersedes_target = match &new {
+        NewMemory::Rule { supersedes, .. } | NewMemory::Knowledge { supersedes, .. } => *supersedes,
+    };
+    if let Some(old_id) = supersedes_target {
+        let applying_keys: Vec<String> = state
+            .applying(project)
+            .map(|held| held.key.clone())
+            .collect();
+        let mut found = false;
+        for candidate_key in applying_keys {
+            if let Some(candidate) = state.held.get_mut(&candidate_key) {
+                match &new {
+                    NewMemory::Rule { .. } => {
+                        if let Some(old_rule) =
+                            candidate.rules.iter_mut().find(|rule| rule.id == old_id)
+                        {
+                            old_rule.superseded_by = Some(id);
+                            found = true;
+                            if candidate_key != key {
+                                superseded_keys.push(candidate_key);
+                            }
+                            break;
+                        }
+                    }
+                    NewMemory::Knowledge { .. } => {
+                        if let Some(old_known) = candidate
+                            .knowledge
+                            .iter_mut()
+                            .find(|known| known.id == old_id)
+                        {
+                            old_known.superseded_by = Some(id);
+                            found = true;
+                            if candidate_key != key {
+                                superseded_keys.push(candidate_key);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !found {
+            return Err(format!(
+                "Cannot supersede #{old_id}: no matching entry exists in this project's memory"
+            ));
+        }
+    }
     let held = state
         .held
         .get_mut(&key)
         .ok_or("the store went while it was being written to")?;
-    match new {
-        NewMemory::Rule { sensitive, .. } => {
+    let sync_id = (store == Store::Personal).then(|| uuid::Uuid::new_v4().to_string());
+    let updated_at = (store == Store::Personal).then_some(learned.at);
+    let is_agent = learned.agent.is_some();
+    let (delta_kind, delta_text, delta_pin) = match new {
+        NewMemory::Rule {
+            sensitive,
+            pinned,
+            supersedes,
+            ..
+        } => {
+            let sensitive = sensitive || crate::sessions::asked::may_hold_pii(&text);
+            let line_text = crate::text::one_line(&text);
+            let (anchored_paths, anchored_sha) = if is_agent && store == Store::Project {
+                dream::anchor_for(project, &text, &[])
+            } else {
+                (Vec::new(), None)
+            };
             held.rules.push(MemoryRule {
                 id,
                 text,
@@ -665,33 +934,74 @@ fn add(core: &Core, project: &str, new: NewMemory, learned: Learned) -> Result<u
                 learned,
                 was: None,
                 moved: None,
+                pinned,
+                supersedes,
+                superseded_by: None,
+                sync_id,
+                updated_at,
+                anchored_paths,
+                anchored_sha,
+                stale: None,
             });
+            ("Rule", line_text, pinned)
         }
         NewMemory::Knowledge {
             about,
             sensitive,
             check,
+            pinned,
+            supersedes,
             ..
-        } => held.knowledge.push(Knowledge {
-            id,
-            text,
-            about: abouts(about)?,
-            sensitive,
-            check: check.map(checked_check).transpose()?,
-            learned,
-            was: None,
-            checked: None,
-            stale: None,
-            moved: None,
-        }),
-    }
+        } => {
+            let sensitive = sensitive || crate::sessions::asked::may_hold_pii(&text);
+            let line_text = crate::text::one_line(&text);
+            let about = abouts(about)?;
+            let (anchored_paths, anchored_sha) = if is_agent && store == Store::Project {
+                dream::anchor_for(project, &text, &about)
+            } else {
+                (Vec::new(), None)
+            };
+            held.knowledge.push(Knowledge {
+                id,
+                text,
+                about,
+                sensitive,
+                check: check.map(checked_check).transpose()?,
+                learned,
+                was: None,
+                checked: None,
+                stale: None,
+                moved: None,
+                pinned,
+                supersedes,
+                superseded_by: None,
+                sync_id,
+                updated_at,
+                anchored_paths,
+                anchored_sha,
+            });
+            ("Knowledge", line_text, pinned)
+        }
+    };
     if let Some(full) = org::too_big(held) {
         held.rules.retain(|rule| rule.id != id);
         held.knowledge.retain(|known| known.id != id);
         return Err(full);
     }
+    for other_key in &superseded_keys {
+        core.memory().save(&mut state, other_key);
+    }
     core.memory().save(&mut state, &key);
+    let change_scope = (store != Store::Personal).then(|| key.clone());
     drop(state);
+    let pin_tag = if delta_pin { " [pinned]" } else { "" };
+    let sup_tag = supersedes_target
+        .map(|old| format!(" (supersedes #{old})"))
+        .unwrap_or_default();
+    core.memory().record_change(
+        change_scope,
+        format!("{delta_kind} #{id}{pin_tag}: {delta_text}{sup_tag}"),
+    );
     tell_clients(core, false);
     Ok(id)
 }
@@ -705,6 +1015,7 @@ fn keep(core: &Core, project: &str, new: NewMemory, learned: Learned) -> Result<
             goal: Some(card),
             sensitive,
             store,
+            ..
         } => {
             if sensitive || store == Store::Personal {
                 return Err("A goal's rule shows on its card and belongs to its project; keep sensitive or personal rules without goal".into());
@@ -723,7 +1034,7 @@ fn amend(
     by: Learned,
 ) -> Result<(), String> {
     if let Some(store) = update.store {
-        return moving::move_to(core, project, update.id, store, by);
+        return moving::move_to(core, project, update.id, store, by, update.kept);
     }
     if update.not_now {
         return moving::not_now(core, project, update.id);
@@ -787,7 +1098,13 @@ fn change(
             return Err(refused);
         }
     }
-    let only_id = saying == 0 && about.is_none() && check.is_none() && !update.drop_check;
+    let only_id = saying == 0
+        && about.is_none()
+        && check.is_none()
+        && !update.drop_check
+        && update.pinned.is_none()
+        && update.sensitive.is_none()
+        && update.supersedes.is_none();
     if now_check::is_set_aside(core, project, id) {
         return match only_id {
             true => now_check::bring_back_asked(core, project, id, &by),
@@ -839,75 +1156,87 @@ fn change(
         .get_mut(&key)
         .ok_or("the store went while it was being changed")?;
     let store = held.store;
+    let now = sikemux_process::clock::epoch_ms();
     let mut stale_moved = false;
+    let mut delta_line: Option<String> = None;
     let (mut line, mut back, mut undone_already, mut removed_from) = (None, None, None, None);
+    let mut superseded_old: Option<(bool, u64)> = None;
     if let Some(rule) = held.rules.iter_mut().find(|rule| rule.id == id) {
         let rule_change =
             wrong.is_none() && about.is_none() && check.is_none() && !update.drop_check;
-        if !rule_change || saying == 0 {
+        if !rule_change
+            || (saying == 0
+                && update.pinned.is_none()
+                && update.sensitive.is_none()
+                && update.supersedes.is_none())
+        {
             return Err(format!(
-                "#{id} is a rule: correct it with text, or retire it"
+                "#{id} is a rule: correct it with text, pin/unpin it, supersede another, or retire it"
             ));
         }
-        let agent = (by.agent.clone()).filter(|_| rule.learned.agent.is_none());
-        match (text, agent) {
-            (Some(text), Some(agent)) if note_id.is_none() => {
-                let was = std::mem::replace(&mut rule.text, text);
-                let mut learned = by;
-                learned.with = (learned.agent.take()).map(|agent| sikemux_view::memory::SaidTo {
-                    agent,
-                    name: learned.name.take(),
-                });
-                rule.learned = moving::reworded(&rule.learned, learned);
-                line = Some((
-                    now_check::line(core, project, store, rule, &agent, None, Some(was.clone())),
-                    agent,
-                ));
-                rule.was = Some(was);
+        if let Some(pin) = update.pinned {
+            rule.pinned = pin;
+        }
+        if let Some(sensitive) = update.sensitive {
+            rule.sensitive = sensitive;
+        }
+        if let Some(old_id) = update.supersedes {
+            if old_id == id {
+                return Err(format!("Rule #{id} cannot supersede itself"));
             }
-            (Some(text), Some(agent)) => {
-                let at = (held.rules.iter().position(|rule| rule.id == id))
-                    .ok_or("the rule went while it was being changed")?;
-                let rule = held.rules.remove(at);
-                line = Some((
-                    now_check::line(core, project, store, &rule, &agent, None, None),
-                    agent.clone(),
-                ));
-                held.set_aside.push(now_check::SetAside {
-                    rule,
-                    commit: None,
-                    at: sikemux_process::clock::epoch_ms(),
-                    by: agent,
-                });
-                held.rules.push(MemoryRule {
-                    id: note_id.unwrap_or(id),
-                    text,
-                    sensitive: false,
-                    learned: by,
-                    was: None,
-                    moved: None,
-                });
-            }
-            (Some(text), None) => {
-                let flat = crate::text::one_line(&text);
-                let put_back = (rule.was.clone()).filter(|was| crate::text::one_line(was) == flat);
-                let was = std::mem::replace(&mut rule.text, put_back.clone().unwrap_or(text));
-                let changed_by = (rule.learned.with.as_ref()).map(|with| with.agent.clone());
-                if put_back.is_none() && flat == crate::text::one_line(&was) {
-                    undone_already = Some(flat);
+            rule.supersedes = Some(old_id);
+            superseded_old = Some((true, old_id));
+        }
+        if store == Store::Personal {
+            rule.updated_at = Some(now);
+            rule.sync_id
+                .get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+        }
+        if saying == 0 {
+            let pin_tag = if rule.pinned { " [pinned]" } else { "" };
+            delta_line = Some(format!(
+                "Rule #{id} updated{pin_tag}: {}",
+                crate::text::one_line(&rule.text)
+            ));
+        } else {
+            let agent = (by.agent.clone()).filter(|_| rule.learned.agent.is_none());
+            match (text, agent) {
+                (Some(text), Some(agent)) if note_id.is_none() => {
+                    let was = std::mem::replace(&mut rule.text, text);
+                    let mut learned = by;
+                    learned.with =
+                        (learned.agent.take()).map(|agent| sikemux_view::memory::SaidTo {
+                            agent,
+                            name: learned.name.take(),
+                        });
+                    rule.learned = moving::reworded(&rule.learned, learned);
+                    line = Some((
+                        now_check::line(
+                            core,
+                            project,
+                            store,
+                            rule,
+                            &agent,
+                            None,
+                            Some(was.clone()),
+                        ),
+                        agent,
+                    ));
+                    delta_line = Some(format!(
+                        "Rule #{id} updated: {}",
+                        crate::text::one_line(&rule.text)
+                    ));
+                    rule.was = Some(was);
                 }
-                back = put_back.and(changed_by);
-                rule.learned = moving::reworded(&rule.learned, by);
-                rule.was = Some(was);
-            }
-            (None, agent) => {
-                let at = (held.rules.iter().position(|rule| rule.id == id))
-                    .ok_or("the rule went while it was being changed")?;
-                let rule = held.rules.remove(at);
-                let kept_in_chat = (rule.learned.with.as_ref())
-                    .filter(|_| by.agent.is_none() && rule.was.is_none())
-                    .map(|with| with.agent.clone());
-                if let Some(agent) = agent {
+                (Some(text), Some(agent)) => {
+                    let at = (held.rules.iter().position(|rule| rule.id == id))
+                        .ok_or("the rule went while it was being changed")?;
+                    let rule = held.rules.remove(at);
+                    if store == Store::Personal {
+                        if let Some(sid) = rule.sync_id.clone() {
+                            held.tombstones.insert(sid, now);
+                        }
+                    }
                     line = Some((
                         now_check::line(core, project, store, &rule, &agent, None, None),
                         agent.clone(),
@@ -915,32 +1244,151 @@ fn change(
                     held.set_aside.push(now_check::SetAside {
                         rule,
                         commit: None,
-                        at: sikemux_process::clock::epoch_ms(),
+                        at: now,
                         by: agent,
                     });
-                } else if let Some(agent) = kept_in_chat {
-                    held.removed
-                        .push(removed::Removed::of(&agent, project, &rule));
-                    removed_from = Some(agent);
+                    let kept_id = note_id.unwrap_or(id);
+                    delta_line = Some(format!("Rule #{kept_id}: {}", crate::text::one_line(&text)));
+                    let sensitive = crate::sessions::asked::may_hold_pii(&text);
+                    let (anchored_paths, anchored_sha) =
+                        if by.agent.is_some() && store == Store::Project {
+                            dream::anchor_for(project, &text, &[])
+                        } else {
+                            (Vec::new(), None)
+                        };
+                    held.rules.push(MemoryRule {
+                        id: kept_id,
+                        text,
+                        sensitive,
+                        learned: by,
+                        was: None,
+                        moved: None,
+                        pinned: update.pinned.unwrap_or(false),
+                        supersedes: update.supersedes,
+                        superseded_by: None,
+                        sync_id: (store == Store::Personal)
+                            .then(|| uuid::Uuid::new_v4().to_string()),
+                        updated_at: (store == Store::Personal).then_some(now),
+                        anchored_paths,
+                        anchored_sha,
+                        stale: None,
+                    });
+                }
+                (Some(text), None) => {
+                    let flat = crate::text::one_line(&text);
+                    let put_back =
+                        (rule.was.clone()).filter(|was| crate::text::one_line(was) == flat);
+                    let was = std::mem::replace(&mut rule.text, put_back.clone().unwrap_or(text));
+                    if crate::sessions::asked::may_hold_pii(&rule.text) {
+                        rule.sensitive = true;
+                    }
+                    let changed_by = (rule.learned.with.as_ref()).map(|with| with.agent.clone());
+                    if put_back.is_none() && flat == crate::text::one_line(&was) {
+                        undone_already = Some(flat);
+                    }
+                    back = put_back.and(changed_by);
+                    rule.learned = moving::reworded(&rule.learned, by);
+                    delta_line = Some(format!(
+                        "Rule #{id} updated: {}",
+                        crate::text::one_line(&rule.text)
+                    ));
+                    rule.was = Some(was);
+                }
+                (None, agent) => {
+                    let at = (held.rules.iter().position(|rule| rule.id == id))
+                        .ok_or("the rule went while it was being changed")?;
+                    let rule = held.rules.remove(at);
+                    if store == Store::Personal {
+                        if let Some(sid) = rule.sync_id.clone() {
+                            held.tombstones.insert(sid, now);
+                        }
+                    }
+                    let kept_in_chat = (rule.learned.with.as_ref())
+                        .filter(|_| by.agent.is_none() && rule.was.is_none())
+                        .map(|with| with.agent.clone());
+                    delta_line = Some(format!("Rule #{id} retired."));
+                    if let Some(agent) = agent {
+                        line = Some((
+                            now_check::line(core, project, store, &rule, &agent, None, None),
+                            agent.clone(),
+                        ));
+                        held.set_aside.push(now_check::SetAside {
+                            rule,
+                            commit: None,
+                            at: now,
+                            by: agent,
+                        });
+                    } else if let Some(agent) = kept_in_chat {
+                        held.removed.push(removed::Removed::of(
+                            &agent,
+                            project,
+                            rule.id,
+                            rule.text,
+                            store,
+                            rule.sensitive,
+                            false,
+                        ));
+                        removed_from = Some(agent);
+                    }
                 }
             }
         }
     } else if let Some(known) = held.knowledge.iter_mut().find(|known| known.id == id) {
-        if saying == 0 && about.is_none() && check.is_none() && !update.drop_check {
-            return Err("Say what changes: text, wrong, retire, about, check or dropCheck".into());
+        if saying == 0
+            && about.is_none()
+            && check.is_none()
+            && !update.drop_check
+            && update.pinned.is_none()
+            && update.sensitive.is_none()
+            && update.supersedes.is_none()
+        {
+            return Err(
+                "Say what changes: text, wrong, retire, about, check, dropCheck, pinned or supersedes"
+                    .into(),
+            );
         }
         let was_stale = known.stale.is_some();
+        let mut reanchor = false;
         if let Some(text) = text {
+            if crate::sessions::asked::may_hold_pii(&text) {
+                known.sensitive = true;
+            }
             known.was = Some(std::mem::replace(&mut known.text, text));
             known.learned = moving::reworded(&known.learned, by.clone());
             known.stale = None;
             known.checked = None;
+            reanchor = true;
         }
         if let Some(why) = wrong {
-            known.stale = Some(Stale::Disputed { why, by });
+            known.stale = Some(Stale::Disputed {
+                why,
+                by: by.clone(),
+            });
         }
         if let Some(about) = about {
             known.about = about;
+            reanchor = true;
+        }
+        if reanchor && known.learned.agent.is_some() && store == Store::Project {
+            let (paths, sha) = dream::anchor_for(project, &known.text, &known.about);
+            known.anchored_paths = paths;
+            known.anchored_sha = sha;
+            if matches!(known.stale, Some(Stale::CodeChanged { .. })) {
+                known.stale = None;
+            }
+        }
+        if let Some(pin) = update.pinned {
+            known.pinned = pin;
+        }
+        if let Some(sensitive) = update.sensitive {
+            known.sensitive = sensitive;
+        }
+        if let Some(old_id) = update.supersedes {
+            if old_id == id {
+                return Err(format!("Knowledge #{id} cannot supersede itself"));
+            }
+            known.supersedes = Some(old_id);
+            superseded_old = Some((false, old_id));
         }
         if check.is_some() || update.drop_check {
             if matches!(known.stale, Some(Stale::Failed { .. })) {
@@ -949,10 +1397,65 @@ fn change(
             known.check = check;
             known.checked = None;
         }
+        if store == Store::Personal {
+            known.updated_at = Some(now);
+            known
+                .sync_id
+                .get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+        }
         let is_stale = known.stale.is_some() && !update.retire;
         stale_moved = was_stale != is_stale;
+        let known_text = crate::text::one_line(&known.text);
         if update.retire {
+            let removed_sync = known.sync_id.clone();
+            let kept_in_chat = (known.learned.with.as_ref())
+                .filter(|_| by.agent.is_none() && known.was.is_none())
+                .map(|with| (with.agent.clone(), known.text.clone(), known.sensitive));
             held.knowledge.retain(|known| known.id != id);
+            if store == Store::Personal {
+                if let Some(sid) = removed_sync {
+                    held.tombstones.insert(sid, now);
+                }
+            }
+            if let Some((agent, text, sensitive)) = kept_in_chat {
+                held.removed.push(removed::Removed::of(
+                    &agent, project, id, text, store, sensitive, true,
+                ));
+                removed_from = Some(agent);
+            }
+            delta_line = Some(format!("Knowledge #{id} retired."));
+        } else {
+            let pin_tag = if known.pinned { " [pinned]" } else { "" };
+            delta_line = Some(format!("Knowledge #{id} updated{pin_tag}: {known_text}"));
+        }
+    }
+    if let Some((is_rule, old_id)) = superseded_old {
+        let applying_keys: Vec<String> = state
+            .applying(project)
+            .map(|held| held.key.clone())
+            .collect();
+        for candidate_key in applying_keys {
+            if let Some(candidate) = state.held.get_mut(&candidate_key) {
+                let marked = if is_rule {
+                    candidate
+                        .rules
+                        .iter_mut()
+                        .find(|rule| rule.id == old_id)
+                        .map(|rule| rule.superseded_by = Some(id))
+                        .is_some()
+                } else {
+                    candidate
+                        .knowledge
+                        .iter_mut()
+                        .find(|known| known.id == old_id)
+                        .map(|known| known.superseded_by = Some(id))
+                        .is_some()
+                };
+                if marked && candidate_key != key {
+                    core.memory().save(&mut state, &candidate_key);
+                    break;
+                }
+            }
         }
     }
     if update.retire {
@@ -962,7 +1465,11 @@ fn change(
         waiting::recheck(held);
     }
     core.memory().save(&mut state, &key);
+    let change_scope = (store != Store::Personal).then(|| key.clone());
     drop(state);
+    if let Some(delta) = delta_line {
+        core.memory().record_change(change_scope, delta);
+    }
     tell_clients(core, stale_moved);
     if let Some((line, agent)) = line {
         crate::server::chief::rule_changed(core, line, &agent);
@@ -997,14 +1504,16 @@ fn view(core: &Core, project: &str, peer: &Peer) -> MemoryView {
         .applying(project)
         .map(|held| {
             let rules: Vec<ListedRule> = (held.rules.iter())
-                .filter(|rule| shows_sensitive || !rule.sensitive)
+                .filter(|rule| rule.superseded_by.is_none() && (shows_sensitive || !rule.sensitive))
                 .map(|rule| ListedRule {
                     stays: promote::stays(rule, held.store, &file),
                     rule: rule.clone(),
                 })
                 .collect();
             let knowledge: Vec<Knowledge> = (held.knowledge.iter())
-                .filter(|known| shows_sensitive || !known.sensitive)
+                .filter(|known| {
+                    known.superseded_by.is_none() && (shows_sensitive || !known.sensitive)
+                })
                 .cloned()
                 .collect();
             StoreMemory {
@@ -1080,14 +1589,22 @@ pub(crate) fn for_playbook(core: &Core, project: &str, peer: &Peer) -> (Vec<Entr
         for rule in held
             .rules
             .iter()
-            .filter(|rule| shows_sensitive || !rule.sensitive)
+            .filter(|rule| rule.superseded_by.is_none() && (shows_sensitive || !rule.sensitive))
         {
             let kept = Entry {
                 id: rule.id,
                 text: rule.text.clone(),
+                was: rule.was.clone(),
                 learned: rule.learned.clone(),
                 knowledge: false,
-                stale: false,
+                stale: rule.learned.agent.is_some() && rule.stale.is_some(),
+                stale_reason: rule
+                    .stale
+                    .as_ref()
+                    .filter(|_| rule.learned.agent.is_some())
+                    .map(dream::stale_reason),
+                pinned: rule.pinned,
+                anchored_paths: rule.anchored_paths.clone(),
                 sensitive: rule.sensitive,
                 store: held.store,
                 moved: undoable(rule.id, &rule.moved),
@@ -1110,14 +1627,18 @@ pub(crate) fn for_playbook(core: &Core, project: &str, peer: &Peer) -> (Vec<Entr
         for known in held
             .knowledge
             .iter()
-            .filter(|known| shows_sensitive || !known.sensitive)
+            .filter(|known| known.superseded_by.is_none() && (shows_sensitive || !known.sensitive))
         {
-            notes.push(Entry {
+            let kept = Entry {
                 id: known.id,
                 text: known.text.clone(),
+                was: known.was.clone(),
                 learned: known.learned.clone(),
                 knowledge: true,
                 stale: known.stale.is_some(),
+                stale_reason: known.stale.as_ref().map(dream::stale_reason),
+                pinned: known.pinned,
+                anchored_paths: known.anchored_paths.clone(),
                 sensitive: known.sensitive,
                 store: held.store,
                 moved: undoable(known.id, &known.moved),
@@ -1131,7 +1652,11 @@ pub(crate) fn for_playbook(core: &Core, project: &str, peer: &Peer) -> (Vec<Entr
                 refused: refused(known.id, known.sensitive, &known.text),
                 asks,
                 shut: local && shut.is_some(),
-            });
+            };
+            match known.learned.agent {
+                None => rules.push(kept),
+                Some(_) => notes.push(kept),
+            }
         }
     }
     let newest = |kept: &Entry| std::cmp::Reverse(kept.learned.at);
@@ -1174,6 +1699,9 @@ pub(crate) fn stale(core: &Core) -> Vec<StaleKnowledge> {
                 None => continue,
                 Some(Stale::Failed { since, why }) => (why.clone(), *since, None),
                 Some(Stale::Disputed { why, by }) => (why.clone(), by.at, by.agent.clone()),
+                Some(stale @ Stale::CodeChanged { since, .. }) => {
+                    (dream::stale_reason(stale), *since, None)
+                }
             };
             let project = match held.store {
                 Store::Project | Store::Org => match state.folder_of_store(held) {
@@ -1198,6 +1726,23 @@ fn params<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, String> {
     serde_json::from_value(params).map_err(|error| error.to_string())
 }
 
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ToolScope {
+    #[default]
+    Project,
+    Personal,
+}
+
+impl ToolScope {
+    fn store(self) -> Store {
+        match self {
+            ToolScope::Project => Store::Project,
+            ToolScope::Personal => Store::Personal,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(
     tag = "kind",
@@ -1213,9 +1758,13 @@ enum ToolAdd {
         #[serde(default)]
         sensitive: bool,
         #[serde(default)]
-        yours: bool,
+        scope: ToolScope,
         #[serde(default)]
         person: bool,
+        #[serde(default)]
+        pinned: bool,
+        #[serde(default)]
+        supersedes: Option<u64>,
     },
     Knowledge {
         text: String,
@@ -1225,7 +1774,13 @@ enum ToolAdd {
         sensitive: bool,
         check: Option<MemoryCheck>,
         #[serde(default)]
-        yours: bool,
+        scope: ToolScope,
+        #[serde(default)]
+        person: bool,
+        #[serde(default)]
+        pinned: bool,
+        #[serde(default)]
+        supersedes: Option<u64>,
     },
 }
 
@@ -1243,6 +1798,10 @@ struct ToolUpdate {
     check: Option<MemoryCheck>,
     #[serde(default)]
     drop_check: bool,
+    #[serde(default)]
+    pinned: Option<bool>,
+    #[serde(default)]
+    supersedes: Option<u64>,
 }
 
 /// The goal card the agent's live card sits under.
@@ -1254,16 +1813,10 @@ fn goal_card(core: &Core, agent: &str) -> Result<u64, String> {
         })
 }
 
-fn store_of(yours: bool) -> Store {
-    match yours {
-        true => Store::Personal,
-        false => Store::Project,
-    }
-}
-
-/// `memory_add`: a rule or knowledge for the agent's project, or a rule for
-/// the goal its live card sits under. A rule the person said in the message that started the
-/// turn is kept as theirs, and the chat says so with one line they can undo.
+/// `memory_add`: a rule or knowledge for the agent's project or the person's own store, or a rule
+/// for the goal its live card sits under. A rule or personal fact the person said in the message
+/// that started the turn is kept as theirs, and the chat says so with one line with a scope flip
+/// and Undo.
 pub(crate) async fn tool_add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
     let agent = crate::server::caller::agent_of(request, "memory_add")?;
     let adding: ToolAdd = params(request.params.clone())?;
@@ -1277,12 +1830,16 @@ pub(crate) async fn tool_add(core: &Arc<Core>, request: &HarnessRequest) -> Resu
                 person: true,
                 goal: false,
                 sensitive,
-                yours,
+                scope,
+                pinned,
+                supersedes,
             } if said_by_person(&core, &agent, &text) => {
                 by.with = (by.agent.take()).map(|agent| sikemux_view::memory::SaidTo {
                     agent,
                     name: by.name.take(),
                 });
+                let store = scope.store();
+                let sensitive = sensitive || crate::sessions::asked::may_hold_pii(&text);
                 let said = text.clone();
                 let id = add(
                     &core,
@@ -1291,23 +1848,84 @@ pub(crate) async fn tool_add(core: &Arc<Core>, request: &HarnessRequest) -> Resu
                         text,
                         goal: None,
                         sensitive,
-                        store: store_of(yours),
+                        store,
+                        pinned,
+                        supersedes,
                     },
                     by,
                 )?;
                 let note = format!("Kept as #{id}, as the person's rule.");
                 let note = json!(with_check_asked(note, &said, &[]));
                 let words = crate::text::one_line(&said);
-                if say_kept(&core, &agent, &project, id, &words) {
+                if say_kept(&core, &agent, &project, id, &words, store, sensitive, false) {
                     return Ok(json!({ "note": note }));
                 }
-                return Ok(json!({ "note": note, KEPT_ELSEWHERE: { "id": id, "words": words } }));
+                return Ok(json!({
+                    "note": note,
+                    KEPT_ELSEWHERE: {
+                        "id": id,
+                        "words": if sensitive { String::new() } else { words },
+                        "store": store,
+                        "sensitive": sensitive,
+                        "knowledge": false,
+                    }
+                }));
+            }
+            ToolAdd::Knowledge {
+                text,
+                about,
+                sensitive,
+                check,
+                scope,
+                person: true,
+                pinned,
+                supersedes,
+            } if said_by_person(&core, &agent, &text) => {
+                by.with = (by.agent.take()).map(|agent| sikemux_view::memory::SaidTo {
+                    agent,
+                    name: by.name.take(),
+                });
+                let store = scope.store();
+                let sensitive = sensitive || crate::sessions::asked::may_hold_pii(&text);
+                let (said, paths) = (text.clone(), about.clone());
+                let id = add(
+                    &core,
+                    &project,
+                    NewMemory::Knowledge {
+                        text,
+                        about,
+                        sensitive,
+                        check,
+                        store,
+                        pinned,
+                        supersedes,
+                    },
+                    by,
+                )?;
+                let note = format!("Kept as #{id}, as the person's fact.");
+                let note = json!(with_check_asked(note, &said, &paths));
+                let words = crate::text::one_line(&said);
+                if say_kept(&core, &agent, &project, id, &words, store, sensitive, true) {
+                    return Ok(json!({ "note": note }));
+                }
+                return Ok(json!({
+                    "note": note,
+                    KEPT_ELSEWHERE: {
+                        "id": id,
+                        "words": if sensitive { String::new() } else { words },
+                        "store": store,
+                        "sensitive": sensitive,
+                        "knowledge": true,
+                    }
+                }));
             }
             ToolAdd::Rule {
                 text,
                 goal,
                 sensitive,
-                yours,
+                scope,
+                pinned,
+                supersedes,
                 ..
             } => {
                 let goal = goal.then(|| goal_card(&core, &agent)).transpose()?;
@@ -1316,7 +1934,9 @@ pub(crate) async fn tool_add(core: &Arc<Core>, request: &HarnessRequest) -> Resu
                     text,
                     goal,
                     sensitive,
-                    store: store_of(yours),
+                    store: scope.store(),
+                    pinned,
+                    supersedes,
                 };
                 (rule, said, Vec::new())
             }
@@ -1325,7 +1945,10 @@ pub(crate) async fn tool_add(core: &Arc<Core>, request: &HarnessRequest) -> Resu
                 about,
                 sensitive,
                 check,
-                yours,
+                scope,
+                pinned,
+                supersedes,
+                ..
             } => {
                 let (said, paths) = (text.clone(), about.clone());
                 let knowledge = NewMemory::Knowledge {
@@ -1333,7 +1956,9 @@ pub(crate) async fn tool_add(core: &Arc<Core>, request: &HarnessRequest) -> Resu
                     about,
                     sensitive,
                     check,
-                    store: store_of(yours),
+                    store: scope.store(),
+                    pinned,
+                    supersedes,
                 };
                 (knowledge, said, paths)
             }
@@ -1372,20 +1997,62 @@ fn about_code(text: &str, about: &[String]) -> bool {
         || WORDS.iter().any(|word| lower.contains(word))
 }
 
-/// Whether what the person said in this turn, as the chat's record has it, holds most of the
-/// rule's longer words, so an agent's own idea, or a message another agent or a trigger sent,
-/// is kept as an agent's note rather than as the person's rule.
+/// Filler words excluded when matching terse person corrections against distilled rules.
+const PROVENANCE_STOP_WORDS: [&str; 34] = [
+    "the", "and", "for", "not", "but", "with", "that", "this", "from", "have", "been", "were",
+    "they", "them", "their", "your", "you", "are", "was", "will", "can", "all", "just", "now",
+    "use", "only", "also", "bruv", "please", "yes", "should", "via", "say", "what",
+];
+
+fn content_words(text: &str) -> HashSet<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|word| word.chars().count() >= 3 && !PROVENANCE_STOP_WORDS.contains(&word.as_str()))
+        .collect()
+}
+
+fn long_words(text: &str) -> HashSet<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| word.chars().count() >= 4)
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Whether what the person said in this turn supports keeping `rule` as the person's own rule.
+/// Accepts both verbatim phrasing (at least half the rule's 4+ char words appeared in the person's
+/// turn) and terse corrections (<= 6 content words, e.g. "Bruv neon bruv, not fable" distilled
+/// into a clear policy sentence, where at least half of the person's content words appear in the
+/// rule). Rejects long turns where the agent appends unasked examples or unrelated words.
+fn words_match_person_turn(said: &[String], rule: &str) -> bool {
+    if said.is_empty() {
+        return false;
+    }
+    let joined = said.join("\n");
+    let (said_long, rule_long) = (long_words(&joined), long_words(rule));
+    let held_long = rule_long
+        .iter()
+        .filter(|word| said_long.contains(*word))
+        .count();
+    if !rule_long.is_empty() && held_long * 2 >= rule_long.len() {
+        return true;
+    }
+    let (said_short, rule_short) = (content_words(&joined), content_words(rule));
+    if said_short.is_empty() || rule_short.is_empty() || said_short.len() > 6 {
+        return false;
+    }
+    let held_short = rule_short
+        .iter()
+        .filter(|word| said_short.contains(*word))
+        .count();
+    held_short >= 1 && held_short * 2 >= said_short.len()
+}
+
+/// Whether what the person said in this turn, as the chat's record has it, grounds `rule`, so an
+/// agent's own idea or a message from another agent/trigger stays an agent note while terse
+/// corrections from the person remain first-class rules (with chat Undo).
 fn said_by_person(core: &Core, agent: &str, rule: &str) -> bool {
     let said = person_said(core, agent);
-    let words = |text: &str| -> HashSet<String> {
-        (text.split(|c: char| !c.is_alphanumeric()))
-            .filter(|word| word.chars().count() >= 4)
-            .map(str::to_lowercase)
-            .collect()
-    };
-    let (said, rule) = (words(&said.join("\n")), words(rule));
-    let held = rule.iter().filter(|word| said.contains(*word)).count();
-    !rule.is_empty() && held * 2 >= rule.len()
+    words_match_person_turn(&said, rule)
 }
 
 /// What the person said in `agent`'s turn now, read from its chat, or from the linked host it
@@ -1421,8 +2088,8 @@ impl Drop for SaidElsewhere<'_> {
     }
 }
 
-/// Says in `agent`'s chat on this host that the rule its home kept from the person's words is
-/// kept, when the home's `answer` names one.
+/// Says in `agent`'s chat on this host that the rule or fact its home kept from the person's words
+/// is kept, when the home's `answer` names one.
 pub(crate) fn kept_at_home(core: &Core, agent: &str, project: &str, answer: &mut Value) {
     let Some(kept) = (answer.as_object_mut()).and_then(|answer| answer.remove(KEPT_ELSEWHERE))
     else {
@@ -1432,29 +2099,64 @@ pub(crate) fn kept_at_home(core: &Core, agent: &str, project: &str, answer: &mut
         kept.get("id").and_then(Value::as_u64),
         kept.get("words").and_then(Value::as_str),
     ) {
-        say_kept(core, agent, project, id, words);
+        let store = kept
+            .get("store")
+            .cloned()
+            .and_then(|v| serde_json::from_value::<Store>(v).ok())
+            .unwrap_or(Store::Project);
+        let sensitive = kept
+            .get("sensitive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let knowledge = kept
+            .get("knowledge")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        say_kept(core, agent, project, id, words, store, sensitive, knowledge);
     }
 }
 
 const KEPT_ELSEWHERE: &str = "keptForChat";
 
-/// The line in the agent's chat that says rule `id` was kept from the person's words; answers
-/// whether the chat is on this host.
-fn say_kept(core: &Core, agent: &str, project: &str, id: u64, words: &str) -> bool {
+/// The line in the agent's chat that says entry `id` was kept from the person's words; answers
+/// whether the chat is on this host. Sensitive entries omit raw words from the notice payload so
+/// PII never appears in chat history or UI chips.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn say_kept(
+    core: &Core,
+    agent: &str,
+    project: &str,
+    id: u64,
+    words: &str,
+    store: Store,
+    sensitive: bool,
+    knowledge: bool,
+) -> bool {
     let Some(chat) = core.chats().get(agent) else {
         return false;
     };
     let Some(start) = chat.feed.start() else {
         return true;
     };
-    let (org, waiting) = kept_for_org(core, project, id);
+    let (org, waiting) = if store == Store::Personal {
+        (None, false)
+    } else {
+        kept_for_org(core, project, id)
+    };
     let rule = sikemux_view::chat::KeptRule {
         id,
         project: project.to_owned(),
-        words: words.to_owned(),
+        words: if sensitive {
+            String::new()
+        } else {
+            words.to_owned()
+        },
         undone: false,
         org,
         waiting,
+        store,
+        sensitive,
+        knowledge,
     };
     chat.emit(
         sikemux_fold::ChatEventKind::SessionUpdate,
@@ -1514,6 +2216,9 @@ pub(crate) async fn tool_update(
             about: given.about,
             check: given.check,
             drop_check: given.drop_check,
+            pinned: given.pinned,
+            sensitive: None,
+            supersedes: given.supersedes,
         };
         amend(&core, &project, update, learned(&core, Some(&agent)))?;
         Ok(match (said_again, corrected) {
@@ -1555,75 +2260,414 @@ fn renumbered_once(core: &Core, agent: &str, project: &str, id: u64) -> Result<(
     ))
 }
 
-fn said_by(learned: &Learned) -> &str {
-    learned.name.as_deref().unwrap_or("the person")
+fn said_by(learned: &Learned) -> String {
+    learned
+        .name
+        .as_deref()
+        .map(crate::server::names::at_name)
+        .unwrap_or_else(|| "the person".to_owned())
 }
 
-/// `memory_list`: every rule, piece of knowledge and decision kept for the
-/// agent's project, with the rules of the goal its live card sits under.
+fn matches_query(query: Option<&str>, fields: &[&str]) -> bool {
+    let Some(query) = query else {
+        return true;
+    };
+    fields
+        .iter()
+        .any(|field| field.to_ascii_lowercase().contains(query))
+}
+
+fn trim_with_limit(
+    items: &mut Vec<Value>,
+    limit: Option<usize>,
+    keep_newest: bool,
+) -> Option<usize> {
+    let limit = limit?;
+    let total = items.len();
+    if total <= limit {
+        return None;
+    }
+    if keep_newest {
+        let drop = total - limit;
+        items.drain(..drop);
+    } else {
+        items.truncate(limit);
+    }
+    Some(total)
+}
+
+/// `memory_list`: rules, knowledge, decisions and goal rules kept for the agent's project,
+/// ranked with SQLite FTS5/BM25 when `query` is given, and bounded by default so large projects
+/// never truncate the output.
 pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
     let agent = crate::server::caller::agent_of(request, "memory_list")?;
     let project = crate::server::caller::project_of(core, request);
-    let goal = board::goal_of(core, &agent).map(|goal| (goal.card, goal::rules(core, &goal)));
-    let decisions = goal::standing(core, &project);
-    let state = core.memory().state.locked();
-    let (mut rules, mut knowledge) = (Vec::new(), Vec::new());
-    for held in state.applying(&project) {
-        let yours = held.store == Store::Personal;
-        for rule in &held.rules {
-            rules.push(json!({
-                "id": rule.id,
-                "text": rule.text,
-                "from": said_by(&rule.learned),
-                "fromId": rule.learned.agent,
-                "at": rule.learned.at,
-                "yours": yours,
-                "sensitive": rule.sensitive,
-            }));
+    let kind = request
+        .params
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("all");
+    if !matches!(kind, "all" | "rules" | "knowledge" | "decisions" | "goal") {
+        return Err(format!(
+            "kind must be one of rules, knowledge, decisions, goal, all (got {kind})"
+        ));
+    }
+    let scope = request
+        .params
+        .get("scope")
+        .and_then(Value::as_str)
+        .unwrap_or("all");
+    if !matches!(scope, "all" | "project" | "personal" | "org") {
+        return Err(format!(
+            "scope must be one of all, project, personal, org (got {scope})"
+        ));
+    }
+    let pinned_only = request
+        .params
+        .get("pinned")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let include_superseded = request
+        .params
+        .get("includeSuperseded")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let about_filter = request
+        .params
+        .get("about")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(str::to_ascii_lowercase);
+    let query = request
+        .params
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(str::to_owned);
+    let query_lower = query.as_deref().map(str::to_ascii_lowercase);
+    let query_ref = query_lower.as_deref();
+    let explicit_limit = request
+        .params
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(1, 200));
+
+    let fts_ranks: HashMap<(index::EntryKind, u64), usize> = match query.as_deref() {
+        Some(raw) => search_index(core, &project, None, raw, 250)
+            .into_iter()
+            .enumerate()
+            .map(|(rank, hit)| ((hit.kind, hit.id), rank))
+            .collect(),
+        None => HashMap::new(),
+    };
+    let matches_scope = |store: Store| match scope {
+        "project" => store == Store::Project,
+        "personal" => store == Store::Personal,
+        "org" => store == Store::Org,
+        _ => true,
+    };
+
+    let want_rules = matches!(kind, "all" | "rules");
+    let want_knowledge = matches!(kind, "all" | "knowledge");
+    let want_decisions = matches!(kind, "all" | "decisions") && matches!(scope, "all" | "project");
+    let want_goal = matches!(kind, "all" | "goal") && matches!(scope, "all" | "project");
+
+    let mut listed = serde_json::Map::new();
+    let mut totals = serde_json::Map::new();
+
+    if want_rules || want_knowledge {
+        type RankedEntry = (usize, bool, u64, Value);
+        let state = core.memory().state.locked();
+        let (mut rules, mut knowledge): (Vec<RankedEntry>, Vec<RankedEntry>) =
+            (Vec::new(), Vec::new());
+        for held in state.applying(&project) {
+            if !matches_scope(held.store) {
+                continue;
+            }
+            let scope_name = match held.store {
+                Store::Project => "project",
+                Store::Personal => "personal",
+                Store::Org => "org",
+            };
+            if want_rules {
+                for rule in &held.rules {
+                    if !include_superseded && rule.superseded_by.is_some() {
+                        continue;
+                    }
+                    if pinned_only && !rule.pinned {
+                        continue;
+                    }
+                    let fts_rank = fts_ranks.get(&(index::EntryKind::Rule, rule.id)).copied();
+                    if query_ref.is_some()
+                        && fts_rank.is_none()
+                        && !matches_query(query_ref, &[&rule.text])
+                    {
+                        continue;
+                    }
+                    let mut entry = serde_json::Map::new();
+                    entry.insert("id".into(), json!(rule.id));
+                    entry.insert("text".into(), json!(rule.text));
+                    entry.insert("scope".into(), json!(scope_name));
+                    entry.insert("from".into(), json!(said_by(&rule.learned)));
+                    if let Some(from_id) = &rule.learned.agent {
+                        entry.insert("fromId".into(), json!(from_id));
+                    }
+                    entry.insert("at".into(), json!(rule.learned.at));
+                    if rule.sensitive {
+                        entry.insert("sensitive".into(), json!(true));
+                    }
+                    if rule.pinned {
+                        entry.insert("pinned".into(), json!(true));
+                    }
+                    if let Some(old) = rule.supersedes {
+                        entry.insert("supersedes".into(), json!(old));
+                    }
+                    if let Some(by) = rule.superseded_by {
+                        entry.insert("supersededBy".into(), json!(by));
+                    }
+                    rules.push((
+                        fts_rank.unwrap_or(usize::MAX),
+                        rule.pinned,
+                        rule.learned.at,
+                        Value::Object(entry),
+                    ));
+                }
+            }
+            if want_knowledge {
+                for known in &held.knowledge {
+                    if !include_superseded && known.superseded_by.is_some() {
+                        continue;
+                    }
+                    if pinned_only && !known.pinned {
+                        continue;
+                    }
+                    if let Some(about_q) = about_filter.as_deref() {
+                        let matched = known.about.iter().any(|tag| {
+                            let tag = tag.to_ascii_lowercase();
+                            tag.contains(about_q) || about_q.contains(&tag)
+                        });
+                        if !matched {
+                            continue;
+                        }
+                    }
+                    let fts_rank = fts_ranks
+                        .get(&(index::EntryKind::Knowledge, known.id))
+                        .copied();
+                    let about_matched = query_ref.is_some_and(|q| {
+                        known
+                            .about
+                            .iter()
+                            .any(|tag| tag.to_ascii_lowercase().contains(q))
+                    });
+                    if query_ref.is_some()
+                        && fts_rank.is_none()
+                        && !about_matched
+                        && !matches_query(query_ref, &[&known.text])
+                    {
+                        continue;
+                    }
+                    let stale = known.stale.as_ref().map(|stale| match stale {
+                        Stale::Failed { why, .. } => why.clone(),
+                        Stale::Disputed { why, by } => format!("{} said: {why}", said_by(by)),
+                        Stale::CodeChanged { .. } => dream::stale_reason(stale),
+                    });
+                    let mut entry = serde_json::Map::new();
+                    entry.insert("id".into(), json!(known.id));
+                    entry.insert("text".into(), json!(known.text));
+                    entry.insert("scope".into(), json!(scope_name));
+                    if !known.about.is_empty() {
+                        entry.insert("about".into(), json!(known.about));
+                    }
+                    entry.insert("from".into(), json!(said_by(&known.learned)));
+                    if let Some(from_id) = &known.learned.agent {
+                        entry.insert("fromId".into(), json!(from_id));
+                    }
+                    entry.insert("at".into(), json!(known.learned.at));
+                    if let Some(check) = &known.check {
+                        entry.insert("check".into(), json!(check));
+                    }
+                    if known.sensitive {
+                        entry.insert("sensitive".into(), json!(true));
+                    }
+                    if let Some(stale) = stale {
+                        entry.insert("stale".into(), json!(stale));
+                    }
+                    if known.pinned {
+                        entry.insert("pinned".into(), json!(true));
+                    }
+                    if let Some(old) = known.supersedes {
+                        entry.insert("supersedes".into(), json!(old));
+                    }
+                    if let Some(by) = known.superseded_by {
+                        entry.insert("supersededBy".into(), json!(by));
+                    }
+                    knowledge.push((
+                        fts_rank.unwrap_or(usize::MAX),
+                        known.pinned,
+                        known.learned.at,
+                        Value::Object(entry),
+                    ));
+                }
+            }
         }
-        for known in &held.knowledge {
-            let stale = known.stale.as_ref().map(|stale| match stale {
-                Stale::Failed { why, .. } => why.clone(),
-                Stale::Disputed { why, by } => format!("{} said: {why}", said_by(by)),
-            });
-            knowledge.push(json!({
-                "id": known.id,
-                "text": known.text,
-                "about": known.about,
-                "from": said_by(&known.learned),
-                "fromId": known.learned.agent,
-                "at": known.learned.at,
-                "check": known.check,
-                "stale": stale,
-                "yours": yours,
-                "sensitive": known.sensitive,
-            }));
+        drop(state);
+
+        if want_rules {
+            if query_ref.is_some() {
+                rules.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
+            } else {
+                rules.sort_by_key(|a| std::cmp::Reverse(a.1));
+            }
+            let mut rules: Vec<Value> = rules.into_iter().map(|(_, _, _, v)| v).collect();
+            let rules_limit = explicit_limit.unwrap_or(DEFAULT_RULES_LIMIT);
+            if let Some(total) = trim_with_limit(&mut rules, Some(rules_limit), false) {
+                totals.insert("rules".into(), json!(total));
+            }
+            listed.insert("rules".into(), Value::Array(rules));
+            let set_aside: Vec<Value> = (now_check::set_aside(core, &project).into_iter())
+                .filter(|apart| matches_query(query_ref, &[&apart.rule.text]))
+                .map(|apart| {
+                    let mut entry = serde_json::Map::new();
+                    entry.insert("id".into(), json!(apart.rule.id));
+                    entry.insert("text".into(), json!(apart.rule.text));
+                    if apart.rule.sensitive {
+                        entry.insert("sensitive".into(), json!(true));
+                    }
+                    entry.insert(
+                        "setAsideBy".into(),
+                        json!(crate::server::names::at_name_now(core, &apart.by)),
+                    );
+                    entry.insert("at".into(), json!(apart.at));
+                    entry.insert("why".into(), json!(now_check::why(&apart)));
+                    Value::Object(entry)
+                })
+                .collect();
+            if !set_aside.is_empty() {
+                listed.insert("setAside".into(), Value::Array(set_aside));
+                listed.insert("setAsideNote".into(), json!(BRING_BACK));
+            }
+        }
+        if want_knowledge {
+            if query_ref.is_some() {
+                knowledge.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
+            } else {
+                knowledge.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
+            }
+            let mut knowledge: Vec<Value> = knowledge.into_iter().map(|(_, _, _, v)| v).collect();
+            let knowledge_limit = explicit_limit.unwrap_or(DEFAULT_KNOWLEDGE_LIMIT);
+            if let Some(total) = trim_with_limit(&mut knowledge, Some(knowledge_limit), false) {
+                totals.insert("knowledge".into(), json!(total));
+            }
+            listed.insert("knowledge".into(), Value::Array(knowledge));
         }
     }
-    drop(state);
-    let set_aside: Vec<Value> = (now_check::set_aside(core, &project).into_iter())
-        .map(|apart| {
-            json!({
-                "id": apart.rule.id,
-                "text": apart.rule.text,
-                "sensitive": apart.rule.sensitive,
-                "setAsideBy": core.names().name_or_id(&apart.by),
-                "at": apart.at,
-                "why": now_check::why(&apart),
+
+    if want_decisions {
+        let mut decisions: Vec<(usize, bool, u64, Value)> = goal::standing(core, &project)
+            .into_iter()
+            .filter(|decision| !pinned_only || decision.pinned)
+            .filter_map(|decision| {
+                let fts_rank = fts_ranks
+                    .get(&(index::EntryKind::Decision, decision.id))
+                    .copied();
+                let mut fields: Vec<&str> = vec![&decision.text];
+                if let Some(why) = &decision.why {
+                    fields.push(why);
+                }
+                if let Some(asked) = &decision.asked {
+                    fields.push(asked);
+                }
+                if query_ref.is_some() && fts_rank.is_none() && !matches_query(query_ref, &fields) {
+                    return None;
+                }
+                let mut entry = serde_json::Map::new();
+                entry.insert("id".into(), json!(decision.id));
+                if let Some(goal) = decision.goal {
+                    entry.insert("goal".into(), json!(goal));
+                }
+                entry.insert("text".into(), json!(decision.text));
+                if let Some(why) = decision.why {
+                    entry.insert("why".into(), json!(why));
+                }
+                if let Some(asked) = decision.asked {
+                    entry.insert("asked".into(), json!(asked));
+                }
+                entry.insert("from".into(), json!(said_by(&decision.learned)));
+                if let Some(from_id) = decision.learned.agent {
+                    entry.insert("fromId".into(), json!(from_id));
+                }
+                entry.insert("at".into(), json!(decision.learned.at));
+                if let Some(was) = decision.was {
+                    entry.insert("was".into(), json!(was));
+                }
+                if let Some(holder) = decision.holder {
+                    entry.insert("holder".into(), json!(holder));
+                }
+                if decision.pinned {
+                    entry.insert("pinned".into(), json!(true));
+                }
+                if let Some(old) = decision.supersedes {
+                    entry.insert("supersedes".into(), json!(old));
+                }
+                Some((
+                    fts_rank.unwrap_or(usize::MAX),
+                    decision.pinned,
+                    decision.learned.at,
+                    Value::Object(entry),
+                ))
             })
-        })
-        .collect();
-    let mut listed = json!({
-        "rules": rules,
-        "knowledge": knowledge,
-        "decisions": decisions,
-        "goal": goal.map(|(card, rules)| json!({ "card": card, "rules": rules })),
-    });
-    if let Some(fields) = listed.as_object_mut().filter(|_| !set_aside.is_empty()) {
-        fields.insert("setAside".to_owned(), json!(set_aside));
-        fields.insert("setAsideNote".to_owned(), json!(BRING_BACK));
+            .collect();
+        if query_ref.is_some() {
+            decisions.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
+        } else {
+            decisions.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
+        }
+        let mut decisions: Vec<Value> = decisions.into_iter().map(|(_, _, _, v)| v).collect();
+        let decisions_limit = explicit_limit.unwrap_or(DEFAULT_DECISIONS_LIMIT);
+        if let Some(total) = trim_with_limit(&mut decisions, Some(decisions_limit), false) {
+            totals.insert("decisions".into(), json!(total));
+        }
+        listed.insert("decisions".into(), Value::Array(decisions));
     }
-    Ok(listed)
+
+    if want_goal {
+        if let Some(goal) = board::goal_of(core, &agent) {
+            let mut rules: Vec<Value> = goal::rules(core, &goal)
+                .into_iter()
+                .filter(|rule| matches_query(query_ref, &[&rule.text]))
+                .map(|rule| {
+                    let mut entry = serde_json::Map::new();
+                    entry.insert("id".into(), json!(rule.id));
+                    entry.insert("text".into(), json!(rule.text));
+                    entry.insert("from".into(), json!(said_by(&rule.learned)));
+                    if let Some(from_id) = rule.learned.agent {
+                        entry.insert("fromId".into(), json!(from_id));
+                    }
+                    entry.insert("at".into(), json!(rule.learned.at));
+                    if let Some(was) = rule.was {
+                        entry.insert("was".into(), json!(was));
+                    }
+                    Value::Object(entry)
+                })
+                .collect();
+            if let Some(total) = trim_with_limit(&mut rules, explicit_limit, false) {
+                totals.insert("goalRules".into(), json!(total));
+            }
+            listed.insert("goal".into(), json!({ "card": goal.card, "rules": rules }));
+        }
+    }
+
+    if !totals.is_empty() {
+        listed.insert("total".into(), Value::Object(totals));
+        listed.insert(
+            "hint".into(),
+            json!("Pass query (full-text BM25 search), pinned: true, about, or limit to inspect more."),
+        );
+    }
+
+    Ok(Value::Object(listed))
 }
 
 const BRING_BACK: &str =
@@ -1654,6 +2698,8 @@ pub(crate) fn keep_persons_rule(core: &Core, project: &str, text: String) -> Res
         goal: None,
         sensitive: false,
         store: Store::Project,
+        pinned: false,
+        supersedes: None,
     };
     add(core, project, rule, learned(core, None))
 }
@@ -1681,6 +2727,9 @@ pub(crate) fn retire_persons_rule(
         not_now: false,
         kept: false,
         words: None,
+        pinned: None,
+        sensitive: None,
+        supersedes: None,
     };
     change(core, project, update, learned(core, None))
 }
@@ -1781,6 +2830,93 @@ mod tests {
         assert!(!kinds.is_empty());
         for kind in kinds {
             params::<ToolAdd>(json!({ "kind": kind, "text": "kept" })).unwrap();
+            params::<ToolAdd>(json!({
+                "kind": kind,
+                "text": "kept",
+                "scope": "personal",
+                "person": true
+            }))
+            .unwrap();
         }
+    }
+
+    #[test]
+    fn pii_helper_flags_emails_phones_and_addresses_without_code_false_positives() {
+        use crate::sessions::asked::may_hold_pii;
+        assert!(may_hold_pii("Work email is dev@sikemux.com"));
+        assert!(may_hold_pii("Call +91 98765 43210 for urgent alerts"));
+        assert!(may_hold_pii(
+            "Registered address: 28 Flat No. 301 HSR Layout"
+        ));
+        assert!(!may_hold_pii("Ask @Chief before deploying to production"));
+        assert!(!may_hold_pii(
+            "Company docs in Vault as vault:vlt_c140a7b424f24f63995db7390174297d"
+        ));
+        assert!(!may_hold_pii(
+            "Release 2026-11-29 lives in crates/sikemux-core/src/"
+        ));
+    }
+
+    #[test]
+    fn terse_person_correction_passes_provenance_while_unrelated_rules_fail() {
+        assert!(words_match_person_turn(
+            &["Bruv neon bruv, not fable".to_owned()],
+            "Always use Gemini 4 Neon via Antigravity for design consults, never Fable.",
+        ));
+        assert!(words_match_person_turn(
+            &["No bruv, should not be via antigravity bruv. claude via claude code harness bruv."
+                .to_owned()],
+            "Design drawing is done by Claude Opus 5.5 via the Claude Code harness, never Claude via Antigravity.",
+        ));
+        assert!(words_match_person_turn(
+            &["use mcp".to_owned()],
+            "Always connect through the MCP server instead of raw CLI.",
+        ));
+        assert!(!words_match_person_turn(
+            &[],
+            "Use Gemini 4 Neon for consults.",
+        ));
+        assert!(!words_match_person_turn(
+            &["ok sounds good".to_owned()],
+            "Always add emojis to commit messages.",
+        ));
+        assert!(!words_match_person_turn(
+            &["tool memory.add kind rule person true text In pi, commit messages say what changed in the present tense".to_owned()],
+            "In pi, commit messages say what changed in the present tense (e.g. document RemoteWatcher, allow scripts to declare tools/console).",
+        ));
+    }
+
+    #[test]
+    fn memory_delta_tracks_project_and_personal_changes_without_duplication() {
+        let mem = Memory::new(None);
+        let r0 = mem.revision();
+        assert_eq!(r0, 1);
+
+        let r1 = mem.record_change(
+            Some("proj-a".to_owned()),
+            "Rule #1 [pinned]: Use Gemini 4 Neon for consults.".to_owned(),
+        );
+        let r2 = mem.record_change(
+            Some("proj-b".to_owned()),
+            "Rule #2: Other project rule.".to_owned(),
+        );
+        let r3 = mem.record_change(None, "Rule #3: Personal cross-project rule.".to_owned());
+        assert_eq!(r1, 2);
+        assert_eq!(r2, 3);
+        assert_eq!(r3, 4);
+
+        let changes = mem.changes.locked();
+        let for_a: Vec<&str> = changes
+            .iter()
+            .filter(|c| c.rev > r0 && c.project.as_deref().is_none_or(|owner| owner == "proj-a"))
+            .map(|c| c.line.as_str())
+            .collect();
+        assert_eq!(
+            for_a,
+            vec![
+                "Rule #1 [pinned]: Use Gemini 4 Neon for consults.",
+                "Rule #3: Personal cross-project rule."
+            ]
+        );
     }
 }

@@ -25,6 +25,7 @@ use sikemux_process::sync::Locked;
 use sikemux_view::inbox::InboxKind;
 use sikemux_wire::protocol::AgentStatus;
 
+use super::super::agent_stop;
 use super::super::connection::blocking;
 use super::super::follow::{self, Happened};
 use super::super::messages::{self, Carried, MessageKind};
@@ -92,7 +93,11 @@ pub(crate) fn lead_host(core: &Core, agent_id: &str) -> Option<String> {
 
 /// The agent here as a teammate on another host shows it.
 fn shown(foreign: &Foreign, core: &Core) -> String {
-    format!("{} on {}", foreign.name, name_of(core, &foreign.host))
+    format!(
+        "{} on {}",
+        crate::server::names::at_name(&foreign.name),
+        name_of(core, &foreign.host)
+    )
 }
 
 /// The host `agent_id` runs on and how it is shown, for a teammate or another agent heard of there.
@@ -102,7 +107,11 @@ fn placed(core: &Core, agent_id: &str) -> Result<(String, String), String> {
     }
     let (host, agent) = (core.hosts().peers.get(agent_id))
         .ok_or("Sikemux no longer knows which host that agent runs on")?;
-    let name = agent.name.as_deref().unwrap_or(agent_id);
+    let name = agent
+        .name
+        .as_deref()
+        .map(crate::server::names::at_name)
+        .unwrap_or_else(|| agent_id.to_owned());
     Ok((host.clone(), format!("{name} on {}", name_of(core, &host))))
 }
 
@@ -166,9 +175,10 @@ pub(super) fn tell_rows_soon(core: &Arc<Core>) {
 /// What an inbox holds about an agent that only the host it runs on can tell: what it waits
 /// on the person for there and how its turn went. Its questions and held actions reach its
 /// lead's host as calls of their own.
-const TOLD: [InboxKind; 6] = [
+const TOLD: [InboxKind; 7] = [
     InboxKind::Permission,
     InboxKind::Input,
+    InboxKind::SignIn,
     InboxKind::Changes,
     InboxKind::Failed,
     InboxKind::Finished,
@@ -316,6 +326,7 @@ pub(super) struct HappenedParams {
 /// sent that, with the name it goes by there once the person renamed it.
 fn heard(foreign: &mut Foreign, status: AgentStatus, said: Option<Said>) {
     foreign.status = status;
+    foreign.last_heard = Some(epoch_ms());
     let renamed = (said.as_ref())
         .and_then(|said| said.shown.name.as_deref())
         .filter(|name| *name != foreign.name);
@@ -364,13 +375,23 @@ pub(super) fn happened_here(core: &Core, host: &str, params: HappenedParams) -> 
     if let Some(happened) = happened {
         core.harness()
             .note_agent(&foreign.project, happened.kind(), &foreign.agent_id);
-        if foreign.role == Role::Lead
-            && matches!(
-                happened,
-                Happened::Done | Happened::Stopped | Happened::Failed
-            )
-        {
-            core.note_linked_turn_ended(&foreign.agent_id);
+        if foreign.role == Role::Lead {
+            match happened {
+                Happened::Working => {
+                    core.harness()
+                        .mailbox
+                        .remote_lead_working(&foreign.agent_id);
+                }
+                Happened::Done | Happened::Stopped | Happened::Failed => {
+                    core.note_linked_turn_ended(&foreign.agent_id);
+                }
+                Happened::Gone => {
+                    if core.harness().mailbox.remote_lead_gone(&foreign.agent_id) {
+                        super::super::finished::moved(core);
+                    }
+                }
+                Happened::NeedsYou => {}
+            }
         }
         let leads = foreign.role == Role::Lead && leads_here(core, &foreign.agent_id, None);
         if closed && !leads {
@@ -547,13 +568,18 @@ pub(super) fn team_here(core: &Core, host: &str, params: TeamParams) -> CoreResu
                     &foreign.agent_id,
                 );
                 core.hosts().team.close(&foreign.agent_id);
+                if foreign.role == Role::Lead
+                    && core.harness().mailbox.remote_lead_gone(&foreign.agent_id)
+                {
+                    super::super::finished::moved(core);
+                }
                 if let (Role::Worker, Some(lead)) = (foreign.role, foreign.parent.clone()) {
                     let host = name_of(core, host);
                     let why = match was_away {
                         true => format!("it stopped while {host} was out of reach"),
                         false => format!("it was closed there, or {host}'s Sikemux restarted"),
                     };
-                    notice(core, lead, format!("{} is no longer open on {host} ({why}), so it reports no more. What it committed and did not report yet stays in its checkout there; start another agent if the work is not done.", foreign.name));
+                    notice(core, lead, format!("{} is no longer open on {host} ({why}), so it reports no more. What it committed and did not report yet stays in its checkout there; start another agent if the work is not done.", crate::server::names::at_name(&foreign.name)));
                 }
             }
         }
@@ -593,12 +619,12 @@ pub(super) fn out_of_reach(core: &Core, host: &str) {
         match foreign.role {
             Role::Worker => {
                 if let Some(lead) = foreign.parent.clone() {
-                    notice(core, lead, format!("{} has been out of reach for a few minutes, so {} cannot hear you now. What you send it waits and goes once {name} is back, and so does its report to you. Its work goes on there while {name} keeps running; carry on with your own.", name, foreign.name));
+                    notice(core, lead, format!("{} has been out of reach for a few minutes, so {} cannot hear you now. What you send it waits and goes once {name} is back, and so does its report to you. Its work goes on there while {name} keeps running; carry on with your own.", name, crate::server::names::at_name(&foreign.name)));
                 }
             }
             Role::Lead => {
                 for worker in workers_of(core, &foreign.agent_id) {
-                    notice(core, worker, format!("{name}, where your lead {} runs, has been out of reach for a few minutes. What you send it, and your report, wait and go once {name} is back, and a question you ask goes to the person meanwhile; carry on with your task.", foreign.name));
+                    notice(core, worker, format!("{name}, where your lead {} runs, has been out of reach for a few minutes. What you send it, and your report, wait and go once {name} is back, and a question you ask goes to the person meanwhile; carry on with your task.", crate::server::names::at_name(&foreign.name)));
                 }
             }
         }
@@ -643,12 +669,15 @@ pub(super) fn host_gone(core: &Core, host: &str, why: &str) {
         match foreign.role {
             Role::Worker => {
                 if let Some(lead) = foreign.parent.clone() {
-                    notice(core, lead, format!("{} ran on {name}, which is no longer linked with this host ({why}), so Sikemux can no longer reach it. Its work there goes on without you, and what it has not reported or committed back since its last report stays there.", foreign.name));
+                    notice(core, lead, format!("{} ran on {name}, which is no longer linked with this host ({why}), so Sikemux can no longer reach it. Its work there goes on without you, and what it has not reported or committed back since its last report stays there.", crate::server::names::at_name(&foreign.name)));
                 }
             }
             Role::Lead => {
+                if core.harness().mailbox.remote_lead_gone(&foreign.agent_id) {
+                    super::super::finished::moved(core);
+                }
                 for worker in workers_of(core, &foreign.agent_id) {
-                    notice(core, worker, format!("Your lead {} ran on {name}, which is no longer linked with this host ({why}), so your answers can no longer reach it. Finish your task and stop, or ask the person with ask.", foreign.name));
+                    notice(core, worker, format!("Your lead {} ran on {name}, which is no longer linked with this host ({why}), so your answers can no longer reach it. Finish your task and stop, or ask the person with ask.", crate::server::names::at_name(&foreign.name)));
                 }
             }
         }
@@ -666,19 +695,51 @@ pub(crate) async fn deliver(
     let (host, shown) = placed(core, agent_id)?;
     let host_name = name_of(core, &host);
     let keep = carried.kind == MessageKind::Report;
+    let switching = carried.run_on.is_some();
+    let kind = carried.kind;
     let from = carried.from_id.clone();
     let params = serde_json::to_value(&carried).map_err(|error| error.to_string())?;
     let id = call_id();
+    if switching && !goes_now(core, &host, &from) {
+        return Err(format!(
+            "{shown} was not switched or sent this: {host_name} is out of reach"
+        ));
+    }
     if goes_now(core, &host, &from) {
         match call(core, &host, "deliver", params.clone(), None, ASK_WAIT, &id).await {
             Ok(mut answer) => {
+                core.hosts().team.update(agent_id, |foreign| {
+                    foreign.last_heard = Some(epoch_ms());
+                });
                 if let Some(fields) = answer.as_object_mut() {
                     fields.insert("to".into(), shown.into());
                     fields.insert("host".into(), host_name.into());
                 }
                 return Ok(answer);
             }
+            Err(error) if switching => {
+                return Err(format!("{shown} was not switched or sent this: {error}"));
+            }
             Err(error) if !error.passing() => return Err(error.to_string()),
+            Err(Failed::Unknown(_)) if kind == MessageKind::Message => {
+                let last_heard = core
+                    .hosts()
+                    .team
+                    .get(agent_id)
+                    .and_then(|foreign| foreign.last_heard.or(foreign.active_at))
+                    .or_else(|| core.hosts().last_heard(&host));
+                return Ok(json!({
+                    "to": shown,
+                    "agentId": agent_id,
+                    "host": host_name,
+                    "delivery": "ambiguous",
+                    "unreachable": true,
+                    "lastHeard": last_heard,
+                    "note": format!(
+                        "The connection to {host_name} dropped before it confirmed delivery to {shown}. Sikemux did not resend it to avoid duplicating a turn; check agent_list or agent_read once {host_name} is back before retrying."
+                    ),
+                }));
+            }
             Err(_) => {}
         }
     }
@@ -793,31 +854,46 @@ pub(crate) async fn close(
     caller: &str,
     agent_id: &str,
 ) -> Result<String, String> {
+    let (name, _) = ask_about::<asks::Close>(core, caller, agent_id, "closed").await?;
+    Ok(name)
+}
+
+/// Stops the turn of `agent_id`, an agent on another host that `caller` leads. Answers the agent
+/// as the caller knows it, and whether its turn is over.
+pub(crate) async fn halt(
+    core: &Arc<Core>,
+    caller: &str,
+    agent_id: &str,
+) -> Result<(String, bool), String> {
+    let (name, over) = ask_about::<asks::Halt>(core, caller, agent_id, "stopped").await?;
+    Ok((name, over.as_bool().unwrap_or(false)))
+}
+
+/// Asks the host `agent_id` runs on to have it `done`, for its lead `caller` here.
+async fn ask_about<A: HostAsk<Params = CloseParams>>(
+    core: &Arc<Core>,
+    caller: &str,
+    agent_id: &str,
+    done: &str,
+) -> Result<(String, Value), String> {
     let foreign = core
         .hosts()
         .team
         .get(agent_id)
         .ok_or("Sikemux no longer knows which host that agent runs on")?;
-    let params = params_of::<asks::Close>(&CloseParams {
+    let params = params_of::<A>(&CloseParams {
         caller: caller.to_owned(),
         agent_id: agent_id.to_owned(),
     });
-    ask(
-        core,
-        &foreign.host,
-        asks::Close::METHOD,
-        params,
-        None,
-        ASK_WAIT,
-    )
-    .await
-    .map_err(|error| match error {
-        Failed::Unreachable(why) | Failed::Unknown(why) | Failed::Retry(why) => {
-            format!("{} cannot be closed now: {why}", shown(&foreign, core))
-        }
-        Failed::Refused(why) | Failed::NotLinked(why) => why,
-    })?;
-    Ok(shown(&foreign, core))
+    let answer = ask(core, &foreign.host, A::METHOD, params, None, ASK_WAIT)
+        .await
+        .map_err(|error| match error {
+            Failed::Unreachable(why) | Failed::Unknown(why) | Failed::Retry(why) => {
+                format!("{} cannot be {done} now: {why}", shown(&foreign, core))
+            }
+            Failed::Refused(why) | Failed::NotLinked(why) => why,
+        })?;
+    Ok((shown(&foreign, core), answer))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -828,21 +904,30 @@ pub(super) struct CloseParams {
 }
 
 pub(super) fn close_here(core: &Core, host: &str, params: CloseParams) -> CoreResult<Value> {
-    let from_there = core
-        .hosts()
-        .team
-        .get(&params.caller)
-        .is_some_and(|foreign| foreign.host == host);
-    if !from_there
-        || !core
-            .names()
-            .leads_of(&params.agent_id)
-            .contains(&params.caller)
-    {
+    if !led_from(core, host, &params) {
         return Err("only the agent's lead may close it".into());
     }
     super::super::workspace::close(core, &[params.agent_id])?;
     Ok(Value::Null)
+}
+
+pub(super) async fn halt_here(
+    core: &Arc<Core>,
+    host: &str,
+    params: CloseParams,
+) -> Result<Value, String> {
+    if !led_from(core, host, &params) {
+        return Err("only the agent's lead may stop it".into());
+    }
+    let over = agent_stop::stop_here(core, &params.agent_id, &params.caller).await?;
+    Ok(over.into())
+}
+
+/// Whether the caller is an agent on `host` that started this one, directly or down the line.
+fn led_from(core: &Core, host: &str, params: &CloseParams) -> bool {
+    let from_there =
+        (core.hosts().team.get(&params.caller)).is_some_and(|foreign| foreign.host == host);
+    from_there && roster::started_by(core, &params.agent_id, &params.caller)
 }
 
 /// Asks the host a team's lead runs on to name a worker `lead` starts here,
@@ -922,6 +1007,7 @@ pub(super) fn hire_here(core: &Core, host: &str, params: HireParams) -> CoreResu
         status: AgentStatus::Starting,
         said: None,
         active_at: Some(epoch_ms()),
+        last_heard: Some(epoch_ms()),
         repo: lead.repo,
         landed: None,
         landed_head: None,
@@ -1326,6 +1412,7 @@ mod tests {
             status: AgentStatus::Starting,
             said: None,
             active_at: None,
+            last_heard: None,
             repo: None,
             landed: None,
             landed_head: None,
@@ -1356,6 +1443,8 @@ mod tests {
             host: "studio".into(),
             host_id: foreign.host.clone(),
             reachable: true,
+            last_heard: None,
+            pressure_hint: None,
         })
     }
 

@@ -27,7 +27,7 @@ struct Composer: View {
     /// Where the chat runs, said quietly under the box.
     var place: ChatPlaceInfo?
 
-    @State private var adding: Adding?
+    @State private var adding = false
     @State private var configuring = false
     @State private var focused = false
     @State private var mentions: MentionSearch?
@@ -35,15 +35,18 @@ struct Composer: View {
     /// The send button was held to stash the prompt, so the lift that ends the hold sends nothing.
     @State private var heldSend = false
 
-    private enum Adding { case files, stash }
-
     /// How far up an empty composer is pulled before it opens the recent prompts.
     private static let pullUp: CGFloat = 18
 
     var body: some View {
         VStack(spacing: 0) {
             if watchOnly {
-                dock ?? strip
+                if let permissionDock {
+                    permissionDock
+                } else {
+                    callsDock
+                    strip
+                }
                 HStack(spacing: 10) {
                     IconView(icon: Icons.eye, size: 17).foregroundStyle(palette.inkDim)
                     Text("Watching").font(Theme.ui(13.5)).foregroundStyle(palette.inkDim).frame(
@@ -65,25 +68,26 @@ struct Composer: View {
 
     private var composerShape: RoundedRectangle { RoundedRectangle(cornerRadius: 10, style: .continuous) }
 
-    private var dock: AnyView? {
+    private var permissionDock: AnyView? {
         let requests = session.permissions
-        if !requests.isEmpty {
-            return AnyView(
-                PermissionDock(
-                    requests: requests, provider: provider, answering: session.answering, onAnswer: session.answer))
-        }
+        guard !requests.isEmpty else { return nil }
+        return AnyView(
+            PermissionDock(
+                requests: requests, provider: provider, answering: session.answering, onAnswer: session.answer))
+    }
+
+    private var callsDock: AnyView? {
         let calls = HostCalls.of(core)
         let queue = calls.queue(for: session.agentId)
         guard !queue.isEmpty else { return nil }
+        let card = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
         return AnyView(
             CallRows(calls: queue, counted: CallWords.waiting, opens: true) { call in
                 Router.shared.push(.call(core: core, call: call.id))
             }
-            .padding(.horizontal, 12)
-            .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(palette.overlay))
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(palette.borderStrong, lineWidth: 1)
-            )
+            .background(card.fill(palette.raised))
+            .clipShape(card)
+            .overlay(card.strokeBorder(palette.border, lineWidth: 1))
             .padding(.bottom, 8))
     }
 
@@ -95,7 +99,7 @@ struct Composer: View {
         let matches = Self.matching(rows.commands, text)
         let stashQuery = matches.isEmpty ? StashWords.query(in: text) : nil
         let typed = Mentions.typed(text, draft.tokens)
-        let dock = dock
+        let permissionDock = permissionDock
         let attachments = draft.attachments
         let chips = draft.chips
         let uploading = draft.uploading
@@ -103,7 +107,11 @@ struct Composer: View {
         let written = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let sendable = written || !attachments.isEmpty || !chips.isEmpty
 
-        dock
+        if let permissionDock {
+            permissionDock
+        } else {
+            callsDock
+        }
         if !matches.isEmpty { commands(matches) }
         if let stashQuery {
             StashMenu(query: stashQuery) { item in fromStash([item], base: StashWords.withoutQuery(text)) }
@@ -122,8 +130,9 @@ struct Composer: View {
                 prompt.undo({ id in try await session.unstashPrompt(id) }, report: session.report)
             }
         }
-        if dock == nil && matches.isEmpty && stashQuery == nil && typed == nil { strip }
-        VStack(spacing: 0) {
+        if permissionDock == nil && matches.isEmpty && stashQuery == nil && typed == nil { strip }
+        let edge = session.permissionMode == .bypass ? palette.accent.opacity(YoloToggle.edge) : nil
+        ComposerCard(focused: focused, borderColor: edge) {
             if !attachments.isEmpty || !chips.isEmpty {
                 ComposerAttachments(
                     attachments: attachments, core: core, onRemove: session.removeAttachment, onRetry: send
@@ -136,18 +145,9 @@ struct Composer: View {
             ComposerInput(
                 text: Binding(get: { session.draftText }, set: { session.setDraft($0) }),
                 tokens: draft.tokens, placeholder: placeholder, editable: !uploading, focus: focus,
-                onFocus: { focused = $0 }
+                onFocus: { focused = $0 }, attachments: attachments, core: core
             )
-            bar(rows: rows, sendable: sendable, uploading: uploading, room: room)
-        }
-        .padding(6)
-        .background(composerShape.fill(palette.composer))
-        .overlay {
-            if session.permissionMode == .bypass {
-                composerShape.strokeBorder(palette.accent.opacity(YoloToggle.edge), lineWidth: 1)
-            } else {
-                composerShape.strokeBorder(focused ? palette.borderSelected : palette.border, lineWidth: 1)
-            }
+            bar(rows: rows, sendable: sendable, uploading: uploading)
         }
         .simultaneousGesture(
             DragGesture(minimumDistance: Self.pullUp).onChanged { drag in
@@ -160,14 +160,13 @@ struct Composer: View {
             including: text.isEmpty && onRecent != nil ? .all : .subviews
         )
         .attachSheet(
-            shown: Binding(get: { adding != nil }, set: { if !$0 { adding = nil } }),
-            stash: adding == .stash, room: room,
+            shown: $adding, room: room,
             onAttach: { session.attach($0, at: focus.caret) },
             onStash: { fromStash($0) },
             onStashPrompt: sendable && !uploading ? { stashPrompt() } : nil,
             onProblem: { session.report($0) }
         )
-        .liftedSheet(shown: $configuring) {
+        .liftedSheet(shown: $configuring, scrolls: false) {
             ConfigSheet(
                 provider: provider, agents: Self.agents(core: core),
                 onAgent: { agent in
@@ -186,48 +185,42 @@ struct Composer: View {
         }
     }
 
-    private func bar(rows: ChatRows, sendable: Bool, uploading: Bool, room: Int) -> some View {
+    private func bar(rows: ChatRows, sendable: Bool, uploading: Bool) -> some View {
         let model =
             Self.label(rows.model)
             ?? rows.modelsUnread.map {
                 $0.kind == .signIn ? String(localized: "Signed out") : String(localized: "No models")
             }
         let effort = Self.label(rows.effort)
-        return HStack(spacing: 2) {
+        return HStack(spacing: 4) {
             Button {
-                adding = .files
+                adding = true
             } label: {
-                IconView(icon: Icons.plus, size: 17).foregroundStyle(palette.inkDim).frame(width: 34, height: 34)
+                IconView(icon: Icons.plus, size: 17).foregroundStyle(palette.inkDim).frame(width: 32, height: 34)
                     .contentShape(Circle())
             }
             .buttonStyle(ActiveFill(radius: 17))
-            .disabled(uploading || room <= 0)
-            .opacity(uploading || room <= 0 ? 0.4 : 1)
-            .accessibilityLabel("Add photos or files")
-            StashButton { adding = .stash }
+            .disabled(uploading)
+            .opacity(uploading ? 0.4 : 1)
+            .accessibilityLabel("Add photos, files or stash")
+            .fixedSize()
             YoloToggle(
                 core: core, mode: session.permissionMode, provider: provider,
                 locked: modeLocked, onToggle: session.setPermissionMode, work: rows.sessionMode,
-                onWork: { picker, value in session.setConfig(picker.id, value) })
-            if model != nil || effort != nil {
-                Capped(width: 240) {
-                    ModelChip(provider: provider, model: model, effort: effort) {
-                        configuring = true
-                        session.readModels()
-                    }
+                onWork: { picker, value in session.setConfig(picker.id, value) }
+            )
+            .fixedSize()
+            Capped(width: 260) {
+                ModelChip(provider: provider, model: model, effort: effort) {
+                    configuring = true
+                    session.readModels()
                 }
-                .layoutPriority(1)
             }
-            if let usage = rows.usage {
-                ContextRing(
-                    usage: usage, provider: provider,
-                    summarising: session.expiredCache.flatMap { $0.summarise ? $0.tokens : nil }
-                ) { configuring = true }
-            }
-            Spacer(minLength: 0)
+            Spacer(minLength: 4)
             sendOrStop(sendable: sendable, uploading: uploading)
+                .fixedSize()
         }
-        .padding(.top, 6)
+        .padding(.top, 4)
     }
 
     @ViewBuilder
@@ -240,7 +233,7 @@ struct Composer: View {
                 }
                 send()
             } label: {
-                SendCircle(busy: uploading, dim: !sendable || offline)
+                SendCircle(busy: uploading, dim: !sendable)
             }
             .buttonStyle(PressFade())
             .disabled(uploading)
@@ -307,9 +300,13 @@ struct Composer: View {
         let text = session.draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         let draft = session.draft!
         let sendable = !text.isEmpty || !draft.attachments.isEmpty || !draft.chips.isEmpty
-        guard sendable, !offline, !draft.uploading else { return }
+        guard sendable, !draft.uploading else { return }
         if Self.side(text) == nil, let unknown = Self.unknownCommand(text, session.rows.commands) {
             session.report(String(localized: "/\(unknown) is not available in this session"))
+            return
+        }
+        if Self.side(text) != nil && offline {
+            session.report(String(localized: "Waiting for \(hostName) to reconnect"))
             return
         }
         Haptics.tap()
@@ -397,7 +394,7 @@ struct Composer: View {
 }
 
 /// Its content at its own width, but never wider than `width`, as a capped flexible box sits in a row.
-private struct Capped: Layout {
+struct Capped: Layout {
     let width: CGFloat
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
@@ -413,8 +410,9 @@ private struct Capped: Layout {
     }
 }
 
-/// The model and its effort in one chip, as on the Mac, such as "Opus 5.5 · ◔ High"; the effort's word shortens
-/// first. With neither said yet it names the agent.
+/// The model and its effort in one chip, as on the Mac, such as "Opus 5.5 · ◔ High"; the effort's word drops
+/// first when tight, then its gauge, then the model's name shortens with ellipsis. With neither said yet it names
+/// the agent.
 struct ModelChip: View {
     @Environment(\.palette) private var palette
     @Environment(\.hostCore) private var core
@@ -426,22 +424,21 @@ struct ModelChip: View {
     var body: some View {
         let named = model ?? (effort == nil ? Catalog.label(provider, core: core) : nil)
         Button(action: action) {
-            HStack(spacing: 5) {
-                if let named {
-                    AgentMark(provider: provider, size: 16)
-                    Text(named).font(Theme.ui(12.5)).foregroundStyle(palette.accent).lineLimit(1).layoutPriority(1)
-                }
+            ViewThatFits(in: .horizontal) {
                 if let effort {
-                    if named != nil { Text(verbatim: "·").font(Theme.ui(12.5)).foregroundStyle(palette.inkFaint) }
-                    IconView(icon: Icons.gauge, size: 13).foregroundStyle(palette.inkDim)
-                    Text(effort).font(Theme.ui(12.5)).foregroundStyle(palette.inkDim).lineLimit(1)
+                    chipRow(named: named, showModel: named != nil, showGauge: true, effort: effort, truncates: false)
                 }
-                IconView(icon: Icons.chevron, size: 10)
-                    .foregroundStyle(named != nil ? palette.accent : palette.inkDim)
-                    .rotationEffect(.degrees(90))
-                    .opacity(0.6)
+                if effort != nil {
+                    chipRow(named: named, showModel: named != nil, showGauge: true, effort: nil, truncates: false)
+                }
+                if named != nil {
+                    chipRow(named: named, showModel: true, showGauge: false, effort: nil, truncates: false)
+                }
+                chipRow(
+                    named: named, showModel: named != nil, showGauge: named == nil && effort != nil, effort: nil,
+                    truncates: true)
             }
-            .padding(.horizontal, 7)
+            .padding(.horizontal, 6)
             .frame(height: 34)
             .contentShape(Rectangle())
         }
@@ -449,6 +446,39 @@ struct ModelChip: View {
         .accessibilityLabel(
             [named.map { String(localized: "Model, \($0)") }, effort.map { String(localized: "Effort, \($0)") }]
                 .compactMap { $0 }.joined(separator: ", "))
+    }
+
+    @ViewBuilder
+    private func chipRow(
+        named: String?, showModel: Bool, showGauge: Bool, effort: String?, truncates: Bool
+    ) -> some View {
+        HStack(spacing: 4) {
+            if let named {
+                AgentMark(provider: provider, size: 16).fixedSize()
+                if showModel {
+                    if truncates {
+                        Text(named).font(Theme.ui(12.5)).foregroundStyle(palette.accent).lineLimit(1)
+                            .truncationMode(.tail)
+                    } else {
+                        Text(named).font(Theme.ui(12.5)).foregroundStyle(palette.accent).lineLimit(1).fixedSize()
+                    }
+                }
+            }
+            if showGauge {
+                if named != nil {
+                    Text(verbatim: "·").font(Theme.ui(12.5)).foregroundStyle(palette.inkFaint).fixedSize()
+                }
+                IconView(icon: Icons.gauge, size: 13).foregroundStyle(palette.inkDim).fixedSize()
+                if let effort {
+                    Text(effort).font(Theme.ui(12.5)).foregroundStyle(palette.inkDim).lineLimit(1).fixedSize()
+                }
+            }
+            IconView(icon: Icons.chevron, size: 10)
+                .foregroundStyle(named != nil ? palette.accent : palette.inkDim)
+                .rotationEffect(.degrees(90))
+                .opacity(0.6)
+                .fixedSize()
+        }
     }
 }
 

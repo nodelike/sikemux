@@ -22,17 +22,33 @@ final class NotchStore {
     @ObservationIgnored let options: Options
     @ObservationIgnored private var link: CoreLink?
     @ObservationIgnored private var startedCore = false
+    @ObservationIgnored private var lastCoreStart: Date?
+    @ObservationIgnored private var lastConnectAttempt: Date?
+    @ObservationIgnored private var reconnectAttempt = 0
+    @ObservationIgnored private var reconnectTimer: DispatchWorkItem?
+    @ObservationIgnored private var readyAt: Date?
+    @ObservationIgnored private var resetBackoffTimer: DispatchWorkItem?
     /// The core said it was stopping on purpose, so the island waits for one to start rather
     /// than starting it again; a core that dies without a word is started.
     @ObservationIgnored private var coreStopped = false
     @ObservationIgnored private var waiter: CoreWaiter?
+
+    private static let initialBackoff: TimeInterval = 0.25
+    private static let maxBackoff: TimeInterval = 10
+    private static let stableDuration: TimeInterval = 10
+    private static let minCoreStartInterval: TimeInterval = 15
+    private static let maxImmediateRetries = 6
     @ObservationIgnored private var questions: [AgentQuestion] = []
     @ObservationIgnored private var heard = false
     @ObservationIgnored private var errorTimer: DispatchWorkItem?
     /// The calls this island told the core it drew.
     @ObservationIgnored private var seen: Set<String> = []
+    @ObservationIgnored private var drawnCalls: Set<String> = []
+    @ObservationIgnored private var inFlightSeen: Set<String> = []
+    @ObservationIgnored private var seenTimers: [String: DispatchWorkItem] = [:]
     @ObservationIgnored var onPeek: ((Peek) -> Void)?
     @ObservationIgnored var onSettings: (() -> Void)?
+    @ObservationIgnored var onView: (() -> Void)?
 
     enum Peek {
         case ask(String)
@@ -61,47 +77,102 @@ final class NotchStore {
     // MARK: Connection
 
     func connect() {
+        reconnectTimer?.cancel()
+        reconnectTimer = nil
         guard link == nil, waitForCore() else { return }
+        lastConnectAttempt = Date()
         let link = CoreLink(socket: options.socket)
         link.onReady = { [weak self, weak link] in
-            link?.request(CoreCall.AgentCatalog()) { result in
+            guard let self, let link, self.link === link else { return }
+            self.readyAt = Date()
+            self.coreStopped = false
+            self.startedCore = false
+            self.resetBackoffTimer?.cancel()
+            let reset = DispatchWorkItem { [weak self, weak link] in
+                guard let self, let link, self.link === link else { return }
+                self.reconnectAttempt = 0
+            }
+            self.resetBackoffTimer = reset
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.stableDuration, execute: reset)
+            link.request(CoreCall.AgentCatalog()) { result in
                 if case .success(let answer) = result {
                     AgentCatalog.names = Dictionary(answer.result.map { ($0.type, $0.label) }, uniquingKeysWith: { _, last in last })
                 }
-                link?.request(CoreRequest.WatchView())
+                link.request(CoreRequest.WatchView())
             }
-            self?.coreStopped = false
-            self?.readSettings()
-            link?.request(CoreRequest.RemoteStatus()) { result in
+            self.readSettings()
+            link.request(CoreRequest.RemoteStatus()) { [weak self] result in
                 if case .success(let answer) = result { self?.apply(answer.status.pending) }
             }
-            self?.error = nil
+            self.error = nil
         }
         link.onEvent = { [weak self] event in self?.receive(event) }
         link.onClose = { [weak self] reason in
             guard let self else { return }
+            self.resetBackoffTimer?.cancel()
+            self.resetBackoffTimer = nil
+            let wasStable = self.readyAt.map { Date().timeIntervalSince($0) >= Self.stableDuration } ?? false
+            self.readyAt = nil
             self.link = nil
             self.disconnected()
-            guard let reason else { return self.connect() }
-            self.fail(reason)
+            if let reason {
+                self.fail(reason)
+                _ = self.waitForCore()
+                return
+            }
+            if wasStable { self.reconnectAttempt = 0 }
             _ = self.waitForCore()
+            if self.coreStopped { return }
+            self.scheduleReconnect()
         }
         if link.connect() {
             self.link = link
             waiter = nil
             return
         }
-        if !startedCore, !coreStopped {
+        let cooledDown = lastCoreStart.map { Date().timeIntervalSince($0) >= Self.minCoreStartInterval } ?? true
+        if !startedCore, !coreStopped, cooledDown {
             startedCore = true
+            lastCoreStart = Date()
             CoreStarter.start(options) { [weak self] in self?.connect() }
         }
+    }
+
+    private func scheduleReconnect() {
+        reconnectTimer?.cancel()
+        reconnectTimer = nil
+        if reconnectAttempt >= Self.maxImmediateRetries, waiter != nil {
+            return
+        }
+        let delay = min(Self.maxBackoff, Self.initialBackoff * pow(2.0, Double(reconnectAttempt)))
+        reconnectAttempt += 1
+        let work = DispatchWorkItem { [weak self] in self?.connect() }
+        reconnectTimer = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func coreWoke() {
+        coreStopped = false
+        guard link == nil else { return }
+        if let last = lastConnectAttempt {
+            let elapsed = Date().timeIntervalSince(last)
+            if elapsed < Self.initialBackoff {
+                reconnectTimer?.cancel()
+                let work = DispatchWorkItem { [weak self] in self?.connect() }
+                reconnectTimer = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + (Self.initialBackoff - elapsed), execute: work)
+                return
+            }
+        }
+        reconnectAttempt = 0
+        connect()
     }
 
     /// Listens for the core starting, stopping or opening a window. It listens
     /// before each try, so a core that comes up during one still wakes it.
     private func waitForCore() -> Bool {
         if waiter != nil { return true }
-        waiter = CoreWaiter(socket: options.socket) { [weak self] in self?.connect() }
+        waiter = CoreWaiter(socket: options.socket) { [weak self] in self?.coreWoke() }
         if waiter == nil { fail("the notch could not wait for Sikemux's core at \(options.socket)") }
         return waiter != nil
     }
@@ -125,6 +196,7 @@ final class NotchStore {
             entries = view.entries(questions)
             keepCalls(view)
         }
+        onView?()
         if !Set(view.inbox.items.compactMap(\.questionId)).isSubset(of: questions.map(\.id)) { readQuestions() }
         defer { heard = true }
         guard heard else { return }
@@ -144,9 +216,20 @@ final class NotchStore {
     /// The open calls, newest first, each with its card's draft; what was done on a card goes
     /// once its call does.
     private func keepCalls(_ view: DeviceView) {
-        calls = (view.calls ?? []).filter { $0.state == .open }.sorted { $0.raisedAt > $1.raisedAt }
+        calls = (view.calls ?? []).filter { $0.state == .open && $0.snoozedUntil == nil }.sorted { $0.raisedAt > $1.raisedAt }
+        let openIds = Set(calls.map(\.id))
         drafts = Dictionary(uniqueKeysWithValues: calls.map { ($0.id, drafts[$0.id] ?? CallDraft()) })
-        seen.formIntersection(calls.map(\.id))
+        seen.formIntersection(openIds)
+        drawnCalls.formIntersection(openIds)
+        inFlightSeen.formIntersection(openIds)
+        for id in seenTimers.keys where !openIds.contains(id) {
+            seenTimers.removeValue(forKey: id)?.cancel()
+        }
+        if link != nil {
+            for call in calls where drawnCalls.contains(call.id) {
+                saw(call)
+            }
+        }
     }
 
     /// A project's name, from the folder a call names it by.
@@ -171,7 +254,10 @@ final class NotchStore {
     func apply(_ pending: [PendingDevice], now: Date = Date()) {
         let fresh = pending.filter { deviceAsked[$0.id] == nil }
         deviceAsked = Dictionary(pending.map { ($0.id, deviceAsked[$0.id] ?? now) }, uniquingKeysWith: { first, _ in first })
-        if pending != devices { devices = pending }
+        if pending != devices {
+            devices = pending
+            onView?()
+        }
         if !fresh.isEmpty, let oldest = pending.first { onPeek?(.connect(oldest.id)) }
     }
 
@@ -187,8 +273,13 @@ final class NotchStore {
         }
         drafts = [:]
         seen = []
+        drawnCalls = []
+        inFlightSeen = []
+        seenTimers.values.forEach { $0.cancel() }
+        seenTimers = [:]
         devices = []
         deviceAsked = [:]
+        onView?()
     }
 
     func fail(_ message: String) {
@@ -210,10 +301,40 @@ final class NotchStore {
     }
 
     /// Tells the core once that this island drew the call, which a production call needs before
-    /// its answer counts.
+    /// its answer counts, retrying on transient failures like iOS's CallStore.
     func saw(_ call: PersonCall) {
-        guard seen.insert(call.id).inserted else { return }
-        link?.request(CoreCall.CallSeen(params: CallParams(id: call.id)))
+        drawnCalls.insert(call.id)
+        guard !seen.contains(call.id), !inFlightSeen.contains(call.id), seenTimers[call.id] == nil else { return }
+        sendSeen(call.id, delays: [2, 5, 10])
+    }
+
+    private func sendSeen(_ id: String, delays: [TimeInterval]) {
+        guard let link, calls.contains(where: { $0.id == id }), !seen.contains(id) else {
+            inFlightSeen.remove(id)
+            seenTimers.removeValue(forKey: id)?.cancel()
+            return
+        }
+        inFlightSeen.insert(id)
+        link.request(CoreCall.CallSeen(params: CallParams(id: id))) { [weak self] result in
+            guard let self else { return }
+            self.inFlightSeen.remove(id)
+            switch result {
+            case .success:
+                self.seenTimers.removeValue(forKey: id)?.cancel()
+                self.seen.insert(id)
+            case .failure(let error):
+                FileHandle.standardError.write(Data("sikemux-notch: callSeen failed for \(id): \(error.message)\n".utf8))
+                guard let wait = delays.first, self.calls.contains(where: { $0.id == id }) else { return }
+                let rest = Array(delays.dropFirst())
+                let retry = DispatchWorkItem { [weak self] in
+                    self?.seenTimers.removeValue(forKey: id)
+                    self?.sendSeen(id, delays: rest)
+                }
+                self.seenTimers[id]?.cancel()
+                self.seenTimers[id] = retry
+                DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: retry)
+            }
+        }
     }
 
     /// Answers a call with what its card holds. The first answer anywhere wins.
@@ -282,12 +403,29 @@ final class NotchStore {
         running.activate()
     }
 
-    /// Opens Sikemux's Hosts page on `host` with a link only this helper's own app follows, since Sikemux and Sikemux
-    /// Dev both answer `sikemux://`.
+    /// Opens Sikemux's Hosts page on `host`.
     func openHosts(_ host: String) {
+        openLink("sikemux://hosts/", host)
+    }
+
+    /// Opens the artifact a call links on the desk that shows the call, with the call's choices at its foot.
+    func openPage(_ page: CallPage, of call: PersonCall) {
+        openLink("sikemux://artifact/", page.id, query: "?ask=\(call.id)")
+    }
+
+    func openExternal(_ url: URL) {
+        if url.scheme?.lowercased() == "sikemux", let app = options.app, app.hasSuffix(".app") {
+            NSWorkspace.shared.open([url], withApplicationAt: URL(fileURLWithPath: app), configuration: NSWorkspace.OpenConfiguration())
+        } else {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// Opens a link only this helper's own app follows, since Sikemux and Sikemux Dev both answer `sikemux://`.
+    private func openLink(_ kind: String, _ key: String, query: String = "") {
         guard let app = options.app, app.hasSuffix(".app"),
-              let key = host.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
-              let url = URL(string: "sikemux://hosts/\(key)") else { return openApp() }
+              let key = key.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let url = URL(string: kind + key + query) else { return openApp() }
         NSWorkspace.shared.open([url], withApplicationAt: URL(fileURLWithPath: app), configuration: NSWorkspace.OpenConfiguration())
     }
 
@@ -376,12 +514,19 @@ final class NotchStore {
         return projects.max { (counts[$0.id] ?? 0) < (counts[$1.id] ?? 0) } ?? projects.first
     }
 
-    /// How many calls wait on you, or with none how many items need you, how many agents work, how many subagents run across every agent, and
+    /// How many calls wait on you, how many non-call items need you, how many agents work, how many subagents run across every agent, and
     /// how many items are done, leaving out what is none.
     var rollups: [(mark: Rollup, count: Int)] {
-        let waiting = view.workspace.projects.reduce(0) { $0 + ($1.calls ?? 0) }
+        let callIds = Set(calls.map(\.id))
+        let otherNeeds = entries.filter { entry in
+            guard entry.mark == .needs else { return false }
+            if entry.ask != nil { return true }
+            let id = entry.agent?.turn?.call?.id ?? entry.item?.questionId ?? entry.item?.hold?.id
+            return id.map { !callIds.contains($0) } ?? true
+        }.count
         let counts: [(Rollup, Int)] = [
-            waiting == 0 ? (.mark(.needs), entries.filter { $0.mark == .needs }.count) : (.calls, waiting),
+            (.calls, calls.count),
+            (.mark(.needs), otherNeeds),
             (.mark(.working), view.inbox.working),
             (.subagents, view.inbox.rollup?.subagents ?? 0),
             (.mark(.done), entries.filter { $0.mark == .done || $0.mark == .failed }.count),

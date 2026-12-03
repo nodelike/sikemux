@@ -1,0 +1,113 @@
+package com.nodelike.sikemux.app
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import com.nodelike.sikemux.BuildConfig
+import com.nodelike.sikemux.core.ShowcaseWorld
+import com.nodelike.sikemux.home.HomeTab
+import java.io.File
+
+internal data class ShowcaseLaunch(
+    val world: ShowcaseWorld,
+    val initialRoute: Route,
+    val initialTab: HomeTab = HomeTab.Agents,
+    val openSettings: Boolean = false,
+    val openUrl: Uri? = null,
+)
+
+internal object ShowcaseHarness {
+    const val EXTRA_SHOWCASE = "showcase"
+    const val EXTRA_SCENE = "showcase_scene"
+
+    const val CHAT_CHIEF = "showcase-chief"
+    const val CHAT_ADAPTER_HUNT = "showcase-adapter-hunt"
+    const val CHAT_PAGE_SHOWN = "showcase-page-shown"
+    const val CALL_DB_MIGRATION = "showcase-call-1"
+    const val CALL_PROD_SECRET = "showcase-call-2"
+    const val PAGE_PERF_REPORT = "showcase-page-1"
+    const val PAGE_DIFF_AUDIT = "showcase-page-2"
+
+    fun parseIntent(
+        context: Context,
+        intent: Intent?,
+    ): ShowcaseLaunch? {
+        if (!BuildConfig.DEBUG && !BuildConfig.IS_DEV) return null
+        if (intent == null) return null
+        val path = intent.getStringExtra(ShowcaseWorld.SHOWCASE_EXTRA_PATH)?.takeIf { it.isNotBlank() }
+        val demo =
+            intent.getBooleanExtra(EXTRA_SHOWCASE, false) ||
+                intent.getBooleanExtra(ShowcaseWorld.SHOWCASE_EXTRA_DEMO, false)
+        val scene = intent.getStringExtra(EXTRA_SCENE)?.trim()?.lowercase()
+        val openRaw = intent.getStringExtra(ShowcaseWorld.SHOWCASE_EXTRA_OPEN)?.takeIf { it.isNotBlank() }
+        if (!demo && path == null && scene == null) return null
+
+        val world = path?.let { ShowcaseWorld.fromFile(File(it)) } ?: buildBundledWorld(context)
+        val openUrl = openRaw?.let(Uri::parse)
+        val core = world.paired.firstOrNull()?.core ?: ShowcaseWorld.STUDIO_CORE
+        val (route, tab, settings) = resolveScene(core, scene)
+        return ShowcaseLaunch(world, route, tab, settings, openUrl)
+    }
+
+    private fun resolveScene(
+        core: String,
+        scene: String?,
+    ): Triple<Route, HomeTab, Boolean> =
+        when (scene) {
+            "chat" -> Triple(Route.Chat(core = core, agentId = CHAT_ADAPTER_HUNT), HomeTab.Agents, false)
+            "call", "ask" -> Triple(Route.Call(core = core, callId = CALL_DB_MIGRATION), HomeTab.Asks, false)
+            "secret_call" -> Triple(Route.Call(core = core, callId = CALL_PROD_SECRET), HomeTab.Asks, false)
+            "artifact", "page" ->
+                Triple(
+                    Route.Artifact(core = core, pageId = PAGE_PERF_REPORT, title = "Startup latency report"),
+                    HomeTab.Artifacts,
+                    false,
+                )
+            "new_chat", "new-chat" ->
+                Triple(Route.NewChat(core = core, projectId = "proj-sikemux"), HomeTab.Agents, false)
+            "settings", "account" -> Triple(Route.Home, HomeTab.Agents, true)
+            "asks" -> Triple(Route.Home, HomeTab.Asks, false)
+            "artifacts" -> Triple(Route.Home, HomeTab.Artifacts, false)
+            else -> Triple(Route.Home, HomeTab.Agents, false)
+        }
+
+    private fun buildBundledWorld(context: Context): ShowcaseWorld {
+        val adapterChat = readAsset(context, "showcase/adapter-hunt.json") ?: ShowcaseFixtures.fallbackChatJson()
+        val pageChat = readAsset(context, "showcase/page-shown.json") ?: ShowcaseFixtures.fallbackChatJson()
+        return buildWorld(adapterChat, pageChat, System.currentTimeMillis())
+    }
+
+    internal fun buildWorld(
+        adapterChat: String = ShowcaseFixtures.fallbackChatJson(),
+        pageChat: String = ShowcaseFixtures.fallbackChatJson(),
+        now: Long = System.currentTimeMillis(),
+    ): ShowcaseWorld {
+        val base = ShowcaseWorld.defaultMultiHost()
+        return base.copy(
+            viewsByCore =
+                mapOf(
+                    ShowcaseWorld.STUDIO_CORE to ShowcaseFixtures.studioViewJson(now),
+                    ShowcaseWorld.MINI_CORE to ShowcaseFixtures.miniViewJson(now),
+                ),
+            chats = mapOf(CHAT_CHIEF to adapterChat, CHAT_ADAPTER_HUNT to adapterChat, CHAT_PAGE_SHOWN to pageChat),
+            calls =
+                mapOf(
+                    "agentCatalog" to ShowcaseFixtures.CATALOG_JSON,
+                    "pages" to ShowcaseFixtures.pagesJson(now),
+                    "page" to ShowcaseFixtures.pageHtmlJson(now),
+                    "answerCall" to "null",
+                    "askSnoozePresets" to ShowcaseFixtures.snoozePresetsJson(now),
+                    "callSeen" to "null",
+                    "pinPage" to "null",
+                    "steerQueued" to "null",
+                    "snoozeCall" to "null",
+                    "snoozePresets" to ShowcaseFixtures.snoozePresetsJson(now),
+                ),
+        )
+    }
+
+    private fun readAsset(
+        context: Context,
+        path: String,
+    ): String? = runCatching { context.assets.open(path).bufferedReader().use { it.readText() } }.getOrNull()
+}

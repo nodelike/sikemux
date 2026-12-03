@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// `sikemux core`: runs the background process that owns terminals in the
 /// foreground, as the service and the app start it. See
@@ -47,8 +47,8 @@ fn path_arg(name: &str) -> Option<PathBuf> {
 /// would, as `sikemux enable` does after an install.
 fn rewrite_service() {
     use sikemux_host::login_item::{self, IDENTIFIER};
-    let installed = std::env::current_exe()
-        .is_ok_and(|exe| exe == Path::new(sikemux_core::host_update::INSTALLED_CORE));
+    let installed =
+        std::env::current_exe().is_ok_and(|exe| sikemux_core::host_update::is_installed_core(&exe));
     if !installed || !login_item::path(IDENTIFIER).is_some_and(|path| path.exists()) {
         return;
     }

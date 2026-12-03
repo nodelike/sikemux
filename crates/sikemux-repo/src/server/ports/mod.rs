@@ -314,6 +314,24 @@ pub fn preview_port(url: &str) -> Option<u16> {
     parsed.port_or_known_default()
 }
 
+fn belongs_to_project(core: &Core, port: &ListeningPort, project: &str) -> bool {
+    if port.project.as_deref() == Some(project) {
+        return true;
+    }
+    let owner_agent = match &port.owner {
+        PortOwner::Agent { agent_id, .. } => Some(agent_id.as_str()),
+        PortOwner::Task { agent_id, .. } => agent_id.as_deref(),
+        PortOwner::Terminal { .. } => None,
+    };
+    owner_agent.is_some_and(|agent_id| {
+        core.names().leads_of(agent_id).iter().any(|lead| {
+            core.names()
+                .get(lead)
+                .is_some_and(|named| named.project == project)
+        })
+    })
+}
+
 pub fn for_project(core: &Core, found: Vec<ListeningPort>, project: &Path) -> Vec<ProjectPort> {
     let project_text = project.to_string_lossy();
     let preview_url = match config::load(project) {
@@ -328,7 +346,7 @@ pub fn for_project(core: &Core, found: Vec<ListeningPort>, project: &Path) -> Ve
     let preview = preview_url.as_deref().and_then(preview_port);
     let mut ports: Vec<ProjectPort> = found
         .into_iter()
-        .filter(|port| port.project.as_deref() == Some(&project_text))
+        .filter(|port| belongs_to_project(core, port, &project_text))
         .map(|listening| {
             let is_preview = Some(listening.port) == preview;
             let url = match (&preview_url, is_preview) {

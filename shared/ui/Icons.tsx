@@ -86,6 +86,17 @@ export function IconPin({ size, className, filled = false }: IconProps & { fille
     );
 }
 
+export const IconPinOff = makeSvgIcon(
+    <>
+        <path d="M12 17v5" />
+        <path d="M15 9.34V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H7.89" />
+        <path d="m2 2 20 20" />
+        <path d="M9 9v1.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h11" />
+    </>,
+);
+
+export const IconBookmark = makeSvgIcon(<path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z" />);
+
 export const IconMoreVertical = makeSvgIcon(
     <>
         <circle cx="12" cy="12" r="1" />
@@ -98,6 +109,13 @@ export const IconMore = makeSvgIcon(
         <circle cx="12" cy="12" r="1" />
         <circle cx="19" cy="12" r="1" />
         <circle cx="5" cy="12" r="1" />
+    </>,
+);
+export const IconMenu = makeSvgIcon(
+    <>
+        <path d="M4 6h16" />
+        <path d="M4 12h16" />
+        <path d="M4 18h16" />
     </>,
 );
 export const IconDiscard = makeSvgIcon(
@@ -280,6 +298,15 @@ export const IconPower = makeSvgIcon(
     <>
         <path d="M12 2v10" />
         <path d="M18.4 6.6a9 9 0 1 1-12.77.04" />
+    </>,
+);
+/** Two arrows passing each other: one model handing a chat to another. */
+export const IconSwap = makeSvgIcon(
+    <>
+        <path d="M8 3 4 7l4 4" />
+        <path d="M4 7h16" />
+        <path d="m16 21 4-4-4-4" />
+        <path d="M20 17H4" />
     </>,
 );
 /** An arrow going in through a door: signing in. */
@@ -589,6 +616,15 @@ export const IconStack = makeSvgIcon(
         <path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z" />
         <path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12" />
         <path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17" />
+    </>,
+);
+export const IconOrg = makeSvgIcon(
+    <>
+        <path d="M10 12h4" />
+        <path d="M10 8h4" />
+        <path d="M14 21v-3a2 2 0 0 0-4 0v3" />
+        <path d="M6 10H4a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-2" />
+        <path d="M6 21V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v16" />
     </>,
 );
 export const IconBuilding = makeSvgIcon(
@@ -1025,6 +1061,16 @@ export const IconTabs = makeSvgIcon(
         <path d="M6 4v4" />
     </>,
 );
+export const IconPresentation = makeSvgIcon(
+    <>
+        <path d="M2 3h20" />
+        <path d="M21 3v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V3" />
+        <path d="m7 21 5-5 5 5" />
+    </>,
+);
+export const IconPuzzle = makeSvgIcon(
+    <path d="M15.39 4.39a1 1 0 0 0 1.68-.474 2.5 2.5 0 1 1 3.014 3.015 1 1 0 0 0-.474 1.68l1.683 1.682a2.414 2.414 0 0 1 0 3.414L19.61 15.39a1 1 0 0 1-1.68-.474 2.5 2.5 0 1 0-3.014 3.015 1 1 0 0 1 .474 1.68l-1.683 1.682a2.414 2.414 0 0 1-3.414 0L8.61 19.61a1 1 0 0 0-1.68.474 2.5 2.5 0 1 1-3.014-3.015 1 1 0 0 0 .474-1.68l-1.683-1.682a2.414 2.414 0 0 1 0-3.414L4.39 8.61a1 1 0 0 1 1.68.474 2.5 2.5 0 1 0 3.014-3.015 1 1 0 0 1-.474-1.68l1.683-1.682a2.414 2.414 0 0 1 3.414 0z" />,
+);
 export const IconTap = makeSvgIcon(
     <>
         <path d="M22 14a8 8 0 0 1-8 8" />
@@ -1158,6 +1204,14 @@ export const IconExpandAll = makeSvgIcon(
         <path d="m7 9 5-5 5 5" />
     </>,
 );
+export const IconMaximize = makeSvgIcon(
+    <>
+        <path d="M15 3h6v6" />
+        <path d="m21 3-7 7" />
+        <path d="m3 21 7-7" />
+        <path d="M9 21H3v-6" />
+    </>,
+);
 export const IconTag = makeSvgIcon(
     <>
         <path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z" />
@@ -1202,6 +1256,20 @@ export const IconCreditCard = makeSvgIcon(
         <rect width="20" height="14" x="2" y="5" rx="2" />
         <path d="M2 10h20" />
         <path d="M6 14h2" />
+    </>,
+);
+export const IconScrollText = makeSvgIcon(
+    <>
+        <path d="M15 12h-5" />
+        <path d="M15 8h-5" />
+        <path d="M19 17V5a2 2 0 0 0-2-2H4" />
+        <path d="M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3" />
+    </>,
+);
+export const IconShieldCheck = makeSvgIcon(
+    <>
+        <path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" />
+        <path d="m9 12 2 2 4-4" />
     </>,
 );
 export const IconUsers = makeSvgIcon(

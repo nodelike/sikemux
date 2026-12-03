@@ -1,23 +1,33 @@
-import { useAuth, useUser } from "@clerk/react";
+import { useAuth, useClerk, useUser } from "@clerk/react";
 import type { SignInRemoval } from "@sikemux/protocol";
 import { IconMail, IconPlus } from "@shared/ui/Icons";
-import {
-  useEffect,
-  useId,
-  useRef,
-  useState,
-  type ReactNode,
-  type SubmitEvent,
-} from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 
+import "./account.css";
 import { api, problemText, signedInToken } from "./api.ts";
-import { AppleMark, GitHubMark, GoogleMark } from "./icons.tsx";
+import { AppleMark, GitHubMark, GoogleMark, MicrosoftMark } from "./icons.tsx";
 import { useReverified } from "./Reverify.tsx";
-import { CodeEntry } from "./SignIn.tsx";
-import { ItemRow, Rows, Section, useAction, useNotice } from "./ui.tsx";
+import { CodeEntry, socialStrategies } from "./SignIn.tsx";
+import {
+  Btn,
+  Confirm,
+  Dialog,
+  Field,
+  Problem,
+  Row,
+  Rows,
+  Section,
+  Tile,
+  Txt,
+  useAction,
+  useToast,
+} from "./ui.tsx";
+
+type Account = NonNullable<ReturnType<typeof useUser>["user"]>;
 
 type Way = {
   id: string;
+  kind: string;
   name: string;
   mark: ReactNode;
   detail: string;
@@ -28,17 +38,66 @@ export const PROVIDERS: Record<string, { name: string; mark: ReactNode }> = {
   google: { name: "Google", mark: <GoogleMark /> },
   apple: { name: "Apple", mark: <AppleMark /> },
   github: { name: "GitHub", mark: <GitHubMark /> },
+  microsoft: { name: "Microsoft", mark: <MicrosoftMark /> },
 };
 
-const CONNECTABLE = ["google", "apple"] as const;
+const CONNECTABLE = ["google", "apple", "microsoft"] as const;
+const DEFAULT_CONNECTABLE = ["google", "apple"] as const;
+
+/** The first letter and the domain, enough to tell your own addresses apart. */
+const masked = (email: string) =>
+  email.replace(/^(.)[^@]*(?=@)/, (_, first: string) => `${first}•••`);
+
+export function waysOf(user: Account): Way[] {
+  const linked = new Set(
+    user.emailAddresses.flatMap((address) =>
+      address.linkedTo.length > 0 ? [address.id] : [],
+    ),
+  );
+  return [
+    ...user.externalAccounts.map((account) => {
+      const provider = PROVIDERS[account.provider];
+      return {
+        id: account.id,
+        kind: account.provider,
+        name: provider?.name ?? account.provider,
+        mark: provider?.mark ?? <IconMail size={16} />,
+        detail: masked(account.emailAddress),
+        remove: () => account.destroy(),
+      };
+    }),
+    ...user.emailAddresses
+      .filter(
+        (address) =>
+          !linked.has(address.id) && address.verification.status === "verified",
+      )
+      .map((address) => ({
+        id: address.id,
+        kind: "email",
+        name: "Code by email",
+        mark: <IconMail size={16} />,
+        detail:
+          address.id === user.primaryEmailAddressId
+            ? `${masked(address.emailAddress)} · main address`
+            : masked(address.emailAddress),
+        remove:
+          address.id === user.primaryEmailAddressId
+            ? null
+            : () => address.destroy(),
+      })),
+  ];
+}
 
 /** The person's own ways to sign in, with adding and removing behind a recent sign-in. */
-export function SignInWaysSection() {
+export function SignInWaysCard() {
   const { user } = useUser();
   const { getToken } = useAuth();
-  const { notice, show } = useNotice();
+  const clerk = useClerk();
+  const say = useToast();
   const action = useAction();
+  const [working, setWorking] = useState<string>();
   const [adding, setAdding] = useState(false);
+  const [removing, setRemoving] = useState<Way>();
   const { run, confirm } = useReverified(async (step: () => Promise<unknown>) =>
     step(),
   );
@@ -60,55 +119,34 @@ export function SignInWaysSection() {
       .catch(() => undefined);
   });
 
-  if (confirm) return confirm;
   if (!user) return null;
 
-  const linked = new Set(
-    user.emailAddresses.flatMap((address) =>
-      address.linkedTo.length > 0 ? [address.id] : [],
-    ),
-  );
-  const ways: Way[] = [
-    ...user.externalAccounts.map((account) => {
-      const provider = PROVIDERS[account.provider];
-      return {
-        id: account.id,
-        name: provider?.name ?? account.provider,
-        mark: provider?.mark ?? <IconMail size={16} />,
-        detail: account.emailAddress,
-        remove: () => account.destroy(),
-      };
-    }),
-    ...user.emailAddresses
-      .filter(
-        (address) =>
-          !linked.has(address.id) && address.verification.status === "verified",
-      )
-      .map((address) => ({
-        id: address.id,
-        name: address.emailAddress,
-        mark: <IconMail size={16} />,
-        detail:
-          address.id === user.primaryEmailAddressId
-            ? "Email code · your main address"
-            : "Email code",
-        remove:
-          address.id === user.primaryEmailAddressId
-            ? null
-            : () => address.destroy(),
-      })),
-  ];
+  const ways = waysOf(user);
   const onlyOne = ways.length === 1;
+  const enabledStrategies = socialStrategies(clerk, "connect");
+  const connectable = enabledStrategies?.length
+    ? CONNECTABLE.filter((strategy) =>
+        enabledStrategies.includes(`oauth_${strategy}`),
+      )
+    : DEFAULT_CONNECTABLE;
 
-  const remove = (way: Way, removing: () => Promise<unknown>) =>
-    action.run(async () => {
-      await run(removing);
+  const remove = (way: Way, step: () => Promise<unknown>) => {
+    setWorking(way.id);
+    return action.run(async () => {
+      await run(step);
       await user.reload();
-      show(`${way.name} no longer signs in to your account.`);
+      setRemoving(undefined);
+      say(
+        way.kind === "email"
+          ? `${way.detail} no longer signs in to your account.`
+          : `${way.name} no longer signs in to your account.`,
+      );
     }, problemText);
+  };
 
-  const connect = (strategy: (typeof CONNECTABLE)[number]) =>
-    action.run(async () => {
+  const connect = (strategy: (typeof CONNECTABLE)[number]) => {
+    setWorking(strategy);
+    return action.run(async () => {
       const back = new URL(location.href);
       const account = await run(() =>
         user.createExternalAccount({
@@ -121,109 +159,136 @@ export function SignInWaysSection() {
       ).verification?.externalVerificationRedirectURL;
       if (next) location.assign(next.toString());
     }, problemText);
+  };
 
   return (
-    <Section label="Signs in with">
-      {removals.map((removal) => (
-        <p key={removal.removedAt + removal.domain} className="section-lede">
-          {removalWords(removal)}
-        </p>
-      ))}
-      <Rows>
-        {ways.map((way) => (
-          <ItemRow
-            key={way.id}
-            glyph={way.mark}
-            name={way.name}
-            detail={
-              onlyOne
-                ? `${way.detail} · your only way in, so add another before removing it`
-                : way.detail
-            }
-            end={
-              way.remove ? (
-                <button
-                  type="button"
-                  className="button small quiet-danger"
-                  disabled={onlyOne || action.busy}
-                  title={
-                    onlyOne
-                      ? "Your account needs one way to sign in."
-                      : undefined
-                  }
-                  onClick={() => {
-                    if (way.remove) void remove(way, way.remove);
-                  }}
-                >
-                  Remove
-                </button>
-              ) : null
-            }
-          />
+    <>
+      <Section
+        label="You sign in with"
+        aside={
+          <Btn
+            small
+            quiet
+            disabled={action.busy}
+            onClick={() => setAdding(true)}
+          >
+            <IconPlus size={14} />
+            Add an address
+          </Btn>
+        }
+      >
+        {removals.map((removal) => (
+          <p key={removal.removedAt + removal.domain} className="note">
+            {removalWords(removal)}
+          </p>
         ))}
-        {adding ? (
-          <AddAddress
-            run={run}
-            onDone={async (email) => {
-              setAdding(false);
-              if (!email) return;
-              const tidiedNow = await tidy().then(
-                () => true,
-                () => false,
-              );
-              const fresh = await user.reload();
-              const kept = fresh.emailAddresses.some(
-                (address) =>
-                  address.emailAddress.toLowerCase() === email.toLowerCase() &&
-                  address.verification.status === "verified",
-              );
-              if (tidiedNow && kept)
-                show(`${email} now signs in to your account.`);
-            }}
-          />
-        ) : (
-          <ItemRow
-            glyph={<IconPlus size={16} />}
-            name="Add a way to sign in"
-            end={
-              <span className="actions">
-                {CONNECTABLE.map((strategy) => (
-                  <button
-                    key={strategy}
-                    type="button"
-                    className="button small"
+        <Rows>
+          {ways.map((way) => (
+            <Row
+              key={way.id}
+              lead={
+                <Tile>
+                  <span className="br">{way.mark}</span>
+                </Tile>
+              }
+              name={way.name}
+              detail={way.detail}
+              end={
+                onlyOne ? (
+                  <span className="acc-only">Your only way in</span>
+                ) : way.remove ? (
+                  <Txt
                     disabled={action.busy}
+                    onClick={() => {
+                      action.clear();
+                      setRemoving(way);
+                    }}
+                  >
+                    Remove
+                  </Txt>
+                ) : null
+              }
+            />
+          ))}
+          {connectable
+            .filter((strategy) => !ways.some((way) => way.kind === strategy))
+            .map((strategy) => (
+              <Row
+                key={strategy}
+                lead={
+                  <Tile>
+                    <span className="br">{PROVIDERS[strategy].mark}</span>
+                  </Tile>
+                }
+                name={PROVIDERS[strategy].name}
+                detail="Not added"
+                end={
+                  <Btn
+                    small
+                    quiet
+                    aria-label={`Add ${PROVIDERS[strategy].name}`}
+                    disabled={action.busy}
+                    busy={action.busy && working === strategy}
                     onClick={() => void connect(strategy)}
                   >
-                    {PROVIDERS[strategy].mark}
-                    {PROVIDERS[strategy].name}
-                  </button>
-                ))}
-                <button
-                  type="button"
-                  className="button small"
-                  disabled={action.busy}
-                  onClick={() => setAdding(true)}
-                >
-                  <IconMail size={16} />
-                  Email
-                </button>
-              </span>
-            }
-          />
-        )}
-      </Rows>
-      {action.problem ? (
-        <p className="problem" role="alert">
-          {action.problem}
-        </p>
+                    Add
+                  </Btn>
+                }
+              />
+            ))}
+        </Rows>
+        {!removing ? <Problem>{action.problem}</Problem> : null}
+      </Section>
+
+      {removing ? (
+        <Confirm
+          title={`Stop signing in with ${removing.kind === "email" ? removing.detail : removing.name}?`}
+          label="Remove"
+          danger
+          busy={action.busy}
+          problem={action.problem}
+          onCancel={() => {
+            action.clear();
+            setRemoving(undefined);
+          }}
+          onConfirm={() => {
+            if (removing.remove) void remove(removing, removing.remove);
+          }}
+        >
+          <p>
+            You sign in another way from here on. Your account stays as it is.
+          </p>
+        </Confirm>
       ) : null}
-      {notice}
-    </Section>
+
+      {adding ? (
+        <AddAddressDialog
+          run={run}
+          onDone={async (email) => {
+            setAdding(false);
+            if (!email) return;
+            const tidiedNow = await tidy().then(
+              () => true,
+              () => false,
+            );
+            const fresh = await user.reload();
+            const kept = fresh.emailAddresses.some(
+              (address) =>
+                address.emailAddress.toLowerCase() === email.toLowerCase() &&
+                address.verification.status === "verified",
+            );
+            if (tidiedNow && kept)
+              say(`${masked(email)} now signs in to your account.`);
+          }}
+        />
+      ) : null}
+
+      {confirm}
+    </>
   );
 }
 
-function AddAddress({
+function AddAddressDialog({
   run,
   onDone,
 }: {
@@ -232,7 +297,6 @@ function AddAddress({
 }) {
   const { user } = useUser();
   const { getToken } = useAuth();
-  const formId = useId();
   const [email, setEmail] = useState("");
   const [code, setCode] = useState("");
   const [sent, setSent] = useState<{
@@ -240,9 +304,8 @@ function AddAddress({
   }>();
   const action = useAction();
 
-  const send = (event: SubmitEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (!user) return;
+  const send = () => {
+    if (!user || !email.trim()) return;
     void action.run(async () => {
       const typed = email.trim();
       const token = await signedInToken(getToken, "add an address");
@@ -255,8 +318,7 @@ function AddAddress({
     }, problemText);
   };
 
-  const verify = (event: SubmitEvent<HTMLFormElement>) => {
-    event.preventDefault();
+  const verify = () => {
     if (!sent || code.length < 6) return;
     void action.run(async () => {
       await sent.attempt(code);
@@ -264,77 +326,57 @@ function AddAddress({
     }, problemText);
   };
 
-  const buttons = (label: string) => (
-    <span className="actions">
-      <button
-        type="button"
-        className="button small"
-        onClick={() => onDone()}
-        disabled={action.busy}
-      >
-        Cancel
-      </button>
-      <button
-        type="submit"
-        form={formId}
-        className="button small primary"
-        disabled={action.busy}
-        data-busy={action.busy || undefined}
-      >
-        {label}
-      </button>
-    </span>
-  );
-
-  return sent ? (
-    <ItemRow
-      glyph={<IconMail size={16} />}
-      name={
+  return (
+    <Dialog
+      title={sent ? "Check your email" : "Add an address"}
+      busy={action.busy}
+      onClose={() => onDone()}
+      onSubmit={sent ? verify : send}
+      foot={
         <>
-          Enter the code sent to <span className="ink">{email.trim()}</span>
+          <Btn quiet disabled={action.busy} onClick={() => onDone()}>
+            Cancel
+          </Btn>
+          <Btn
+            type="submit"
+            busy={action.busy}
+            disabled={sent ? code.length < 6 : !email.trim()}
+          >
+            {sent ? "Verify" : "Send a code"}
+          </Btn>
         </>
       }
-      end={buttons("Verify")}
     >
-      <form id={formId} className="row-code" onSubmit={verify}>
-        <CodeEntry
-          code={code}
-          onChange={setCode}
-          disabled={action.busy}
-          failed={Boolean(action.problem)}
-        />
-      </form>
-      {action.problem ? (
-        <p className="problem" role="alert">
-          {action.problem}
-        </p>
-      ) : null}
-    </ItemRow>
-  ) : (
-    <ItemRow
-      glyph={<IconMail size={16} />}
-      name={
-        <form id={formId} className="inline-form" onSubmit={send}>
-          <input
-            className="field"
-            type="email"
-            value={email}
-            onChange={(event) => setEmail(event.target.value)}
-            placeholder="you@example.com"
-            aria-label="Email address"
-            autoFocus
+      {sent ? (
+        <>
+          <p>
+            Enter the code sent to <span className="lit">{email.trim()}</span>.
+          </p>
+          <CodeEntry
+            code={code}
+            onChange={setCode}
             disabled={action.busy}
+            failed={Boolean(action.problem)}
           />
-        </form>
-      }
-      end={buttons("Send code")}
-    >
-      {action.problem ? (
-        <p className="problem" role="alert">
-          {action.problem}
-        </p>
-      ) : null}
-    </ItemRow>
+        </>
+      ) : (
+        <>
+          <label className="acc-field">
+            <span>Email address</span>
+            <Field
+              type="email"
+              value={email}
+              onChange={(event) => setEmail(event.target.value)}
+              placeholder="you@example.com"
+              autoFocus
+              disabled={action.busy}
+            />
+          </label>
+          <p className="note">We mail it a code. Then it signs you in too.</p>
+        </>
+      )}
+      <Problem>{action.problem}</Problem>
+    </Dialog>
   );
 }
 

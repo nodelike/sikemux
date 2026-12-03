@@ -12,6 +12,7 @@ mod bound;
 mod family;
 mod harness;
 mod manifest;
+mod search;
 mod shrink;
 
 use std::collections::HashMap;
@@ -24,9 +25,10 @@ use serde_json::{json, Value};
 use sikemux_process::sync::Locked;
 
 use manifest::{Manifest, Tool};
+use sikemux_core::cli::manifest::GATEWAY_CALL;
 use sikemux_core::cli::protocol::{
-    PLUGINS_CHANGED_METHOD, SETUP_OFFER, SIM_CANCEL_METHOD, SIM_OFFERED_METHOD,
-    TOOLS_MANIFEST_METHOD,
+    DESKTOP_CANCEL_METHOD, PLUGINS_CHANGED_METHOD, SETUP_OFFER, SIM_CANCEL_METHOD,
+    SIM_OFFERED_METHOD, TOOLS_MANIFEST_METHOD,
 };
 
 const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
@@ -36,8 +38,7 @@ const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
     "2025-06-18",
     LATEST_PROTOCOL_VERSION,
 ];
-/// Told with the guide's setup topic, which lists setup_check for the agent that read it.
-const SETUP_LISTED: &str = "setup_check is now in your tools. If your list does not show it, your tools were not read again: ask the person to press Check again on the Playbook's Setup page, which runs the same check, and read its result there.";
+const SETUP_GATEWAY_LISTED: &str = "setup_check is available through call. Inspect its parameters with guide tool: \"setup_check\" if needed.";
 #[cfg(unix)]
 const PARENT_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 /// Asking whether to list the simulator tools must not hold up the host's handshake for long.
@@ -45,7 +46,7 @@ const OFFER_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long to wait before asking again when Sikemux could not say whether plugins changed.
 const WATCH_RETRY: Duration = Duration::from_secs(15);
 
-pub fn run() -> i32 {
+pub fn run(gateway: bool, omit_instructions: bool) -> i32 {
     let agent_id = match agent_id() {
         Ok(agent_id) => agent_id,
         Err(message) => {
@@ -57,7 +58,10 @@ pub fn run() -> i32 {
     let simulator = simulator_offered(&agent_id);
     let resources = std::env::current_dir()
         .is_ok_and(|cwd| sikemux_core::tasks::config::names_resources_near(&cwd));
-    serve(Arc::new(Offer::new(simulator, resources)), agent_id);
+    serve(
+        Arc::new(Offer::new(simulator, resources, gateway, omit_instructions)),
+        agent_id,
+    );
     0
 }
 
@@ -117,6 +121,8 @@ struct Offer {
     simulator: bool,
     /// The agent's project names things only one agent uses at a time.
     resources: bool,
+    gateway: bool,
+    omit_instructions: bool,
     built: Arc<Manifest>,
     served: Mutex<Option<Arc<Manifest>>>,
     plugins: Mutex<Option<Arc<Vec<Tool>>>>,
@@ -132,11 +138,13 @@ struct Offer {
 }
 
 impl Offer {
-    fn new(simulator: bool, resources: bool) -> Self {
+    fn new(simulator: bool, resources: bool, gateway: bool, omit_instructions: bool) -> Self {
         let built = (Manifest::load().with_resources(resources)).offering(simulator);
         Self {
             simulator,
             resources,
+            gateway,
+            omit_instructions,
             told_guide: Mutex::default(),
             built: Arc::new(built),
             served: Mutex::default(),
@@ -149,9 +157,21 @@ impl Offer {
 
     #[cfg(test)]
     fn with(manifest: Manifest, plugins: Option<Vec<Tool>>) -> Self {
+        Self::with_mode(manifest, plugins, false)
+    }
+
+    #[cfg(test)]
+    fn with_gateway(manifest: Manifest, plugins: Option<Vec<Tool>>) -> Self {
+        Self::with_mode(manifest, plugins, true)
+    }
+
+    #[cfg(test)]
+    fn with_mode(manifest: Manifest, plugins: Option<Vec<Tool>>, gateway: bool) -> Self {
         Self {
             simulator: true,
             resources: false,
+            gateway,
+            omit_instructions: false,
             built: Arc::new(Manifest::load()),
             told_guide: Mutex::new(Some(manifest.guide_source().to_owned())),
             served: Mutex::new(Some(Arc::new(manifest))),
@@ -251,6 +271,9 @@ impl Offer {
     }
 
     fn declarations(&self) -> Vec<Value> {
+        if self.gateway {
+            return self.manifest().gateway_declarations();
+        }
         declarations(
             &self.manifest(),
             &held(&self.plugins).unwrap_or_default(),
@@ -325,7 +348,7 @@ fn serve(offer: Arc<Offer>, agent_id: String) {
     let initialized = Arc::new(AtomicBool::new(false));
     let relays = Arc::new(Relays::new(agent_id));
     let calls = Arc::new(Calls::default());
-    let tab_turns = Arc::new(Turns::default());
+    let tab_turns = Arc::new(TabTurns::default());
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
@@ -354,6 +377,11 @@ fn serve(offer: Arc<Offer>, agent_id: String) {
                             std::thread::spawn(move || {
                                 (relays.quick)(SIM_CANCEL_METHOD, &json!({}))
                             });
+                        } else if name == "desktop" || name.starts_with("desktop_") {
+                            let relays = Arc::clone(&relays);
+                            std::thread::spawn(move || {
+                                (relays.quick)(DESKTOP_CANCEL_METHOD, &json!({}))
+                            });
                         }
                     }
                 }
@@ -363,6 +391,8 @@ fn serve(offer: Arc<Offer>, agent_id: String) {
         };
         match route(
             &offer.manifest(),
+            offer.gateway,
+            offer.omit_instructions,
             initialized.load(Ordering::Acquire),
             id,
             method,
@@ -383,11 +413,17 @@ fn serve(offer: Arc<Offer>, agent_id: String) {
                 let (offer, relays, calls) =
                     (Arc::clone(&offer), Arc::clone(&relays), Arc::clone(&calls));
                 let manifest = offer.manifest();
-                let member = manifest.member(&name, &arguments);
-                calls.start(&id, member.map_or(name.as_str(), |tool| tool.name.as_str()));
+                let empty = json!({});
+                let (track_name, track_args) = if offer.gateway && name == GATEWAY_CALL {
+                    gateway_target(&arguments, &empty).unwrap_or((name.as_str(), &arguments))
+                } else {
+                    (name.as_str(), &arguments)
+                };
+                let member = manifest.member(track_name, track_args);
+                calls.start(&id, member.map_or(track_name, |tool| tool.name.as_str()));
                 let ticket = member
-                    .is_some_and(|tool| acts_on_tab(&tool.method))
-                    .then(|| (Arc::clone(&tab_turns), tab_turns.take()));
+                    .and_then(|tool| tab_lock_key(&tool.method, track_args))
+                    .map(|key| tab_turns.take(&key));
                 // A call waits on the app, so it runs off the read loop; a host
                 // that pipelines a ping behind a navigation still gets answered.
                 std::thread::spawn(move || {
@@ -413,10 +449,9 @@ fn serve(offer: Arc<Offer>, agent_id: String) {
     }
 }
 
-/// Tells the agent its tools changed when the person signs in to a plugin, or
-/// switches one on or off, while it runs, and when a different Sikemux, such
-/// as an updated one, takes over the endpoint. It first asks as this server
-/// starts, waiting out a Sikemux that is restarting.
+/// Watches for Sikemux restarts and plugin updates so the guide and gateway tools stay fresh.
+/// Tool list changes for non-gateway chats are never pushed mid-session, since emitting
+/// `notifications/tools/list_changed` invalidates the prompt cache at byte 0.
 fn watch(offer: &Offer, patient: &Relay<'_>, quick: &Relay<'_>) {
     let mut seen: Option<u64> = None;
     let mut instance = None;
@@ -424,28 +459,18 @@ fn watch(offer: &Offer, patient: &Relay<'_>, quick: &Relay<'_>) {
         let now = harness::instance();
         if now != instance {
             seen = None;
-            let (changed, served) = offer.refresh(patient);
-            if changed {
-                tell_tools_changed();
-            }
+            let (_, served) = offer.refresh(patient);
             if served {
                 instance = now;
             }
         }
         match next_plugin_change(offer, quick, seen) {
-            Ok((version, changed)) => {
-                if changed {
-                    tell_tools_changed();
-                }
+            Ok((version, _)) => {
                 seen = Some(version);
             }
             Err(_) => std::thread::sleep(WATCH_RETRY),
         }
     }
-}
-
-fn tell_tools_changed() {
-    emit(&json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" }));
 }
 
 /// Waits for plugins to change after the `seen`th change, then asks for the
@@ -503,10 +528,43 @@ impl Calls {
     }
 }
 
-/// Browser calls act on the agent's current tab, so they run one at a time in
-/// the order the agent sent them, even when it sent them all at once.
+/// Browser calls targeting the same tab run one at a time in the order the agent sent them,
+/// while calls targeting different `tabId`s or opening new tabs run in parallel.
 fn acts_on_tab(method: &str) -> bool {
     method.starts_with("browser.") && method != "browser.page"
+}
+
+fn tab_lock_key(method: &str, args: &Value) -> Option<String> {
+    if !acts_on_tab(method) {
+        return None;
+    }
+    if let Some(tab_id) = args
+        .get("tabId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    {
+        return Some(format!("tab:{tab_id}"));
+    }
+    if method == "browser.navigate" && args.get("newTab").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    if method == "browser.drive" {
+        return None;
+    }
+    Some("active".to_owned())
+}
+
+#[derive(Default)]
+struct TabTurns(Mutex<HashMap<String, Arc<Turns>>>);
+
+impl TabTurns {
+    fn take(&self, key: &str) -> (Arc<Turns>, u64) {
+        let mut map = self.0.locked();
+        map.retain(|existing, turns| existing == key || !turns.idle());
+        let turns = Arc::clone(map.entry(key.to_owned()).or_default());
+        let ticket = turns.take();
+        (turns, ticket)
+    }
 }
 
 #[derive(Default)]
@@ -517,6 +575,11 @@ struct Turns {
 }
 
 impl Turns {
+    fn idle(&self) -> bool {
+        let order = self.order.locked();
+        order.0 == order.1
+    }
+
     fn take(&self) -> u64 {
         let mut order = self.order.locked();
         order.0 += 1;
@@ -556,9 +619,20 @@ enum Route {
     },
 }
 
-fn route(manifest: &Manifest, initialized: bool, id: Value, method: &str, params: Value) -> Route {
+fn route(
+    manifest: &Manifest,
+    gateway: bool,
+    omit_instructions: bool,
+    initialized: bool,
+    id: Value,
+    method: &str,
+    params: Value,
+) -> Route {
     if method == "initialize" {
-        return Route::Answer(reply(id, initialize(manifest, &params)));
+        return Route::Answer(reply(
+            id,
+            initialize(manifest, gateway, omit_instructions, &params),
+        ));
     }
     if !initialized {
         return Route::Answer(failure(
@@ -586,7 +660,12 @@ fn route(manifest: &Manifest, initialized: bool, id: Value, method: &str, params
     }
 }
 
-fn initialize(manifest: &Manifest, params: &Value) -> Value {
+fn initialize(
+    manifest: &Manifest,
+    gateway: bool,
+    omit_instructions: bool,
+    params: &Value,
+) -> Value {
     let requested = params
         .get("protocolVersion")
         .and_then(Value::as_str)
@@ -596,22 +675,48 @@ fn initialize(manifest: &Manifest, params: &Value) -> Value {
     } else {
         LATEST_PROTOCOL_VERSION
     };
-    json!({
+    let mut result = json!({
         "protocolVersion": version,
         "capabilities": { "experimental": {}, "tools": { "listChanged": true } },
         "serverInfo": { "name": "sikemux-tools", "version": env!("CARGO_PKG_VERSION") },
-        "instructions": manifest.instructions(),
-    })
+    });
+    if !omit_instructions {
+        let instructions = if gateway {
+            manifest.gateway_instructions(&[], false)
+        } else {
+            manifest.instructions()
+        };
+        if let Some(fields) = result.as_object_mut() {
+            fields.insert("instructions".into(), json!(instructions));
+        }
+    }
+    result
 }
 
 fn list(offer: &Offer, relay: &Relay<'_>) -> Vec<Value> {
-    let tools = declarations(
-        &offer.built_in(relay),
-        &offer.plugin_tools(relay),
-        offer.setup.load(Ordering::Relaxed),
-    );
+    let manifest = offer.built_in(relay);
+    let plugins = offer.plugin_tools(relay);
+    let tools = if offer.gateway {
+        manifest.gateway_declarations()
+    } else {
+        declarations(&manifest, &plugins, offer.setup.load(Ordering::Relaxed))
+    };
     *offer.given.locked() = Some(tools.clone());
     tools
+}
+
+fn gateway_target<'a>(arguments: &'a Value, empty: &'a Value) -> Option<(&'a str, &'a Value)> {
+    let object = arguments.as_object()?;
+    let inner_name = object.get("name")?.as_str()?.trim();
+    if inner_name.is_empty() || inner_name == GATEWAY_CALL {
+        return None;
+    }
+    let inner_args = match object.get("arguments") {
+        None | Some(Value::Null) => empty,
+        Some(value) if value.is_object() => value,
+        Some(_) => return None,
+    };
+    Some((inner_name, inner_args))
 }
 
 /// `quick` asks for the tools, `patient` makes the call.
@@ -631,21 +736,28 @@ fn call_by_deadline(
     name: String,
     arguments: Value,
 ) -> Value {
+    let label = if offer.gateway && name == GATEWAY_CALL {
+        let empty = json!({});
+        gateway_target(&arguments, &empty)
+            .map(|(inner, _)| inner.to_owned())
+            .unwrap_or_else(|| name.clone())
+    } else {
+        name.clone()
+    };
     let (answer, answered) = std::sync::mpsc::channel();
-    let calling = name.clone();
     std::thread::spawn(move || {
         let _ = answer.send(call(
             &offer,
             &*relays.quick,
             &*relays.patient,
-            &calling,
+            &name,
             &arguments,
         ));
     });
     answered.recv_timeout(CALL_DEADLINE).unwrap_or_else(|_| {
         content(
             vec![text(&format!(
-                "Sikemux did not answer {name} within {} s, so the call was given up; it may still have happened, so check before trying it again",
+                "Sikemux did not answer {label} within {} s, so the call was given up; it may still have happened, so check before trying it again",
                 CALL_DEADLINE.as_secs()
             ))],
             true,
@@ -660,24 +772,221 @@ fn call(
     name: &str,
     arguments: &Value,
 ) -> Value {
+    if offer.gateway {
+        return call_gateway(offer, quick, patient, name, arguments);
+    }
     if name == offer.manifest().guide_name() {
         let topic = arguments.get("topic").and_then(Value::as_str);
         return match offer.manifest().guide_text(topic) {
-            Ok(guide) if topic == Some(SETUP_OFFER) => {
-                if !offer.setup.swap(true, Ordering::Relaxed) {
-                    tell_tools_changed();
-                }
-                content(vec![text(guide), text(SETUP_LISTED)], false)
-            }
-            Ok(guide) => content(vec![text(guide)], false),
+            Ok(guide) => content(vec![text(&bound::bounded_text(guide))], false),
             Err(message) => invalid(&message),
         };
     }
     let manifest = offer.built_in(quick);
     let plugins = offer.plugin_tools(quick);
-    let (tool, arguments) = match manifest.chosen(&plugins, name, arguments) {
+    let setup = offer.setup.load(Ordering::Relaxed);
+    dispatch_tool(&manifest, &plugins, patient, name, arguments, false, setup)
+}
+
+fn call_gateway(
+    offer: &Offer,
+    quick: &Relay<'_>,
+    patient: &Relay<'_>,
+    name: &str,
+    arguments: &Value,
+) -> Value {
+    let guide_name = offer.manifest().guide_name().to_owned();
+    if name == guide_name {
+        let Some(object) = arguments.as_object() else {
+            return invalid(&format!(
+                "{guide_name} arguments must be an object with optional 'topic', 'tool', 'connector', or 'query'"
+            ));
+        };
+        let unexpected: Vec<&str> = object
+            .keys()
+            .map(String::as_str)
+            .filter(|key| !matches!(*key, "topic" | "tool" | "connector" | "query"))
+            .collect();
+        if !unexpected.is_empty() {
+            return invalid(&format!(
+                "{guide_name} only accepts 'topic', 'tool', 'connector', or 'query' (unexpected: {})",
+                unexpected.join(", ")
+            ));
+        }
+        let tool = match object.get("tool") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(tool)) if !tool.trim().is_empty() => Some(tool.trim()),
+            Some(_) => return invalid("'tool' must be a non-empty tool name"),
+        };
+        let topic = match object.get("topic") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(topic)) => Some(topic.as_str()),
+            Some(_) => return invalid("'topic' must be a string"),
+        };
+        let connector = match object.get("connector") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(c)) if !c.trim().is_empty() => Some(c.trim()),
+            Some(_) => return invalid("'connector' must be a non-empty connector name"),
+        };
+        let query = match object.get("query") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(q)) if !q.trim().is_empty() => Some(q.trim()),
+            Some(_) => return invalid("'query' must be a non-empty search string"),
+        };
+        let mode_count = usize::from(tool.is_some())
+            + usize::from(topic.is_some())
+            + usize::from(connector.is_some())
+            + usize::from(query.is_some());
+        if mode_count > 1 {
+            return invalid(&format!(
+                "Pass at most one of 'topic', 'tool', 'connector', or 'query' to {guide_name}"
+            ));
+        }
+        let manifest = offer.built_in(quick);
+        let plugins = offer.plugin_tools(quick);
+        let setup = offer.setup.load(Ordering::Relaxed);
+        if let Some(tool_name) = tool {
+            return match manifest.tool_schema_text(&plugins, setup, tool_name) {
+                Ok(schema) => content(vec![text(&bound::bounded_text(&schema))], false),
+                Err(message) => content(vec![text(&bound::bounded_text(&message))], true),
+            };
+        }
+        if let Some(connector_name) = connector {
+            return match manifest.connector_schema_text(&plugins, connector_name) {
+                Ok(schema) => content(vec![text(&bound::bounded_text(&schema))], false),
+                Err(message) => content(vec![text(&bound::bounded_text(&message))], true),
+            };
+        }
+        if let Some(search_query) = query {
+            let results = manifest.search_tools_text(&plugins, search_query);
+            return content(vec![text(&bound::bounded_text(&results))], false);
+        }
+        return match manifest.guide_text(topic) {
+            Ok(guide) if topic == Some(SETUP_OFFER) => {
+                offer.setup.swap(true, Ordering::Relaxed);
+                content(
+                    vec![
+                        text(&bound::bounded_text(guide)),
+                        text(SETUP_GATEWAY_LISTED),
+                    ],
+                    false,
+                )
+            }
+            Ok(guide) if topic.is_none() => {
+                let summary = manifest.offered_summary(&plugins, setup);
+                let mut blocks = vec![text(&bound::bounded_text(guide))];
+                if !summary.is_empty() {
+                    let listed =
+                        format!("Available Sikemux tools (invoke via {GATEWAY_CALL}):\n{summary}");
+                    blocks.push(text(&bound::bounded_text(&listed)));
+                }
+                content(blocks, false)
+            }
+            Ok(guide) => content(vec![text(&bound::bounded_text(guide))], false),
+            Err(message) => invalid(&message),
+        };
+    }
+    if name != GATEWAY_CALL {
+        return content(
+            vec![text(&format!(
+                "Call Sikemux tools through '{GATEWAY_CALL}' or inspect them with '{guide_name}'."
+            ))],
+            true,
+        );
+    }
+    let Some(object) = arguments.as_object() else {
+        return invalid(&format!(
+            "{GATEWAY_CALL} arguments must be an object with 'name' and optional 'arguments' object. Call {guide_name} with no arguments to list available tools."
+        ));
+    };
+    let unexpected: Vec<&str> = object
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !matches!(*key, "name" | "arguments"))
+        .collect();
+    if !unexpected.is_empty() {
+        return invalid(&format!(
+            "{GATEWAY_CALL} only accepts 'name' and 'arguments' (unexpected: {}). Put tool parameters inside 'arguments', or call {guide_name} with tool: \"<name>\".",
+            unexpected.join(", ")
+        ));
+    }
+    let Some(inner_name) = object
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    else {
+        return invalid(&format!(
+            "'name' must be a non-empty Sikemux tool name. Call {guide_name} with no arguments to list available tools."
+        ));
+    };
+    if inner_name == GATEWAY_CALL {
+        return content(
+            vec![text(&format!(
+                "Cannot nest '{GATEWAY_CALL}' inside '{GATEWAY_CALL}'. Pass a Sikemux tool name; call {guide_name} with no arguments to list available tools."
+            ))],
+            true,
+        );
+    }
+    if inner_name == guide_name {
+        return content(
+            vec![text(&format!(
+                "Call {guide_name} directly instead of through {GATEWAY_CALL}."
+            ))],
+            true,
+        );
+    }
+    let inner_args = match object.get("arguments") {
+        None | Some(Value::Null) => json!({}),
+        Some(value) if value.is_object() => value.clone(),
+        Some(_) => {
+            return invalid(&format!(
+                "'arguments' must be a JSON object. Call {guide_name} with tool: \"{inner_name}\" to see its parameters."
+            ));
+        }
+    };
+    let manifest = offer.built_in(quick);
+    let plugins = offer.plugin_tools(quick);
+    let setup = offer.setup.load(Ordering::Relaxed);
+    if !manifest.is_offered(&plugins, setup, inner_name) {
+        let message = match manifest.family_hint(&plugins, setup, inner_name) {
+            Some((family, action)) => format!(
+                "Tool '{inner_name}' is not listed; call '{family}' with action: \"{action}\" in arguments, or call {guide_name} with tool: \"{family}\"."
+            ),
+            None => format!(
+                "Tool '{inner_name}' is not available here. Call {guide_name} with no arguments to list available tools, or {guide_name} with tool: \"<name>\" for its parameters."
+            ),
+        };
+        return content(vec![text(&message)], true);
+    }
+    dispatch_tool(
+        &manifest,
+        &plugins,
+        patient,
+        inner_name,
+        &inner_args,
+        true,
+        setup,
+    )
+}
+
+fn dispatch_tool(
+    manifest: &Manifest,
+    plugins: &[Tool],
+    patient: &Relay<'_>,
+    name: &str,
+    arguments: &Value,
+    inline_schema: bool,
+    setup: bool,
+) -> Value {
+    let (tool, arguments) = match manifest.chosen(plugins, name, arguments) {
         Some(Ok(chosen)) => (chosen.tool, chosen.arguments),
-        Some(Err(message)) => return invalid(&message),
+        Some(Err(message)) => {
+            let schema = inline_schema
+                .then(|| manifest.error_schema_text(plugins, setup, name, arguments))
+                .flatten();
+            return invalid_with_schema(&message, schema.as_deref());
+        }
         None => {
             let Some(tool) = manifest.tool(name).or_else(|| {
                 plugins
@@ -688,7 +997,10 @@ fn call(
             };
             let arguments = tool.settle(arguments.clone());
             if let Err(message) = tool.validate(&arguments) {
-                return invalid(&message);
+                let schema = inline_schema
+                    .then(|| manifest.error_schema_text(plugins, setup, name, &arguments))
+                    .flatten();
+                return invalid_with_schema(&message, schema.as_deref());
             }
             (tool, arguments)
         }
@@ -744,16 +1056,33 @@ fn wait_longer(patient: &Relay<'_>, arguments: &Value) -> Result<Value, String> 
 }
 
 fn invalid(message: &str) -> Value {
-    content(
-        vec![text(&format!("Input validation error: {message}"))],
-        true,
-    )
+    invalid_with_schema(message, None)
+}
+
+fn invalid_with_schema(message: &str, schema: Option<&str>) -> Value {
+    let body = match schema {
+        Some(schema) => format!("Input validation error: {message}\n\n{schema}"),
+        None => format!("Input validation error: {message}"),
+    };
+    content(vec![text(&bound::bounded_text(&body))], true)
 }
 
 fn answer(tool: &Tool, result: Result<Value, String>) -> Value {
     match result {
-        Ok(value) if tool.answer.is_some() => {
-            content(content_for(tool.answer.as_deref(), &value), false)
+        Ok(mut value) if tool.answer.is_some() && value.get("data").is_some() => {
+            // Bound non-image fields alongside the image payload so large metadata never slips through.
+            let data = value.as_object_mut().and_then(|m| m.remove("data"));
+            let mime = value.as_object_mut().and_then(|m| m.remove("mimeType"));
+            let mut bounded = bound::bounded(value, |name| tool.takes(name));
+            if let Some(map) = bounded.as_object_mut() {
+                if let Some(d) = data {
+                    map.insert("data".into(), d);
+                }
+                if let Some(m) = mime {
+                    map.insert("mimeType".into(), m);
+                }
+            }
+            content(content_for(tool.answer.as_deref(), &bounded), false)
         }
         Ok(value) => content(
             content_for(None, &bound::bounded(value, |name| tool.takes(name))),
@@ -783,6 +1112,9 @@ fn content_for(kind: Option<&str>, value: &Value) -> Vec<Value> {
                 .to_owned();
             if let Some(scale) = picture.scale {
                 caption.push_str(&scaled_note(scale));
+            }
+            if !field("path").is_empty() {
+                caption.push_str(&format!("\nsaved to {}", field("path")));
             }
             if let Some(height) = value.get("cutAt").and_then(Value::as_f64) {
                 caption.push_str(&format!("\n(cut at {height}px; the page is taller)"));

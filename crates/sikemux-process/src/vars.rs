@@ -13,6 +13,8 @@ pub const AGENT_TYPE: &str = "SIKEMUX_AGENT_TYPE";
 pub const TOOLS_AGENT_ID: &str = "SIKEMUX_TOOLS_AGENT_ID";
 pub const CLI_ENDPOINT: &str = "SIKEMUX_CLI_ENDPOINT";
 pub const CONFIG_DIR: &str = "SIKEMUX_CONFIG_DIR";
+/// The file listing the person's own ACP agents, in place of `custom-agents.json` in the config folder.
+pub const CUSTOM_AGENTS_PATH: &str = "SIKEMUX_CUSTOM_AGENTS_PATH";
 /// Set when the app opens, it opens its window without coming in front of the app in use.
 pub const LAUNCH_BEHIND: &str = "SIKEMUX_LAUNCH_BEHIND";
 pub const CLI_ENDPOINT_PUBLISH: &str = "SIKEMUX_CLI_ENDPOINT_PUBLISH";
@@ -60,6 +62,12 @@ pub const AGENT_SEARCH: &str = "SIKEMUX_AGENT_SEARCH";
 /// Sikemux starts inherits it; an account's profile sets its own again.
 pub const CLAUDE_HOME: &str = "CLAUDE_CONFIG_DIR";
 
+/// The folder of the added Antigravity account an agent runs on.
+pub const ANTIGRAVITY_HOME: &str = "SIKEMUX_ANTIGRAVITY_HOME";
+
+/// Keeps Antigravity's sign-in in its folder rather than the macOS keychain.
+pub const ANTIGRAVITY_FILE_STORE: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
+
 /// The caller a headless Claude Code names on its requests. Plans count the SDK's own names
 /// (`sdk-ts`, `sdk-cli`) against the 5-hour limit about twice as fast: anthropics/claude-code#97074.
 pub const CLAUDE_ENTRYPOINT: (&str, &str) = ("CLAUDE_CODE_ENTRYPOINT", "sikemux");
@@ -69,7 +77,7 @@ pub const CLAUDE_ENTRYPOINT: (&str, &str) = ("CLAUDE_CODE_ENTRYPOINT", "sikemux"
 /// agent's transcript saving off and hand it the session's messaging socket, its Claude home, and
 /// Sikemux's names for that session's agent, which Sikemux sets afresh for each program. Claude
 /// Code's own settings, such as `CLAUDE_CODE_USE_BEDROCK`, are the person's and go through.
-pub const LAUNCHING_SESSION: [&str; 20] = [
+pub const LAUNCHING_SESSION: [&str; 21] = [
     "CLAUDECODE",
     "CLAUDE_CODE_CHILD_SESSION",
     "CLAUDE_CODE_ENTRYPOINT",
@@ -80,6 +88,7 @@ pub const LAUNCHING_SESSION: [&str; 20] = [
     "CLAUDE_EFFORT",
     "CLAUDE_PID",
     CLAUDE_HOME,
+    ANTIGRAVITY_HOME,
     AGENT_ID,
     AGENT_TYPE,
     AGENT_HOOKS,

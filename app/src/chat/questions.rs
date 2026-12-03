@@ -55,7 +55,7 @@ impl From<Ask> for Answering {
 }
 
 /// A question an agent put to the person, as the core's `questions` call lists it.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Question {
     pub asked: AgentQuestion,
 }
@@ -167,7 +167,7 @@ pub(super) fn waiting_answers(
                     .min_w_0()
                     .truncate()
                     .text_color(t.text_tertiary)
-                    .child(question.text.clone()),
+                    .child(crate::calls::plain_line(&question.text)),
             )
             .child(
                 div()
@@ -225,7 +225,8 @@ pub(super) fn questions(
                     },
                     cx,
                 );
-                cx.notify();
+                bench.redraw_composer(&agent, cx);
+                bench.parts.redraw(&bench.parts.stage, cx);
             }))
             .child(match count {
                 1 => t!("QUESTION"),
@@ -314,7 +315,8 @@ fn question_tabs(
                         cx,
                     );
                     bench.focus_answer(&agent, window, cx);
-                    cx.notify();
+                    bench.redraw_composer(&agent, cx);
+                    bench.parts.redraw(&bench.parts.stage, cx);
                 }))
                 .child(mark)
                 .child(div().min_w_0().truncate().child(question.title(ix, count)))
@@ -361,7 +363,7 @@ fn send_button(
                 |chat, open| chat.send_answers(open).map(Into::into),
                 cx,
             );
-            cx.notify();
+            bench.parts.redraw(&bench.parts.stage, cx);
         }))
         .child(t!("Send"))
         .child(
@@ -394,7 +396,7 @@ pub(super) fn asking(
         let agent = agent.to_owned();
         let hover = t.surface_hover;
         BaseButton::new("questions-fold")
-            .accessibility_label(t!("Fold the questions away"))
+            .accessibility_label(t!("Fold the asks away"))
             .size(px(22.))
             .flex()
             .items_center()
@@ -410,7 +412,8 @@ pub(super) fn asking(
                     },
                     cx,
                 );
-                cx.notify();
+                bench.redraw_composer(&agent, cx);
+                bench.parts.redraw(&bench.parts.stage, cx);
             }))
             .child(
                 ui::icon(Icon::Chevron, 10.)
@@ -514,7 +517,7 @@ pub(super) fn asking(
                     |chat, open| chat.choose(&id, ix, open).map(Into::into),
                     cx,
                 );
-                cx.notify();
+                bench.parts.redraw(&bench.parts.stage, cx);
             }))
             .into_any_element()
         })
@@ -634,7 +637,7 @@ pub(crate) fn radio(on: bool, t: &Tokens) -> AnyElement {
 /// One answer in a thread of answered questions: what was typed, or that it was kept private,
 /// and the files sent with it.
 pub(super) struct Answered<'a> {
-    pub question: &'a str,
+    pub question: AnyElement,
     pub answer: &'a str,
     pub secret: bool,
     pub files: Vec<AnyElement>,
@@ -672,7 +675,7 @@ pub(super) fn answered_questions(
             .border_color(looks.line)
             .bg(looks.asked)
             .text_color(looks.ink)
-            .child(answered.question.to_owned());
+            .child(answered.question);
         let said = if answered.secret {
             Some(div().text_color(looks.quiet).child(t!("Kept private")))
         } else {

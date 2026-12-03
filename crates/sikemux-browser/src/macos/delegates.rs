@@ -3,6 +3,7 @@
 use super::*;
 
 pub(super) struct TabNavigationDelegateIvars {
+    tab_id: String,
     events: Arc<dyn TabEvents>,
     download: Retained<TabDownloadDelegate>,
 }
@@ -31,10 +32,10 @@ define_class!(
         ) {
             // SAFETY: main thread, and WebKit keeps `action` alive for the callback.
             let (download, url) = unsafe {
+                let request = action.request();
                 (
                     action.shouldPerformDownload(),
-                    action
-                        .request()
+                    request
                         .URL()
                         .and_then(|url| url.absoluteString())
                         .map(|url| url.to_string())
@@ -53,6 +54,7 @@ define_class!(
 
         #[unsafe(method(webView:didStartProvisionalNavigation:))]
         unsafe fn started(&self, webview: &WKWebView, navigation: Option<&WKNavigation>) {
+            scripts::abort_for_navigation(view_key(webview));
             let events = &self.ivars().events;
             events.health(None);
             events.document(DocumentEvent::Started {
@@ -99,6 +101,7 @@ define_class!(
 
         #[unsafe(method(webView:didCommitNavigation:))]
         unsafe fn committed(&self, webview: &WKWebView, _navigation: Option<&WKNavigation>) {
+            scripts::abort_for_navigation(view_key(webview));
             self.ivars().events.loaded(page_load(webview, true));
         }
 
@@ -138,34 +141,56 @@ define_class!(
         }
 
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
-        unsafe fn crashed(&self, _webview: &WKWebView) {
+        unsafe fn crashed(&self, webview: &WKWebView) {
+            scripts::abort_for_crash(view_key(webview));
             self.ivars().events.health(Some(TabStall::Crashed));
         }
 
         #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
         unsafe fn failed_before_commit(
             &self,
-            _webview: &WKWebView,
+            webview: &WKWebView,
             navigation: Option<&WKNavigation>,
             error: &NSError,
         ) {
             self.ivars().events.document(DocumentEvent::Failed {
                 navigation: navigation_id(navigation),
+                url: failing_url(error, webview),
                 error: load_error(error),
+                provisional: true,
             });
         }
 
         #[unsafe(method(webView:didFailNavigation:withError:))]
         unsafe fn failed(
             &self,
-            _webview: &WKWebView,
+            webview: &WKWebView,
             navigation: Option<&WKNavigation>,
             error: &NSError,
         ) {
             self.ivars().events.document(DocumentEvent::Failed {
                 navigation: navigation_id(navigation),
+                url: failing_url(error, webview),
                 error: load_error(error),
+                provisional: false,
             });
+        }
+
+        #[unsafe(method(webView:didReceiveAuthenticationChallenge:completionHandler:))]
+        unsafe fn authentication_challenge(
+            &self,
+            _webview: &WKWebView,
+            challenge: &NSURLAuthenticationChallenge,
+            handler: &block2::DynBlock<
+                dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential),
+            >,
+        ) {
+            dialogs::handle_auth_challenge(
+                &self.ivars().tab_id,
+                &self.ivars().events,
+                challenge,
+                handler,
+            );
         }
     }
 );
@@ -173,12 +198,17 @@ define_class!(
 impl TabNavigationDelegate {
     pub(super) fn new(
         mtm: MainThreadMarker,
+        tab_id: String,
         events: Arc<dyn TabEvents>,
         download: Retained<TabDownloadDelegate>,
     ) -> Retained<Self> {
         let delegate = mtm
             .alloc::<TabNavigationDelegate>()
-            .set_ivars(TabNavigationDelegateIvars { events, download });
+            .set_ivars(TabNavigationDelegateIvars {
+                tab_id,
+                events,
+                download,
+            });
         // SAFETY: `delegate` is freshly allocated with its ivars set, and NSObject's `init`
         // takes nothing and returns that same object.
         unsafe { msg_send![super(delegate), init] }
@@ -285,6 +315,35 @@ pub(super) fn page_load(webview: &WKWebView, started: bool) -> PageLoad {
 
 pub(super) fn navigation_id(navigation: Option<&WKNavigation>) -> usize {
     navigation.map_or(0, |navigation| navigation as *const WKNavigation as usize)
+}
+
+pub(super) fn failing_url(error: &NSError, webview: &WKWebView) -> Option<String> {
+    let info = error.userInfo();
+    for key in [
+        "NSErrorFailingURLStringKey",
+        "NSURLErrorFailingURLStringErrorKey",
+    ] {
+        if let Some(value) = info.objectForKey(&NSString::from_str(key)) {
+            if let Some(text) = value.downcast_ref::<NSString>() {
+                let s = text.to_string();
+                if !s.is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    if let Some(value) = info.objectForKey(&NSString::from_str("NSErrorFailingURLKey")) {
+        if let Some(url) = value.downcast_ref::<NSURL>() {
+            if let Some(text) = url.absoluteString() {
+                let s = text.to_string();
+                if !s.is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    let current = address_of(webview);
+    (!current.is_empty() && current != crate::BLANK_URL).then_some(current)
 }
 
 /// WebKit's description of why a load failed, with its code, since the same

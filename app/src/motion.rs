@@ -111,9 +111,7 @@ pub const DETAIL_FOLD: Ease = Ease::new(120, Curve::CSS).moves_when_reduced();
 pub const TREE_FOLD: Ease = Ease::new(140, Curve::CSS);
 /// A switch's thumb sliding to the choice picked, as GUI and TUI in a pane's header.
 pub const THUMB_SLIDE: Ease = Ease::new(160, Curve::Bezier(0.3, 0.7, 0.2, 1.));
-/// A list's group, a run's step or a release's assets.
-pub const LIST_FOLD: Ease = Ease::new(90, Curve::CSS);
-/// A team in the agents rail, or a lane on the board.
+/// A team in the agents rail, or a section of a list.
 pub const LANE_FOLD: Ease = Ease::new(90, Curve::CSS_OUT);
 
 pub const TOOLTIP_IN: Ease = Ease::new(110, Curve::CSS_OUT);
@@ -502,10 +500,15 @@ fn fold_along(
         .clone();
     let size = measured.get();
     let open = shown >= 1. || (whole_first && size == 0.);
-    let slot = div().flex().overflow_hidden().opacity(shown);
+    let slot = div().flex().opacity(shown);
     let slot = match along {
-        Along::Down => slot.flex_col().when(!open, |slot| slot.h(px(size * shown))),
-        Along::Across => slot.when(!open, |slot| slot.w(px(size * shown)).min_w_0()),
+        Along::Down => slot
+            .flex_col()
+            .min_h_0()
+            .when(!open, |slot| slot.overflow_hidden().h(px(size * shown))),
+        Along::Across => slot
+            .overflow_hidden()
+            .when(!open, |slot| slot.w(px(size * shown)).min_w_0()),
     };
     slot.child(div().flex_none().child(body))
         .on_children_prepainted(move |bounds, _, _| {

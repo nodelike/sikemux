@@ -66,21 +66,28 @@ pub fn must_wake(core: &Core, params: &PromptChatParams) -> bool {
 }
 
 /// Sends the person's message to an agent nothing need wake: a chat, or one in a terminal, where
-/// it goes in as a message.
+/// it goes in as a message, with what it carries written under its words.
 pub fn prompt_awake(core: &Arc<Core>, params: PromptChatParams) -> CoreResult<()> {
     let PromptChatParams {
         agent_id,
         message_id,
         text,
         paths,
-        context,
+        mut context,
+        steer: _,
     } = params;
     core.workspaces().person_said(&agent_id);
     core.activity_log()
         .person_wrote(core.workspaces().is_chief(&agent_id));
     (core.chat_above().chief_person_wrote)(core, &agent_id);
     if core.workspaces().in_terminal(&agent_id) {
-        (core.chat_above().messages_from_person)(core, &agent_id, text)
+        super::mentions::fill(core, &agent_id, &mut context);
+        let told = context.into_iter().map(|item| item.text);
+        let said: Vec<String> = std::iter::once(text)
+            .chain(told.filter(|text| !text.is_empty()))
+            .chain(paths)
+            .collect();
+        (core.chat_above().messages_from_person)(core, &agent_id, said.join("\n\n"))
     } else {
         super::prompt(
             core,
@@ -117,6 +124,19 @@ pub async fn prompt_from_mod(core: &Arc<Core>, agent_id: &str, text: String) -> 
 /// it names.
 pub async fn prompt_chat(core: &Arc<Core>, mut params: PromptChatParams) -> CoreResult<()> {
     if !core.workspaces().in_terminal(&params.agent_id) {
+        if params.steer {
+            if let Some(chat) = core.chats().get(&params.agent_id) {
+                if chat.prompted() && chat.can_steer() {
+                    let ids = chat.feed.queued_ids();
+                    let message = sikemux_calls::chat::QueuedMessageParams {
+                        text: params.text,
+                        paths: params.paths,
+                        context: params.context,
+                    };
+                    return super::queue::steer(core, &params.agent_id, ids, Some(message)).await;
+                }
+            }
+        }
         super::wake_for_prompt(core, &params.agent_id, &mut params.context).await?;
     }
     prompt_awake(core, params)

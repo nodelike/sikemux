@@ -7,7 +7,7 @@
 //! app's chat code. Terminal bytes cross as bytes.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -161,7 +161,6 @@ fn relays_from(settings: Vec<RelaySetting>) -> Vec<Relay> {
 #[derive(uniffi::Object)]
 pub struct Device {
     online: Arc<sikemux_client::device::Device>,
-    relays: Vec<Relay>,
 }
 
 fn sign_registration(key: &SecretKey, nonce: &str, user_id: &str) -> Result<String, MobileError> {
@@ -250,16 +249,27 @@ impl Device {
         relays: Vec<RelaySetting>,
     ) -> Result<Arc<Self>, MobileError> {
         #[cfg(target_os = "android")]
-        android::ensure_context().map_err(|message| MobileError::Connection { message })?;
+        {
+            android::ensure_context().map_err(|message| MobileError::Connection { message })?;
+            if let Some(dir) = android::cache_dir() {
+                sikemux_client::device::set_direct_cache_path(
+                    dir.join("sikemux-direct-hosts.json"),
+                );
+            }
+        }
+        #[cfg(target_os = "ios")]
+        if let Some(home) = std::env::var_os("HOME") {
+            sikemux_client::device::set_direct_cache_path(
+                PathBuf::from(home).join("Library/Caches/sikemux-direct-hosts.json"),
+            );
+        }
         let key = identity.key.clone();
         let relays = sikemux_client::device::usable(relays_from(relays));
-        let bound = relays.clone();
         let online =
-            on_runtime(async move { sikemux_client::device::Device::bind(key, bound).await })
+            on_runtime(async move { sikemux_client::device::Device::bind(key, relays).await })
                 .await??;
         Ok(Arc::new(Self {
             online: Arc::new(online),
-            relays,
         }))
     }
 
@@ -279,7 +289,7 @@ impl Device {
         platform: String,
     ) -> Result<JoinAnswer, MobileError> {
         let ticket = read_ticket(&ticket, &self.id(), &core)?;
-        let addr = sikemux_client::device::host_addr(host_key(&core)?, &self.relays);
+        let addr = self.online.addr(host_key(&core)?);
         let hello = JoinHello {
             ticket,
             name,
@@ -294,8 +304,23 @@ impl Device {
         core: String,
         listener: Arc<dyn CoreListener>,
     ) -> Result<Arc<Connection>, MobileError> {
-        let addr = sikemux_client::device::host_addr(host_key(&core)?, &self.relays);
+        let addr = self.online.addr(host_key(&core)?);
         self.connect_to(addr, listener).await
+    }
+
+    /// Tells the underlying iroh endpoint that the OS network changed.
+    pub async fn network_changed(&self) {
+        let online = self.online.clone();
+        let _ = on_runtime(async move { online.network_changed().await }).await;
+    }
+
+    /// Replaces the underlying endpoint cleanly on the same key using `relays`
+    /// when non-empty, while keeping remembered direct host addresses.
+    pub async fn refresh(&self, relays: Vec<RelaySetting>) {
+        let online = self.online.clone();
+        let next = relays_from(relays);
+        let relays = (!next.is_empty()).then_some(next);
+        let _ = on_runtime(async move { online.refresh(relays).await }).await;
     }
 
     /// Takes the phone off the network until the app makes a new device. Open
@@ -333,15 +358,20 @@ impl Device {
         listener: Arc<dyn CoreListener>,
     ) -> Result<Arc<Connection>, MobileError> {
         let open = Arc::new(AtomicBool::new(true));
+        let latest_view = Arc::new(Mutex::new(None));
         let (deliveries, queue) = mpsc::unbounded_channel();
-        deliver(listener, queue, open.clone());
-        let sink = Arc::new(ListenerSink(deliveries));
+        deliver(listener, queue, latest_view.clone(), open.clone());
+        let sink = Arc::new(ListenerSink {
+            deliveries,
+            latest_view,
+        });
         let online = self.online.clone();
         let (client, link) =
             on_runtime(async move { online.connect_to(addr, sink).await }).await??;
         Ok(Arc::new(Connection {
             client: Mutex::new(Some(Arc::new(client))),
             link,
+            device: self.online.clone(),
             open,
         }))
     }
@@ -408,48 +438,72 @@ pub trait CoreListener: Send + Sync {
 
 enum Delivery {
     Event(Box<CoreEvent>),
+    View,
     Closed,
 }
 
 /// Hands what the core sends to a queue, so the connection keeps reading
-/// while the app is busy.
-struct ListenerSink(mpsc::UnboundedSender<Delivery>);
+/// while the app is busy. Newer device views overwrite older unconsumed ones.
+struct ListenerSink {
+    deliveries: mpsc::UnboundedSender<Delivery>,
+    latest_view: Arc<Mutex<Option<String>>>,
+}
 
 impl EventSink for ListenerSink {
     fn grid(&self, _stream: StreamId, _frame: &[u8]) {}
 
     fn event(&self, event: Event) {
         if let Some(event) = CoreEvent::from_core(event) {
-            let _ = self.0.send(Delivery::Event(Box::new(event)));
+            let _ = self.deliveries.send(Delivery::Event(Box::new(event)));
         }
     }
 
     fn device_view(&self, view_json: &str) {
-        let view_json = view_json.to_owned();
+        let should_notify = match self.latest_view.lock() {
+            Ok(mut slot) => slot.replace(view_json.to_owned()).is_none(),
+            Err(poisoned) => poisoned
+                .into_inner()
+                .replace(view_json.to_owned())
+                .is_none(),
+        };
+        if should_notify {
+            let _ = self.deliveries.send(Delivery::View);
+        }
+    }
+
+    fn chat_event(&self, agent_id: &str, seq: u64, changes_json: &str) -> bool {
         let _ = self
-            .0
-            .send(Delivery::Event(Box::new(CoreEvent::View { view_json })));
+            .deliveries
+            .send(Delivery::Event(Box::new(CoreEvent::Chat {
+                agent_id: agent_id.to_owned(),
+                seq,
+                changes_json: changes_json.to_owned(),
+            })));
+        true
     }
 
     fn window_call(&self, _call_id: CallId, _call: WindowCall) {}
 
     fn closed(&self) {
-        let _ = self.0.send(Delivery::Closed);
+        let _ = self.deliveries.send(Delivery::Closed);
     }
 }
 
 /// Calls into the app wait for its JavaScript thread, so they run on a thread
-/// of their own. Events that queued up meanwhile go over in one call.
+/// of their own. Events that queued up meanwhile go over in one call, with at
+/// most one newest device view per batch.
 /// Nothing reaches the app once it closed the connection itself.
 fn deliver(
     listener: Arc<dyn CoreListener>,
     mut queue: mpsc::UnboundedReceiver<Delivery>,
+    latest_view: Arc<Mutex<Option<String>>>,
     open: Arc<AtomicBool>,
 ) {
     let spawned = std::thread::Builder::new()
         .name("sikemux-listener".into())
         .spawn(move || {
             let mut events = Vec::new();
+            let mut has_view = false;
             while let Some(first) = queue.blocking_recv() {
                 let mut next = Some(first);
                 while let Some(delivery) = next.take() {
@@ -458,7 +512,9 @@ fn deliver(
                     }
                     match delivery {
                         Delivery::Event(event) => events.push(*event),
+                        Delivery::View => has_view = true,
                         Delivery::Closed => {
+                            push_latest_view(&latest_view, &mut has_view, &mut events);
                             flush(listener.as_ref(), &mut events);
                             let _ = listener.closed();
                             return;
@@ -469,11 +525,30 @@ fn deliver(
                 if !open.load(Ordering::Acquire) {
                     return;
                 }
+                push_latest_view(&latest_view, &mut has_view, &mut events);
                 flush(listener.as_ref(), &mut events);
             }
         });
     if let Err(error) = spawned {
         eprintln!("sikemux: could not start the listener thread: {error}");
+    }
+}
+
+fn push_latest_view(
+    latest_view: &Mutex<Option<String>>,
+    has_view: &mut bool,
+    events: &mut Vec<CoreEvent>,
+) {
+    if !*has_view {
+        return;
+    }
+    *has_view = false;
+    let view_json = match latest_view.lock() {
+        Ok(mut slot) => slot.take(),
+        Err(poisoned) => poisoned.into_inner().take(),
+    };
+    if let Some(view_json) = view_json {
+        events.push(CoreEvent::View { view_json });
     }
 }
 
@@ -487,7 +562,35 @@ fn flush(listener: &dyn CoreListener, events: &mut Vec<CoreEvent>) {
 pub struct Connection {
     client: Mutex<Option<Arc<CoreClient>>>,
     link: iroh::endpoint::Connection,
+    device: Arc<sikemux_client::device::Device>,
     open: Arc<AtomicBool>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.device.note_closed(&self.link);
+    }
+}
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+async fn write_atomic(path: &Path, bytes: Vec<u8>) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    if let Err(error) = tokio::fs::write(&tmp, bytes).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(error);
+    }
+    if let Err(error) = tokio::fs::rename(&tmp, path).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn not_answered() -> MobileError {
@@ -509,6 +612,18 @@ impl Connection {
             .ok_or(MobileError::Connection {
                 message: "the connection to the host is closed".into(),
             })
+    }
+
+    async fn raw_within(&self, request: Request, wait: Duration) -> Result<Vec<u8>, MobileError> {
+        let client = self.client()?;
+        on_runtime(async move {
+            let answer = client.submit_raw(request)?;
+            match tokio::time::timeout(wait, answer).await {
+                Ok(reply) => Ok(reply?),
+                Err(_) => Err(not_answered()),
+            }
+        })
+        .await?
     }
 
     async fn reply_within(&self, request: Request, wait: Duration) -> Result<Reply, MobileError> {
@@ -551,11 +666,80 @@ impl Connection {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct RawHostEnvelope<'a> {
+    #[serde(borrow)]
+    response: RawHostBody<'a>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawHostBody<'a> {
+    kind: &'a str,
+    #[serde(borrow)]
+    host: &'a serde_json::value::RawValue,
+}
+
+#[derive(serde::Deserialize)]
+struct RawAttachEnvelope<'a> {
+    #[serde(borrow)]
+    response: RawAttachBody<'a>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawAttachBody<'a> {
+    kind: &'a str,
+    #[serde(borrow)]
+    attachment: RawAttachFields<'a>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawAttachFields<'a> {
+    status: &'a str,
+    #[serde(borrow, default)]
+    view: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow, default)]
+    changes: Option<&'a serde_json::value::RawValue>,
+    #[serde(default)]
+    mark: Option<sikemux_wire::protocol::ChatMark>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawChatHistoryEnvelope<'a> {
+    #[serde(borrow)]
+    response: RawChatHistoryBody<'a>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawChatHistoryBody<'a> {
+    kind: &'a str,
+    #[serde(borrow)]
+    page: &'a serde_json::value::RawValue,
+}
+
+#[derive(serde::Deserialize)]
+struct RawCalledEnvelope<'a> {
+    #[serde(borrow)]
+    response: RawCalledBody<'a>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawCalledBody<'a> {
+    kind: &'a str,
+    #[serde(borrow)]
+    result: &'a serde_json::value::RawValue,
+}
+
 #[uniffi::export]
 impl Connection {
     /// The computer the core runs on, as the core's `HostInfo` JSON.
     pub async fn host(&self) -> Result<String, MobileError> {
-        Ok(records::json(&self.ask(ask::Host).await?))
+        let payload = self.raw_within(Request::Host, REQUEST_TIMEOUT).await?;
+        let parsed: RawHostEnvelope<'_> =
+            serde_json::from_slice(&payload).map_err(|_| unexpected())?;
+        if parsed.response.kind != "host" {
+            return Err(unexpected());
+        }
+        Ok(parsed.response.host.get().to_owned())
     }
 
     /// Writes the host's backdrop picture into `dir` and answers with its path,
@@ -571,14 +755,9 @@ impl Connection {
         let (extension, bytes) = decode_data_url(&data_url)?;
         let path = backdrop_path(Path::new(&dir), &id, extension);
         let written = path.clone();
-        on_runtime(async move {
-            if let Some(parent) = written.parent() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-            tokio::fs::write(&written, bytes).await
-        })
-        .await?
-        .map_err(|error| invalid(format!("could not save the host's backdrop: {error}")))?;
+        on_runtime(async move { write_atomic(&written, bytes).await })
+            .await?
+            .map_err(|error| invalid(format!("could not save the host's backdrop: {error}")))?;
         Ok(Some(path.display().to_string()))
     }
 
@@ -597,7 +776,27 @@ impl Connection {
         since: Option<ChatMark>,
     ) -> Result<ChatAttachment, MobileError> {
         let since = since.map(Into::into);
-        Ok(self.ask(ask::AcpAttach { agent_id, since }).await?.into())
+        let payload = self
+            .raw_within(ask::AcpAttach { agent_id, since }.into(), REQUEST_TIMEOUT)
+            .await?;
+        let parsed: RawAttachEnvelope<'_> =
+            serde_json::from_slice(&payload).map_err(|_| unexpected())?;
+        if parsed.response.kind != "chatAttached" {
+            return Err(unexpected());
+        }
+        let attachment = parsed.response.attachment;
+        match attachment.status {
+            "live" => Ok(ChatAttachment::Live {
+                view_json: attachment.view.ok_or_else(unexpected)?.get().to_owned(),
+                mark: attachment.mark.ok_or_else(unexpected)?.into(),
+            }),
+            "resumed" => Ok(ChatAttachment::Resumed {
+                changes_json: attachment.changes.ok_or_else(unexpected)?.get().to_owned(),
+                mark: attachment.mark.ok_or_else(unexpected)?.into(),
+            }),
+            "missing" => Ok(ChatAttachment::Missing),
+            _ => Err(unexpected()),
+        }
     }
 
     /// The rows before event `before` of the chat's run `feed`, a page at a
@@ -610,15 +809,24 @@ impl Connection {
         before: u64,
         turns: u32,
     ) -> Result<String, MobileError> {
-        let page = self
-            .ask(ask::AcpHistory {
-                agent_id,
-                feed,
-                before,
-                turns,
-            })
+        let payload = self
+            .raw_within(
+                ask::AcpHistory {
+                    agent_id,
+                    feed,
+                    before,
+                    turns,
+                }
+                .into(),
+                REQUEST_TIMEOUT,
+            )
             .await?;
-        Ok(records::json(&page))
+        let parsed: RawChatHistoryEnvelope<'_> =
+            serde_json::from_slice(&payload).map_err(|_| unexpected())?;
+        if parsed.response.kind != "chatHistory" {
+            return Err(unexpected());
+        }
+        Ok(parsed.response.page.get().to_owned())
     }
 
     pub async fn detach_chat(&self, agent_id: String) -> Result<(), MobileError> {
@@ -671,7 +879,17 @@ impl Connection {
     /// its result as JSON. A host too old to know calls, or the method,
     /// refuses it.
     pub async fn call(&self, method: String, params_json: String) -> Result<String, MobileError> {
-        Ok(records::json(&self.called(method, &params_json).await?))
+        let params = serde_json::from_str(&params_json)
+            .map_err(|error| invalid(format!("the call's params are not JSON: {error}")))?;
+        let payload = self
+            .raw_within(ask::Call { method, params }.into(), CALL_TIMEOUT)
+            .await?;
+        let parsed: RawCalledEnvelope<'_> =
+            serde_json::from_slice(&payload).map_err(|_| unexpected())?;
+        if parsed.response.kind != "called" {
+            return Err(unexpected());
+        }
+        Ok(parsed.response.result.get().to_owned())
     }
 
     /// [`Self::call`], for a method whose result carries a file: the base64
@@ -694,14 +912,9 @@ impl Connection {
             .and_then(|data| base64::engine::general_purpose::STANDARD.decode(data).ok())
             .ok_or_else(|| invalid("the host sent a file this app cannot read"))?;
         let written = PathBuf::from(path);
-        on_runtime(async move {
-            if let Some(parent) = written.parent() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-            tokio::fs::write(&written, bytes).await
-        })
-        .await?
-        .map_err(|error| invalid(format!("could not save the file: {error}")))?;
+        on_runtime(async move { write_atomic(&written, bytes).await })
+            .await?
+            .map_err(|error| invalid(format!("could not save the file: {error}")))?;
         Ok(records::json(&result))
     }
 
@@ -867,6 +1080,7 @@ impl Connection {
     /// hears nothing more, not even that it closed.
     pub fn close(&self) {
         self.open.store(false, Ordering::Release);
+        self.device.note_closed(&self.link);
         if let Ok(mut client) = self.client.lock() {
             client.take();
         }
@@ -1103,14 +1317,23 @@ mod tests {
     #[test]
     fn events_that_queue_up_reach_the_app_together_and_in_order() {
         let recorder = Arc::new(Recorder::default());
+        let latest_view = Arc::new(Mutex::new(None));
         let (deliveries, queue) = mpsc::unbounded_channel();
-        let sink = ListenerSink(deliveries);
+        let sink = ListenerSink {
+            deliveries,
+            latest_view: latest_view.clone(),
+        };
         sink.event(chat_event(1));
         sink.event(chat_event(2));
         sink.grid(7, b"ab");
         sink.event(chat_event(3));
         sink.closed();
-        deliver(recorder.clone(), queue, Arc::new(AtomicBool::new(true)));
+        deliver(
+            recorder.clone(),
+            queue,
+            latest_view,
+            Arc::new(AtomicBool::new(true)),
+        );
         assert_eq!(delivered(&recorder), ["events 3", "closed"]);
     }
 
@@ -1120,12 +1343,21 @@ mod tests {
             fail: true,
             ..Recorder::default()
         });
+        let latest_view = Arc::new(Mutex::new(None));
         let (deliveries, queue) = mpsc::unbounded_channel();
-        let sink = ListenerSink(deliveries);
+        let sink = ListenerSink {
+            deliveries,
+            latest_view: latest_view.clone(),
+        };
         sink.event(chat_event(1));
         sink.event(chat_event(2));
         sink.closed();
-        deliver(recorder.clone(), queue, Arc::new(AtomicBool::new(true)));
+        deliver(
+            recorder.clone(),
+            queue,
+            latest_view,
+            Arc::new(AtomicBool::new(true)),
+        );
         assert_eq!(delivered(&recorder), ["events 2", "closed"]);
     }
 }

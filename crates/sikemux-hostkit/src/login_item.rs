@@ -76,17 +76,11 @@ pub fn core_args(data_dir: Option<PathBuf>) -> Vec<OsString> {
 /// How this binary starts the core on a host set up from a terminal, with the
 /// folders the app would give it.
 pub fn headless_launch() -> Option<CoreLaunch> {
-    let home = sikemux_process::paths::home()?;
     let data = data_dir()?;
-    let logs = if cfg!(target_os = "macos") {
-        home.join("Library/Logs").join(IDENTIFIER)
-    } else {
-        data.join("logs")
-    };
     Some(CoreLaunch {
         binary: real_exe()?,
         socket: sikemux_corekit::default_socket_path()?,
-        log: logs.join("core.log"),
+        log: sikemux_process::paths::logs_dir()?.join("core.log"),
         args: core_args(Some(data)),
     })
 }
@@ -387,6 +381,10 @@ mod systemd {
     /// The service is the only thing that starts this core, so it never
     /// stops for being idle.
     pub(super) fn render(_label: &str, launch: &CoreLaunch, path_env: Option<&str>) -> String {
+        let mut launch = launch.clone();
+        if let Some(stable) = sikemux_corekit::host_update::stable_service_core(&launch.binary) {
+            launch.binary = stable;
+        }
         let command: Vec<String> = launch
             .command()
             .chain(["--no-idle-exit".to_owned()])
@@ -475,8 +473,9 @@ mod run_entry {
     use std::time::{Duration, Instant};
 
     use serde::{Deserialize, Serialize};
-    use sikemux_corekit::client::{ensure_running, frozen_request, spawn_detached};
+    use sikemux_corekit::client::{ensure_running, frozen_request, spawn_detached, start_core};
     use sikemux_corekit::frozen::FrozenRequest;
+    use sikemux_corekit::lock::lock_holder;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_DELETE, FILE_SHARE_READ,
@@ -593,7 +592,9 @@ mod run_entry {
             .map_err(|error| error.to_string())?;
         let mut command = sikemux_process::user_environment::command(&saved.binary);
         command.arg(START_CORE_ARG).arg(path);
-        spawn_detached(command, log).map_err(|error| error.to_string())
+        spawn_detached(command, log)
+            .map(drop)
+            .map_err(|error| error.to_string())
     }
 
     /// Stops the core it started, with everything running in it, and leaves sign-in alone.
@@ -661,9 +662,7 @@ mod run_entry {
                 return 0;
             };
             let started = Instant::now();
-            let exit = ensure_running(&saved.socket, &saved.binary, &saved.log, &saved.args)
-                .map_err(|error| error.to_string())
-                .and_then(|hello| exit_code(hello.pid));
+            let exit = run_to_its_end(&saved);
             if exit == Ok(0) {
                 return 0;
             }
@@ -681,6 +680,23 @@ mod run_entry {
             }
             eprintln!("Sikemux's core {ended}; starting it again");
             std::thread::sleep(RETRY_WAIT * short_runs);
+        }
+    }
+
+    /// Waits for the core to end, starting it first when none runs, and answers with its exit
+    /// code. It never asks the core anything, so one stopped before it could answer still
+    /// counts as stopped.
+    fn run_to_its_end(saved: &Saved) -> Result<u32, String> {
+        if let Some(running) = lock_holder(&saved.socket) {
+            return exit_code(running);
+        }
+        let ended = start_core(&saved.socket, &saved.binary, &saved.log, &saved.args)
+            .and_then(|mut core| core.wait())
+            .map_err(|error| format!("could not be started: {error}"))?;
+        match lock_holder(&saved.socket) {
+            // One started at the same moment took the lock, and this one gave way to it.
+            Some(other) if ended.success() => exit_code(other),
+            _ => Ok(ended.code().map_or(1, |code| code as u32)),
         }
     }
 

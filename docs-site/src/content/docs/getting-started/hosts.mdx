@@ -5,7 +5,7 @@ description: "Every host on your account at a glance, how busy each one is and w
 
 The **Devices** page shows every host on your account that runs Sikemux: this one and the [hosts you've linked](/agents/linked-hosts/). For each one it shows whether your agents can still run there, and what is using up the machine.
 
-Open it from the **Devices** button at the right of the top bar, which shows the chosen host at a glance and the hosts to switch to, then **Open Devices**. The gauge beside **+** on the side rail's **Hosts** header opens it too, as do **Devices** in the account menu, **Devices** in the command palette or under **New…**, and ⌘⇧H (Ctrl+Shift+H on Linux). To open it on one host, pick **Host details** at the top of the **⋯** beside that host, or beside **This host**. Clicking a host's row in the rail still switches the window to that host. This host, linked hosts and SSH hosts all wear the same laptop icon, and so does the row of an agent that runs on another host.
+Open it from the **Devices** button at the right of the top bar, which shows the chosen host at a glance and the hosts to switch to, then **Open Devices**. The gauge beside **+** on the side rail's **Hosts** header opens it too, as do **Devices** in the account menu, **Devices** in the command palette or under **New…**, and ⌘⇧H (Ctrl+Shift+H on Linux). To open it on one host, pick **Host details** at the top of the **⋯** beside that host, or beside **This host**. Clicking a host's row in the rail still switches the window to that host. Each host wears a laptop or a server icon, by what kind of computer it is, plain SSH hosts included, in the side rail, the host pickers, the switcher and on **Devices**; the row of an agent that runs on another host wears its host's.
 
 ## The hosts
 
@@ -13,20 +13,20 @@ The top of the page counts how many hosts are online and how many agents are run
 
 **All** shows every host and **Needs you** shows only those with an alert or out of reach. The hosts that need you come first.
 
-**Cards** shows each host as a card:
+**Table**, which the page opens in, shows one row per host. **Cards** shows each as a card, with the same things:
 
 - its maker's logo, its name and its model
 - how it stands: an alert such as **Memory 98%** with how long it has lasted, **Out of reach** with how long since this Mac lost it, **Updating** while its core updates itself, or **Healthy**
 - CPU (cores in use out of all of them), memory and disk (used out of the total), each with a meter that turns amber or red near full. Memory counts as Activity Monitor does and disk as Finder does, so space macOS can free on its own counts as free
 - how many of its agents are running, idle or stopped, and how many the system stopped lately to free memory
 
-**Table** puts the same on one row per host.
-
 A host set up only for SSH, without Sikemux, isn't listed here. It stays in the rail.
 
 ## Devices
 
 Under the hosts, **Devices** lists each phone or browser paired with this host: its platform, when it was last seen, and whether it has **Full access** or can only **Watch**. Its **⋯** changes that, renames it on your account, or removes it from this host. **Remote access** beside the heading turns this host's reach from your devices on or off.
+
+**Let in before** lists the devices this host let in that have since left, and those a linked host let in, with who let each one in and when it joined or left. **Remove** takes one still on your account off it. The Sikemux app you are using isn't listed.
 
 ## A host's detail
 
@@ -47,7 +47,7 @@ When the host out of reach is where a project's @Chief lives, the chief's row in
 
 When a host's last update failed or was undone, or its set-up over SSH stopped, a card says why, shows the last lines the tool printed, and offers **Try again** and **Copy output**.
 
-Its alerts show here first, and also at the top of the notch's list. Clicking either opens this page on that host. In the side rail, a host with a serious alert only turns its dot red. When an alert comes from an agent's work, it names the agent using the most. If another host has room, it offers **Move @Name to** that host, which sends the agent's project, with its chats, tabs and uncommitted changes, to the healthy host with the most memory free, in gigabytes, once you confirm. Moving a project between your hosts is part of Pro, free for now while Pro's features come free. When other agents work in the same project, the button names the project instead, since they all go with it. With no host to move to, the alert only explains.
+Its alerts show here first, and also at the top of the notch's list. Clicking either opens this page on that host. In the side rail, a host with a serious alert only turns its dot red. When an alert comes from an agent's work, it names the agent using the most. If another host has room, it offers **Move @Name to** that host, which sends the agent's project, with its chats, tabs and uncommitted changes, to the healthy host with the most memory free, in gigabytes, once you confirm. When other agents work in the same project, the button names the project instead, since they all go with it. With no host to move to, the alert only explains.
 
 ### Resources
 

@@ -1,10 +1,13 @@
 //! Drawing a chat's rows: a message and its parts, the work folded under a turn, letters and
 //! fired triggers, and subagents. Runs of messages between agents are in `team`.
 
+use gpui_kit::Pixels;
+use gpui_kit::TestSupportExt as _;
+
 use super::*;
 use crate::ui::Clicks;
 use sikemux_view::chat::{
-    ChiefWeek, GoalMoment, PageRef, TaskNotice, TriggerFired, WorkerPage, REPLY_URI,
+    ChiefWeek, GoalMoment, PageRef, TaskNotice, ToolCall, TriggerFired, REPLY_URI,
 };
 use sikemux_view::slice::SliceState;
 
@@ -134,7 +137,7 @@ pub(super) fn row(
     let mut parts: Vec<AnyElement> = Vec::new();
     for (at_segment, (tucked_away, shown)) in segments.into_iter().enumerate() {
         let first = shown.first().map(|part| part.id().to_owned());
-        let groups = runs(shown.into_iter());
+        let groups = runs(shown.into_iter(), fold.is_some() && !tucked_away);
         let count = groups.len();
         let live = live && at_segment == last_segment;
         let mut drawn = Vec::with_capacity(count);
@@ -144,7 +147,7 @@ pub(super) fn row(
                     if let Some(card) = notice
                         .subagent
                         .as_deref()
-                        .and_then(|session| card_of(rows, session)) =>
+                        .and_then(|session| card_of(rows, &looks.reading.row_index, session)) =>
                 {
                     self::subagent(card, pen, looks, window, cx)
                 }
@@ -153,8 +156,18 @@ pub(super) fn row(
                     .child(self::part(row, part, user, pen, looks, window, cx))
                     .into_any_element(),
                 Shown::Part(part) => self::part(row, part, user, pen, looks, window, cx),
-                Shown::Run(calls) => tools::run(&calls, live && at + 1 == count, looks, window, cx),
-                Shown::Tabs(pages) => self::page::tabs(&pages, looks, window, cx),
+                Shown::Run(calls) => tools::run(
+                    &calls,
+                    &row.message.named,
+                    live && at + 1 == count,
+                    looks,
+                    window,
+                    cx,
+                ),
+                Shown::Sent(part, call) => {
+                    sent_letter(row, part.id(), call, pen, looks, window, cx)
+                }
+                Shown::Tabs(first, pages) => self::page::tabs(first, &pages, looks, window, cx),
             });
         }
         if !tucked_away || whole_row_tucked {
@@ -190,10 +203,25 @@ pub(super) fn row(
             .letters
             .iter()
             .all(|letter| letter.kind == LetterKind::Trigger);
+    let follows_team_letter = team_open
+        && opens_run.is_none()
+        && before.is_some_and(|before| {
+            let before_shown = team.is_none_or(|team| {
+                looks.reading.team_all(&team.id)
+                    || team::line_of(from_here, &team.id).is_none_or(|line| message.id != line.from)
+            });
+            before_shown
+                && !before.message.letters.is_empty()
+                && before
+                    .message
+                    .letters
+                    .iter()
+                    .any(|letter| letter.kind != LetterKind::Answer && letter.trigger.is_none())
+        });
     let content = if triggered {
         fired(row, pen, looks, window, cx)
     } else if lettered {
-        letters(row, pen, looks, window, cx)
+        letters(row, follows_team_letter, pen, looks, window, cx)
     } else if user {
         let editing = looks
             .reading
@@ -220,7 +248,27 @@ pub(super) fn row(
                     .flex()
                     .flex_col()
                     .items_end()
-                    .children(attach::sent(message, open, looks.file_pressed(), cx))
+                    .children(attach::sent(
+                        message,
+                        open,
+                        looks.file_pressed(),
+                        |id| super::page::opens_page(id, looks),
+                        |id| {
+                            let open = looks.bench.upgrade()?.read(cx).call_at(id).is_some_and(
+                                |(_, call)| call.state == sikemux_view::calls::CallState::Open,
+                            );
+                            open.then(|| {
+                                let (bench, id, agent) =
+                                    (looks.bench.clone(), id.to_owned(), looks.agent.clone());
+                                std::rc::Rc::new(move |_: &mut Window, cx: &mut App| {
+                                    bench
+                                        .update(cx, |bench, cx| bench.open_in_asks(&id, &agent, cx))
+                                        .ok();
+                                }) as super::page::Opens
+                            })
+                        },
+                        cx,
+                    ))
                     .when(!parts.is_empty(), |column| {
                         column.child(bubble(looks).children(parts))
                     })
@@ -249,13 +297,18 @@ pub(super) fn row(
             .children(meta::line(rows, ix, &group, looks, cx))
     };
     let user = user && !lettered;
-    let ended = shown::ended_at(rows, ix, &looks.reading.shown);
+    let ended = shown::ended_at(
+        rows,
+        ix,
+        looks.reading.row_index.prev_ended_at(),
+        &looks.reading.shown,
+    );
     let after = (!ended.is_empty()).then(|| {
         div()
             .w_full()
             .max_w(super::column::rows(cx))
-            .px(px(22.))
-            .children(ended.into_iter().map(|turn| {
+            .px(px(ROW_SIDE))
+            .children(ended.iter().map(|turn| {
                 let key = format!("shown:{}", turn.turn);
                 shown::pictures(&turn.pages, &key, looks, cx)
             }))
@@ -271,7 +324,7 @@ pub(super) fn row(
             div()
                 .w_full()
                 .max_w(super::column::rows(cx))
-                .px(px(22.))
+                .px(px(ROW_SIDE))
                 .map(|row| {
                     if user {
                         let row = match follows_own {
@@ -378,7 +431,7 @@ pub(super) fn fired(
         .children(drawn)
 }
 
-/// A trigger that came due: a line with its name, which opens onto its prompt in a bubble
+/// A trigger that came due: a line with its name, which opens onto its prompt
 /// and the webhook request that fired it.
 fn trigger_letter(
     row: &ChatRow,
@@ -404,6 +457,49 @@ fn trigger_letter(
             .into_any_element(),
     ];
     let line = fold_toggle(&key, open, says, looks).min_w_0();
+    let opened = unfolding(&key, open, window, cx, |window, cx| {
+        let prompt = row.doc(&letter_doc(ix)).map(|doc| {
+            let look = looks.styles.borrow().user.clone();
+            pen.markdown_with(&look, id.clone(), &doc.markdown, window, cx)
+        });
+        let request = trigger.request.as_ref().map(|request| {
+            let body = row.doc(&request_doc(ix)).map(|doc| {
+                let look = looks.styles.borrow().text.clone();
+                let body_id = SharedString::from(format!("{id}:request"));
+                pen.markdown_with(&look, body_id, &doc.markdown, window, cx)
+            });
+            fired_request(&format!("request:{id}"), request, body, looks, &t)
+        });
+        div().w_full().min_w_0().pt(SPACE_1).child(letter_frame(
+            looks,
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(SPACE_1H)
+                .children(prompt)
+                .children(request),
+        ))
+    });
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .child(letter_header(line, row, looks))
+        .children(opened)
+        .into_any_element()
+}
+
+/// What a line the reader opens by `key` holds, while any of it shows.
+fn unfolding(
+    key: &str,
+    open: bool,
+    window: &mut Window,
+    cx: &mut App,
+    body: impl FnOnce(&mut Window, &mut App) -> Div,
+) -> Option<AnyElement> {
     let shown = motion::follow(
         SharedString::from(format!("{key}:shown")),
         if open { 1. } else { 0. },
@@ -415,42 +511,74 @@ fn trigger_letter(
         window,
         cx,
     );
-    let opened = (shown > 0.).then(|| {
-        let prompt = row.doc(&letter_doc(ix)).map(|doc| {
-            let look = looks.styles.borrow().user.clone();
-            sent_bubble(
-                pen.markdown_with(&look, id.clone(), &doc.markdown, window, cx),
-                looks,
-            )
-        });
-        let request = trigger.request.as_ref().map(|request| {
-            let body = row.doc(&request_doc(ix)).map(|doc| {
-                let look = looks.styles.borrow().text.clone();
-                let body_id = SharedString::from(format!("{id}:request"));
-                pen.markdown_with(&look, body_id, &doc.markdown, window, cx)
-            });
-            fired_request(&format!("request:{id}"), request, body, looks, &t)
-        });
-        let body = div()
-            .flex()
-            .flex_col()
-            .items_start()
-            .gap(SPACE_1H)
-            .children(prompt)
-            .children(request);
+    (shown > 0.).then(|| {
+        let body = body(window, cx);
+        let key = SharedString::from(key.to_owned());
         match open {
-            true => motion::folded(SharedString::from(key.clone()), shown, body, window, cx),
-            false => motion::folding_away(SharedString::from(key.clone()), shown, body, window, cx),
+            true => motion::folded(key, shown, body, window, cx),
+            false => motion::folding_away(key, shown, body, window, cx),
         }
+    })
+}
+
+/// A message a turn came to, folded to a line saying who it went to, which opens onto it flatly.
+fn sent_letter(
+    row: &ChatRow,
+    part: &str,
+    call: &ToolCall,
+    pen: &Pen,
+    looks: &Drawn,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let id = SharedString::from(format!("{}:{part}", row.message.id));
+    let key = format!("sent:{id}");
+    let open = looks.reading.opened.contains(&key);
+    let (toggle, toggled) = (team::holding(looks), key.clone());
+    let to = tools::agents_reached(&call.row, &row.message.named, TEXT_XS_H, looks, cx)
+        .unwrap_or_else(|| {
+            let to = div().flex_none().child(call.row.target.clone());
+            vec![to.into_any_element()]
+        });
+    let line = team::line(&key, open, looks)
+        .clicks(move |_, _, cx| toggle(cx, &|reading| reading.toggle(&toggled)))
+        .child(
+            div()
+                .flex_none()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(looks.ink)
+                .child(t!("Sent to")),
+        )
+        .children(to)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(looks.quiet)
+                .children(call.row.detail.clone()),
+        );
+    let opened = unfolding(&key, open, window, cx, |window, cx| {
+        let text = row.doc(part).map(|doc| {
+            let look = looks.styles.borrow().user.clone();
+            pen.markdown_with(&look, id.clone(), &doc.markdown, window, cx)
+        });
+        div()
+            .w_full()
+            .min_w_0()
+            .pt(SPACE_1H)
+            .children(text.map(|text| letter_frame(looks, text)))
     });
-    from(line, row, None, looks)
+    div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .child(line)
         .children(opened)
         .into_any_element()
 }
 
-/// What another agent or a trigger sent: who over its bubble at the left, and when at the
-/// line's end.
-fn from(who: impl IntoElement, row: &ChatRow, body: Option<AnyElement>, looks: &Looks) -> Div {
+fn letter_header(who: impl IntoElement, row: &ChatRow, looks: &Looks) -> Div {
     let when = row.message.sent_at.and_then(meta::clock).map(|when| {
         div()
             .ml_auto()
@@ -460,38 +588,54 @@ fn from(who: impl IntoElement, row: &ChatRow, body: Option<AnyElement>, looks: &
             .child(when)
     });
     div()
-        .max_w(relative(0.78))
+        .w_full()
+        .min_w_0()
+        .h(px(22.))
         .flex()
-        .flex_col()
-        .items_start()
-        .gap(SPACE_1H)
-        .child(
-            div()
-                .w_full()
-                .h(px(22.))
-                .flex()
-                .items_center()
-                .gap(SPACE_2)
-                .text_size(crate::theme::ui_text(TEXT_XS_H))
-                .text_color(looks.quiet)
-                .child(who)
-                .children(when),
-        )
-        .children(body.map(|body| sent_bubble(body, looks)))
+        .items_center()
+        .gap(SPACE_2)
+        .text_size(crate::theme::ui_text(TEXT_XS_H))
+        .text_color(looks.quiet)
+        .child(who)
+        .children(when)
 }
 
-/// What another agent or a trigger said, in a bubble at the left.
-fn sent_bubble(body: AnyElement, looks: &Looks) -> Div {
-    div()
-        .max_w_full()
-        .px(px(14.))
-        .py(SPACE_2H)
-        .rounded(BUBBLE_RADIUS)
-        .rounded_bl(SPACE_1H)
-        .border(crate::theme::border())
-        .border_color(looks.line)
-        .bg(looks.asked)
-        .child(body)
+fn letter_frame(looks: &Looks, body: impl IntoElement) -> Div {
+    div().w_full().min_w_0().pl(SPACE_1).child(
+        div()
+            .w_full()
+            .min_w_0()
+            .pl(SPACE_3)
+            .py(SPACE_0)
+            .border_l(crate::theme::border())
+            .border_color(looks.rule)
+            .child(body),
+    )
+}
+
+/// What another agent sent: sender and timestamp over a flat indented body.
+fn from(
+    who: impl IntoElement,
+    row: &ChatRow,
+    body: Option<AnyElement>,
+    separated: bool,
+    looks: &Looks,
+) -> Div {
+    let entry = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(SPACE_1)
+        .when(separated, |entry| {
+            entry
+                .pt(SPACE_2)
+                .border_t(crate::theme::border())
+                .border_color(looks.rule)
+        })
+        .child(letter_header(who, row, looks))
+        .children(body);
+    letter_frame(looks, entry)
 }
 
 /// The webhook request that fired a trigger: one line saying what it was, which opens onto
@@ -524,7 +668,7 @@ pub(super) fn fired_request(
     let (reader, toggled, hover) = (
         looks.reader.clone(),
         key.to_owned(),
-        theme::mix(t.text_primary, t.surface_raised, 0.05),
+        crate::see_through::mix_on_tier(t.text_primary, t.surface_raised, 0.05),
     );
     let line = div()
         .id(SharedString::from(key.to_owned()))
@@ -611,6 +755,7 @@ pub(super) fn fired_request(
 /// the agent as one message: each drawn as what it is rather than as the text the agent reads.
 pub(super) fn letters(
     row: &ChatRow,
+    follows_letter: bool,
     pen: &Pen,
     looks: &Drawn,
     window: &mut Window,
@@ -619,6 +764,7 @@ pub(super) fn letters(
     let letters = &row.message.letters;
     let mut drawn = Vec::with_capacity(letters.len());
     let mut ix = 0;
+    let mut prev_was_message = follows_letter;
     while let Some(letter) = letters.get(ix) {
         let letter_row = match letter.kind {
             LetterKind::Answer => {
@@ -629,19 +775,29 @@ pub(super) fn letters(
                     })
                     .count();
                 let answers = rest.get(..run).unwrap_or_default();
-                drawn.push(answer_thread(row, answers, ix, looks, cx));
+                drawn.push(answer_thread(row, answers, ix, pen, looks, window, cx));
+                prev_was_message = false;
                 ix += run;
                 continue;
             }
             LetterKind::Message | LetterKind::Trigger => {
                 if let Some(trigger) = &letter.trigger {
                     drawn.push(trigger_letter(row, ix, trigger, pen, looks, window, cx));
+                    prev_was_message = false;
                     ix += 1;
                     continue;
                 }
                 let id = SharedString::from(format!("{}:{}", row.message.id, letter_doc(ix)));
                 let text = row.doc(&letter_doc(ix)).map(|doc| {
-                    let look = looks.styles.borrow().user.clone();
+                    let look = attach::with_agent_chips(
+                        looks.styles.borrow().user.clone(),
+                        &[letter.text.as_str()],
+                        &row.message.named,
+                        &looks.agent,
+                        &looks.bench,
+                        window,
+                        cx,
+                    );
                     pen.markdown_with(&look, id.clone(), &doc.markdown, window, cx)
                 });
                 let who = match looks.bench.upgrade() {
@@ -656,7 +812,9 @@ pub(super) fn letters(
                     )),
                     None => div(),
                 };
-                from(who, row, text, looks).into_any_element()
+                let separated = prev_was_message;
+                prev_was_message = true;
+                from(who, row, text, separated, looks).into_any_element()
             }
         };
         drawn.push(letter_row);
@@ -666,7 +824,7 @@ pub(super) fn letters(
         .w_full()
         .flex()
         .flex_col()
-        .gap(SPACE_3H)
+        .gap(SPACE_2)
         .min_w_0()
         .children(drawn)
 }
@@ -676,39 +834,75 @@ fn answer_thread(
     row: &ChatRow,
     answers: &[AgentLetter],
     first: usize,
+    pen: &Pen,
     looks: &Drawn,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
-    let t = Tokens::get(cx);
+    let t = Tokens::get(cx).clone();
     let Some(asker) = answers.first() else {
         return div().into_any_element();
     };
-    let answered = answers.iter().enumerate().map(|(at, letter)| {
-        let files = letter.attachments.iter().enumerate().map(|(index, path)| {
-            let id = format!("{}:{}:{index}", row.message.id, letter_doc(first + at));
-            let path = PathBuf::from(path);
-            let bench = looks.bench.clone();
-            let open = move |path, window: &mut Window, cx: &mut App| {
-                bench
-                    .update(cx, |bench, cx| bench.show_picture(path, window, cx))
-                    .ok();
-            };
-            match attach::is_image(&path) {
-                true => attach::thumbnail(id, path, open, t),
-                false => attach::file_pill(id, path, looks.file_pressed(), t, cx),
-            }
-        });
-        Answered {
-            question: &letter.question,
-            answer: &letter.text,
-            secret: letter.secret,
-            files: files.collect(),
-        }
+    let texts: Vec<&str> = answers
+        .iter()
+        .map(|letter| letter.question.as_str())
+        .collect();
+    let base = looks.styles.borrow().user.clone();
+    let look = Rc::new(Style {
+        line_height: 1.6,
+        gap: px(8.),
+        ..(*base).clone()
     });
+    let look = attach::with_agent_chips(
+        look,
+        &texts,
+        &row.message.named,
+        &looks.agent,
+        &looks.bench,
+        window,
+        cx,
+    );
+    let answered: Vec<Answered> = answers
+        .iter()
+        .enumerate()
+        .map(|(at, letter)| {
+            let files: Vec<AnyElement> = letter
+                .attachments
+                .iter()
+                .enumerate()
+                .map(|(index, path)| {
+                    let id = format!("{}:{}:{index}", row.message.id, letter_doc(first + at));
+                    let path = PathBuf::from(path);
+                    let bench = looks.bench.clone();
+                    let open = move |path, window: &mut Window, cx: &mut App| {
+                        bench
+                            .update(cx, |bench, cx| bench.show_picture(path, window, cx))
+                            .ok();
+                    };
+                    match attach::is_image(&path) {
+                        true => attach::thumbnail(id, path, open, &t),
+                        false => attach::file_pill(id, path, looks.file_pressed(), &t, cx),
+                    }
+                })
+                .collect();
+            let doc_key = question_doc(first + at);
+            let id = SharedString::from(format!("{}:{doc_key}", row.message.id));
+            let question = match row.doc(&doc_key) {
+                Some(doc) => pen.markdown_with(&look, id, &doc.markdown, window, cx),
+                None => div().child(letter.question.clone()).into_any_element(),
+            };
+            Answered {
+                question,
+                answer: &letter.text,
+                secret: letter.secret,
+                files,
+            }
+        })
+        .collect();
     answered_questions(
         looks.mark_of(&asker.agent_id, &asker.cli, questions::ASKER_MARK, cx),
         (asker.agent_id != looks.agent).then_some(asker.name.as_str()),
-        answered.collect(),
+        answered,
         looks,
     )
     .into_any_element()
@@ -717,27 +911,37 @@ fn answer_thread(
 pub(super) enum Shown<'a> {
     Part(&'a ChatPart),
     Run(Vec<&'a ChatPart>),
-    Tabs(Vec<&'a PageRef>),
+    Sent(&'a ChatPart, &'a ToolCall),
+    /// Pages the agent showed, from the part named on.
+    Tabs(&'a str, Vec<&'a PageRef>),
 }
 
-/// A message's parts with each run of tool calls together, and pages shown one after another in
-/// one frame.
-pub(super) fn runs<'a>(parts: impl Iterator<Item = &'a ChatPart>) -> Vec<Shown<'a>> {
+/// A message's parts with each run of tool calls together, and pages shown one after another
+/// in one frame. With `apart`, a message sent to another agent stands out of its run.
+fn runs<'a>(parts: impl Iterator<Item = &'a ChatPart>, apart: bool) -> Vec<Shown<'a>> {
     let mut shown = Vec::new();
     for part in parts {
         match (part, shown.last_mut()) {
             (
                 ChatPart::Tool {
+                    tool,
+                    sent: Some(_),
+                    ..
+                },
+                _,
+            ) if apart => shown.push(Shown::Sent(part, tool)),
+            (
+                ChatPart::Tool {
                     page: Some(page), ..
                 },
-                Some(Shown::Tabs(pages)),
+                Some(Shown::Tabs(_, pages)),
             ) => pages.push(page),
             (
                 ChatPart::Tool {
                     page: Some(page), ..
                 },
                 _,
-            ) => shown.push(Shown::Tabs(vec![page])),
+            ) => shown.push(Shown::Tabs(part.id(), vec![page])),
             (
                 ChatPart::Tool {
                     page: None,
@@ -834,6 +1038,7 @@ pub(super) fn work(fold: &WorkFold, open: bool, looks: &Drawn, cx: &App) -> AnyE
         1 => t!("· 1 tool call").to_owned(),
         calls => t!("· {calls} tool calls", calls = calls),
     });
+    let aria = SharedString::from(calls.clone().unwrap_or_else(|| worked.clone()));
     let toggle = fold_toggle(
         &fold.id,
         open,
@@ -845,7 +1050,10 @@ pub(super) fn work(fold: &WorkFold, open: bool, looks: &Drawn, cx: &App) -> AnyE
         .chain(calls.map(IntoElement::into_any_element))
         .collect(),
         looks,
-    );
+    )
+    .role(gpui::Role::Button)
+    .aria_label(aria)
+    .test_support();
     div()
         .mt(px(3.))
         .flex()
@@ -896,7 +1104,7 @@ pub(super) fn fold_toggle(
 }
 
 /// Where the reader's choice to see what was left out of `row` is kept.
-fn left_out_key(row: &ChatRow) -> String {
+pub(super) fn left_out_key(row: &ChatRow) -> String {
     format!("left-out:{}", row.message.id)
 }
 
@@ -915,6 +1123,12 @@ fn left_out(row: &ChatRow, looks: &Drawn, cx: &App) -> Option<AnyElement> {
     };
     let faint = Tokens::get(cx).text_tertiary;
     let (reader, ink) = (looks.reader.clone(), looks.ink);
+    let need_fetch = !open && row.restored.is_empty();
+    let (bench, agent, message) = (
+        looks.bench.clone(),
+        looks.agent.clone(),
+        row.message.id.clone(),
+    );
     let toggle = div()
         .id(SharedString::from(key.clone()))
         .hover(move |toggle| toggle.text_color(ink))
@@ -923,7 +1137,15 @@ fn left_out(row: &ChatRow, looks: &Drawn, cx: &App) -> Option<AnyElement> {
             reader.update(cx, |reading, cx| {
                 reading.toggle(&key);
                 cx.notify();
-            })
+            });
+            if need_fetch {
+                let _ = bench.update(cx, |bench, _| {
+                    bench.ask_chat(crate::core::ChatAsk::LeftOut {
+                        agent: agent.clone(),
+                        message: message.clone(),
+                    });
+                });
+            }
         });
     Some(
         div()
@@ -941,13 +1163,16 @@ fn left_out(row: &ChatRow, looks: &Drawn, cx: &App) -> Option<AnyElement> {
 
 /// The card of the subagent running in `session`, as the chat last showed it; a subagent's
 /// notice shows its card rather than a notice of its own.
-pub(super) fn card_of<'a>(rows: &'a [ChatRow], session: &str) -> Option<&'a SubagentCard> {
-    rows.iter().rev().find_map(|row| {
-        row.message.parts.iter().find_map(|part| match part {
-            ChatPart::Subagent { subagent, .. } if subagent.session_id == session => Some(subagent),
-            _ => None,
-        })
-    })
+pub(super) fn card_of<'a>(
+    rows: &'a [ChatRow],
+    index: &RowIndex,
+    session: &str,
+) -> Option<&'a SubagentCard> {
+    let (row_ix, part_ix) = index.subagent_card(session)?;
+    match rows.get(row_ix)?.message.parts.get(part_ix)? {
+        ChatPart::Subagent { subagent, .. } if subagent.session_id == session => Some(subagent),
+        _ => None,
+    }
 }
 
 /// A background task that ended, drawn as the last row of a tool-call tree: what kind of task
@@ -1013,24 +1238,65 @@ fn task_ended(notice: &TaskNotice, looks: &Drawn, cx: &App) -> AnyElement {
 
 /// The line something said beside the reply sits on: a background task that ended, a notice
 /// from the agent, or a move to another account.
-/// The quiet line that says a rule was kept from what the person said, with Undo until the person
-/// removes it again.
+/// The quiet line that says a rule or fact was kept from what the person said, showing its scope
+/// with a 1-tap flip between personal and project plus Undo until removed.
 fn kept_rule(notice: &AgentNotice, looks: &Drawn) -> AnyElement {
     let Some(rule) = notice.rule.clone() else {
         return div().into_any_element();
     };
-    let head = match (rule.undone, &rule.org) {
-        (true, _) => t!("Kept as a rule, then undone").to_owned(),
-        (false, Some(org)) if rule.waiting => {
+    let project = crate::ui::path::file_name(std::path::Path::new(&rule.project));
+    let head = match (
+        rule.undone,
+        &rule.org,
+        rule.store,
+        rule.sensitive,
+        rule.knowledge,
+    ) {
+        (true, _, _, _, true) => t!("Kept as a note, then undone").to_owned(),
+        (true, _, _, _, false) => t!("Kept as a rule, then undone").to_owned(),
+        (false, Some(org), _, _, _) if rule.waiting => {
             t!("Kept as a rule, waiting for {org}'s admins", org = org)
         }
-        (false, Some(org)) => t!("Kept as a rule for {org}", org = org),
-        (false, None) => t!("Kept as a rule").to_owned(),
+        (false, Some(org), _, _, _) => t!("Kept as a rule for {org}", org = org),
+        (false, None, sikemux_view::memory::Store::Personal, true, _) => {
+            t!("Kept privately for all projects").to_owned()
+        }
+        (false, None, sikemux_view::memory::Store::Personal, false, _) => {
+            t!("Kept for all projects").to_owned()
+        }
+        (false, None, _, true, _) => t!("Kept privately for {project}", project = project),
+        (false, None, _, false, _) => t!("Kept for {project}", project = project),
     };
-    let bench = looks.bench.clone();
+    let flip_label = match rule.store {
+        sikemux_view::memory::Store::Personal => t!("Only this project"),
+        _ => t!("All projects"),
+    };
+    let can_flip = !rule.undone && rule.org.is_none();
+    let icon = if rule.sensitive {
+        Icon::Lock
+    } else {
+        Icon::Book
+    };
+    let flip_bench = looks.bench.clone();
+    let flip_rule = rule.clone();
+    let undo_bench = looks.bench.clone();
     notice_box(looks)
-        .child(ui::icon(Icon::Book, 12.).text_color(looks.quiet))
+        .child(ui::icon(icon, 12.).text_color(looks.quiet))
         .child(div().flex_none().child(head))
+        .when(can_flip, |line| {
+            line.child("·").child(
+                div()
+                    .id(SharedString::from(format!("kept-rule-scope-{}", rule.id)))
+                    .text_color(looks.ink)
+                    .child(flip_label)
+                    .clicks(move |_, _, cx| {
+                        let rule = flip_rule.clone();
+                        let _ = flip_bench.update(cx, |bench, cx| {
+                            crate::playbook::flip_rule_scope(bench, &rule, cx)
+                        });
+                    }),
+            )
+        })
         .when(!rule.undone, |line| {
             line.child("·").child(
                 div()
@@ -1039,30 +1305,11 @@ fn kept_rule(notice: &AgentNotice, looks: &Drawn) -> AnyElement {
                     .child(t!("Undo"))
                     .clicks(move |_, _, cx| {
                         let rule = rule.clone();
-                        let _ = bench
+                        let _ = undo_bench
                             .update(cx, |bench, cx| crate::playbook::undo_rule(bench, &rule, cx));
                     }),
             )
         })
-        .into_any_element()
-}
-
-/// A page one of the agent's workers showed: a line naming the worker over the page's row.
-fn worker_page(page: &WorkerPage, looks: &Drawn, window: &mut Window, cx: &mut App) -> AnyElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap(SPACE_1H)
-        .child(
-            notice_box(looks)
-                .child(ui::icon(Icon::Tabs, 12.).text_color(looks.quiet))
-                .child(notice_name(
-                    t!("@{name} showed a page", name = page.name).to_string(),
-                    false,
-                    looks,
-                )),
-        )
-        .child(self::page::worker_page(page, looks.looks, window, cx))
         .into_any_element()
 }
 
@@ -1344,11 +1591,11 @@ fn week_count(week: &ChiefWeek, looks: &Drawn) -> AnyElement {
     let second = match week.answered {
         0 => None,
         1 => Some(t!(
-            "You answered {picked} of 1 call as I picked.",
+            "You answered {picked} of 1 ask as I picked.",
             picked = week.as_picked
         )),
         answered => Some(t!(
-            "You answered {picked} of {answered} calls as I picked.",
+            "You answered {picked} of {answered} asks as I picked.",
             picked = week.as_picked,
             answered = answered
         )),
@@ -1382,7 +1629,6 @@ fn week_count(week: &ChiefWeek, looks: &Drawn) -> AnyElement {
 pub(super) fn notice_box(looks: &Drawn) -> Div {
     div()
         .min_h(px(26.))
-        .pl(SPACE_3)
         .flex()
         .items_center()
         .gap(SPACE_2)
@@ -1437,6 +1683,7 @@ pub(super) fn subagent(
             &looks.provider,
             Some(chevron.into_any_element()),
             &t,
+            cx,
         ));
     let body = open.then(|| {
         let rows = looks
@@ -1447,14 +1694,18 @@ pub(super) fn subagent(
         let live = card.state == SubagentState::Running;
         let mut drawn = Vec::new();
         for (ix, row) in rows.iter().enumerate() {
-            let groups = runs(row.message.parts.iter());
+            let groups = runs(row.message.parts.iter(), false);
             let count = groups.len();
             for (at, group) in groups.into_iter().enumerate() {
                 drawn.push(match group {
                     Shown::Part(part) => self::part(row, part, false, pen, looks, window, cx),
-                    Shown::Tabs(pages) => self::page::tabs(&pages, looks, window, cx),
+                    Shown::Sent(part, call) => {
+                        sent_letter(row, part.id(), call, pen, looks, window, cx)
+                    }
+                    Shown::Tabs(first, pages) => self::page::tabs(first, &pages, looks, window, cx),
                     Shown::Run(calls) => tools::run(
                         &calls,
+                        &row.message.named,
                         live && ix + 1 == rows.len() && at + 1 == count,
                         looks,
                         window,
@@ -1503,9 +1754,11 @@ fn with_reply(
     look: Rc<Style>,
     row: &ChatRow,
     text: &SharedString,
+    pen: &Pen,
     looks: &Drawn,
     cx: &App,
 ) -> Rc<Style> {
+    let outset = reply_outset(pen.width(), cx);
     let message = row.message.id.clone();
     let tagged = format!("{REPLY_URI}{message}#{text}.");
     let chosen: Rc<[usize]> = (looks.bench.upgrade())
@@ -1517,9 +1770,11 @@ fn with_reply(
             Some(places)
         })
         .unwrap_or_else(|| Rc::from([]));
-    let hovered = (looks.reading.quoting.as_ref())
+    let hovered = (looks.reading.quoting_button.as_ref())
+        .or(looks.reading.quoting.as_ref())
         .filter(|(over, _)| over == text)
         .map(|(_, place)| *place);
+    let pointed = (looks.reading.quoting_button.as_ref()).is_some_and(|(over, _)| over == text);
     let on_hover = {
         let (reader, text) = (looks.reader.clone(), text.clone());
         Rc::new(
@@ -1527,11 +1782,15 @@ fn with_reply(
                 reader.update(cx, |reading, cx| {
                     let here = Some((text.clone(), place));
                     if over {
+                        if reading.quoting == here {
+                            return;
+                        }
                         reading.quoting = here;
-                        reading.quoting_button = false;
+                        if reading.quoting_button != reading.quoting {
+                            reading.quoting_button = None;
+                        }
                     } else if reading.quoting == here {
                         reading.quoting = None;
-                        reading.quoting_button = false;
                     } else {
                         return;
                     }
@@ -1541,15 +1800,25 @@ fn with_reply(
         )
     };
     let on_point = {
-        let reader = looks.reader.clone();
-        Rc::new(move |over: bool, _: &mut Window, cx: &mut App| {
-            reader.update(cx, |reading, cx| {
-                if reading.quoting_button != over {
-                    reading.quoting_button = over;
+        let (reader, text) = (looks.reader.clone(), text.clone());
+        Rc::new(
+            move |place: usize, over: bool, _: &mut Window, cx: &mut App| {
+                reader.update(cx, |reading, cx| {
+                    let here = Some((text.clone(), place));
+                    if over {
+                        if reading.quoting_button == here {
+                            return;
+                        }
+                        reading.quoting_button = here;
+                    } else if reading.quoting_button == here {
+                        reading.quoting_button = None;
+                    } else {
+                        return;
+                    }
                     cx.notify();
-                }
-            })
-        })
+                })
+            },
+        )
     };
     let button = {
         let (bench, agent, reader, text) = (
@@ -1578,7 +1847,7 @@ fn with_reply(
                     label,
                 )
                 .glyph(13.)
-                .width(24.)
+                .width(REPLY_BUTTON)
                 .pressed(chosen)
                 .when(chosen, |button| button.tint(accent))
                 .on_click(move |_, window, cx| {
@@ -1596,9 +1865,10 @@ fn with_reply(
     Rc::new(Style {
         reply: Some(gpui_transcript::Reply {
             hovered,
-            pointed: hovered.is_some() && looks.reading.quoting_button,
+            pointed,
             chosen,
             gutter: px(REPLY_GUTTER),
+            outset,
             on_hover,
             on_point,
             button,
@@ -1609,6 +1879,19 @@ fn with_reply(
 
 /// The room right of an answer's text that holds a paragraph's reply button.
 const REPLY_GUTTER: f32 = 32.;
+/// The room at each side of a row.
+const ROW_SIDE: f32 = 22.;
+const REPLY_BUTTON: f32 = 24.;
+
+/// How much of `REPLY_GUTTER` fits beside the column without touching the scrollbar. Any remainder
+/// comes out of the paragraph's right side so the button never overlaps its text.
+fn reply_outset(width: Option<Pixels>, cx: &App) -> Pixels {
+    let Some(width) = width else {
+        return px(REPLY_GUTTER);
+    };
+    let beside = (width - super::column::rows(cx)).max(px(0.)) / 2. + px(ROW_SIDE);
+    (beside - Scrollbar::width()).clamp(px(0.), px(REPLY_GUTTER))
+}
 
 pub(super) fn part(
     row: &ChatRow,
@@ -1652,12 +1935,20 @@ pub(super) fn part(
             };
             drop(styles);
             let look = if user {
-                attach::with_chips(look, &row.message, &looks.bench, window)
+                attach::with_chips(
+                    look,
+                    &row.message,
+                    &looks.agent,
+                    looks.file_pressed(),
+                    looks.bubble,
+                    &looks.bench,
+                    window,
+                )
             } else {
                 attach::with_why(look, &row.message, &looks.agent, &looks.bench, window, cx)
             };
             let look = match part {
-                ChatPart::Text { .. } if !user => with_reply(look, row, &id, looks, cx),
+                ChatPart::Text { .. } if !user => with_reply(look, row, &id, pen, looks, cx),
                 _ => look,
             };
             let cut = (doc.units > LONG_TEXT && looks.reading.folds(&row.message.id, &id))
@@ -1726,6 +2017,14 @@ pub(super) fn part(
         ChatPart::AgentNotice { notice, .. } if notice.rule_change.is_some() => {
             rule_change(notice, looks)
         }
+        ChatPart::AgentNotice {
+            notice:
+                AgentNotice {
+                    sign_in: Some(card),
+                    ..
+                },
+            ..
+        } => super::sign_in_card::card(card, looks, cx),
         ChatPart::AgentNotice { notice, .. } if notice.closed_card.is_some() => {
             closed_card(notice, looks)
         }
@@ -1735,14 +2034,6 @@ pub(super) fn part(
             },
             ..
         } => week_count(week, looks),
-        ChatPart::AgentNotice {
-            notice:
-                AgentNotice {
-                    worker_page: Some(page),
-                    ..
-                },
-            ..
-        } => worker_page(page, looks, window, cx),
         ChatPart::AgentNotice { notice, .. } => {
             let t = Tokens::get(cx);
             let (icon, tint, state) = match notice.severity {

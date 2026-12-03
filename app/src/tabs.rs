@@ -1,7 +1,6 @@
 use crate::battery::battery_chip;
 use crate::core::Target;
 use crate::tabs;
-use crate::ui::Clicks;
 use crate::workbench::actions;
 use sikemux_calls::call;
 use sikemux_calls::layout::TabParams;
@@ -31,11 +30,9 @@ use sikemux_wire::pty::shell_protocol::SshLink;
 use crate::agents::menu::AgentMenu;
 use crate::icons::Icon;
 use crate::motion;
-use crate::theme::{
-    Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_4, TEXT_2XS, TEXT_3XS, TEXT_XS,
-};
+use crate::theme::{Tokens, SPACE_1, SPACE_2, SPACE_2H, SPACE_4, TEXT_3XS, TEXT_XS};
 use crate::toast;
-use crate::ui::{self, IconButton, Tab};
+use crate::ui::{self, Clicks, IconButton, Tab};
 use crate::workbench::{Strip, StripRef, Workbench};
 
 /// Where the bar's tabs start: one pane gap down, the same room as the panes leave under them.
@@ -165,59 +162,179 @@ pub fn bar(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> i
     #[cfg(target_os = "macos")]
     keep_window_buttons_level(window);
     let roomy = window.viewport_size().width >= px(ROOMY_BAR);
-    let t = Tokens::get(cx).clone();
     let tabs = strip_with_tabs(bench).map(|strip| strip_area(bench, &strip, cx));
     div()
         .id("top-bar")
-        .relative()
         .flex()
         .flex_none()
-        .items_center()
         .h(px(bar_height()))
-        .pt(px(tabs_top()))
-        .when(!crate::see_through::clear(cx), |bar| bar.bg(t.surface))
-        .window_control_area(WindowControlArea::Drag)
-        .when(cfg!(target_os = "macos"), |bar| {
-            bar.child(div().w(px(80.)).flex_none())
-        })
-        .child(crate::visits::arrows(bench, cx))
-        .child(div().flex_1().min_w_0().h_full().ml(SPACE_2).children(tabs))
         .child(
             div()
                 .relative()
+                .flex_1()
+                .min_w_0()
+                .h_full()
                 .flex()
-                .flex_none()
                 .items_center()
-                .gap(SPACE_1)
-                .ml(SPACE_4)
-                .pr(SPACE_2H)
-                .children(crate::tasks::cards(bench, cx))
-                .children(crate::hosts::bar::set_up_offer(bench, cx))
-                .children(crate::calls::chip(bench, cx))
-                .children(crate::overload::chip(bench, roomy, cx))
-                .children(
-                    git_chip(bench, cx).map(|chip| {
-                        crate::settings::leaves(div().child(chip), cx).into_any_element()
-                    }),
-                )
-                .children(battery_chip(bench, cx))
-                .child(clock(cx))
-                .child(crate::hosts::bar::devices(bench, cx))
+                .pt(px(tabs_top()))
+                .child(window_grip())
+                .when(cfg!(target_os = "macos"), |bar| {
+                    bar.child(div().w(px(80.)).flex_none())
+                })
+                .child(div().occlude().child(crate::visits::arrows(bench, cx)))
+                .child(div().flex_1().min_w_0().h_full().ml(SPACE_2).children(tabs))
                 .child(
-                    glyph_chip(
-                        "focus",
-                        Icon::Focus,
-                        match crate::keymap::hint(actions::FocusMode::ID, cx) {
-                            Some(keys) => t!("Focus mode — hide rails — {keys}", keys = keys),
-                            None => t!("Focus mode — hide rails").to_owned(),
-                        },
-                    )
-                    .pressed(!bench.rails.side_open && !bench.rails.tab_open)
-                    .on_click(|_, window, cx| {
-                        crate::keymap::dispatch(actions::FocusMode::ID, window, cx)
-                    }),
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .occlude()
+                        .gap(SPACE_1)
+                        .ml(SPACE_4)
+                        .pr(if cfg!(target_os = "windows") {
+                            SPACE_2
+                        } else {
+                            SPACE_2H
+                        })
+                        .children(crate::tasks::cards(bench, cx))
+                        .children(crate::hosts::bar::set_up_offer(bench, cx))
+                        .children(crate::calls::chip(bench, cx))
+                        .child(crate::hosts::bar::devices(bench, cx))
+                        .children(crate::overload::chip(bench, roomy, cx))
+                        .children(battery_chip(bench, cx))
+                        .child(clock(cx))
+                        .child(
+                            glyph_chip(
+                                "focus",
+                                Icon::Focus,
+                                match crate::keymap::hint(actions::FocusMode::ID, cx) {
+                                    Some(keys) => {
+                                        t!("Focus mode — hide rails — {keys}", keys = keys)
+                                    }
+                                    None => t!("Focus mode — hide rails").to_owned(),
+                                },
+                            )
+                            .pressed(!bench.rails.side_open && !bench.rails.tab_open)
+                            .on_click(|_, window, cx| {
+                                crate::keymap::dispatch(actions::FocusMode::ID, window, cx)
+                            }),
+                        ),
                 ),
         )
+        .when(cfg!(target_os = "windows"), |bar| {
+            bar.child(
+                div()
+                    .flex_none()
+                    .w(px(1.))
+                    .h(px(14.))
+                    .my_auto()
+                    .bg(Tokens::get(cx).border),
+            )
+            .child(window_controls(window, cx))
+        })
+}
+
+const CAPTION_BUTTON_WIDTH: f32 = 46.;
+
+const CAPTION_GLYPH: f32 = 12.;
+
+pub(crate) fn window_controls(window: &Window, cx: &App) -> impl IntoElement {
+    let t = Tokens::get(cx);
+    let controls = window.window_controls();
+    let maximized = window.is_maximized();
+    let fullscreen = window.is_fullscreen();
+    let ink = if window.is_window_active() {
+        t.text_secondary
+    } else {
+        t.text_tertiary
+    };
+    let hover_bg = t.surface_hover;
+    let active_bg = t.surface_active;
+    let hover_ink = t.text_primary;
+    let close_hover = gpui_kit::rgb(0xc42b1c);
+    let close_active = gpui_kit::rgb(0xb32619);
+    let close_ink = gpui_kit::rgb(0xffffff);
+
+    let button = |id: &'static str, area: WindowControlArea, glyph: Icon| {
+        div()
+            .id(id)
+            .flex_none()
+            .w(px(CAPTION_BUTTON_WIDTH))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .occlude()
+            .window_control_area(area)
+            .text_color(ink)
+            .child(ui::icon(glyph, CAPTION_GLYPH))
+    };
+
+    // No on_click outside fullscreen: gpui_windows handles HTMINBUTTON, HTMAXBUTTON
+    // (including Snap Layouts and maximize/restore toggle), and HTCLOSE on WM_NCLBUTTONUP
+    // only when event propagation is not stopped.
+    div()
+        .id("window-controls")
+        .flex_none()
+        .h_full()
+        .flex()
+        .items_stretch()
+        .when(controls.minimize, |row| {
+            row.child(
+                button(
+                    "window-minimize",
+                    WindowControlArea::Min,
+                    Icon::WindowMinimize,
+                )
+                .hover(move |style| style.bg(hover_bg).text_color(hover_ink))
+                .active(move |style| style.bg(active_bg).text_color(hover_ink))
+                .when(fullscreen, |button| {
+                    button.clicks_keep_cursor(|_, window, _| window.minimize_window())
+                }),
+            )
+        })
+        .when(controls.maximize, |row| {
+            let glyph = if maximized || fullscreen {
+                Icon::WindowRestore
+            } else {
+                Icon::WindowMaximize
+            };
+            row.child(
+                button("window-maximize", WindowControlArea::Max, glyph)
+                    .hover(move |style| style.bg(hover_bg).text_color(hover_ink))
+                    .active(move |style| style.bg(active_bg).text_color(hover_ink))
+                    .when(fullscreen, |button| {
+                        button.clicks_keep_cursor(|_, window, _| window.toggle_fullscreen())
+                    }),
+            )
+        })
+        .child(
+            button("window-close", WindowControlArea::Close, Icon::WindowClose)
+                .hover(move |style| style.bg(close_hover).text_color(close_ink))
+                .active(move |style| style.bg(close_active).text_color(close_ink))
+                .when(fullscreen, |button| {
+                    button.clicks_keep_cursor(|_, window, _| window.remove_window())
+                }),
+        )
+}
+
+/// The bar's empty room, under everything it holds: a press there moves the window and a
+/// double-click zooms it. What the bar holds blocks the mouse from it, so a tab only drags.
+fn window_grip() -> impl IntoElement {
+    div()
+        .id("window-grip")
+        .absolute()
+        .inset_0()
+        .window_control_area(WindowControlArea::Drag)
+        .when(!cfg!(target_os = "windows"), |grip| {
+            grip.on_mouse_down(gpui_kit::MouseButton::Left, |event, window, _| match event
+                .click_count
+            {
+                2 => window.titlebar_double_click(),
+                _ => window.start_window_move(),
+            })
+        })
 }
 
 /// The strip's tabs, sharing its width as `StripFit` works out, the new-tab button after them,
@@ -252,6 +369,11 @@ fn strip_area(bench: &Workbench, strip: &Strip, cx: &mut Context<Workbench>) -> 
                         _ => natural.insert(id.clone(), wide),
                     };
                 }
+                if natural.len() > 256 {
+                    let kept: std::collections::HashSet<&str> =
+                        drawn.iter().filter_map(|id| id.as_deref()).collect();
+                    natural.retain(|id, _| kept.contains(id.as_str()));
+                }
             }
             let now = (
                 -f32::from(scroll.offset().x) > 0.5,
@@ -279,7 +401,7 @@ fn strip_area(bench: &Workbench, strip: &Strip, cx: &mut Context<Workbench>) -> 
         }
     };
     let faded = !crate::see_through::clear(cx);
-    let surface = Tokens::get(cx).surface;
+    let surface = Tokens::get(cx).surface_sunken;
     let fade = |angle: f32| {
         div()
             .absolute()
@@ -313,6 +435,7 @@ fn strip_area(bench: &Workbench, strip: &Strip, cx: &mut Context<Workbench>) -> 
                     crate::settings::leaves(div(), cx)
                         .on_children_prepainted(measured)
                         .id("tab-strip")
+                        .occlude()
                         .h_full()
                         .min_w_0()
                         .flex()
@@ -326,9 +449,13 @@ fn strip_area(bench: &Workbench, strip: &Strip, cx: &mut Context<Workbench>) -> 
                 .when(faded && edges.1, |strip| strip.child(fade(270.).right_0())),
         )
         .child(
-            IconButton::new("new-tab", Icon::Plus, t!("New tab"))
-                .glyph(13.)
-                .on_click(|_, window, cx| crate::keymap::dispatch(actions::NewTab::ID, window, cx)),
+            div().occlude().child(
+                IconButton::new("new-tab", Icon::Plus, t!("New tab"))
+                    .glyph(13.)
+                    .on_click(|_, window, cx| {
+                        crate::keymap::dispatch(actions::NewTab::ID, window, cx)
+                    }),
+            ),
         )
         .child(
             canvas(
@@ -339,73 +466,6 @@ fn strip_area(bench: &Workbench, strip: &Strip, cx: &mut Context<Workbench>) -> 
             .size_full(),
         )
         .into_any_element()
-}
-
-/// Where the project's repository stands: its branch, and how far it is from its upstream.
-fn git_chip(bench: &Workbench, cx: &App) -> Option<AnyElement> {
-    let t = Tokens::get(cx).clone();
-    let project = bench.project()?;
-    let git = project.git.as_ref()?;
-    let host = project.code_host.as_ref();
-    let mark = match host {
-        Some(host) if let Some(mark) = Icon::named(&host.host) => {
-            ui::picture(mark, 12., t.text_primary)
-        }
-        _ => ui::picture(Icon::Git, 12., if git.dirty { t.warn } else { t.live }),
-    };
-    let mut about: Vec<String> = host
-        .map(|host| vec![host.label.clone(), host.repo.clone()])
-        .unwrap_or_default();
-    about.push(git.branch.clone());
-    about.push(if git.dirty {
-        t!("changed").into()
-    } else {
-        t!("clean").into()
-    });
-    about.extend((git.ahead > 0).then(|| t!("ahead {count}", count = git.ahead)));
-    about.extend((git.behind > 0).then(|| t!("behind {count}", count = git.behind)));
-    let count = |arrow: &str, count: u32, color| {
-        (count > 0).then(|| {
-            ui::text(format!("{arrow}{count}"), TEXT_3XS, FontWeight::NORMAL).text_color(color)
-        })
-    };
-    Some(
-        div()
-            .id("git-chip")
-            .h(px(24.))
-            .max_w(px(200.))
-            .px(px(CHIP_INSET))
-            .flex()
-            .items_center()
-            .gap(SPACE_1H)
-            .rounded(crate::theme::radius_1())
-            .font_family(crate::theme::mono_font())
-            .text_size(crate::theme::ui_text(TEXT_2XS))
-            .text_color(t.text_tertiary)
-            .hover(move |style| style.text_color(t.text_primary))
-            .tooltip(ui::tooltip(about.join(" · ")))
-            .clicks(|_, window, cx| crate::keymap::dispatch(actions::FocusGit::ID, window, cx))
-            .child(mark)
-            .child(
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .text_color(t.text_primary)
-                    .child(git.branch.clone()),
-            )
-            .when(git.ahead > 0 || git.behind > 0, |chip| {
-                chip.child(
-                    div()
-                        .flex()
-                        .gap(SPACE_1)
-                        .children(count("↑", git.ahead, t.live))
-                        .children(count("↓", git.behind, t.warn)),
-                )
-            })
-            .into_any_element(),
-    )
 }
 
 /// What the strip remembers between draws to move its tabs: those drawn last, for telling
@@ -460,7 +520,7 @@ fn strip_tabs(
     let mut glide = bench.strip.glide.borrow_mut();
     let glided = glide.choose(front.clone(), cx.reduce_motion());
     glide.set_order(order);
-    let chosen = Tokens::get(cx).surface_chosen;
+    let chosen = crate::see_through::chosen_surface(Tokens::get(cx));
     let copy = glide.copy(move |copy| copy.rounded(crate::theme::radius_2()).bg(chosen));
     let fit = Fit { width, named };
     let mut measured: Vec<Option<String>> = (listed.iter())
@@ -555,6 +615,10 @@ fn strip_tab(
                 .and_then(|name| crate::file_icons::icon(&name.to_string_lossy(), cx));
             base.mark(match file_icon {
                 Some(icon) => gpui_kit::img(icon).size(px(14.)).into_any_element(),
+                None if kind == PaneKind::Room => ui::text("#", 13., FontWeight::MEDIUM)
+                    .font_family(crate::theme::mono_font())
+                    .text_color(t.text_tertiary)
+                    .into_any_element(),
                 None => ui::picture(
                     crate::pane_kind::of(kind).icon,
                     13.,
@@ -923,6 +987,14 @@ pub fn view_label(bench: &Workbench, pane: &Pane) -> SharedString {
             || t!("Files").into(),
             |name| SharedString::from(name.to_string_lossy().into_owned()),
         ),
+        Some((PaneKind::Room, target)) => {
+            let trimmed = target.trim_start_matches('#');
+            if trimmed.is_empty() {
+                t!("Room").into()
+            } else {
+                SharedString::from(trimmed.to_owned())
+            }
+        }
         Some((kind, _)) => crate::pane_kind::of(kind).label.into(),
         None => "".into(),
     }
@@ -1038,11 +1110,6 @@ impl Workbench {
                 if !kinds.contains(&view.kind) {
                     kinds.push(view.kind);
                 }
-            }
-        }
-        if kinds.contains(&PaneKind::Board) {
-            if let (Some(strip), Some(tab)) = (self.strip(), self.tab().map(|tab| tab.id.clone())) {
-                return self.close_tabs(&strip, &[tab]);
             }
         }
         for kind in kinds {

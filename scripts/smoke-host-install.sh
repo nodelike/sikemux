@@ -27,6 +27,9 @@ install_once() {
     fail "the installer exited with $?"
   installed="$(sikemux --version)" || fail "sikemux does not run after installing"
   [[ "$installed" == "sikemux $VERSION" ]] || fail "installed $installed, not $VERSION"
+  [[ -L /usr/local/lib/sikemux/current ]] || fail "/usr/local/lib/sikemux/current symlink is missing"
+  [[ "$(cat /usr/local/lib/sikemux/current/VERSION)" == "$VERSION" ]] || fail "overlay VERSION does not match $VERSION"
+  [[ -L /usr/local/lib/sikemux/sikemux-host ]] || fail "/usr/local/lib/sikemux/sikemux-host symlink is missing"
 }
 
 export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"

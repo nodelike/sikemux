@@ -15,6 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
+use crate::agent_accounts::antigravity::withheld;
 use crate::git_guard;
 use sikemux_wire::protocol::ChatLaunch;
 
@@ -41,11 +42,30 @@ enum Input {
     Release(oneshot::Sender<Option<AgentInput>>),
 }
 
+#[cfg(test)]
+pub struct TestInput(mpsc::UnboundedReceiver<Input>);
+
+#[cfg(test)]
+impl TestInput {
+    pub async fn recv(&mut self) -> Option<Value> {
+        match self.0.recv().await? {
+            Input::Line(line) => serde_json::from_str(&line).ok(),
+            Input::Release(_) => None,
+        }
+    }
+}
+
 /// Writes one message per line to the agent. Clones share the same pipe.
 #[derive(Clone)]
 pub struct Writer(mpsc::UnboundedSender<Input>);
 
 impl Writer {
+    #[cfg(test)]
+    pub fn test_pipe() -> (Self, TestInput) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Self(tx), TestInput(rx))
+    }
+
     pub fn send(&self, message: &Value) -> Result<(), String> {
         let line = serde_json::to_string(message).map_err(|error| error.to_string())?;
         self.0
@@ -77,6 +97,9 @@ pub struct Process {
     hand_over: HandOver,
     stderr_task: JoinHandle<Option<AgentOutput>>,
     released: bool,
+    /// Whether what it writes to its error stream stays out of the chat, since it can name the
+    /// account it runs on.
+    private: bool,
     /// How long the agent gets to shut down by itself before it is killed.
     grace: Option<Duration>,
 }
@@ -112,6 +135,9 @@ impl Process {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        for name in withheld(&launch.provider, &launch.env) {
+            command.env_remove(name);
+        }
         if git_guard::identity::note(&launch.cwd) {
             for name in sikemux_process::vars::PERSON_GITHUB_TOKENS {
                 command.env_remove(name);
@@ -127,10 +153,18 @@ impl Process {
                 ),
             })?;
         crate::server::callers::started(pid, &launch.agent_id);
-        Ok(Self::take_up(pid, pipes, exit, Vec::new(), Vec::new()))
+        Ok(Self::take_up(
+            launch,
+            pid,
+            pipes,
+            exit,
+            Vec::new(),
+            Vec::new(),
+        ))
     }
 
     fn take_up(
+        launch: &ChatLaunch,
         pid: u32,
         pipes: Pipes,
         agent: Exit,
@@ -165,12 +199,14 @@ impl Process {
                 },
                 stderr_task,
                 released: false,
+                private: !withheld(&launch.provider, &launch.env).is_empty(),
                 grace: None,
             },
             Writer(input),
             Lines {
                 pipe: stdout,
                 buffer: unread,
+                pos: 0,
                 scanned: 0,
                 closed: false,
             },
@@ -197,6 +233,14 @@ impl Process {
         status
     }
 
+    /// Waits briefly for the process's exit status when stdout closed before reaping finished.
+    pub async fn exit_or(&self, fallback: String) -> String {
+        const EXIT_GRACE: Duration = Duration::from_secs(2);
+        tokio::time::timeout(EXIT_GRACE, self.exited())
+            .await
+            .unwrap_or(fallback)
+    }
+
     /// Stops the agent and waits until it has exited.
     pub async fn stop(&self) {
         kill_group(self.pid);
@@ -217,6 +261,9 @@ impl Process {
     /// `error`, with the last lines the agent wrote to its error stream before a blank one. The
     /// source lines a config parse error quotes are left out, since they can hold a secret.
     pub fn start_error(&self, error: String) -> String {
+        if self.private {
+            return error;
+        }
         let stderr = self.stderr();
         let mut said: Vec<&str> = stderr
             .lines()
@@ -333,34 +380,64 @@ fn exit_words(code: Option<i32>) -> String {
 pub struct Lines {
     pipe: AgentOutput,
     buffer: Vec<u8>,
+    pos: usize,
     /// How far into `buffer` holds no line break.
     scanned: usize,
     closed: bool,
 }
 
 impl Lines {
-    fn take_line(&mut self) -> Option<Vec<u8>> {
+    fn take_line(&mut self) -> Option<&[u8]> {
         let found = self
             .buffer
             .get(self.scanned..)
             .and_then(|unscanned| unscanned.iter().position(|byte| *byte == b'\n'));
         match found {
             Some(at) => {
+                let start = self.pos;
                 let end = self.scanned + at;
-                let mut line: Vec<u8> = self.buffer.drain(..=end).collect();
-                line.pop();
-                self.scanned = 0;
-                Some(line)
+                self.pos = end + 1;
+                self.scanned = self.pos;
+                self.buffer.get(start..end)
             }
-            None if self.closed && !self.buffer.is_empty() => {
-                self.scanned = 0;
-                Some(std::mem::take(&mut self.buffer))
+            None if self.closed && self.pos < self.buffer.len() => {
+                let start = self.pos;
+                let end = self.buffer.len();
+                self.pos = end;
+                self.scanned = end;
+                self.buffer.get(start..end)
             }
             None => {
                 self.scanned = self.buffer.len();
                 None
             }
         }
+    }
+
+    fn compact(&mut self) {
+        if self.pos == 0 {
+            return;
+        }
+        if self.pos >= self.buffer.len() {
+            self.buffer.clear();
+            self.pos = 0;
+            self.scanned = 0;
+            if self.buffer.capacity() > 4 * READ_CHUNK {
+                self.buffer.shrink_to(READ_CHUNK);
+            }
+        } else {
+            let remaining = self.buffer.len() - self.pos;
+            self.buffer.copy_within(self.pos.., 0);
+            self.buffer.truncate(remaining);
+            self.scanned -= self.pos;
+            self.pos = 0;
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn into_parts(mut self) -> (AgentOutput, Vec<u8>) {
+        self.compact();
+        (self.pipe, self.buffer)
     }
 
     /// The next message, skipping lines that are not one, with what is wrong
@@ -384,8 +461,10 @@ impl Lines {
                 }
             }
             if self.closed {
+                self.compact();
                 return None;
             }
+            self.compact();
             self.buffer.reserve(READ_CHUNK);
             if let Ok(0) | Err(_) = self.pipe.read_buf(&mut self.buffer).await {
                 self.closed = true;

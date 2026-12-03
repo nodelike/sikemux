@@ -16,7 +16,6 @@ enum CallWords {
     /// it is on says nothing, so the chat shows its live activity instead.
     static func said(_ turn: TurnState, maker: String, now: Date = Date()) -> Said? {
         let nowMs = Int(now.timeIntervalSince1970 * 1000)
-        let minutes = { (from: Int) in max(1, (nowMs - from) / 60_000) }
         switch turn.state {
         case .working:
             guard let on = turn.on else { return nil }
@@ -31,7 +30,7 @@ enum CallWords {
             let more = call.count > 1 ? String(localized: " and \(call.count - 1) more") : ""
             return Said(
                 word: String(localized: "Needs you"), phase: .needsYou,
-                parts: ["\(call.question)\(more)", String(localized: "\(minutes(call.waitingSince)) min")])
+                parts: ["\(call.question)\(more)", Format.age(Format.date(millis: call.waitingSince), now: now)])
         case .done:
             guard let done = turn.done else { return Said(word: String(localized: "Done"), phase: .done, parts: []) }
             var parts = [changed(done.changes)]
@@ -46,7 +45,8 @@ enum CallWords {
             return Said(word: String(localized: "Done"), phase: .done, parts: parts)
         case .stopped:
             var parts = turn.stopped?.left.map { [lowered($0)] } ?? []
-            parts.append(String(localized: "nothing set to wake it"))
+            parts.append(
+                turn.stopped?.by.map { String(localized: "by @\($0)") } ?? String(localized: "nothing set to wake it"))
             return Said(word: String(localized: "Stopped"), phase: .stopped, parts: parts)
         case .failed:
             guard let failed = turn.failed else { return nil }
@@ -71,7 +71,7 @@ enum CallWords {
     /// more than one does, and how long.
     static func docked(_ said: Said, waiting: Int) -> Said {
         guard said.phase == .needsYou else { return said }
-        let more = waiting > 1 ? [String(localized: "\(waiting) calls")] : []
+        let more = waiting > 1 ? [String(localized: "\(waiting) asks")] : []
         return Said(word: said.word, phase: said.phase, parts: more + Array(said.parts.suffix(1)))
     }
 
@@ -203,7 +203,7 @@ enum CallWords {
         let nowMs = Int(now.timeIntervalSince1970 * 1000)
         switch turn.state {
         case .needsYou:
-            return turn.call.map { String(localized: "\(max(1, (nowMs - $0.waitingSince) / 60_000))m") }
+            return turn.call.map { Format.age(Format.date(millis: $0.waitingSince), now: now) }
         case .waiting:
             guard let wait = turn.wait else { return nil }
             if ringShare(wait, now: now) != nil, let expected = wait.expectedMs {
@@ -244,14 +244,11 @@ enum CallWords {
     static let pick = String(localized: "pick")
     static let againstIt = String(localized: "Against it:")
     static let about = String(localized: "about")
-    /// The line over a page one of a lead's workers showed.
-    static func showedPage(_ name: String) -> String { String(localized: "@\(name) showed a page") }
     static let addNote = String(localized: "Add a note…")
     static let secretField = String(localized: "Type or paste it…")
     static let goWithThis = String(localized: "Go with this")
-    static func goWith(_ option: String) -> String { String(localized: "Go with \(option)") }
     static let openChat = String(localized: "Open chat")
-    static let nextCall = String(localized: "Next call")
+    static let nextCall = String(localized: "Next ask")
     static let whyItCameUp = String(localized: "Why it came up")
     /// A call's page goes by its short title, or by who asks it.
     static func pageTitle(_ call: PersonCall) -> String {
@@ -259,10 +256,11 @@ enum CallWords {
         return title.isEmpty ? "@\(call.asker.name)" : title
     }
     /// What the empty composer on a call's page says its words will be.
-    static func composerHint(_ call: PersonCall, chosen: Bool) -> String {
-        if call.secret == true { return chosen ? addNote : secretField }
-        if call.options.isEmpty { return String(localized: "Answer in your own words…") }
-        if !chosen { return String(localized: "Pick one above, or answer in your own words…") }
+    static func composerHint(_ call: PersonCall, chosen: [String]) -> String {
+        if call.secret == true { return chosen.isEmpty ? secretField : addNote }
+        if chosen.contains(notDoingId) { return whyNotDoing }
+        if call.options.isEmpty || call.kind == .look { return String(localized: "Answer in your own words…") }
+        if chosen.isEmpty { return String(localized: "Pick one above, or answer in your own words…") }
         return call.kind == .production ? String(localized: "Add a note, then tap Go…") : addNote
     }
     static let whatRuns = String(localized: "What runs")
@@ -278,18 +276,72 @@ enum CallWords {
     /// A do call's Go before an answer is chosen, and a look call's.
     static let done = String(localized: "Done")
     static let seen = String(localized: "Seen")
-    /// The field under Not doing on a do call.
+    /// What the composer asks for once Not doing is chosen on a do call.
     static let whyNotDoing = String(localized: "Say why you're not doing it…")
-    static func waiting(_ count: Int) -> String { String(localized: "\(count) calls") }
+    static let filesNeedChoiceOrWords = String(localized: "Pick a choice or write a line to go with the files.")
+    static let filesNeedWords = String(localized: "Write a line to go with the files.")
+    static func waiting(_ count: Int) -> String { String(localized: "\(count) asks") }
     static func newest(_ question: String) -> String { String(localized: "Newest: \(question)") }
-    /// A do or look call goes by its kind and short title, `Do · Test purchase`; any other by its question.
-    static func headline(_ call: PersonCall) -> String {
-        guard let title = call.title?.trimmingCharacters(in: .whitespaces), !title.isEmpty else { return call.question }
-        switch call.kind {
-        case .do: return String(localized: "Do · \(title)")
-        case .look: return String(localized: "Look · \(title)")
-        default: return call.question
+    /// The agent whose chat shows `call`.
+    static func desk(_ call: PersonCall) -> String { call.shownIn?.first ?? call.asker.agentId }
+
+    /// Every artifact attached to `call`, in order and deduplicated by id.
+    static func pages(_ call: PersonCall) -> [PageRef] {
+        var seen: Set<String> = []
+        var result: [PageRef] = []
+        let all = [call.page].compactMap { $0 } + (call.morePages ?? [])
+        for page in all {
+            guard !page.id.isEmpty, seen.insert(page.id).inserted else { continue }
+            let trimmed = page.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            result.append(PageRef(id: page.id, title: trimmed.isEmpty ? String(localized: "Artifact") : trimmed))
         }
+        return result
+    }
+
+    /// Subtitle for an ask's attached artifact card, naming who the work belongs to.
+    static func artifactSubtitle(_ call: PersonCall) -> String {
+        let owner = (call.about ?? call.asker).name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !owner.isEmpty else { return String(localized: "In Artifacts") }
+        let handle = owner.hasPrefix("@") ? owner : "@\(owner)"
+        return String(localized: "\(handle)'s artifact")
+    }
+
+    static func title(_ call: PersonCall) -> String {
+        if let raw = call.title {
+            let clean = plainLine(raw)
+            if !clean.isEmpty { return clean }
+        }
+        return headline(call)
+    }
+
+    static func headline(_ call: PersonCall) -> String {
+        if let raw = call.headline {
+            let clean = plainLine(raw)
+            if !clean.isEmpty { return clean }
+        }
+        return plainLine(call.question)
+    }
+
+    private static func plainLine(_ text: String) -> String {
+        let first =
+            text.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { !$0.isEmpty && !$0.hasPrefix("```") } ?? ""
+        let stripped = first.replacingOccurrences(of: "^#{1,6}\\s+", with: "", options: .regularExpression)
+        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        if let parsed = try? AttributedString(markdown: stripped, options: options) {
+            return String(parsed.characters)
+        }
+        return stripped
+    }
+    /// The line that says what a call asks, and the lines under it; a do or look call's title stands over all of them.
+    static func questionLines(_ call: PersonCall) -> (first: String, rest: [String]) {
+        let lines = call.question.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        if call.kind == .do || call.kind == .look, let title = call.title { return (title, lines) }
+        let first = (lines.first ?? "").replacingOccurrences(of: "^#{1,6}\\s+", with: "", options: .regularExpression)
+        return (first, Array(lines.dropFirst()))
     }
     /// On the card when the answer sent from its notification did not go.
     static func pushFailed(_ why: String) -> String {
@@ -394,14 +446,14 @@ enum CallWords {
         if answered == 0 { return first }
         let second =
             answered == 1
-            ? String(localized: "You answered \(picked) of 1 call as I picked.")
-            : String(localized: "You answered \(picked) of \(answered) calls as I picked.")
+            ? String(localized: "You answered \(picked) of 1 ask as I picked.")
+            : String(localized: "You answered \(picked) of \(answered) asks as I picked.")
         return String(localized: "\(first) \(second)")
     }
 
     // MARK: The calls tab
 
-    static let calls = String(localized: "Calls")
+    static let calls = String(localized: "Asks")
     static let answered = String(localized: "Answered")
     static let noCalls = String(localized: "Nothing waits on you.")
 
@@ -418,7 +470,9 @@ enum CallWords {
         case .failed: return String(localized: "it failed")
         case .mayHaveRun: return String(localized: "may have run, Sikemux restarted")
         case .handedBack: return String(localized: "handed back")
-        case .withdrawn: return String(localized: "went on without you")
+        case .withdrawn:
+            return call.outcome?.why == .takenBack
+                ? String(localized: "took it back") : String(localized: "went on without you")
         case .heard, .unknown, nil: break
         }
         guard let answer = call.answer else { return String(localized: "closed") }

@@ -3,15 +3,14 @@
 
 use std::sync::Arc;
 
-use crate::ui::Clicks;
 use chrono::TimeZone;
 use gpui_kit::base::Popover;
 use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, relative, Anchor, AnyElement, App, AppContext, ClipboardItem, Context, Entity, Image,
-    ImageFormat, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, WeakEntity,
-    Window,
+    div, px, relative, Anchor, AnyElement, App, AppContext, ClipboardItem, Context, Entity,
+    FontWeight, Image, ImageFormat, InteractiveElement, IntoElement, ParentElement, SharedString,
+    Styled, WeakEntity, Window,
 };
 use serde_json::{json, Map, Value};
 use sikemux_calls::activity_log::ActivityModel;
@@ -19,6 +18,7 @@ use sikemux_calls::activity_log::ActivityPriceParams;
 use sikemux_calls::activity_log::ActivityShare;
 use sikemux_calls::activity_log::ActivitySummary;
 use sikemux_calls::activity_log::ActivitySummaryParams;
+use sikemux_calls::activity_log::ActivityTotals;
 use sikemux_calls::activity_log::PriceOverride;
 use sikemux_calls::call;
 
@@ -28,26 +28,38 @@ use crate::core::{utc_offset_minutes, Target};
 use crate::icons::Icon;
 use crate::reads::Read;
 use crate::settings::index::Page::Usage;
-use crate::settings::index::{section, Entry};
+use crate::settings::index::{row, section, Entry};
 use crate::settings::rows;
 use crate::settings::Settings;
 use crate::theme::{
     self, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_4, TEXT_2XS,
-    TEXT_2XS_H, TEXT_SM,
+    TEXT_2XS_H, TEXT_SM, TEXT_XL,
 };
 use crate::toast;
 use crate::ui;
 use crate::ui::numbers::{compact, money, whole};
 use crate::ui::time::total;
+use crate::ui::Clicks;
 use crate::workbench::Workbench;
 
 /// What a search finds on this page.
 pub(in crate::settings) const ENTRIES: &[Entry] = &[
-    section(Usage, "Overview", "activity stats statistics analytics dashboard profile usage totals sessions tokens commits hours cost spend dollars money"),
-    section(Usage, "Calendar", "heatmap contributions streak days year"),
-    section(Usage, "By model", "cost price pricing spend opus sonnet gpt models"),
-    section(Usage, "By agent", "claude codex share breakdown"),
-    section(Usage, "By project", "repositories share breakdown"),
+    section(Usage, "Breakdown", "activity stats statistics analytics dashboard profile usage breakdown share"),
+    row(
+        Usage,
+        "Breakdown",
+        "Totals for 7 days, 30 days or all",
+        "overview usage totals sessions chats tokens commits hours agent time cost spend dollars money at api prices range since 7 days 30 days all",
+    ),
+    row(
+        Usage,
+        "Breakdown",
+        "By model · By agent · By project",
+        "by model by agent by project breakdown cost split cache opus sonnet gpt claude codex repositories",
+    ),
+    row(Usage, "Breakdown", "Set price", "price pricing per million your price published"),
+    row(Usage, "Breakdown", "Share your week", "share week picture png copy image card"),
+    section(Usage, "Activity", "calendar heatmap contributions streak days year"),
 ];
 
 /// How wide the float shows the card.
@@ -58,6 +70,58 @@ pub struct Fields {
     model: Option<String>,
     prices: Vec<Entity<InputState>>,
     week: Week,
+    by: By,
+    range: Range,
+}
+
+/// How far back the breakdown counts.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Range {
+    Week,
+    Month,
+    #[default]
+    All,
+}
+
+impl Range {
+    const ALL: [Range; 3] = [Range::Week, Range::Month, Range::All];
+
+    fn label(self) -> &'static str {
+        match self {
+            Range::Week => t!("7 days"),
+            Range::Month => t!("30 days"),
+            Range::All => t!("All"),
+        }
+    }
+
+    fn days(self) -> Option<i64> {
+        match self {
+            Range::Week => Some(7),
+            Range::Month => Some(30),
+            Range::All => None,
+        }
+    }
+}
+
+/// Which list the breakdown shows.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum By {
+    #[default]
+    Model,
+    Agent,
+    Project,
+}
+
+impl By {
+    const ALL: [By; 3] = [By::Model, By::Agent, By::Project];
+
+    fn label(self) -> &'static str {
+        match self {
+            By::Model => t!("By model"),
+            By::Agent => t!("By agent"),
+            By::Project => t!("By project"),
+        }
+    }
 }
 
 /// The card of the last seven days, from the moment its float opens.
@@ -81,20 +145,28 @@ const PRICES: [(&str, &str, bool); 4] = [
 ];
 
 pub(super) fn make(bench: &mut Workbench, _: &mut Window, cx: &mut Context<Workbench>) {
+    let range = Range::default();
+    watch(bench, range);
+    let fields = Fields {
+        model: None,
+        prices: Vec::new(),
+        week: Week::Reading,
+        by: By::Model,
+        range,
+    };
+    super::change_pages(bench, cx, |pages, _| pages.activity = Some(fields));
+}
+
+/// Keeps the core answering what agents did over `range`.
+fn watch(bench: &Workbench, range: Range) {
     Target::here(&bench.asks).watch::<call::ActivitySummary>(
         Read::ActivityEverywhere,
         ActivitySummaryParams {
             utc_offset_minutes: i64::from(utc_offset_minutes()),
             project: None,
-            since_ms: None,
+            since_ms: range.days().map(|days| week_card::span(days).0),
         },
     );
-    let fields = Fields {
-        model: None,
-        prices: Vec::new(),
-        week: Week::Reading,
-    };
-    super::change_pages(bench, cx, |pages, _| pages.activity = Some(fields));
 }
 
 /// Changes the price form, and draws the pages again.
@@ -298,7 +370,11 @@ fn shares(
             })
             .collect();
             let (mark, title, under) = match agents {
-                true => (ui::mark(name, 20.), bench.agent_name(name).to_owned(), None),
+                true => (
+                    ui::mark(name, 20., cx),
+                    bench.agent_name(name).to_owned(),
+                    None,
+                ),
                 false => (
                     ui::icon(Icon::Folder, 16.)
                         .text_color(t.text_tertiary)
@@ -424,6 +500,7 @@ fn price_form(
 fn models(
     summary: &ActivitySummary,
     fields: &Fields,
+    measure: Metric,
     this: &Entity<Workbench>,
     cx: &App,
 ) -> AnyElement {
@@ -434,6 +511,7 @@ fn models(
     }
     let prices = &summary.pricing.overrides;
     div()
+        .when(measure == Metric::Cost, |list| list.child(cost_legend(&t)))
         .children(models.iter().map(|model| {
             let id = model.model.clone();
             let name = crate::ui::model_name(&id);
@@ -456,36 +534,30 @@ fn models(
             .into_iter()
             .flatten()
             .collect();
-            let opener = |label: &'static str, tag: &'static str| {
-                let (this, id) = (this.clone(), id.clone());
-                div()
-                    .id(SharedString::from(format!("{tag}-{id}")))
-                    .text_size(crate::theme::ui_text(TEXT_2XS_H))
-                    .text_color(t.text_secondary)
-                    .hover(|style| style.text_color(t.text_primary))
-                    .child(label)
-                    .clicks(move |_, window, cx| {
-                        let id = id.clone();
-                        this.update(cx, |bench, cx| edit(bench, id, own, window, cx))
-                    })
-            };
             let value = match model.priced {
-                true => div().child(money(cost)).into_any_element(),
-                false => opener(t!("Set price"), "price-set").into_any_element(),
+                true => div().child(money(cost)),
+                false => div().text_color(t.text_tertiary).child(t!("No price")),
             };
             let row = share_row(
-                ui::mark(&model.agent, 20.),
+                ui::mark(&model.agent, 20., cx),
                 name.clone(),
                 (name != id).then(|| id.clone()),
                 details.join(" · "),
-                value,
+                value.into_any_element(),
                 &t,
-            );
-            let row = match own.is_some() {
-                true => row.child(opener(t!("your price"), "price-own")),
-                false => row,
-            };
-            let split = (model.priced && cost > 0.).then(|| cost_split(model, &t));
+            )
+            .when(own.is_some(), |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .text_size(crate::theme::ui_text(TEXT_2XS_H))
+                        .text_color(t.text_tertiary)
+                        .child(t!("your price")),
+                )
+            })
+            .child(price_menu(&id, own, this));
+            let split = (measure == Metric::Cost && model.priced && cost > 0.)
+                .then(|| cost_split(model, &t));
             div()
                 .border_b(crate::theme::border())
                 .border_color(t.line_soft)
@@ -498,21 +570,109 @@ fn models(
         .into_any_element()
 }
 
-/// What a model's cost went on, by kind of token: cache writes first, as where a cold resume
-/// or a rotation spends.
+/// A model's ⋯ menu: give it a price of your own, or go back to the published one.
+fn price_menu(model: &str, own: Option<PriceOverride>, this: &Entity<Workbench>) -> AnyElement {
+    let (this, model) = (this.clone(), model.to_owned());
+    let trigger = ui::IconButton::new(
+        SharedString::from(format!("price-more-{model}")),
+        Icon::More,
+        t!("More"),
+    )
+    .compact();
+    ui::menu_button(
+        SharedString::from(format!("price-menu-{model}")),
+        Anchor::BottomRight,
+        trigger,
+        move |mut popup, _, cx| {
+            let (set_this, set_model) = (this.clone(), model.clone());
+            popup = popup.item(
+                ui::MenuRow::new(t!("Set price…"))
+                    .icon(Icon::Tag)
+                    .item(cx)
+                    .on_click(move |_, window, cx| {
+                        let model = set_model.clone();
+                        set_this.update(cx, |bench, cx| edit(bench, model, own, window, cx))
+                    }),
+            );
+            if own.is_some() {
+                let (back_this, back_model) = (this.clone(), model.clone());
+                popup = popup.item(
+                    ui::MenuRow::new(t!("Use the published price"))
+                        .icon(Icon::Refresh)
+                        .item(cx)
+                        .on_click(move |_, _, cx| {
+                            back_this.update(cx, |bench, cx| {
+                                set_price(bench, &back_model, None);
+                                close_form(bench, cx);
+                            })
+                        }),
+                );
+            }
+            popup
+        },
+    )
+    .into_any_element()
+}
+
+/// The kinds of token a model's cost is split into, in the order its bar draws them.
+fn cost_parts(t: &Tokens) -> [(&'static str, gpui_kit::Hsla); 4] {
+    [
+        (t!("Input"), t.text_tertiary),
+        (t!("Output"), t.text_primary),
+        (t!("Cache read"), t.accent),
+        (t!("Cache write"), t.warn),
+    ]
+}
+
+fn swatch(colour: gpui_kit::Hsla) -> gpui_kit::Div {
+    div().flex_none().size(px(7.)).rounded(px(2.)).bg(colour)
+}
+
+/// The names of the cost split's colours, said once over the list of models.
+fn cost_legend(t: &Tokens) -> AnyElement {
+    div()
+        .pl(SPACE_4 + px(20.) + SPACE_3)
+        .pr(SPACE_4)
+        .py(px(9.))
+        .border_b(crate::theme::border())
+        .border_color(t.line_soft)
+        .flex()
+        .flex_wrap()
+        .gap_x(px(14.))
+        .gap_y(SPACE_1)
+        .text_size(crate::theme::ui_text(TEXT_2XS))
+        .text_color(t.text_tertiary)
+        .children(cost_parts(t).map(|(name, colour)| {
+            div()
+                .flex()
+                .items_center()
+                .gap(SPACE_1H)
+                .child(swatch(colour))
+                .child(name)
+        }))
+        .into_any_element()
+}
+
+/// What a model's cost went on, by kind of token.
 fn cost_split(model: &ActivityModel, t: &Tokens) -> AnyElement {
     let costs = &model.costs;
-    let parts = [
-        (t!("Cache write"), costs.cache_write, t.warn),
-        (t!("Output"), costs.output, theme::brand(&model.agent)),
-        (t!("Cache read"), costs.cache_read, t.accent),
-        (t!("Input"), costs.input, t.text_tertiary),
+    let amounts = [
+        costs.input,
+        costs.output,
+        costs.cache_read,
+        costs.cache_write,
     ];
+    let parts: Vec<_> = cost_parts(t)
+        .into_iter()
+        .zip(amounts)
+        .filter(|(_, amount)| *amount > 0.)
+        .map(|((_, colour), amount)| (colour, amount))
+        .collect();
     let total = costs.total().max(f64::EPSILON);
     div()
         .pl(SPACE_4 + px(20.) + SPACE_3)
         .pr(SPACE_4)
-        .pb(SPACE_2H)
+        .pb(SPACE_3)
         .flex()
         .flex_col()
         .gap(SPACE_1H)
@@ -523,11 +683,11 @@ fn cost_split(model: &ActivityModel, t: &Tokens) -> AnyElement {
                 .h(px(6.))
                 .rounded(px(3.))
                 .overflow_hidden()
-                .children(parts.iter().filter(|part| part.1 > 0.).map(|part| {
+                .children(parts.iter().map(|(colour, amount)| {
                     div()
                         .h_full()
-                        .flex_basis(relative((part.1 / total) as f32))
-                        .bg(part.2)
+                        .flex_basis(relative((amount / total) as f32))
+                        .bg(*colour)
                 })),
         )
         .child(
@@ -536,22 +696,110 @@ fn cost_split(model: &ActivityModel, t: &Tokens) -> AnyElement {
                 .flex_wrap()
                 .gap_x(SPACE_3)
                 .gap_y(SPACE_1)
-                .children(parts.iter().filter(|part| part.1 > 0.).map(|part| {
+                .font_features(theme::tabular())
+                .text_size(crate::theme::ui_text(TEXT_2XS_H))
+                .text_color(t.text_secondary)
+                .children(parts.iter().map(|(colour, amount)| {
                     div()
                         .flex()
                         .items_center()
                         .gap(SPACE_1H)
-                        .text_size(crate::theme::ui_text(TEXT_2XS_H))
-                        .text_color(t.text_tertiary)
-                        .child(div().size(px(7.)).rounded(px(2.)).bg(part.2))
-                        .child(part.0)
-                        .child(
-                            div()
-                                .font_features(theme::tabular())
-                                .text_color(t.text_primary)
-                                .child(money(part.1)),
-                        )
+                        .child(swatch(*colour))
+                        .child(money(*amount))
                 })),
+        )
+        .into_any_element()
+}
+
+/// The totals across the top, each a button that picks the measure the page shows.
+fn stats(
+    totals: &ActivityTotals,
+    measure: Metric,
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> AnyElement {
+    let t = Tokens::get(cx).clone();
+    let cost = totals.cost_usd;
+    let stats = [
+        (
+            Metric::AgentTime,
+            t!("Agent time"),
+            total(totals.agent_ms as f64),
+        ),
+        (Metric::Sessions, t!("Chats"), whole(totals.sessions as f64)),
+        (
+            Metric::Tokens,
+            t!("Tokens"),
+            compact(activity_view::burnt(totals)),
+        ),
+        (Metric::Commits, t!("Commits"), whole(totals.commits as f64)),
+        (
+            Metric::Cost,
+            t!("At API prices"),
+            if cost > 0. { money(cost) } else { "—".into() },
+        ),
+    ];
+    let last = stats.len() - 1;
+    div()
+        .flex()
+        .border_y(crate::theme::border())
+        .border_color(t.border)
+        .children(
+            stats
+                .into_iter()
+                .enumerate()
+                .map(|(index, (shown, label, value))| {
+                    let on = shown == measure;
+                    let this = this.clone();
+                    div()
+                        .id(("usage-stat", index))
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .px(SPACE_4)
+                        .pt(SPACE_3)
+                        .pb(px(13.))
+                        .when(index < last, |stat| {
+                            stat.border_r(crate::theme::border())
+                                .border_color(t.line_soft)
+                        })
+                        .when(on, |stat| {
+                            stat.bg(t.surface_chosen).child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .bottom(px(-1.))
+                                    .h(px(2.))
+                                    .bg(t.accent),
+                            )
+                        })
+                        .when(!on, |stat| stat.hover(|stat| stat.bg(t.surface_hover)))
+                        .child(
+                            ui::text(value, TEXT_XL, FontWeight::SEMIBOLD)
+                                .truncate()
+                                .line_height(crate::theme::ui_text(22.))
+                                .font_features(theme::tabular())
+                                .text_color(t.text_primary),
+                        )
+                        .child(
+                            ui::text(label, TEXT_2XS_H, FontWeight::NORMAL)
+                                .truncate()
+                                .text_color(match on {
+                                    true => t.text_secondary,
+                                    false => t.text_tertiary,
+                                }),
+                        )
+                        .clicks(move |_, _, cx| {
+                            this.update(cx, |bench, cx| {
+                                bench.calendar.metric = shown;
+                                bench.parts.redraw_stage(cx);
+                            })
+                        })
+                }),
         )
         .into_any_element()
 }
@@ -562,7 +810,7 @@ fn pricing_note(summary: &ActivitySummary, cx: &App) -> AnyElement {
     let fetched = (summary.pricing.fetched_at_ms)
         .and_then(|ms| chrono::Local.timestamp_millis_opt(ms).single());
     let source = match fetched {
-        Some(at) => t!("Prices from models.dev, {date}", date = at.format("%b %-d")),
+        Some(at) => t!("Prices from {date}", date = at.format("%b %-d")),
         None => t!("Published prices could not be loaded").to_owned(),
     };
     let line = match unpriced > 0. {
@@ -581,7 +829,7 @@ fn pricing_note(summary: &ActivitySummary, cx: &App) -> AnyElement {
         .text_size(crate::theme::ui_text(TEXT_2XS_H))
         .text_color(t.text_tertiary)
         .child(t!(
-            "What these tokens would cost at API prices. Subscription plans bill separately."
+            "Cost is at API prices from models.dev; plans bill separately. Only work inside Sikemux counts."
         ))
         .child(line)
         .into_any_element()
@@ -613,7 +861,9 @@ pub fn week_read(
     let (_, range) = week_card::window();
     let card = match summary {
         None => Err(Week::Failed),
-        Some(summary) => week_card::Card::of(&summary, &range).ok_or(Week::Empty),
+        Some(summary) => {
+            week_card::Card::of(&summary, &range, &bench.reads.catalog).ok_or(Week::Empty)
+        }
     };
     let card = match card {
         Ok(card) => card,
@@ -651,7 +901,7 @@ pub fn week_read(
     .detach();
 }
 
-/// "Share week" on the Overview's heading, opening the card with ways to keep it.
+/// "Share your week" on the breakdown's heading, opening the card with ways to keep it.
 fn share_week(fields: &Fields, this: &Entity<Workbench>) -> AnyElement {
     let week = fields.week.clone();
     let opened = this.downgrade();
@@ -660,9 +910,13 @@ fn share_week(fields: &Fields, this: &Entity<Workbench>) -> AnyElement {
         .anchor(Anchor::TopRight)
         .offset(SPACE_1H)
         .trigger_with(|_, _, _| {
-            ui::Button::new("usage-share-week", t!("Share week"), ui::Variant::Outline)
-                .icon(Icon::Share)
-                .into_any_element()
+            ui::Button::new(
+                "usage-share-week",
+                t!("Share your week"),
+                ui::Variant::Outline,
+            )
+            .icon(Icon::Share)
+            .into_any_element()
         })
         .on_open_change(move |open, _, cx| {
             if *open {
@@ -681,7 +935,7 @@ fn week_float(week: &Week, bench: WeakEntity<Workbench>, cx: &App) -> AnyElement
         .rounded(px(6.))
         .border(theme::border())
         .border_color(t.border)
-        .bg(gpui_kit::black())
+        .bg(t.surface_sunken)
         .overflow_hidden();
     let words = |text: &str| {
         div()
@@ -797,22 +1051,56 @@ pub fn render(
     let summary = read.and_then(Option::as_ref);
     let measure = bench.calendar.metric;
     let totals = summary.map(|summary| &summary.totals);
-    let since = totals
-        .and_then(|totals| totals.first_at_ms)
-        .and_then(|ms| chrono::Local.timestamp_millis_opt(ms).single())
-        .map(|at| SharedString::from(t!("since {date}", date = at.format("%b %-d, %Y"))));
     let overview = match totals {
         _ if failed => rows::note(t!("Activity could not be read."), cx),
-        Some(totals) if activity_view::is_empty(totals) => rows::note(
-            t!("Nothing yet. Start an agent and its sessions, turns, tokens and commits collect here."),
+        Some(totals) if activity_view::is_empty(totals) && fields.range == Range::All => rows::note(
+            t!("Nothing counted yet. Agent time, tokens and commits show up after your first chat."),
             cx,
         ),
-        Some(totals) => div()
-            .p(SPACE_4)
-            .child(activity_view::overview(totals, cx))
-            .into_any_element(),
+        Some(totals) => stats(totals, measure, this, cx),
         None => rows::note(t!("Reading activity…"), cx),
     };
+    let span = match fields.range.days() {
+        Some(days) => Some(week_card::span(days).1),
+        None => totals
+            .and_then(|totals| totals.first_at_ms)
+            .and_then(|ms| chrono::Local.timestamp_millis_opt(ms).single())
+            .map(|at| t!("Since {date}", date = at.format("%b %-d, %Y"))),
+    };
+    let range = {
+        let this = this.clone();
+        ui::Segmented::words(
+            "usage-range",
+            Range::ALL
+                .iter()
+                .map(|range| (SharedString::from(range.label()), None))
+                .collect(),
+            Range::ALL
+                .iter()
+                .position(|range| *range == fields.range)
+                .unwrap_or(0),
+        )
+        .on_select(move |ix, _, cx| {
+            let range = Range::ALL.get(*ix).copied().unwrap_or_default();
+            this.update(cx, |bench, cx| {
+                watch(bench, range);
+                change_fields(bench, cx, |fields, _| fields.range = range);
+            });
+        })
+    };
+    let range = div()
+        .flex()
+        .items_center()
+        .gap(SPACE_2H)
+        .px(SPACE_4)
+        .py(SPACE_3)
+        .child(range)
+        .children(span.map(|span| {
+            div()
+                .text_size(crate::theme::ui_text(TEXT_2XS_H))
+                .text_color(Tokens::get(cx).text_tertiary)
+                .child(span)
+        }));
     let calendar = match summary {
         Some(summary) => div()
             .p(SPACE_4)
@@ -820,31 +1108,53 @@ pub fn render(
             .into_any_element(),
         None => div().into_any_element(),
     };
-    let by_model = summary
-        .map(|summary| models(summary, fields, this, cx))
-        .unwrap_or_else(|| div().into_any_element());
-    let by_agent = summary
-        .map(|summary| shares(bench, &summary.agents, true, measure, cx))
-        .unwrap_or_else(|| div().into_any_element());
-    let by_project = div()
-        .children(summary.map(|summary| {
+    let pick = {
+        let this = this.clone();
+        ui::Segmented::words(
+            "usage-by",
+            By::ALL
+                .iter()
+                .map(|by| (SharedString::from(by.label()), None))
+                .collect(),
+            By::ALL.iter().position(|by| *by == fields.by).unwrap_or(0),
+        )
+        .on_select(move |ix, _, cx| {
+            let by = By::ALL.get(*ix).copied().unwrap_or_default();
+            this.update(cx, |bench, cx| {
+                change_fields(bench, cx, |fields, _| fields.by = by);
+            });
+        })
+    };
+    let list = summary.map(|summary| match fields.by {
+        By::Model => models(summary, fields, measure, this, cx),
+        By::Agent => shares(bench, &summary.agents, true, measure, cx),
+        By::Project => {
             let shown = summary.projects.get(..8).unwrap_or(&summary.projects);
             shares(bench, shown, false, measure, cx)
-        }))
-        .children(summary.map(|summary| pricing_note(summary, cx)));
+        }
+    });
+    let breakdown = div()
+        .flex()
+        .flex_col()
+        .child(range)
+        .child(overview)
+        .when(summary.is_some(), |body| {
+            body.child(div().px(SPACE_4).pt(SPACE_3).pb(SPACE_2).child(pick))
+        })
+        .children(list);
     vec![
         rows::section_with(
-            n!("Overview"),
-            since,
+            n!("Breakdown"),
+            None,
             Some(share_week(fields, this)),
-            Some(t!("Counted from agents run and commits made inside Sikemux. Work done elsewhere is never read.").into()),
-            lit("Overview"),
-            overview,
+            None,
+            lit("Breakdown"),
+            breakdown,
             cx,
         ),
-        rows::section(n!("Calendar"), None, None, lit("Calendar"), calendar, cx),
-        rows::section(n!("By model"), None, None, lit("By model"), by_model, cx),
-        rows::section(n!("By agent"), None, None, lit("By agent"), by_agent, cx),
-        rows::section(n!("By project"), None, None, lit("By project"), by_project, cx),
+        rows::section(n!("Activity"), None, None, lit("Activity"), calendar, cx),
     ]
+    .into_iter()
+    .chain(summary.map(|summary| rows::card(false, pricing_note(summary, cx), cx)))
+    .collect()
 }

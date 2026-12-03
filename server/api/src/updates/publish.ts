@@ -13,6 +13,10 @@ import type { Kysely, Transaction } from "kysely";
 
 import { audit } from "../audit.ts";
 import type { Tables } from "../db.ts";
+import { notifyUpdates } from "../events/log.ts";
+import type { R2Client } from "../storage/r2.ts";
+import { updateAssetKey } from "./assets.ts";
+import { invalidateManifestCache } from "./routes.ts";
 import {
   ASSET_URL,
   isChannel,
@@ -23,7 +27,7 @@ import {
   type UpdatePlatform,
 } from "./update.ts";
 
-/** Refused publish, promote, withdrawal or rollback, with a reason meant for whoever ran it. */
+/** Refused publish, promote or withdrawal, with a reason meant for whoever ran it. */
 export class UpdateRefused extends Error {}
 
 function refuse(message: string): never {
@@ -51,8 +55,6 @@ const CONTENT_TYPE = /^[a-z]+\/[a-z0-9][a-z0-9.+-]{0,126}$/;
 const ASSET_KEY = /^[A-Za-z0-9_-]{1,128}$/;
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
 const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
-const COMMIT_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
-const CLOCK_SKEW_MS = 5 * 60 * 1000;
 const BUNDLE_FILES = ["assets", "manifest.json", "manifest.sig", "update.json"];
 
 const sha256 = (bytes: Buffer) => createHash("sha256").update(bytes);
@@ -189,17 +191,18 @@ async function readAssets(dir: string, assets: Asset[]) {
 }
 
 function checkSignature(
-  bytes: Buffer,
+  manifest: Buffer,
   signature: string,
   certificate: string,
-  [name, signatureName]: [string, string],
 ) {
-  if (!BASE64.test(signature)) refuse(`${signatureName} is not base64.`);
+  if (!BASE64.test(signature)) refuse("manifest.sig is not base64.");
   const { publicKey } = new X509Certificate(certificate);
   if (publicKey.asymmetricKeyType !== "rsa")
     refuse("The update certificate does not hold an RSA key.");
-  if (!verify("sha256", bytes, publicKey, Buffer.from(signature, "base64")))
-    refuse(`${signatureName} is not a signature of ${name} by the update key.`);
+  if (!verify("sha256", manifest, publicKey, Buffer.from(signature, "base64")))
+    refuse(
+      "manifest.sig is not a signature of manifest.json by the update key.",
+    );
 }
 
 /**
@@ -246,9 +249,17 @@ export async function publishUpdate(
   {
     dir,
     assetsDir,
+    assetsR2 = null,
     certificate,
-  }: { dir: string; assetsDir: string; certificate: string },
+  }: {
+    dir: string;
+    assetsDir?: string;
+    assetsR2?: R2Client | null;
+    certificate: string;
+  },
 ): Promise<Published> {
+  if (!assetsR2 && !assetsDir)
+    refuse("No asset destination (R2 or asset folder) is configured.");
   const update = readUpdateInfo(
     readJson(
       await regularFile(join(dir, "update.json"), "update.json"),
@@ -266,10 +277,7 @@ export async function publishUpdate(
     .trim();
   const assets = readManifest(manifest, update);
   await checkLayout(dir, assets);
-  checkSignature(manifest, signature, certificate, [
-    "manifest.json",
-    "manifest.sig",
-  ]);
+  checkSignature(manifest, signature, certificate);
   const files = await readAssets(dir, assets);
 
   const existing = await db
@@ -288,8 +296,19 @@ export async function publishUpdate(
 
   let assetsAdded = 0;
   for (const [hex, { bytes, contentType }] of files) {
-    if (await addFile(assetsDir, assetFileName(hex, contentType), bytes))
-      assetsAdded += 1;
+    if (assetsR2) {
+      const key = updateAssetKey(hex);
+      if (!(await assetsR2.head(key))) {
+        await assetsR2.put(key, bytes, {
+          contentType,
+          cacheControl: "public, max-age=31536000, immutable",
+        });
+        assetsAdded += 1;
+      }
+    } else if (assetsDir) {
+      if (await addFile(assetsDir, assetFileName(hex, contentType), bytes))
+        assetsAdded += 1;
+    }
   }
 
   const added = await db.transaction().execute(async (trx) => {
@@ -330,6 +349,7 @@ export async function publishUpdate(
       .insertInto("update_channels")
       .values({ update_id: update.id, channel: update.channel })
       .execute();
+    await notifyUpdates(trx);
     await audit(trx, {
       userId: null,
       actor: "deploy",
@@ -345,6 +365,7 @@ export async function publishUpdate(
     return true;
   });
 
+  if (added) invalidateManifestCache(db);
   return {
     id: update.id,
     platform: update.platform,
@@ -371,7 +392,7 @@ interface StoredUpdate {
 
 /**
  * Refuses an update phones on the channel would never take: one older than an update the channel
- * still offers, or made before the channel last rolled phones back to the code in their build.
+ * still offers.
  */
 async function checkChannelTakes(
   trx: Transaction<Tables>,
@@ -392,18 +413,6 @@ async function checkChannelTakes(
     refuse(
       `${channel} already offers ${newer.id}, which is newer than ${update.id}; phones would never take it. Withdraw ${newer.id} first.`,
     );
-  const rollback = await trx
-    .selectFrom("update_rollbacks")
-    .select("commit_time")
-    .where("channel", "=", channel)
-    .where("platform", "=", update.platform)
-    .where("runtime_version", "=", update.runtime_version)
-    .where("commit_time", ">=", update.created_at)
-    .executeTakeFirst();
-  if (rollback)
-    refuse(
-      `${channel} rolled phones back at ${rollback.commit_time.toISOString()}, after ${update.id} was made; phones would never take it. Publish a new update instead.`,
-    );
 }
 
 /**
@@ -414,7 +423,7 @@ export async function promoteUpdate(
   db: Kysely<Tables>,
   id: string,
 ): Promise<Promoted> {
-  return db.transaction().execute(async (trx) => {
+  const promoted = await db.transaction().execute(async (trx) => {
     const update = await lockUpdate(trx, id);
     const result = {
       id,
@@ -438,6 +447,7 @@ export async function promoteUpdate(
       .insertInto("update_channels")
       .values({ update_id: id, channel: "stable" })
       .execute();
+    await notifyUpdates(trx);
     await audit(trx, {
       userId: null,
       actor: "deploy",
@@ -452,6 +462,8 @@ export async function promoteUpdate(
     });
     return { ...result, added: true };
   });
+  if (promoted.added) invalidateManifestCache(db);
+  return promoted;
 }
 
 async function lockUpdate(
@@ -488,13 +500,13 @@ interface Withdrawn {
 
 /**
  * Stops offering an update on every channel it is on, so phones that have not taken it never do.
- * Phones already running it keep it; rolling back is what moves them.
+ * Phones already running it keep it until a newer one is published.
  */
 export async function withdrawUpdate(
   db: Kysely<Tables>,
   id: string,
 ): Promise<Withdrawn> {
-  return db.transaction().execute(async (trx) => {
+  const withdrawn = await db.transaction().execute(async (trx) => {
     const update = await lockUpdate(trx, id);
     const channels = await withdrawFromChannels(trx, id);
     const result = {
@@ -504,6 +516,7 @@ export async function withdrawUpdate(
       channels,
     };
     if (channels.length === 0) return result;
+    await notifyUpdates(trx);
     await audit(trx, {
       userId: null,
       actor: "deploy",
@@ -517,135 +530,6 @@ export async function withdrawUpdate(
     });
     return result;
   });
-}
-
-/** Reads a rollBackToEmbedded directive, refusing anything but exactly the shape phones read. */
-function readDirective(directive: Buffer): Date {
-  const { parameters } = readJson(directive, "The directive");
-  const commitTime = isObject(parameters) ? parameters.commitTime : undefined;
-  if (
-    typeof commitTime !== "string" ||
-    !COMMIT_TIME.test(commitTime) ||
-    Number.isNaN(Date.parse(commitTime))
-  )
-    refuse(
-      "The directive's commitTime is not an ISO 8601 UTC time with milliseconds.",
-    );
-  const expected = JSON.stringify({
-    type: "rollBackToEmbedded",
-    parameters: { commitTime },
-  });
-  if (directive.toString("utf8") !== expected)
-    refuse(`The directive is not exactly ${expected}.`);
-  return new Date(commitTime);
-}
-
-interface RolledBack {
-  id: string;
-  platform: string;
-  runtimeVersion: string;
-  channels: string[];
-  commitTime: string;
-}
-
-/**
- * Withdraws an update and tells every phone on its channels to go back to the code in its build.
- * Phones only obey a directive signed by the update key and made after the update they run.
- */
-export async function rollBackUpdate(
-  db: Kysely<Tables>,
-  {
-    id,
-    directive,
-    signature,
-    certificate,
-    now = new Date(),
-  }: {
-    id: string;
-    directive: Buffer;
-    signature: string;
-    certificate: string;
-    now?: Date;
-  },
-): Promise<RolledBack> {
-  checkSignature(directive, signature, certificate, [
-    "the directive",
-    "The directive's signature",
-  ]);
-  const commitTime = readDirective(directive);
-  if (commitTime.getTime() > now.getTime() + CLOCK_SKEW_MS)
-    refuse(
-      `The directive's commitTime ${commitTime.toISOString()} is in the future.`,
-    );
-
-  return db.transaction().execute(async (trx) => {
-    const update = await lockUpdate(trx, id);
-    if (commitTime <= update.created_at)
-      refuse(
-        `The directive's commitTime ${commitTime.toISOString()} is not after ${id} was made, so phones running it would ignore it.`,
-      );
-    const assigned = await trx
-      .selectFrom("update_channels")
-      .select("channel")
-      .where("update_id", "=", id)
-      .execute();
-    for (const { channel } of assigned) {
-      const later = await trx
-        .selectFrom("updates")
-        .innerJoin("update_channels", "update_channels.update_id", "updates.id")
-        .select("updates.id")
-        .where("update_channels.channel", "=", channel)
-        .where("update_channels.withdrawn_at", "is", null)
-        .where("update_channels.assigned_at", ">", (eb) =>
-          eb
-            .selectFrom("update_channels as rolled_back")
-            .select("rolled_back.assigned_at")
-            .where("rolled_back.update_id", "=", id)
-            .where("rolled_back.channel", "=", channel),
-        )
-        .where("updates.platform", "=", update.platform)
-        .where("updates.runtime_version", "=", update.runtime_version)
-        .executeTakeFirst();
-      if (later)
-        refuse(
-          `${channel} has offered ${later.id} since ${id}; rolling back would take phones off it too. Withdraw or roll back ${later.id} instead.`,
-        );
-    }
-
-    await withdrawFromChannels(trx, id);
-    const channels = assigned.map((row) => row.channel);
-    await trx
-      .insertInto("update_rollbacks")
-      .values(
-        channels.map((channel) => ({
-          update_id: id,
-          platform: update.platform,
-          runtime_version: update.runtime_version,
-          channel,
-          directive,
-          signature,
-          commit_time: commitTime,
-        })),
-      )
-      .execute();
-    await audit(trx, {
-      userId: null,
-      actor: "deploy",
-      action: "update.rolled_back",
-      subject: id,
-      detail: {
-        platform: update.platform,
-        runtimeVersion: update.runtime_version,
-        channels,
-        commitTime: commitTime.toISOString(),
-      },
-    });
-    return {
-      id,
-      platform: update.platform,
-      runtimeVersion: update.runtime_version,
-      channels,
-      commitTime: commitTime.toISOString(),
-    };
-  });
+  if (withdrawn.channels.length > 0) invalidateManifestCache(db);
+  return withdrawn;
 }

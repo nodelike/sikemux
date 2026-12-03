@@ -135,7 +135,7 @@ final class EmailSignIn {
 
     private func finish(_ session: String?, _ client: Clerk.Client?) async throws {
         guard let session else { throw Clerk.Problem(code: nil, message: Self.unsupportedSignIn) }
-        try await Account.shared.activate(session: session, client: client)
+        try await Account.shared.activate(session: session, client: client, provider: "email")
     }
 }
 

@@ -4,9 +4,8 @@
  * of the network.
  */
 import type { MdElement } from '@shared/markdown/types';
-import AGENT_CATALOG from '../../shared/agents/catalog.generated.json';
+import AGENT_CATALOG from '../../shared/agents/catalog.generated.json' with { type: 'json' };
 import type { ChatMessage, CoreCalls } from '@shared/wire.generated';
-import { ChatAttachment, CoreEvent, MobileError } from '../app/test/mocks/sikemux-native';
 import {
   CHATS,
   CORE,
@@ -27,9 +26,47 @@ import {
   recordedView,
   chatRows,
   permissionPayload,
-} from './world';
+} from './world.ts';
 
-export { ChatAttachment, CoreEvent, MobileError };
+function tagged<Inner>(tag: string) {
+  class Variant {
+    readonly tag = tag;
+    readonly inner: Inner;
+    constructor(inner: Inner) {
+      this.inner = inner;
+    }
+    static new(inner: Inner) {
+      return new Variant(inner);
+    }
+    static instanceOf(value: unknown): value is Variant {
+      return (value as Variant | undefined)?.tag === tag;
+    }
+  }
+  return Variant;
+}
+
+export const CoreEvent = {
+  Chat: tagged<{ agentId: string; seq: bigint; changesJson: string }>('Chat'),
+  View: tagged<{ viewJson: string }>('View'),
+};
+
+export const ChatAttachment = {
+  Live: tagged<{ viewJson: string; mark: { feed: string; seq: bigint } }>('Live'),
+  Resumed: tagged<{ changesJson: string; mark: { feed: string; seq: bigint } }>('Resumed'),
+  Missing: tagged<Record<string, never>>('Missing'),
+};
+
+export const MobileError = Object.fromEntries(
+  (['Refused', 'Connection', 'Invalid', 'Outdated', 'Unpaired'] as const).map((tag) => [
+    tag,
+    {
+      new: (inner: { message: string; macIsOlder?: boolean } = { message: tag }) =>
+        Object.assign(new Error(`MobileError.${tag}`), { tag, inner }),
+      instanceOf: (error: unknown) =>
+        (error as { tag?: string } | undefined)?.tag === tag && 'inner' in (error as object),
+    },
+  ]),
+);
 
 const files = ((globalThis as { sikemuxTestFiles?: Map<string, string> }).sikemuxTestFiles ??= new Map());
 files.set(

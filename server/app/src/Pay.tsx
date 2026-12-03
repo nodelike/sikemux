@@ -1,11 +1,12 @@
-import { useEffect, useState } from "react";
-
 import { connectApi } from "@shared/account/api";
+import { useEffect, useState } from "react";
 
 import { problemText } from "./api.ts";
 import { config } from "./config.ts";
-import { Panel } from "./Consent.tsx";
+import { Gate, GateActions } from "./Frame.tsx";
+import { iconMark } from "./marks.ts";
 import { BILLING } from "./navigation.ts";
+import { Btn, btnClass, Problem } from "./ui.tsx";
 
 const PADDLE_JS = "https://cdn.paddle.com/paddle/v2/paddle.js";
 
@@ -75,18 +76,28 @@ export function Pay() {
   }, [back]);
 
   return (
-    <Panel>
-      <h1>Checkout</h1>
+    <Gate
+      title="Checkout"
+      lede={
+        problem
+          ? "Paddle's checkout didn't load, so nothing was charged."
+          : "Opening Paddle's checkout…"
+      }
+      mark={iconMark("card")}
+      scene={problem ? "plan" : "amber"}
+      tone={problem ? "failed" : undefined}
+    >
       {problem ? (
         <>
-          <p className="lede">{problem}</p>
-          <p>
-            <a href={back}>Back to billing</a>
-          </p>
+          <Problem>{problem}</Problem>
+          <GateActions>
+            <Btn onClick={() => location.reload()}>Try again</Btn>
+            <a className={btnClass({ quiet: true })} href={back}>
+              Back to billing
+            </a>
+          </GateActions>
         </>
-      ) : (
-        <p className="quiet">Opening Paddle's checkout…</p>
-      )}
-    </Panel>
+      ) : null}
+    </Gate>
   );
 }

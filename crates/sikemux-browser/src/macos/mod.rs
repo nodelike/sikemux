@@ -4,7 +4,7 @@
 //! owns the keyboard. Everything here runs on the main thread.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,31 +18,36 @@ use objc2::{
     define_class, msg_send, sel, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message,
 };
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAutoresizingMaskOptions,
-    NSBitmapImageFileType, NSBitmapImageRep, NSEvent, NSEventMask, NSEventModifierFlags,
-    NSEventPhase, NSEventType, NSImage, NSImageCompressionFactor, NSModalResponse,
-    NSModalResponseOK, NSOpenPanel, NSTextField, NSView, NSWindowOrderingMode,
+    NSAutoresizingMaskOptions, NSBitmapImageFileType, NSBitmapImageRep, NSEvent, NSEventMask,
+    NSEventModifierFlags, NSEventPhase, NSEventType, NSImage, NSImageCompressionFactor,
+    NSModalResponseOK, NSOpenPanel, NSView, NSWindowOrderingMode,
 };
 use objc2_core_graphics::{CGColor, CGMutablePath};
 use objc2_foundation::{
-    NSData, NSDictionary, NSError, NSKeyValueChangeKey, NSKeyValueObservingOptions, NSNumber,
-    NSObject, NSObjectNSKeyValueCoding, NSObjectNSKeyValueObserverRegistration, NSObjectProtocol,
-    NSPoint, NSRect, NSSize, NSString, NSURLRequest, NSURLResponse, NSURL,
+    NSActivityOptions, NSData, NSDictionary, NSError, NSKeyValueChangeKey,
+    NSKeyValueObservingOptions, NSNumber, NSObject, NSObjectNSKeyValueCoding,
+    NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect,
+    NSSize, NSString, NSURLAuthenticationChallenge, NSURLAuthenticationMethodHTTPBasic,
+    NSURLAuthenticationMethodHTTPDigest, NSURLCredential, NSURLCredentialPersistence, NSURLRequest,
+    NSURLResponse, NSURLSessionAuthChallengeDisposition, NSURL,
 };
 use objc2_quartz_core::{kCAFillRuleEvenOdd, CACornerMask, CALayer, CAShapeLayer, CATransaction};
 use objc2_web_kit::{
-    WKDownload, WKDownloadDelegate, WKFrameInfo, WKFullscreenState, WKMediaCaptureType,
-    WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate,
-    WKNavigationResponse, WKNavigationResponsePolicy, WKOpenPanelParameters, WKPDFConfiguration,
-    WKPermissionDecision, WKSecurityOrigin, WKSnapshotConfiguration, WKUIDelegate, WKUserScript,
-    WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration, WKWindowFeatures,
+    WKDownload, WKDownloadDelegate, WKFrameInfo, WKFullscreenState, WKInactiveSchedulingPolicy,
+    WKMediaCaptureType, WKNavigation, WKNavigationAction, WKNavigationActionPolicy,
+    WKNavigationDelegate, WKNavigationResponse, WKNavigationResponsePolicy, WKOpenPanelParameters,
+    WKPDFConfiguration, WKPermissionDecision, WKSecurityOrigin, WKSnapshotConfiguration,
+    WKUIDelegate, WKUserScript, WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration,
+    WKWindowFeatures,
 };
 use sikemux_process::sync::Locked;
 
 mod activation;
 mod delegates;
 mod dialogs;
+mod download;
 mod frame;
+mod print;
 mod scripts;
 mod shortcuts;
 mod snapshot;
@@ -51,15 +56,16 @@ mod store;
 pub use activation::*;
 use delegates::*;
 pub use dialogs::*;
+pub(crate) use download::download_asset;
 pub use frame::*;
 pub use scripts::{call_async, evaluate};
 pub use shortcuts::*;
 pub use snapshot::*;
-pub use store::save_cookies;
+pub use store::{clear_data, remove_data_store, save_cookies};
 
 use crate::burst::Burst;
 use crate::documents::DocumentEvent;
-use crate::{BrowserShortcut, Opener, PageDialog, PageLoad, TabEvents, TabStall};
+use crate::{AuthChallenge, BrowserShortcut, Opener, PageDialog, PageLoad, TabEvents, TabStall};
 
 /// The property the tab watches to hear about a page that moved on its own.
 const URL_KEY_PATH: &str = "URL";
@@ -68,7 +74,8 @@ const TITLE_KEY_PATH: &str = "title";
 const RESPONSIVE_KEY_PATH: &str = "_webProcessIsResponsive";
 
 struct NativeTab {
-    agent_id: String,
+    owner_agent_id: String,
+    events: Arc<dyn TabEvents>,
     webview: Retained<WKWebView>,
     _delegate: Retained<TabUiDelegate>,
     _navigation: Retained<TabNavigationDelegate>,
@@ -113,6 +120,14 @@ define_class!(
             if !history_button(self, event, false) {
                 // SAFETY: as above.
                 let _: () = unsafe { msg_send![super(self), otherMouseUp: event] };
+            }
+        }
+
+        // SAFETY: matches NSView's `print:`: an optional sender in, nothing out.
+        #[unsafe(method(print:))]
+        fn print_page(&self, _sender: Option<&AnyObject>) {
+            if print::can_print(self, false) {
+                print::print_webview(self);
             }
         }
     }
@@ -187,7 +202,6 @@ thread_local! {
     static TABS: RefCell<HashMap<String, NativeTab>> = RefCell::new(HashMap::new());
     static SHORTCUT_MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
     static PERSON_MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
-    static OPEN_DIALOGS: RefCell<HashMap<String, OpenDialog>> = RefCell::new(HashMap::new());
     static HOLES: RefCell<HashMap<usize, Vec<NSRect>>> = RefCell::new(HashMap::new());
     static SHADES: RefCell<HashMap<usize, Retained<CALayer>>> = RefCell::new(HashMap::new());
     static MASKS: RefCell<HashMap<usize, PageMask>> = RefCell::new(HashMap::new());
@@ -195,12 +209,35 @@ thread_local! {
     static PAGE_UNUSED_GESTURE: std::cell::Cell<Option<Imp>> = const { std::cell::Cell::new(None) };
     /// Whether the swipe under way belongs to the stage, once its first sideways move says so.
     static SWIPE_TO_STAGE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static BACKGROUND_ACTIVITY: RefCell<Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>> = const { RefCell::new(None) };
 }
 
-/// A page dialog showing as a sheet, kept so the agent can answer it too.
-struct OpenDialog {
-    alert: Retained<NSAlert>,
-    field: Option<Retained<NSTextField>>,
+/// Keeps macOS from throttling timers and network callbacks on background tabs while
+/// an agent is driving any tab.
+pub(crate) fn set_background_activity(active: bool) {
+    let apply = move || {
+        BACKGROUND_ACTIVITY.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let info = NSProcessInfo::processInfo();
+            if active && slot.is_none() {
+                let token = info.beginActivityWithOptions_reason(
+                    NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
+                    &NSString::from_str("Agent driving browser tabs"),
+                );
+                *slot = Some(token);
+            } else if !active {
+                if let Some(token) = slot.take() {
+                    // SAFETY: `token` was returned by `beginActivityWithOptions_reason` above.
+                    unsafe { info.endActivity(&token) };
+                }
+            }
+        });
+    };
+    if MainThreadMarker::new().is_some() {
+        apply();
+    } else {
+        dispatch2::DispatchQueue::main().exec_async(apply);
+    }
 }
 
 /// The window view a tab goes into, and whether under its other children or on top.
@@ -222,6 +259,7 @@ impl Parent<'_> {
 
 pub enum Start<'a> {
     Load(&'a str),
+    LoadIn(&'a str, crate::ProfileStore),
     /// Loads it in a store of its own that keeps nothing, apart from every signed-in tab.
     Private(&'a str),
     /// The window another page opened, which WebKit loads itself and keeps linked to that page.
@@ -243,9 +281,13 @@ pub fn open(
 ) -> Retained<WKWebView> {
     let mtm = parent.view.mtm();
     let (configuration, url) = match start {
-        Start::Load(url) => (tab_configuration(mtm), Some(url)),
+        Start::Load(url) => (
+            tab_configuration(mtm, crate::ProfileStore::Default),
+            Some(url),
+        ),
+        Start::LoadIn(url, profile) => (tab_configuration(mtm, profile), Some(url)),
         Start::Private(url) => {
-            let configuration = tab_configuration(mtm);
+            let configuration = tab_configuration(mtm, crate::ProfileStore::Default);
             // SAFETY: main thread, as `mtm` proves; the configuration is fresh and only ours.
             unsafe {
                 configuration.setWebsiteDataStore(
@@ -279,8 +321,8 @@ pub fn open(
     }
     let delegate = TabUiDelegate::new(mtm, tab_id.clone(), events.clone());
     let download = TabDownloadDelegate::new(mtm, events.clone());
-    let navigation = TabNavigationDelegate::new(mtm, events.clone(), download);
-    let address_observer = AddressObserver::new(mtm, events);
+    let navigation = TabNavigationDelegate::new(mtm, tab_id.clone(), events.clone(), download);
+    let address_observer = AddressObserver::new(mtm, events.clone());
     let watches_responsiveness = webview.respondsToSelector(sel!(_webProcessIsResponsive));
     // SAFETY: main thread. WebKit holds delegates and observers weakly, so the tab keeps
     // them alive in TABS, and `Drop` removes the observers before letting go.
@@ -308,7 +350,8 @@ pub fn open(
         tabs.borrow_mut().insert(
             tab_id,
             NativeTab {
-                agent_id,
+                owner_agent_id: agent_id,
+                events,
                 webview: webview.clone(),
                 _delegate: delegate,
                 _navigation: navigation,
@@ -325,10 +368,19 @@ pub fn open(
 
 /// What a tab's page is made with: the recorder in every document, and the preferences
 /// tabs browse with.
-fn tab_configuration(mtm: MainThreadMarker) -> Retained<WKWebViewConfiguration> {
+fn tab_configuration(
+    mtm: MainThreadMarker,
+    profile: crate::ProfileStore,
+) -> Retained<WKWebViewConfiguration> {
     // SAFETY: main thread, as `mtm` proves; the configuration is fresh and only ours.
     let configuration = unsafe { WKWebViewConfiguration::new(mtm) };
-    store::prepare(mtm);
+    let store = store::prepare(mtm, profile);
+    if profile != crate::ProfileStore::Default {
+        // SAFETY: main thread, fresh configuration owned here.
+        unsafe {
+            configuration.setWebsiteDataStore(&store);
+        }
+    }
     let yes = NSNumber::numberWithBool(true);
     // SAFETY: main thread, and every value set is one WebKit reads with that type.
     unsafe {
@@ -336,12 +388,15 @@ fn tab_configuration(mtm: MainThreadMarker) -> Retained<WKWebViewConfiguration> 
             WKUserScript::alloc(mtm),
             &NSString::from_str(crate::RECORDER_SCRIPT),
             WKUserScriptInjectionTime::AtDocumentStart,
-            true,
+            false,
         );
         configuration.userContentController().addUserScript(&script);
         scripts::listen(&configuration, mtm);
         let preferences = configuration.preferences();
         preferences.setElementFullscreenEnabled(true);
+        if preferences.respondsToSelector(sel!(setInactiveSchedulingPolicy:)) {
+            preferences.setInactiveSchedulingPolicy(WKInactiveSchedulingPolicy::None);
+        }
         preferences.setValue_forKey(Some(&yes), &NSString::from_str("tabFocusesLinks"));
         preferences.setValue_forKey(
             Some(&yes),
@@ -427,7 +482,7 @@ pub fn swipe_through_history(webview: &WKWebView, allowed: bool) {
 }
 
 pub fn forget(tab_id: &str) {
-    let _ = answer_dialog(tab_id, false, None);
+    dialogs::forget(tab_id);
     TABS.with(|tabs| {
         if let Some(tab) = tabs.borrow_mut().remove(tab_id) {
             scripts::forget(view_key(&tab.webview));

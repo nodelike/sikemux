@@ -5,7 +5,8 @@ import type {
   BillingProduct,
   Subscription,
 } from "@sikemux/protocol";
-import { IconCube, IconInfo, IconLock } from "@shared/ui/Icons";
+import { formatDay } from "@shared/lib/format";
+import { IconCube, IconLock } from "@shared/ui/Icons";
 import { useEffect, useState, type MouseEvent } from "react";
 
 import {
@@ -13,12 +14,14 @@ import {
   ShedBox,
   Stepper,
   useCheckout,
-  useClient,
   type Show,
-} from "./Billing.tsx";
+} from "./BillingShared.tsx";
+import { useClient } from "./client.ts";
+import { BilledSwitch } from "./BilledSwitch.tsx";
 import { money, priceOf, productOf, SHED_WORDS, times } from "./money.ts";
 import { BILLING } from "./navigation.ts";
-import { PriceRow, ItemRow, Rows, Section } from "./ui.tsx";
+import { Btn, btnClass, Section, Problem, Row, Rows, Tile } from "./ui.tsx";
+import "./billing.css";
 
 type Loaded = {
   catalog: BillingCatalog;
@@ -62,7 +65,6 @@ export function ShedBoxes({
   catalog,
   bought,
   buying,
-  interval,
   canBuy,
   pays,
   reload,
@@ -71,7 +73,6 @@ export function ShedBoxes({
   catalog: BillingCatalog;
   bought: Subscription[];
   buying: boolean;
-  interval: BillingInterval;
   canBuy: boolean;
   pays: boolean;
   reload: () => void;
@@ -79,52 +80,48 @@ export function ShedBoxes({
 }) {
   const boxes = catalog.products.filter((product) => product.kind === "shed");
   const forSale = buying && boxes.length > 0;
+  const [interval, setInterval] = useState<BillingInterval>("month");
   if (!forSale && bought.length === 0) return null;
   const one = bought.length === 1 && bought[0]?.quantity === 1;
   return (
     <Section
+      className="shed-boxes"
       label="Shed boxes"
       aside={
-        <span className="staff-tag">
+        forSale ? (
+          <BilledSwitch
+            interval={interval}
+            onChange={setInterval}
+            saving={boxes[0]}
+          />
+        ) : null
+      }
+      foot={
+        <span className="staff-only">
           <IconLock size={12} />
-          Staff only until boxes are provisioned
+          Staff only until boxes are provisioned.
+          {bought.length > 0
+            ? ` Nothing is provisioned behind ${one ? "this box" : "these boxes"} yet: no machine runs, and nothing is used. Boxes join your Hosts the day they ship.`
+            : " Nothing runs behind a bought box yet."}
         </span>
       }
     >
-      {forSale ? (
-        <p className="section-lede">
-          A Linux box we run, joined to your account, on any plan.
-          {bought.length === 0 ? " Nothing runs behind a bought box yet." : ""}
-        </p>
-      ) : null}
-      {bought.length > 0 ? (
-        <Rows>
-          {bought.map((sub) => (
-            <ShedBox
-              key={sub.id}
-              sub={sub}
-              catalog={catalog}
-              canBuy={canBuy}
-              pays={pays}
-              reload={reload}
-              show={show}
-            />
-          ))}
-          <li className="row note">
-            <span className="glyph">
-              <IconInfo size={15} />
-            </span>
-            <span>
-              Nothing is provisioned behind {one ? "this box" : "these boxes"}{" "}
-              yet: no machine runs, and nothing is used. Boxes join your Hosts
-              the day they ship.
-            </span>
-          </li>
-        </Rows>
-      ) : null}
-      {forSale ? (
-        <Buy boxes={boxes} interval={interval} canBuy={canBuy} />
-      ) : null}
+      <Rows>
+        {bought.map((sub) => (
+          <ShedBox
+            key={sub.id}
+            sub={sub}
+            catalog={catalog}
+            canBuy={canBuy}
+            pays={pays}
+            reload={reload}
+            show={show}
+          />
+        ))}
+        {forSale ? (
+          <Buy boxes={boxes} interval={interval} canBuy={canBuy} />
+        ) : null}
+      </Rows>
     </Section>
   );
 }
@@ -147,43 +144,55 @@ function Buy({
   const ready = canBuy && !!picked && !!unit;
 
   return (
-    <Rows>
+    <>
       {boxes.map((product) => {
         const price = priceOf(product, interval);
         const words = SHED_WORDS[product.id];
         return (
-          <PriceRow
+          <Row
             key={product.id}
-            glyph={<IconCube size={17} />}
+            wrap
+            lead={
+              <Tile>
+                <IconCube size={14} />
+              </Tile>
+            }
             name={
               <>
                 {product.name}
-                {words ? <span className="quiet"> · {words.tag}</span> : null}
+                {words ? <span className="soft">{words.tag}</span> : null}
               </>
             }
             detail={words?.line}
-            price={price ? money(price, { cents: false }) : undefined}
-            per={`a box a ${interval}`}
             end={
-              <Stepper
-                value={picked?.product.id === product.id ? picked.count : 0}
-                min={0}
-                max={product.maxQuantity}
-                onChange={(count) =>
-                  setPicked(count > 0 ? { product, count } : undefined)
-                }
-              />
+              <>
+                {price ? (
+                  <span>
+                    <span className="amount">
+                      {money(price, { cents: false })}
+                    </span>{" "}
+                    a box a {interval}
+                  </span>
+                ) : null}
+                <Stepper
+                  value={picked?.product.id === product.id ? picked.count : 0}
+                  min={0}
+                  max={product.maxQuantity}
+                  onChange={(count) =>
+                    setPicked(count > 0 ? { product, count } : undefined)
+                  }
+                />
+              </>
             }
           />
         );
       })}
-      <PriceRow
-        foot
+      <Row
         name={
           picked ? (
             `${picked.count} × ${picked.product.name}`
           ) : (
-            <span className="quiet">
+            <span className="soft">
               {canBuy ? "Pick how many boxes you want" : NOT_OPEN}
             </span>
           )
@@ -193,80 +202,152 @@ function Buy({
             ? `Billed ${interval === "month" ? "monthly" : "yearly"} · one size per checkout`
             : undefined
         }
-        price={
-          picked && unit
-            ? money(times(unit, picked.count), { cents: false })
-            : undefined
-        }
-        per={picked ? `a ${interval}` : undefined}
         end={
-          <button
-            type="button"
-            className={ready ? "button small primary" : "button small"}
-            disabled={!ready || checkout.busy}
-            data-busy={checkout.busy || undefined}
-            onClick={() => {
-              if (!picked) return;
-              void checkout.go((routes) =>
-                routes.startCheckout({
-                  product: picked.product.id,
-                  interval,
-                  quantity: picked.count,
-                }),
-              );
-            }}
-          >
-            Buy
-          </button>
+          <>
+            {picked && unit ? (
+              <span>
+                <span className="amount">
+                  {money(times(unit, picked.count), { cents: false })}
+                </span>{" "}
+                a {interval}
+              </span>
+            ) : null}
+            <Btn
+              small
+              quiet={!ready}
+              disabled={!ready}
+              busy={checkout.busy}
+              onClick={() => {
+                if (!picked) return;
+                void checkout.go((routes) =>
+                  routes.startCheckout({
+                    product: picked.product.id,
+                    interval,
+                    quantity: picked.count,
+                  }),
+                );
+              }}
+            >
+              Buy
+            </Btn>
+          </>
         }
       >
-        {checkout.problem ? (
-          <p className="problem" role="alert">
-            {checkout.problem}
-          </p>
-        ) : null}
-      </PriceRow>
-    </Rows>
+        {checkout.problem ? <Problem>{checkout.problem}</Problem> : null}
+      </Row>
+    </>
   );
 }
 
-/** On Hosts: a bought box that is not a host yet. */
+/** On Hosts (staff only): bought Shed boxes, or the sizes for sale. */
 export function ShedNotHost({
   follow,
 }: {
   follow: (to: string) => (event: MouseEvent<HTMLAnchorElement>) => void;
 }) {
   const load = useShed();
+  const checkout = useCheckout();
+  const [buyingId, setBuyingId] = useState<string>();
   if (!load) return null;
-  const boxes = boxesOf(load);
-  const first = boxes[0];
-  if (!first) return null;
-  const one = boxes.length === 1 && first.quantity === 1;
-  const name = one
-    ? `Your ${productOf(load.catalog, first.product)?.name ?? "Shed"} box is`
-    : "Your Shed boxes are";
+  const bought = boxesOf(load);
+  const aside = (
+    <span className="note">Staff only until boxes are provisioned</span>
+  );
+  if (bought.length > 0) {
+    const one = bought.length === 1 && bought[0]?.quantity === 1;
+    return (
+      <Section
+        label="Shed"
+        count={bought.length}
+        aside={aside}
+        foot={`Nothing is provisioned behind ${one ? "this box" : "these boxes"} yet. ${one ? "It joins" : "They join"} this list once boxes ship.`}
+      >
+        <Rows>
+          {bought.map((sub) => {
+            const product = productOf(load.catalog, sub.product);
+            const words = SHED_WORDS[sub.product];
+            const unit = priceOf(product, sub.interval);
+            const cost = unit
+              ? `${money(times(unit, sub.quantity), { cents: false })} a ${sub.interval}`
+              : undefined;
+            const detail = [
+              words?.line,
+              sub.quantity > 1 ? `${sub.quantity} boxes` : undefined,
+              cost,
+            ]
+              .filter(Boolean)
+              .join(" · ");
+            return (
+              <Row
+                key={sub.id}
+                lead={<IconCube size={22} className="host-ic" />}
+                name={product?.name ?? sub.product}
+                detail={detail || undefined}
+                end={
+                  <>
+                    <span className="note">
+                      Next bill {formatDay(sub.currentPeriodEnd, "long")}
+                    </span>
+                    <a
+                      className={btnClass({ small: true, quiet: true })}
+                      href={BILLING}
+                      onClick={follow(BILLING)}
+                    >
+                      Change size
+                    </a>
+                  </>
+                }
+              />
+            );
+          })}
+        </Rows>
+      </Section>
+    );
+  }
+  const boxes = load.catalog.products.filter(
+    (product) => product.kind === "shed",
+  );
+  if (boxes.length === 0) return null;
   return (
-    <Section label="Shed">
-      <Rows>
-        <ItemRow
-          glyph={<IconCube size={16} />}
-          name={`${name} not a host yet`}
-          detail={
-            one
-              ? "Nothing is provisioned behind it. It joins this list once boxes ship."
-              : "Nothing is provisioned behind them. They join this list once boxes ship."
-          }
-          end={
-            <a
-              className="button small"
-              href={BILLING}
-              onClick={follow(BILLING)}
-            >
-              Plan and billing
-            </a>
-          }
-        />
-      </Rows>
+    <Section label="Shed" aside={aside}>
+      <div className="shed-grid">
+        {boxes.map((product, index) => {
+          const price = priceOf(product, "month");
+          const words = SHED_WORDS[product.id];
+          return (
+            <div key={product.id}>
+              <b>{product.name}</b>
+              {words ? <span>{words.tag}</span> : null}
+              {words ? <span>{words.line}</span> : null}
+              {price ? (
+                <strong>
+                  {money(price, { cents: false })}
+                  <small> a month</small>
+                </strong>
+              ) : null}
+              <Btn
+                small
+                quiet={index !== 1}
+                disabled={!load.overview.canBuy || !price}
+                busy={buyingId === product.id && checkout.busy}
+                onClick={() => {
+                  setBuyingId(product.id);
+                  void checkout.go((routes) =>
+                    routes.startCheckout({
+                      product: product.id,
+                      interval: "month",
+                      quantity: 1,
+                    }),
+                  );
+                }}
+              >
+                {load.overview.canBuy ? "Buy" : NOT_OPEN}
+              </Btn>
+            </div>
+          );
+        })}
+      </div>
+      <Problem>{checkout.problem}</Problem>
     </Section>
   );
 }

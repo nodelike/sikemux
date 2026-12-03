@@ -42,23 +42,43 @@ extension View {
     }
 }
 
-/// Who sent a bubble at the left, over it, with when at the line's end. Unbubbled, it is the line alone.
+struct LetterFrame<Content: View>: View {
+    @Environment(\.palette) private var palette
+    var separated = false
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        let rule = palette.ink.opacity(0.14)
+        VStack(alignment: .leading, spacing: 0) {
+            if separated {
+                Rectangle().fill(rule).frame(height: 1).padding(.bottom, 8)
+            }
+            content()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.leading, 12)
+        .padding(.vertical, 2)
+        .overlay(alignment: .leading) {
+            Rectangle().fill(rule).frame(width: 1)
+        }
+        .padding(.leading, 4)
+    }
+}
+
 struct From<Who: View, Content: View>: View {
     @Environment(\.palette) private var palette
     var at: Int?
-    var bubbled = true
+    var separated = false
     @ViewBuilder let who: () -> Who
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        if bubbled {
-            HeadOverBubble(spacing: 6) {
+        LetterFrame(separated: separated) {
+            VStack(alignment: .leading, spacing: 4) {
                 head
-                content().theirBubble(palette)
+                content()
             }
-            .sentWidth(0.86, alignment: .leading)
-        } else {
-            head.sentWidth(0.86, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -72,33 +92,5 @@ struct From<Who: View, Content: View>: View {
             }
         }
         .frame(minHeight: 22)
-    }
-}
-
-/// A line over a bubble as wide as the bubble, or as its own words when those are wider, so the time at its end sits
-/// over the bubble's edge.
-private struct HeadOverBubble: Layout {
-    var spacing: CGFloat
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let (head, bubble) = sizes(proposal, subviews)
-        return CGSize(width: max(head.width, bubble.width), height: head.height + spacing + bubble.height)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let (head, bubble) = sizes(proposal, subviews)
-        let width = max(head.width, bubble.width)
-        subviews[0].place(
-            at: bounds.origin, proposal: ProposedViewSize(width: width, height: head.height))
-        subviews[1].place(
-            at: CGPoint(x: bounds.minX, y: bounds.minY + head.height + spacing),
-            proposal: ProposedViewSize(width: bubble.width, height: bubble.height))
-    }
-
-    private func sizes(_ proposal: ProposedViewSize, _ subviews: Subviews) -> (CGSize, CGSize) {
-        let bubble = subviews[1].sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
-        let ideal = subviews[0].sizeThatFits(.unspecified)
-        let head = CGSize(width: min(ideal.width, proposal.width ?? ideal.width), height: ideal.height)
-        return (head, bubble)
     }
 }

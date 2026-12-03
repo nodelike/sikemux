@@ -43,6 +43,9 @@ pub(crate) struct Code {
     /// checkout of it by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<String>,
+    /// Earliest root commit fallback so remote URL spelling differences never miss a warm copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_commit: Option<String>,
     /// Its `origin`, which a new checkout clones from and pushes to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
@@ -122,6 +125,7 @@ pub(crate) fn package_for(cwd: &Path, uncommitted: bool) -> Result<Packed, Strin
         project,
         remote: crate::git::remote::identity_url(&repo.to_string_lossy()),
         identity: crate::git::remote::project_identity(&repo.to_string_lossy()),
+        root_commit: crate::git::remote::root_commit(&repo.to_string_lossy()),
         origin: Git::quick(&repo)
             .trimmed(&["remote", "get-url", "origin"])
             .ok()
@@ -350,11 +354,15 @@ fn projects_with(core: &Core, code: &Code) -> Vec<PathBuf> {
                 .trimmed(&["rev-parse", "--path-format=absolute", "--show-toplevel"])
                 .ok()?;
             let same = match (&code.identity, &code.remote) {
-                (Some(identity), _) => {
-                    crate::git::remote::project_identity(&repo).as_ref() == Some(identity)
+                (Some(identity), _)
+                    if crate::git::remote::project_identity(&repo).as_ref() == Some(identity) =>
+                {
+                    true
                 }
-                (None, Some(remote)) => crate::git::remote::has_remote(&repo, remote),
-                (None, None) => false,
+                (_, Some(remote)) if crate::git::remote::has_remote(&repo, remote) => true,
+                _ => code.root_commit.as_deref().is_some_and(|root| {
+                    crate::git::remote::root_commit(&repo).as_deref() == Some(root)
+                }),
             };
             same.then(|| PathBuf::from(repo))
         })
@@ -800,6 +808,7 @@ pub(crate) fn checkout(
                     let _ = Git::quick(&dir).trimmed(&["remote", "add", "origin", remote]);
                 }
             }
+            let _ = std::fs::remove_file(dir.join(".git/objects/info/alternates"));
             dir
         }
     };

@@ -16,7 +16,6 @@ import { purgeAccounts } from "../src/account/purge.ts";
 import { applyProviderEvents } from "../src/billing/apply.ts";
 import { sweepDeletedBilling } from "../src/billing/deleted.ts";
 import type { ProviderRequest } from "../src/billing/provider.ts";
-import { settleSeatPause } from "../src/billing/seat-pause.ts";
 import { StandInProvider } from "../src/billing/stand-in.ts";
 import type { Database } from "../src/db.ts";
 import { RateLimiter } from "../src/limits.ts";
@@ -218,12 +217,12 @@ async function dueForPurge(userId: string) {
 }
 
 describe("deleting an account", () => {
-  it("sets the person's own plan to end at the period's end", async () => {
-    await buy(MEMBER, "pro");
+  it("sets the person's own box to end at the period's end", async () => {
+    await buy(MEMBER, "shed");
     expect((await deleteAccount(MEMBER)).status).toBe(202);
     expect(await subscriptions()).toEqual([
       {
-        product: "pro",
+        product: "shed",
         status: "active",
         cancel_at_period_end: true,
         payer: MEMBER,
@@ -231,8 +230,8 @@ describe("deleting an account", () => {
     ]);
   });
 
-  it("ends a plan paid for on a checkout page left open while the account was deleted", async () => {
-    const pay = await checkout(MEMBER, "pro");
+  it("ends a box paid for on a checkout page left open while the account was deleted", async () => {
+    const pay = await checkout(MEMBER, "shed");
     expect((await deleteAccount(MEMBER)).status).toBe(202);
     expect((await pay()).status).toBe(303);
     expect((await subscriptions())[0]?.cancel_at_period_end).toBe(false);
@@ -241,9 +240,9 @@ describe("deleting an account", () => {
     expect((await subscriptions())[0]?.cancel_at_period_end).toBe(true);
   });
 
-  it("ends a box paid for late when the account's plan was already set to end", async () => {
-    await buy(MEMBER, "pro");
-    const pay = await checkout(MEMBER, "shed");
+  it("ends a second box paid for late when the account's first box was already set to end", async () => {
+    await buy(MEMBER, "shed");
+    const pay = await checkout(MEMBER, "shed_large");
     expect((await deleteAccount(MEMBER)).status).toBe(202);
     expect((await pay()).status).toBe(303);
 
@@ -254,13 +253,13 @@ describe("deleting an account", () => {
         row.cancel_at_period_end,
       ]),
     ).toEqual([
-      ["pro", true],
       ["shed", true],
+      ["shed_large", true],
     ]);
   });
 
-  it("cancels a lapsed plan at once, and refunds a retry of its payment that the cancel came too late for", async () => {
-    await buy(MEMBER, "pro");
+  it("cancels a lapsed subscription at once, and refunds a retry of its payment that the cancel came too late for", async () => {
+    await buy(MEMBER, "shed");
     const { rows } = await database.pool.query<{ id: string }>(
       "select provider_subscription_id as id from subscriptions",
     );
@@ -268,9 +267,9 @@ describe("deleting an account", () => {
     const failedAt = new Date(Date.now() + 60_000);
     const payment = {
       providerSubscriptionId,
-      lines: [{ product: "pro" as const, quantity: 1 }],
+      lines: [{ product: "shed" as const, quantity: 1 }],
       reason: "renewal" as const,
-      total: { amount: 800, currency: "usd" as const },
+      total: { amount: 1900, currency: "usd" as const },
     };
     await applyProviderEvents(
       database.db,
@@ -447,7 +446,7 @@ describe("deleting an account", () => {
   });
 
   it("tries the provider again later, backing off, while it cannot be reached", async () => {
-    await buy(MEMBER, "pro");
+    await buy(MEMBER, "shed");
     provider.refuseCancels = true;
     expect((await deleteAccount(MEMBER)).status).toBe(202);
     const retry = async () =>
@@ -548,14 +547,14 @@ describe("an account deleted while it joins an org", () => {
 });
 
 describe("restoring a deleted account", () => {
-  it("lets the person take back the cancel of a Pro no seat paused, renewing when its period ends", async () => {
-    await buy(MEMBER, "pro");
+  it("lets the person take back the cancel of their subscription, renewing when its period ends", async () => {
+    await buy(MEMBER, "shed");
     const before = await body(
       await as(MEMBER, "/v1/billing"),
       "BillingOverview",
     );
     const paidUntil = before.subscriptions.find(
-      (subscription) => subscription.product === "pro",
+      (subscription) => subscription.product === "shed",
     )?.currentPeriodEnd;
     expect((await deleteAccount(MEMBER)).status).toBe(202);
     expect(
@@ -566,51 +565,27 @@ describe("restoring a deleted account", () => {
       await as(MEMBER, "/v1/billing"),
       "BillingOverview",
     );
-    const pro = held.find((subscription) => subscription.product === "pro");
-    expect(pro?.cancelAtPeriodEnd).toBe(true);
+    const box = held.find((subscription) => subscription.product === "shed");
+    expect(box?.cancelAtPeriodEnd).toBe(true);
     const resumed = await as(
       MEMBER,
-      `/v1/billing/subscriptions/${pro?.id}/resume`,
+      `/v1/billing/subscriptions/${box?.id}/resume`,
       { method: "POST" },
     );
     expect(resumed.status).toBe(200);
     const taken = await body(resumed, "Subscription");
     expect(taken.cancelAtPeriodEnd).toBe(false);
-    expect(taken.seatPause).toBeUndefined();
     expect(
       Math.abs(
         Date.parse(taken.currentPeriodEnd) - Date.parse(paidUntil ?? ""),
       ),
     ).toBeLessThan(60_000);
   });
-
-  it("gives the person back the Pro their seat had paused, without their orgs", async () => {
-    await buy(MEMBER, "pro");
-    const orgId = await createOrg(3);
-    await addMember(orgId, MEMBER, "user");
-    expect((await deleteAccount(MEMBER)).status).toBe(202);
-    expect(
-      (await as(MEMBER, "/v1/account/restore", { method: "POST" })).status,
-    ).toBe(200);
-
-    const { subscriptions: held } = await body(
-      await as(MEMBER, "/v1/billing"),
-      "BillingOverview",
-    );
-    const pro = held.find((subscription) => subscription.product === "pro");
-    expect(pro).toMatchObject({
-      status: "active",
-      cancelAtPeriodEnd: false,
-      seatPause: { orgs: [] },
-    });
-    expect(pro?.seatPause?.resumesAt).toBeDefined();
-    expect(await members(orgId)).toEqual([{ user_id: OWNER, role: "owner" }]);
-  });
 });
 
 describe("purging a deleted account", () => {
   it("waits for the provider to end what is still running, then erases it with the org it was alone in", async () => {
-    await buy(OWNER, "pro");
+    await buy(OWNER, "shed");
     const orgId = await createOrg(3);
     expect((await deleteAccount(OWNER)).status).toBe(202);
     await dueForPurge(OWNER);
@@ -650,7 +625,7 @@ describe("purging a deleted account", () => {
 
 describe("the provider's events", () => {
   async function erasedSubscription() {
-    await buy(MEMBER, "pro");
+    await buy(MEMBER, "shed");
     const { subscriptions: held } = await body(
       await as(MEMBER, "/v1/billing"),
       "BillingOverview",
@@ -707,8 +682,13 @@ describe("the provider's events", () => {
   });
 
   it("ends and refunds a second plan that a checkout race let through", async () => {
-    const first = await checkout(MEMBER, "pro");
-    const second = await checkout(MEMBER, "pro");
+    const orgRes = await as(OWNER, "/v1/orgs", {
+      method: "POST",
+      json: { name: "Acme" },
+    });
+    const { id: orgId } = await body(orgRes, "Org");
+    const first = await checkout(OWNER, "team", { quantity: 1, orgId });
+    const second = await checkout(OWNER, "team", { quantity: 1, orgId });
     expect((await first()).status).toBe(303);
     expect((await second()).status).toBe(303);
 
@@ -726,406 +706,4 @@ describe("the provider's events", () => {
     );
     expect(rows.map((invoice) => invoice.status)).toEqual(["paid", "refunded"]);
   });
-});
-
-describe("cancelling a Pro a seat pauses", () => {
-  async function pro() {
-    const { rows } = await database.pool.query<{
-      id: string;
-      provider_subscription_id: string;
-      status: string;
-      cancel_at_period_end: boolean;
-      paid_left: string | null;
-      kept_seconds: number | null;
-      resumes_at: Date | null;
-    }>(
-      `select id, provider_subscription_id, status, cancel_at_period_end, paid_left::text,
-              extract(epoch from paid_left)::float8 as kept_seconds, resumes_at
-         from subscriptions where product = 'pro'`,
-    );
-    const [row] = rows;
-    if (!row) throw new Error("no Pro");
-    return row;
-  }
-
-  async function paidDaysAgo(days: number) {
-    await database.pool.query(
-      "update invoices set at = at - $1 * interval '1 day'",
-      [days],
-    );
-    await database.pool.query(
-      "update subscriptions set current_period_end = current_period_end - $1 * interval '1 day' where product = 'pro'",
-      [days],
-    );
-  }
-
-  const cancelPro = async (id: string) =>
-    as(MEMBER, `/v1/billing/subscriptions/${id}/cancel`, { method: "POST" });
-
-  async function pausing(renewsInMinutes?: number) {
-    await buy(MEMBER, "pro");
-    const orgId = await createOrg(3);
-    vi.spyOn(provider, "pause").mockResolvedValueOnce({
-      askAgainAt: new Date(Date.now() + DAY_MS),
-    });
-    await addMember(orgId, MEMBER, "user");
-    if (renewsInMinutes !== undefined)
-      await database.pool.query(
-        "update subscriptions set current_period_end = now() + $1 * interval '1 minute' where product = 'pro'",
-        [renewsInMinutes],
-      );
-    const row = await pro();
-    expect(row.paid_left).toBeNull();
-    return row;
-  }
-
-  it("B1: while the pause is under way, a cancel inside the renewal lock is refused as for any plan", async () => {
-    const row = await pausing(10);
-    expect((await cancelPro(row.id)).status).toBe(409);
-    expect((await pro()).cancel_at_period_end).toBe(false);
-  });
-
-  it("B2: while the pause is under way, a cancel goes to the provider, and the pause carries it over to end the plan", async () => {
-    const row = await pausing();
-    const cancel = vi.spyOn(provider, "cancel");
-    const refund = vi.spyOn(provider, "refund");
-    expect((await cancelPro(row.id)).status).toBe(200);
-    expect(cancel).toHaveBeenCalledWith(expect.anything(), "period_end");
-    expect(await pro()).toMatchObject({
-      cancel_at_period_end: true,
-      status: "ended",
-    });
-    const {
-      rows: [paid],
-    } = await database.pool.query<{
-      provider_payment_id: string;
-      amount: string;
-      at: Date;
-      current_period_end: Date;
-    }>(
-      `select invoices.provider_payment_id, invoices.amount, invoices.at, subscriptions.current_period_end
-         from invoices join subscriptions using (provider_subscription_id)
-        where subscriptions.product = 'pro'`,
-    );
-    if (!paid) throw new Error("no payment");
-    const share =
-      (paid.current_period_end.getTime() - Date.now()) /
-      (paid.current_period_end.getTime() - paid.at.getTime());
-    expect(refund).toHaveBeenCalledTimes(1);
-    const [payment, amount] = refund.mock.calls[0] ?? [];
-    expect(payment).toBe(paid.provider_payment_id);
-    expect(
-      Math.abs((amount ?? 0) - Number(paid.amount) * share),
-    ).toBeLessThanOrEqual(1);
-  });
-
-  for (const paymentFirst of [false, true])
-    it(`B3: a renewal charged after the cancel was lost, its ${paymentFirst ? "payment" : "new period"} heard first, is refunded in full with no refund of the kept days`, async () => {
-      const row = await pausing();
-      await paidDaysAgo(30);
-      await database.pool.query(
-        "update subscriptions set current_period_end = now() + interval '30 days', cancel_at_period_end = true, cancel_asked_at = now() - interval '1 minute' where product = 'pro'",
-      );
-      const refund = vi.spyOn(provider, "refund");
-      const renewal = () =>
-        applyProviderEvents(
-          database.db,
-          provider,
-          [
-            {
-              eventId: "evt_renewal",
-              at: new Date(),
-              type: "payment.made",
-              providerPaymentId: "pay_renewal",
-              providerSubscriptionId: row.provider_subscription_id,
-              lines: [{ product: "pro", quantity: 1 }],
-              reason: "renewal",
-              total: { amount: 800, currency: "usd" },
-              periodEnd: new Date(Date.now() + 30 * DAY_MS),
-            },
-          ],
-          log,
-        );
-      if (paymentFirst) await renewal();
-      await settleSeatPause(database.db, provider, MEMBER, log);
-      if (!paymentFirst) await renewal();
-      await settleSeatPause(database.db, provider, MEMBER, log);
-
-      expect((await pro()).status).toBe("ended");
-      expect(refund.mock.calls).toEqual([["pay_renewal"]]);
-      expect(
-        await count(
-          "select count(*)::int as n from invoices where kept_refund is not null",
-        ),
-      ).toBe(0);
-    });
-
-  it("C: a refused refund of the kept days keeps the cancel; the days run after the seat and end with no new charge", async () => {
-    await buy(MEMBER, "pro");
-    await paidDaysAgo(20);
-    const orgId = await createOrg(3);
-    await addMember(orgId, MEMBER, "user");
-    const frozen = await pro();
-    expect(frozen.paid_left).not.toBeNull();
-
-    provider.refuseRefunds = true;
-    expect((await cancelPro(frozen.id)).status).toBe(200);
-    expect(await pro()).toMatchObject({
-      cancel_at_period_end: true,
-      paid_left: frozen.paid_left,
-    });
-    expect(
-      await count(
-        "select count(*)::int as n from invoices where kept_refund_refused_at is not null",
-      ),
-    ).toBe(1);
-
-    const payments = await count("select count(*)::int as n from invoices");
-    expect(
-      (await as(MEMBER, `/v1/orgs/${orgId}/leave`, { method: "POST" })).status,
-    ).toBe(204);
-    const running = await pro();
-    expect(running.cancel_at_period_end).toBe(true);
-    expect(running.resumes_at).not.toBeNull();
-    expect(
-      provider.resumesOn(running.provider_subscription_id),
-    ).toBeUndefined();
-
-    await database.pool.query(
-      "update subscriptions set resumes_at = now() - interval '1 second' where product = 'pro'",
-    );
-    await settleSeatPause(database.db, provider, MEMBER, log);
-    expect((await pro()).status).toBe("ended");
-    expect(await count("select count(*)::int as n from invoices")).toBe(
-      payments,
-    );
-  });
-
-  it("A: a kept-days refund still waiting when the plan is found ended at the provider is dropped, and the plan ends", async () => {
-    await buy(MEMBER, "pro");
-    await paidDaysAgo(20);
-    const orgId = await createOrg(3);
-    await addMember(orgId, MEMBER, "user");
-    const frozen = await pro();
-    expect(frozen.paid_left).not.toBeNull();
-
-    provider.holdRefunds = true;
-    expect((await cancelPro(frozen.id)).status).toBe(200);
-    expect(
-      await count(
-        "select count(*)::int as n from invoices where kept_refund_check_at is not null",
-      ),
-    ).toBe(1);
-
-    vi.spyOn(provider, "keepPaused").mockResolvedValue("ended");
-    await settleSeatPause(database.db, provider, MEMBER, log);
-    expect((await pro()).status).toBe("ended");
-    expect(
-      await count(
-        "select count(*)::int as n from invoices where kept_refund is not null or kept_refund_check_at is not null",
-      ),
-    ).toBe(0);
-  });
-
-  it("C3: kept days on three payments, two refunds paid and one refused that staff then make by hand, end the plan having cut the kept days once", async () => {
-    await buy(MEMBER, "pro");
-    const { id, provider_subscription_id } = await pro();
-    const changed = await as(MEMBER, `/v1/billing/subscriptions/${id}`, {
-      method: "PATCH",
-      json: { interval: "year" },
-    });
-    expect(changed.status).toBe(200);
-    await applyProviderEvents(
-      database.db,
-      provider,
-      [
-        {
-          eventId: "evt_change",
-          at: new Date(),
-          type: "payment.made",
-          providerPaymentId: "pay_change",
-          providerSubscriptionId: provider_subscription_id,
-          lines: [{ product: "pro", quantity: 1 }],
-          reason: "change",
-          total: { amount: 500, currency: "usd" },
-        },
-      ],
-      log,
-    );
-    await paidDaysAgo(20);
-    const orgId = await createOrg(3);
-    await addMember(orgId, MEMBER, "user");
-    provider.holdRefunds = true;
-    expect((await cancelPro(id)).status).toBe(200);
-    const { rows: asked } = await database.pool.query<{
-      provider_payment_id: string;
-      kept_refund: string;
-    }>(
-      "select provider_payment_id, kept_refund from invoices where kept_refund is not null order by at, provider_payment_id",
-    );
-    expect(asked).toHaveLength(3);
-    const [first, refused, last] = asked;
-    if (!first || !refused || !last) throw new Error("no kept days");
-    await provider.answerRefund(first.provider_payment_id, false);
-    await provider.answerRefund(refused.provider_payment_id, true);
-    await provider.answerRefund(last.provider_payment_id, false);
-    const cut = await pro();
-    expect(cut.status).toBe("paused");
-
-    provider.holdRefunds = false;
-    await provider.refund(
-      refused.provider_payment_id,
-      Number(refused.kept_refund),
-    );
-    expect(await pro()).toMatchObject({
-      status: "ended",
-      paid_left: cut.paid_left,
-    });
-  });
-
-  it("N11: a plan keeping its days unrefunded ends once staff refunds made since, on an older payment, reach the kept days' share less a day, each counted once", async () => {
-    await buy(MEMBER, "pro");
-    await paidDaysAgo(40);
-    await database.pool.query(
-      "update subscriptions set current_period_end = now() + interval '10 days' where product = 'pro'",
-    );
-    const orgId = await createOrg(3);
-    await addMember(orgId, MEMBER, "user");
-    const frozen = await pro();
-    const {
-      rows: [older],
-    } = await database.pool.query<{
-      provider_payment_id: string;
-      price: string;
-      worth: number;
-    }>(
-      `select invoices.provider_payment_id, invoices.amount as price,
-              floor(invoices.amount * greatest(extract(epoch from subscriptions.paid_left) - 86400, 0)
-                / extract(epoch from subscriptions.current_period_end - (subscriptions.current_period_end - interval '1 month')))::int as worth
-         from invoices join subscriptions using (provider_subscription_id)`,
-    );
-    if (!older?.worth) throw new Error("no kept days");
-    expect(older.worth).toBeLessThan(Number(older.price));
-
-    await provider.refund(older.provider_payment_id, older.worth);
-    expect((await cancelPro(frozen.id)).status).toBe(200);
-    expect(
-      await count(
-        "select count(*)::int as n from subscriptions where kept_without_refund_at is not null",
-      ),
-    ).toBe(1);
-    expect((await pro()).status).toBe("paused");
-
-    const half = Math.ceil(older.worth / 2);
-    const refunded = (
-      eventId: string,
-      providerRefundId: string,
-      amount: number,
-    ) =>
-      applyProviderEvents(
-        database.db,
-        provider,
-        [
-          {
-            eventId,
-            at: new Date(),
-            type: "payment.refunded",
-            providerPaymentId: older.provider_payment_id,
-            providerRefundId,
-            returned: { amount, currency: "usd" },
-            chargeback: false,
-          },
-        ],
-        log,
-      );
-    await refunded("evt_half", "ref_half", half);
-    await refunded("evt_half_again", "ref_half", half);
-    expect((await pro()).status).toBe("paused");
-
-    await refunded("evt_short", "ref_short", older.worth - half - 1);
-    expect((await pro()).status).toBe("paused");
-
-    await refunded("evt_last", "ref_last", 1);
-    expect((await pro()).status).toBe("ended");
-  });
-
-  async function cancelledOnTwoPayments() {
-    await buy(MEMBER, "pro");
-    const { id } = await pro();
-    const changed = await as(MEMBER, `/v1/billing/subscriptions/${id}`, {
-      method: "PATCH",
-      json: { interval: "year" },
-    });
-    expect(changed.status).toBe(200);
-    await paidDaysAgo(20);
-    const orgId = await createOrg(3);
-    await addMember(orgId, MEMBER, "user");
-    provider.holdRefunds = true;
-    expect((await cancelPro(id)).status).toBe(200);
-    const { rows: asked } = await database.pool.query<{
-      provider_payment_id: string;
-      kept_refund: string;
-    }>(
-      "select provider_payment_id, kept_refund from invoices where kept_refund is not null order by at",
-    );
-    expect(asked).toHaveLength(2);
-    return { orgId, asked, frozen: await pro() };
-  }
-
-  for (const refusedFirst of [true, false])
-    it(`C2: kept days on two payments, one refund refused ${refusedFirst ? "before" : "after"} the other is paid, keep the refused share and end with no new charge`, async () => {
-      const {
-        orgId,
-        asked: [refused, paid],
-        frozen,
-      } = await cancelledOnTwoPayments();
-      if (!refused || !paid || !frozen.kept_seconds)
-        throw new Error("no kept days");
-      const answers = [
-        [refused.provider_payment_id, true],
-        [paid.provider_payment_id, false],
-      ] as const;
-      for (const [payment, refuse] of refusedFirst
-        ? answers
-        : [...answers].reverse())
-        await provider.answerRefund(payment, refuse);
-
-      const share =
-        Number(refused.kept_refund) /
-        (Number(refused.kept_refund) + Number(paid.kept_refund));
-      const kept = await pro();
-      expect(kept).toMatchObject({
-        status: "paused",
-        cancel_at_period_end: true,
-      });
-      expect(
-        Math.abs((kept.kept_seconds ?? 0) - frozen.kept_seconds * share),
-      ).toBeLessThan(1);
-
-      const payments = await count("select count(*)::int as n from invoices");
-      expect(
-        (await as(MEMBER, `/v1/orgs/${orgId}/leave`, { method: "POST" }))
-          .status,
-      ).toBe(204);
-      const running = await pro();
-      expect(
-        Math.abs(
-          (running.resumes_at?.getTime() ?? 0) -
-            Date.now() -
-            frozen.kept_seconds * share * 1000,
-        ),
-      ).toBeLessThan(60_000);
-
-      await database.pool.query(
-        "update subscriptions set resumes_at = now() - interval '1 second' where product = 'pro'",
-      );
-      await settleSeatPause(database.db, provider, MEMBER, log);
-      expect((await pro()).status).toBe("ended");
-      expect(
-        provider.resumesOn(running.provider_subscription_id),
-      ).toBeUndefined();
-      expect(await count("select count(*)::int as n from invoices")).toBe(
-        payments,
-      );
-    });
 });

@@ -11,7 +11,9 @@
 //! a rebase by hand, a landing and a push, a footer copied onto another commit
 //! still counts for nothing, an agent can wake one held by a stop, and a file a shell command
 //! wrote reads as the turn's uncommitted work, and a worker that ends waiting with nothing set to
-//! wake it is sent back rather than reported as done, and a land drops the merge queue's old builds.
+//! wake it is sent back rather than reported as done, and one that ends on its own background
+//! command wakes no lead, and a land drops the merge queue's old builds, and a message to a closed
+//! worker starts its turn at once.
 
 mod folded;
 
@@ -24,9 +26,10 @@ use serde_json::{json, Value};
 use sikemux_client::client::CoreClient;
 use sikemux_core::client::probe;
 use sikemux_view::chat::{ChatMessage, ChatRole};
-use sikemux_wire::protocol::ask;
+use sikemux_wire::protocol::{ask, ChatLaunch, PermissionMode};
 
 const CORE: &str = env!("CARGO_BIN_EXE_sikemux-core");
+const FAKE_CLAUDE: &str = env!("CARGO_BIN_EXE_sikemux-fake-claude");
 const FAKE_AGENT: &str = env!("CARGO_BIN_EXE_sikemux-fake-acp-agent");
 const WAIT: Duration = Duration::from_secs(90);
 
@@ -92,11 +95,18 @@ fn start_core(dir: &Path, socket: &Path) -> KilledOnDrop {
 }
 
 /// What the agent said to each message that reads `prompt`, in order. A lead's chat also holds
-/// what it says to its worker's reports, which quote the worker's own answers.
+/// what it says to its worker's reports, which quote the worker's own answers. A turn starts only
+/// at what the person sent, so a worker's message shown in it stays inside.
 fn answers<'a>(rows: &'a [ChatMessage], prompt: &'a str) -> impl Iterator<Item = String> + 'a {
-    rows.chunk_by(|_, next| next.role != ChatRole::User)
-        .filter(move |turn| folded::prompts(turn) == [prompt])
+    let sent = |row: &ChatMessage| row.role == ChatRole::User && row.letters.is_empty();
+    rows.chunk_by(move |_, next| !sent(next))
+        .filter(move |turn| folded::prompts(&turn[..1]) == [prompt])
         .map(folded::said)
+}
+
+/// What other agents sent this one.
+fn letters(rows: &[ChatMessage]) -> impl Iterator<Item = &str> {
+    (rows.iter()).flat_map(|row| row.letters.iter().map(|letter| letter.text.as_str()))
 }
 
 /// One agent's chat, which a test prompts as the person does.
@@ -453,6 +463,325 @@ async fn a_worker_that_ends_waiting_on_nothing_is_sent_back_and_its_lead_not_tol
     );
 }
 
+/// A worker's session was resumed in the mode it once ran in, YOLO, by a lead now in Normal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_worker_starts_in_no_stronger_mode_than_its_lead() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let root = sikemux_process::files::real_path(root.path()).expect("canonical");
+    let project = root.join("project");
+    std::fs::create_dir_all(root.join("home")).expect("home");
+    std::fs::create_dir(&project).expect("project");
+    let socket = root.join("core.sock");
+    let _core = start_core(&root, &socket);
+    let (app, _events) = CoreClient::connect(&socket).await.expect("connect");
+    let accounts = json!({
+        "profiles": [{
+            "id": "fake",
+            "name": "Fake",
+            "provider": "grok",
+            "accent": "#a277ff",
+            "executablePath": FAKE_AGENT,
+        }],
+    });
+    app.call("setAgentAccounts", accounts)
+        .await
+        .expect("accounts");
+    let added = json!({ "id": "widget", "name": "widget", "path": project });
+    app.call("addProject", added).await.expect("the project");
+    app.call("setAgentDefaults", json!({ "permissionMode": "bypass" }))
+        .await
+        .expect("the defaults");
+    let (lead, _) = app
+        .start_chat("grok:fake".into(), "widget".into(), None)
+        .await
+        .expect("the lead starts");
+    let mut lead = Agent::open(&socket, &lead).await;
+    let spawned = lead
+        .tool(
+            "agent.spawn",
+            json!({ "cli": "grok", "title": "Say hello", "prompt": "hello" }),
+        )
+        .await
+        .expect("a worker");
+    let worker_id = spawned["agentId"].as_str().expect("its id");
+    let mut worker = Agent::open(&socket, worker_id).await;
+    worker.chat.until_said("hello").await;
+    worker.chat.until(|chat| !chat.view.head.running).await;
+    assert_eq!(
+        worker.chat.view.head.permission_mode,
+        PermissionMode::Bypass
+    );
+    let session = (worker.chat.view.head.session_id.clone()).expect("the worker's session");
+
+    let group = root.join("home/.grok/sessions/project");
+    let kept = group.join(&session);
+    std::fs::create_dir_all(&kept).expect("the session's folder");
+    std::fs::write(group.join(".cwd"), project.to_string_lossy().as_bytes()).expect("its project");
+    let summary = json!({ "info": { "id": session, "cwd": project } });
+    std::fs::write(kept.join("summary.json"), summary.to_string()).expect("its summary");
+    let said = json!({ "type": "user", "content": "hello" });
+    std::fs::write(kept.join("chat_history.jsonl"), format!("{said}\n")).expect("its history");
+
+    lead.tool("agent.close", json!({ "agents": [spawned["name"]] }))
+        .await
+        .expect("the worker closes");
+    app.ask(ask::AcpSetPermissionMode {
+        agent_id: lead.id.clone(),
+        mode: PermissionMode::WorkspaceWrite,
+    })
+    .await
+    .expect("the lead asks from now on");
+    let resumed = lead
+        .tool(
+            "agent.spawn",
+            json!({ "resume": session, "title": "Say hello", "prompt": "hello again" }),
+        )
+        .await
+        .expect("the worker again");
+    let worker = Agent::open(&socket, resumed["agentId"].as_str().expect("its id")).await;
+    assert_eq!(
+        worker.chat.view.head.permission_mode,
+        PermissionMode::WorkspaceWrite
+    );
+}
+
+/// An OMP chat in Normal ran commands through Sikemux's tools with nobody asked, since OMP asks
+/// before its own shell only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_an_omp_chat_starts_follows_the_chats_mode() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let root = sikemux_process::files::real_path(root.path()).expect("canonical");
+    let project = root.join("project");
+    std::fs::create_dir_all(root.join("home")).expect("home");
+    std::fs::create_dir(&project).expect("project");
+    let socket = root.join("core.sock");
+    let _core = start_core(&root, &socket);
+    let (app, _events) = CoreClient::connect(&socket).await.expect("connect");
+    let added = json!({ "id": "widget", "name": "widget", "path": project });
+    app.call("addProject", added).await.expect("the project");
+    let launch: ChatLaunch = serde_json::from_value(json!({
+        "agentId": "agent-1",
+        "provider": "omp",
+        "cwd": project,
+        "program": FAKE_AGENT,
+        "args": ["acp"],
+        "env": {},
+        "mcpServers": [],
+        "resumeId": null,
+        "permissionMode": "workspace-write",
+        "model": null,
+        "modelProvider": null,
+        "effort": null,
+        "account": null,
+        "fallbacks": [],
+    }))
+    .expect("launch");
+    app.acp_start(launch).await.expect("the chat");
+    let mut agent = Agent::open(&socket, "agent-1").await;
+
+    let start = |command: &str| json!({ "command": command, "idempotencyKey": command });
+    let waiting = agent
+        .tool("process.start", start("touch started"))
+        .await
+        .expect("a run");
+    assert_eq!(waiting["status"], "awaiting-trust", "{waiting}");
+    assert!(!project.join("started").exists());
+    let ask = trust_ask(&app).await;
+    assert_eq!(ask["commands"][0]["command"], "touch started", "{ask}");
+    answer_trust(&app, &ask, true).await;
+    exists(&project.join("started")).await;
+
+    let check = json!({ "title": "t", "prompt": "p", "every": 3600, "check": "touch checked" });
+    let (refused, ()) = tokio::join!(agent.tool("trigger.add", check.clone()), async {
+        let ask = trust_ask(&app).await;
+        assert_eq!(ask["commands"][0]["command"], "touch checked", "{ask}");
+        answer_trust(&app, &ask, false).await;
+    });
+    let refused = refused.expect_err("a refusal");
+    assert!(refused.contains("did not approve"), "{refused}");
+    assert!(!project.join("checked").exists());
+
+    app.ask(ask::AcpSetPermissionMode {
+        agent_id: "agent-1".into(),
+        mode: PermissionMode::Bypass,
+    })
+    .await
+    .expect("YOLO");
+    agent
+        .tool("process.start", start("touch freely"))
+        .await
+        .expect("a run");
+    exists(&project.join("freely")).await;
+    agent.tool("trigger.add", check).await.expect("a trigger");
+    assert!(project.join("checked").exists());
+}
+
+async fn trust_ask(app: &CoreClient) -> Value {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let asks = app.call("trustAsks", Value::Null).await.expect("asks");
+        if let Some(ask) = asks.get(0) {
+            return ask.clone();
+        }
+        assert!(Instant::now() < deadline, "nobody was asked");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn answer_trust(app: &CoreClient, ask: &Value, trust: bool) {
+    let answer = json!({ "id": ask["id"], "trust": trust });
+    app.call("answerTrust", answer).await.expect("answered");
+}
+
+async fn exists(path: &Path) {
+    let deadline = Instant::now() + WAIT;
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "{} never came", path.display());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A worker ended its turn on a build left running in the background, which wakes it as it ends,
+/// and its lead was told it had finished.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_that_ends_on_its_own_background_command_does_not_wake_its_lead() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let root = sikemux_process::files::real_path(root.path()).expect("canonical");
+    let (project, claude) = (root.join("project"), root.join("claude"));
+    for dir in [&root.join("home"), &project, &claude] {
+        std::fs::create_dir_all(dir).expect("a folder");
+    }
+    std::fs::write(
+        claude.join("fake-account.json"),
+        json!({ "loggedIn": true, "authMethod": "claude.ai", "email": "qa@example.com", "subscriptionType": "max" }).to_string(),
+    )
+    .expect("an account");
+    git(&project, &["init", "--quiet", "-b", "main"]);
+    commit_file(&project, "base.txt", "base\n", "base");
+    let socket: PathBuf = root.join("core.sock");
+    let _core = start_core(&root, &socket);
+    let (app, _events) = CoreClient::connect(&socket).await.expect("connect");
+    let accounts = json!({ "profiles": [
+        { "id": "builtin-claude", "name": "Claude", "provider": "claude", "accent": "#d97757", "executablePath": FAKE_CLAUDE, "configPath": claude },
+        { "id": "fake", "name": "Fake", "provider": "omp", "accent": "#a277ff", "executablePath": FAKE_AGENT },
+    ] });
+    app.call("setAgentAccounts", accounts)
+        .await
+        .expect("accounts");
+    let added = json!({ "id": "widget", "name": "widget", "path": project });
+    app.call("addProject", added).await.expect("the project");
+    let (lead, _) = app
+        .start_chat("omp:fake".into(), "widget".into(), None)
+        .await
+        .expect("the lead starts");
+    let mut lead = Agent::open(&socket, &lead).await;
+    let spawned = lead
+        .tool(
+            "agent.spawn",
+            json!({ "cli": "claude", "title": "Render", "prompt": "hello" }),
+        )
+        .await
+        .expect("a worker");
+    let mut worker = Agent::open(&socket, spawned["agentId"].as_str().expect("its id")).await;
+    lead.chat
+        .until(|chat| letters(&chat.view.rows).any(|text| text.contains("hello")))
+        .await;
+
+    worker
+        .says("background".to_owned(), "waiting on the render")
+        .await;
+    worker.chat.until(|chat| !chat.view.head.running).await;
+    let listed = lead.tool("agent.list", json!({})).await.expect("the list");
+    assert!(listed.to_string().contains("Poll the render"), "{listed}");
+
+    let asks = "Should I render it again?";
+    worker
+        .says(format!("shell echo '{asks}'; exit #"), asks)
+        .await;
+    lead.chat
+        .until(|chat| letters(&chat.view.rows).any(|text| text.contains(asks)))
+        .await;
+    let heard: Vec<&str> = letters(&lead.chat.view.rows).collect();
+    assert!(
+        !(heard.iter()).any(|text| text.contains("waiting on the render")),
+        "{heard:#?}"
+    );
+}
+
+/// A worker's repeating check fired, its turn ended still waiting on it, and the worker was told
+/// nothing was set to wake it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_still_waiting_on_its_repeating_check_once_that_fired_is_not_sent_back() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let root = sikemux_process::files::real_path(root.path()).expect("canonical");
+    let project = root.join("project");
+    std::fs::create_dir_all(root.join("home")).expect("home");
+    std::fs::create_dir(&project).expect("project");
+    git(&project, &["init", "--quiet", "-b", "main"]);
+    commit_file(&project, "base.txt", "base\n", "base");
+    let says = root.join("says");
+    std::fs::write(&says, "busy, and a stray folder").expect("what the check says");
+    let socket: PathBuf = root.join("core.sock");
+    let _core = start_core(&root, &socket);
+    let (app, _events) = CoreClient::connect(&socket).await.expect("connect");
+    let accounts = json!({
+        "profiles": [{
+            "id": "fake",
+            "name": "Fake",
+            "provider": "omp",
+            "accent": "#a277ff",
+            "executablePath": FAKE_AGENT,
+        }],
+    });
+    app.call("setAgentAccounts", accounts)
+        .await
+        .expect("accounts");
+    let added = json!({ "id": "widget", "name": "widget", "path": project });
+    app.call("addProject", added).await.expect("the project");
+    let (lead, _) = app
+        .start_chat("omp:fake".into(), "widget".into(), None)
+        .await
+        .expect("the lead starts");
+    let mut lead = Agent::open(&socket, &lead).await;
+    let spawned = lead
+        .tool(
+            "agent.spawn",
+            json!({ "cli": "omp", "title": "Say hello", "prompt": "hello" }),
+        )
+        .await
+        .expect("a worker");
+    let worker_id = spawned["agentId"].as_str().expect("its id");
+    let mut worker = Agent::open(&socket, worker_id).await;
+    worker.chat.until_said("hello").await;
+    worker
+        .tool(
+            "trigger.add",
+            json!({
+                "title": "checkout free",
+                "prompt": "Take the pictures.",
+                "every": 60,
+                "check": format!("cat '{}'", says.display()),
+            }),
+        )
+        .await
+        .expect("the trigger");
+    std::fs::write(&says, "I'm waiting for the other run to end.").expect("what the check says");
+
+    worker.chat.until_said("for the other run to end").await;
+    worker.chat.until(|chat| !chat.view.head.running).await;
+    reads(
+        &mut lead,
+        worker_id,
+        "waiting on a repeating check: checkout free",
+    )
+    .await;
+    let heard = folded::prompts(&worker.chat.view.rows);
+    assert!(
+        !(heard.iter()).any(|prompt| prompt.contains("nothing is set to wake you")),
+        "{heard:#?}"
+    );
+}
+
 /// A file a shell command wrote is credited to its agent only once the write settles, after the
 /// turn ended, and the turn read "done, no changes" for good.
 #[tokio::test(flavor = "multi_thread")]
@@ -610,6 +939,12 @@ async fn a_land_trims_the_merge_queues_old_builds_and_keeps_the_newest() {
     std::fs::create_dir(&project).expect("project");
     git(&project, &["init", "--quiet", "-b", "main"]);
     commit_file(&project, ".gitignore", "/target\n", "base");
+    commit_file(
+        &project,
+        "sikemux.json",
+        r#"{"version":1,"landChecks":[{"label":"noop","command":"true","when":["*.txt"]}]}"#,
+        "land check",
+    );
 
     let socket: PathBuf = root.join("core.sock");
     let _core = start_core(&root, &socket);
@@ -710,4 +1045,87 @@ async fn a_land_trims_the_merge_queues_old_builds_and_keeps_the_newest() {
         ]
     );
     assert_eq!(left(".fingerprint"), ["widget-a", "widget-b", "widget-c"]);
+}
+
+/// A lead's message to its closed worker reopens it and starts its turn at once: the reopen is no
+/// turn the worker needs to rest after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_to_a_closed_agent_starts_its_turn_at_once() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let root = sikemux_process::files::real_path(root.path()).expect("canonical");
+    let project = root.join("project");
+    std::fs::create_dir_all(root.join("home")).expect("home");
+    std::fs::create_dir(&project).expect("project");
+    let socket: PathBuf = root.join("core.sock");
+    let mut stopping = start_core(&root, &socket);
+    let (app, _events) = CoreClient::connect(&socket).await.expect("connect");
+    let accounts = json!({
+        "profiles": [{
+            "id": "fake",
+            "name": "Fake",
+            "provider": "omp",
+            "accent": "#a277ff",
+            "executablePath": FAKE_AGENT,
+        }],
+    });
+    app.call("setAgentAccounts", accounts)
+        .await
+        .expect("accounts");
+    let added = json!({ "id": "widget", "name": "widget", "path": project });
+    app.call("addProject", added).await.expect("the project");
+    let (lead_id, _) = app
+        .start_chat("omp:fake".into(), "widget".into(), None)
+        .await
+        .expect("the lead starts");
+    let mut lead = Agent::open(&socket, &lead_id).await;
+    let spawned = lead
+        .tool(
+            "agent.spawn",
+            json!({ "cli": "omp", "title": "Say hello", "prompt": "hello" }),
+        )
+        .await
+        .expect("a worker");
+    let closed = spawned["agentId"].as_str().expect("its id").to_owned();
+    let mut worker = Agent::open(&socket, &closed).await;
+    worker.chat.until_said("hello").await;
+    worker.chat.until(|chat| !chat.view.head.running).await;
+    app.call("closeChat", json!({ "agentId": closed }))
+        .await
+        .expect("close");
+    let workspace = root.join("data").join("workspace.json");
+    let deadline = Instant::now() + WAIT;
+    let open = |saved: String| {
+        let saved: Value = serde_json::from_str(&saved).unwrap_or_default();
+        (saved["agents"].as_array().into_iter().flatten()).any(|agent| agent["id"] == closed)
+    };
+    while std::fs::read_to_string(&workspace).is_ok_and(open) {
+        assert!(Instant::now() < deadline, "the close was never saved");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    drop((lead, worker));
+    let _ = app.ask(ask::Shutdown { stop_all: true }).await;
+    stopping.0.wait().expect("the core stops");
+    drop(app);
+
+    let _core = start_core(&root, &socket);
+    let (app, _events) = CoreClient::connect(&socket).await.expect("connect");
+    app.ask(ask::RegisterWindow).await.expect("the window");
+    let mut lead = Agent::open(&socket, &lead_id).await;
+    let sent = Instant::now();
+    let answer = lead
+        .tool(
+            "agent.send",
+            json!({ "to": closed, "text": "pick this up" }),
+        )
+        .await
+        .expect("the message");
+    assert_eq!(answer["delivery"], "reopened", "{answer}");
+    let mut reopened = Agent::open(&socket, &closed).await;
+    reopened.chat.until_said("pick this up").await;
+    let took = sent.elapsed();
+    assert!(
+        took < Duration::from_secs(10),
+        "its turn started {took:?} after the send"
+    );
 }

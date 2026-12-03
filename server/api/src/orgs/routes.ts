@@ -9,6 +9,7 @@ import type {
   OrgMemberList,
   OrgRole,
 } from "@sikemux/protocol";
+import { avatarSeed } from "@sikemux/protocol/avatar";
 import type { Context } from "hono";
 import { Hono } from "hono";
 import { sql, type Kysely, type Selectable } from "kysely";
@@ -17,8 +18,8 @@ import type { Services } from "../app.ts";
 import { audit } from "../audit.ts";
 import type { Person } from "../account/clerk.ts";
 import { dropSeatProofs } from "../account/proofs.ts";
+import { isStaff } from "../account/staff.ts";
 import { holdStanding, requireIdentity, type AuthEnv } from "../auth.ts";
-import { requireBillingAccess } from "../billing/access.ts";
 import { makeDueCalls } from "../billing/calls.ts";
 import { payerLeft } from "../billing/payer.ts";
 import {
@@ -28,8 +29,10 @@ import {
   seatLimit,
   seatsHeld,
 } from "../billing/seats.ts";
+import { PREVIEW_SEATS, requireTeam } from "../billing/team.ts";
 import type { Tables } from "../db.ts";
 import {
+  ApiFailure,
   badRequest,
   conflict,
   forbidden,
@@ -41,6 +44,7 @@ import { clientAddress, limit, perUser } from "../limits.ts";
 import { dropUnshared } from "../orgvault/projects.ts";
 import { domainRoutes } from "./domains.ts";
 import { auditRoutes } from "./log.ts";
+import { normalizeInviteEmail } from "./mail.ts";
 import { policyRoutes } from "./policy.ts";
 import { manages } from "./roles.ts";
 import {
@@ -49,10 +53,13 @@ import {
   inviteTokenHash,
   memberOf,
   membership,
+  membersOf,
+  orgBodies,
   orgBody,
   orgIdOf,
   peopleNamer,
   requireRole,
+  requireTeamPlan,
   orgsChanged,
   seatsChanged,
 } from "./shared.ts";
@@ -73,6 +80,10 @@ function inviteBody(
   return {
     id: invite.id,
     role: invite.role,
+    ...(invite.email !== null ? { email: invite.email } : {}),
+    ...(invite.sent_at !== null
+      ? { sentAt: invite.sent_at.toISOString() }
+      : {}),
     invitedBy: named.get(invite.invited_by)?.name ?? null,
     createdAt: invite.created_at.toISOString(),
     expiresAt: invite.expires_at.toISOString(),
@@ -92,6 +103,7 @@ function memberBody(
     role: member.role,
     name: named.get(member.user_id)?.name ?? null,
     imageUrl: named.get(member.user_id)?.imageUrl ?? null,
+    avatarSeed: avatarSeed(member.user_id),
     joinedAt: member.joined_at.toISOString(),
     you: member.user_id === caller,
   };
@@ -108,13 +120,19 @@ async function keepAnOwner(
     throw conflict(message);
 }
 
-async function membersOf(db: Kysely<Tables>, orgId: string) {
-  const rows = await db
-    .selectFrom("org_users")
-    .select("user_id")
-    .where("org_id", "=", orgId)
-    .execute();
-  return rows.map((row) => row.user_id);
+/** Staff may make as many as their tests take. */
+async function refuseSecondPreview(db: Kysely<Tables>, userId: string) {
+  if (await isStaff(db, userId)) return;
+  const made = await db
+    .selectFrom("orgs")
+    .select("name")
+    .where("created_by", "=", userId)
+    .where("preview_seats", "is not", null)
+    .executeTakeFirst();
+  if (made)
+    throw conflict(
+      `The preview gives each person one org, and you made ${made.name}.`,
+    );
 }
 
 /** Names an invite's org for a page whose reader has not signed in yet; any link that would not join answers alike. */
@@ -150,6 +168,7 @@ export function orgRoutes({
   appOrigin,
   billing: { live, provider },
   txtRecords,
+  inviteMail,
 }: Pick<
   Services,
   | "database"
@@ -159,6 +178,7 @@ export function orgRoutes({
   | "appOrigin"
   | "billing"
   | "txtRecords"
+  | "inviteMail"
 >) {
   const people = peopleNamer(clerk);
 
@@ -168,15 +188,20 @@ export function orgRoutes({
 
   return new Hono<AuthEnv>()
     .use(requireIdentity(verifier, db))
-    .use(requireBillingAccess(db, live))
+    .use(requireTeam(db, live))
     .post("/", perUser(limiter, "create-org", 10), async (c) => {
       const { userId } = c.get("identity");
       const { name } = await readBody(c, "OrgCreate");
       const org = await db.transaction().execute(async (trx) => {
-        await holdStanding(trx, userId);
+        await holdStanding(trx, userId, { exclusive: true });
+        if (!live) await refuseSecondPreview(trx, userId);
         const created = await trx
           .insertInto("orgs")
-          .values({ name: orgName(name), created_by: userId })
+          .values({
+            name: orgName(name),
+            created_by: userId,
+            preview_seats: live ? null : PREVIEW_SEATS,
+          })
           .returningAll()
           .executeTakeFirstOrThrow();
         await trx
@@ -207,9 +232,7 @@ export function orgRoutes({
         .orderBy("orgs.id")
         .execute();
       const body: OrgList = {
-        orgs: await Promise.all(
-          rows.map(({ role, ...org }) => orgBody(db, org, role)),
-        ),
+        orgs: await orgBodies(db, rows),
       };
       return c.json(body);
     })
@@ -262,19 +285,29 @@ export function orgRoutes({
       const { userId } = c.get("identity");
       const orgId = orgIdOf(c);
       const { name } = await readBody(c, "OrgRename");
-      const { org, role } = await membership(db, orgId, userId);
-      requireRole(role, ["owner", "admin"]);
-      const renamed = await db.transaction().execute(async (trx) => {
-        const row = await trx
+      const to = orgName(name);
+      const { org, role } = await db.transaction().execute(async (trx) => {
+        const member = await membership(trx, orgId, userId, { lock: true });
+        requireRole(member.role, ["owner", "admin"]);
+        await requireTeamPlan(trx, orgId);
+        if (member.org.name === to) return member;
+        const renamed = await trx
           .updateTable("orgs")
-          .set({ name: orgName(name) })
-          .where("id", "=", org.id)
+          .set({ name: to })
+          .where("id", "=", orgId)
           .returningAll()
           .executeTakeFirstOrThrow();
-        await orgsChanged(trx, await membersOf(trx, org.id));
-        return row;
+        await audit(trx, {
+          userId,
+          actor: `user:${userId}`,
+          action: "org.renamed",
+          subject: orgId,
+          detail: { name: to, previousName: member.org.name },
+        });
+        await orgsChanged(trx, await membersOf(trx, orgId));
+        return { org: renamed, role: member.role };
       });
-      return c.json(await orgBody(db, renamed, role));
+      return c.json(await orgBody(db, org, role));
     })
     .delete("/:orgId", perUser(limiter, "delete-org", 10), async (c) => {
       const { userId } = c.get("identity");
@@ -417,6 +450,7 @@ export function orgRoutes({
             detail: { role: current },
           });
           await seatsChanged(trx, [target]);
+          await orgsChanged(trx, await membersOf(trx, orgId));
         });
         await callProvider(c);
         c.get("log").info({ orgId }, "removed an org member");
@@ -450,6 +484,7 @@ export function orgRoutes({
           detail: { role },
         });
         await seatsChanged(trx, [userId]);
+        await orgsChanged(trx, await membersOf(trx, orgId));
       });
       await callProvider(c);
       c.get("log").info({ orgId }, "left an org");
@@ -461,44 +496,110 @@ export function orgRoutes({
       async (c) => {
         const { userId } = c.get("identity");
         const orgId = orgIdOf(c);
-        const { role: invited } = await readBody(c, "OrgInviteCreate");
+        const { role: invited, email: rawEmail } = await readBody(
+          c,
+          "OrgInviteCreate",
+        );
+        const email =
+          rawEmail !== undefined ? normalizeInviteEmail(rawEmail) : null;
+        if (email !== null && !inviteMail)
+          throw new ApiFailure(
+            503,
+            "unavailable",
+            "Email invites are not configured",
+          );
         const token = randomBytes(32).toString("base64url");
-        const invite = await db.transaction().execute(async (trx) => {
-          const { role } = await membership(trx, orgId, userId, {
-            lock: true,
+        const { invite, orgName: targetOrgName } = await db
+          .transaction()
+          .execute(async (trx) => {
+            const { org, role } = await membership(trx, orgId, userId, {
+              lock: true,
+            });
+            requireRole(role, ["owner", "admin"]);
+            if (!manages(role, invited))
+              throw forbidden("Only an owner may invite an owner.");
+            if (email !== null) {
+              const duplicate = await openInvites(trx, orgId)
+                .select("id")
+                .where("email", "=", email)
+                .executeTakeFirst();
+              if (duplicate)
+                throw conflict(
+                  "There is already a pending invite for that email address.",
+                );
+            }
+            if ((await seatsHeld(trx, orgId)) >= (await seatLimit(trx, orgId)))
+              throw conflict(
+                "Every seat is held by a member or a pending invite; add seats to the Team plan first.",
+              );
+            const created = await trx
+              .insertInto("org_invites")
+              .values({
+                org_id: orgId,
+                role: invited,
+                email,
+                sent_at: email !== null ? sql<Date>`now()` : null,
+                token_hash: inviteTokenHash(token),
+                invited_by: userId,
+                expires_at: sql<Date>`now() + make_interval(days => ${INVITE_DAYS})`,
+              })
+              .returningAll()
+              .executeTakeFirstOrThrow();
+            if (email === null) {
+              await audit(trx, {
+                userId,
+                actor: `user:${userId}`,
+                action: "org.invite_created",
+                subject: orgId,
+                detail: { inviteId: created.id, role: invited },
+              });
+            }
+            return { invite: created, orgName: org.name };
           });
-          requireRole(role, ["owner", "admin"]);
-          if (!manages(role, invited))
-            throw forbidden("Only an owner may invite an owner.");
-          if ((await seatsHeld(trx, orgId)) >= (await seatLimit(trx, orgId)))
-            throw conflict(
-              "Every seat is held by a member or a pending invite; add seats to the Team plan first.",
+        const named = await people(c, [userId]);
+        const link = `${appOrigin}/orgs/join#${token}`;
+        if (email !== null && inviteMail) {
+          try {
+            await inviteMail.sendInvite(
+              {
+                to: email,
+                orgName: targetOrgName,
+                invitedBy: named.get(userId)?.name ?? null,
+                role: invited,
+                expiresAt: invite.expires_at,
+                link,
+              },
+              c.get("log"),
             );
-          const created = await trx
-            .insertInto("org_invites")
-            .values({
-              org_id: orgId,
-              role: invited,
-              token_hash: inviteTokenHash(token),
-              invited_by: userId,
-              expires_at: sql<Date>`now() + make_interval(days => ${INVITE_DAYS})`,
-            })
-            .returningAll()
-            .executeTakeFirstOrThrow();
-          await audit(trx, {
+          } catch (error) {
+            await db
+              .deleteFrom("org_invites")
+              .where("id", "=", invite.id)
+              .where("accepted_at", "is", null)
+              .execute()
+              .catch((cleanupError: unknown) =>
+                c
+                  .get("log")
+                  .error(
+                    { err: cleanupError, orgId, inviteId: invite.id },
+                    "failed to roll back unsent org invite",
+                  ),
+              );
+            throw error;
+          }
+          await audit(db, {
             userId,
             actor: `user:${userId}`,
             action: "org.invite_created",
             subject: orgId,
-            detail: { inviteId: created.id, role: invited },
+            detail: { inviteId: invite.id, role: invited },
           });
-          return created;
-        });
+        }
         c.get("log").info({ orgId, inviteId: invite.id }, "invited to an org");
         const body: OrgInviteCreated = {
-          invite: inviteBody(invite, await people(c, [userId])),
+          invite: inviteBody(invite, named),
           token,
-          link: `${appOrigin}/orgs/join#${token}`,
+          link,
         };
         return c.json(body, 201);
       },
@@ -521,6 +622,114 @@ export function orgRoutes({
       };
       return c.json(body);
     })
+    .post(
+      "/:orgId/invites/:inviteId/resend",
+      perUser(limiter, "resend-org-invite", 10),
+      async (c) => {
+        const { userId } = c.get("identity");
+        const orgId = orgIdOf(c);
+        const inviteId = idParam(
+          c,
+          "inviteId",
+          "The org has no pending invite with that id.",
+        );
+        if (!inviteMail)
+          throw new ApiFailure(
+            503,
+            "unavailable",
+            "Email invites are not configured",
+          );
+        const token = randomBytes(32).toString("base64url");
+        const newHash = inviteTokenHash(token);
+        const {
+          updated,
+          previous,
+          orgName: targetOrgName,
+          email,
+        } = await db.transaction().execute(async (trx) => {
+          const { org, role } = await membership(trx, orgId, userId, {
+            lock: true,
+          });
+          requireRole(role, ["owner", "admin"]);
+          const existing = await openInvites(trx, orgId)
+            .selectAll()
+            .where("id", "=", inviteId)
+            .executeTakeFirst();
+          if (!existing)
+            throw notFound("The org has no pending invite with that id.");
+          if (!manages(role, existing.role))
+            throw forbidden(
+              "Only an owner may resend an invite to be an owner.",
+            );
+          if (existing.email === null)
+            throw badRequest("Only email invites can be resent.");
+          const refreshed = await trx
+            .updateTable("org_invites")
+            .set({
+              token_hash: newHash,
+              sent_at: sql<Date>`now()`,
+              expires_at: sql<Date>`now() + make_interval(days => ${INVITE_DAYS})`,
+            })
+            .where("id", "=", inviteId)
+            .returningAll()
+            .executeTakeFirstOrThrow();
+          return {
+            updated: refreshed,
+            previous: {
+              token_hash: existing.token_hash,
+              sent_at: existing.sent_at,
+              expires_at: existing.expires_at,
+            },
+            orgName: org.name,
+            email: existing.email,
+          };
+        });
+        const named = await people(c, [
+          ...new Set([updated.invited_by, userId]),
+        ]);
+        const link = `${appOrigin}/orgs/join#${token}`;
+        try {
+          await inviteMail.sendInvite(
+            {
+              to: email,
+              orgName: targetOrgName,
+              invitedBy:
+                named.get(userId)?.name ??
+                named.get(updated.invited_by)?.name ??
+                null,
+              role: updated.role,
+              expiresAt: updated.expires_at,
+              link,
+            },
+            c.get("log"),
+          );
+        } catch (error) {
+          await db
+            .updateTable("org_invites")
+            .set(previous)
+            .where("id", "=", inviteId)
+            .where("token_hash", "=", newHash)
+            .where("accepted_at", "is", null)
+            .execute()
+            .catch((cleanupError: unknown) =>
+              c
+                .get("log")
+                .error(
+                  { err: cleanupError, orgId, inviteId },
+                  "failed to restore org invite after resend failure",
+                ),
+            );
+          throw error;
+        }
+        c.get("log").info({ orgId, inviteId }, "resent an org invite");
+        const body: OrgInviteCreated = {
+          invite: inviteBody(updated, named),
+          token,
+          link,
+        };
+        return c.json(body);
+      },
+    )
     .delete(
       "/:orgId/invites/:inviteId",
       perUser(limiter, "revoke-org-invite", 30),

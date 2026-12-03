@@ -1,6 +1,6 @@
 import pg from "pg";
 
-import { EVENTS_CHANNEL } from "../events/log.ts";
+import { EVENTS_CHANNEL, UPDATES_CHANNEL } from "../events/log.ts";
 import type { Logger } from "../log.ts";
 
 export interface Listener {
@@ -26,6 +26,7 @@ export function listenForEvents(
   log: Logger,
   onEvent: (userId: string) => void,
   onReconnect: () => void,
+  onUpdates?: () => void,
 ): Listener {
   let client: pg.Client | undefined;
   let closed = false;
@@ -41,6 +42,7 @@ export function listenForEvents(
     next.on("notification", (note) => {
       if (note.channel === EVENTS_CHANNEL && note.payload)
         onEvent(note.payload);
+      else if (note.channel === UPDATES_CHANNEL) onUpdates?.();
     });
     next.on("error", (error) => {
       log.warn({ err: error }, "the event listener's connection failed");
@@ -51,6 +53,7 @@ export function listenForEvents(
     try {
       await next.connect();
       await next.query(`listen ${EVENTS_CHANNEL}`);
+      await next.query(`listen ${UPDATES_CHANNEL}`);
     } catch (error) {
       log.warn({ err: error }, "the event listener could not connect");
       lost(next);

@@ -254,6 +254,13 @@ impl Session {
         self.killed.load(Ordering::Acquire)
     }
 
+    pub fn mark_killed(&self) {
+        self.killed.store(true, Ordering::Release);
+        if let Some(agent) = self.agent.as_ref() {
+            agent.silence();
+        }
+    }
+
     pub fn exit_reported(&self) -> bool {
         self.exit_reported.load(Ordering::Acquire)
     }
@@ -312,7 +319,7 @@ impl Session {
             .locked()
             .shell
             .as_ref()
-            .and_then(|shell| shell.snapshot().cwd);
+            .and_then(|shell| shell.cwd().map(str::to_owned));
         reported
             .or_else(|| self.owner.project.clone())
             .map(PathBuf::from)
@@ -769,6 +776,7 @@ pub fn report_exit(core: &Core, session: &Session, status: Option<&ExitStatus>) 
         signal: signal.clone(),
     });
     session.exited.store(true, Ordering::Release);
+    core.idle_wake().notify_one();
     for waiter in std::mem::take(&mut *session.line_waiters.locked()) {
         let _ = waiter.found.send(None);
     }
@@ -1270,10 +1278,7 @@ pub fn kill(core: &Core, session: &Session) {
         session.stop_reader.notify_one();
         return;
     }
-    session.killed.store(true, Ordering::Release);
-    if let Some(agent) = session.agent.as_ref() {
-        agent.silence();
-    }
+    session.mark_killed();
     let status = {
         let mut child = session.child.locked();
         let force_task_tree = sikemux_pty::task::task_process_needs_force_backstop(

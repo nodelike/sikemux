@@ -13,10 +13,22 @@ const SETTLE_POLL: Duration = Duration::from_millis(50);
 impl BrowserManager {
     /// The size the tab's page should lay out at now, in CSS pixels.
     pub fn layout_size(&self, agent_id: &str, tab_id: &str) -> Option<(f64, f64)> {
+        let projected_desk = self.projected_to(tab_id);
         let agents = self.agents.locked();
         let agent = agents.get(agent_id)?;
         agent.views.get(tab_id)?;
-        Some(agent.layout_of(tab_id).page_size())
+        let layout = match projected_desk.as_deref() {
+            Some(target) => {
+                let desk = agents.get(target);
+                let shown = desk.is_some_and(|d| d.active_projected.as_deref() == Some(tab_id))
+                    && !agent.strip.revealing.contains_key(tab_id);
+                let bounds = desk.and_then(|d| d.bounds.as_ref()).filter(|_| shown);
+                let seen = desk.and_then(|d| d.seen).unwrap_or((1200.0, 800.0));
+                crate::viewport::layout(bounds, agent.viewports.get(tab_id).copied(), seen)
+            }
+            None => agent.layout_of(tab_id),
+        };
+        Some(layout.page_size())
     }
 
     /// Waits until the page itself reports the size it should lay out at, and

@@ -8,18 +8,19 @@ use std::time::Duration;
 
 use sikemux_wire::pty::shell_protocol::ShellMetadataSnapshot;
 use sikemux_wire::terminal::{FindResult, GridPoint};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::local::Split;
 
 use sikemux_wire::protocol::{
-    ask, ask::Ask, decode_grid, decode_lines, decode_snapshot, device_view_json, encode_control,
-    encode_input, read_frame, AllowedDevice, BuildIdentity, CallId, ChatAttachment, ChatLaunch,
-    ChatStart, ClientMessage, DeviceAccess, ErrorKind, Event, FrameKind, LaunchIdentity,
-    RemoteStatus, Request, RequestId, Response, ServerMessage, SessionId, SpawnTarget, StreamId,
-    WindowAnswer, WindowCall, MAX_FRAME_BYTES, OLDEST_PROTOCOL_VERSION, PROTOCOL, PROTOCOL_VERSION,
+    ask, ask::Ask, compress_frame, decode_grid, decode_lines, decode_snapshot, device_view_json,
+    encode_control, encode_input, read_frame, read_frame_with, AllowedDevice, BuildIdentity,
+    CallId, ChatAttachment, ChatLaunch, ChatStart, ClientMessage, DeviceAccess, ErrorKind, Event,
+    FrameCompression, FrameKind, LaunchIdentity, RemoteStatus, Request, RequestId, Response,
+    ServerMessage, SessionId, SpawnTarget, StreamId, WindowAnswer, WindowCall, MAX_FRAME_BYTES,
+    OLDEST_PROTOCOL_VERSION, PROTOCOL, PROTOCOL_VERSION,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -66,6 +67,7 @@ pub struct CoreHello {
     pub pid: u32,
     pub version: u32,
     pub build: BuildIdentity,
+    pub compression: FrameCompression,
 }
 
 #[derive(Debug)]
@@ -95,6 +97,11 @@ pub trait EventSink: Send + Sync + 'static {
     /// What this client shows of the host, as the core's JSON, so fields and values newer than
     /// this client still reach whoever reads it.
     fn device_view(&self, _view_json: &str) {}
+    /// What changed in a chat, with `changes_json` kept as raw JSON from the wire.
+    /// Return `true` when handled; returning `false` falls back to [`Self::event`].
+    fn chat_event(&self, _agent_id: &str, _seq: u64, _changes_json: &str) -> bool {
+        false
+    }
     /// The core asks the registered window to do something. Answer with
     /// [`CoreClient::answer_window`].
     fn window_call(&self, _call_id: CallId, _call: WindowCall) {}
@@ -121,7 +128,23 @@ pub enum Reply {
     Lines(Vec<u8>),
 }
 
-type Waiter = Box<dyn FnOnce(Result<Reply, ClientError>) + Send>;
+type ParsedWaiter = Box<dyn FnOnce(Result<Reply, ClientError>) + Send>;
+type RawWaiter = Box<dyn FnOnce(Result<Vec<u8>, ClientError>) + Send>;
+
+enum Waiter {
+    Parsed(ParsedWaiter),
+    Raw(RawWaiter),
+}
+
+impl Waiter {
+    fn fail(self, error: ClientError) {
+        match self {
+            Self::Parsed(cb) => cb(Err(error)),
+            Self::Raw(cb) => cb(Err(error)),
+        }
+    }
+}
+
 type Pending = Arc<Mutex<Option<HashMap<RequestId, Waiter>>>>;
 
 /// Room for the request and session ids in front of the bytes of a write.
@@ -150,10 +173,15 @@ pub fn hello_reply(message: ServerMessage) -> Result<CoreHello, ClientError> {
             version,
             pid,
             build,
+            compress,
         } if protocol == PROTOCOL => Ok(CoreHello {
             pid,
             version,
             build,
+            compression: compress
+                .as_deref()
+                .and_then(FrameCompression::parse)
+                .unwrap_or(FrameCompression::None),
         }),
         ServerMessage::HelloRejected {
             version,
@@ -176,16 +204,18 @@ pub fn hello_frame() -> Result<Vec<u8>, ClientError> {
         protocol: PROTOCOL.into(),
         version: PROTOCOL_VERSION,
         newest: None,
+        compress: Vec::new(),
     })?)
 }
 
 /// A device and a core on another machine update apart, so a device offers
-/// every version it speaks.
-fn device_hello_frame() -> Result<Vec<u8>, ClientError> {
+/// every version it speaks and negotiates frame compression.
+pub(crate) fn device_hello_frame() -> Result<Vec<u8>, ClientError> {
     Ok(encode_control(&ClientMessage::Hello {
         protocol: PROTOCOL.into(),
         version: OLDEST_PROTOCOL_VERSION,
         newest: Some(PROTOCOL_VERSION),
+        compress: FrameCompression::offered(),
     })?)
 }
 
@@ -221,7 +251,7 @@ fn fail_pending(pending: &Pending) {
         .and_then(|mut pending| pending.take())
         .unwrap_or_default();
     for (_, waiter) in waiters {
-        waiter(Err(ClientError::Disconnected));
+        waiter.fail(ClientError::Disconnected);
     }
 }
 
@@ -261,14 +291,36 @@ impl CoreClient {
         Self::open(read_half, write_half, sink, device_hello_frame()?).await
     }
 
+    /// Finishes opening a device session whose `Hello` frame was already
+    /// written on `write_half` (for QUIC 0-RTT).
+    pub(crate) async fn finish_device_handshake(
+        read_half: impl AsyncRead + Send + Unpin + 'static,
+        write_half: impl AsyncWrite + Send + Unpin + 'static,
+        sink: Arc<dyn EventSink>,
+    ) -> Result<Self, ClientError> {
+        let reader = BufReader::with_capacity(256 * 1024, read_half);
+        let writer = BufWriter::with_capacity(64 * 1024, write_half);
+        Self::complete_open(reader, writer, sink).await
+    }
+
     async fn open(
         read_half: impl AsyncRead + Send + Unpin + 'static,
-        mut write_half: impl AsyncWrite + Send + Unpin + 'static,
+        write_half: impl AsyncWrite + Send + Unpin + 'static,
         sink: Arc<dyn EventSink>,
         hello: Vec<u8>,
     ) -> Result<Self, ClientError> {
-        let mut reader = BufReader::with_capacity(256 * 1024, read_half);
-        write_half.write_all(&hello).await?;
+        let reader = BufReader::with_capacity(256 * 1024, read_half);
+        let mut writer = BufWriter::with_capacity(64 * 1024, write_half);
+        writer.write_all(&hello).await?;
+        writer.flush().await?;
+        Self::complete_open(reader, writer, sink).await
+    }
+
+    async fn complete_open(
+        mut reader: BufReader<impl AsyncRead + Send + Unpin + 'static>,
+        mut writer: BufWriter<impl AsyncWrite + Send + Unpin + 'static>,
+        sink: Arc<dyn EventSink>,
+    ) -> Result<Self, ClientError> {
         let frame = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut reader))
             .await
             .map_err(|_| ClientError::Handshake("timed out".into()))??
@@ -277,6 +329,7 @@ impl CoreClient {
             return Err(ClientError::Handshake("unexpected frame".into()));
         }
         let hello = hello_reply(serde_json::from_slice(&frame.payload)?)?;
+        let compression = hello.compression;
 
         let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
         let (outgoing, mut outgoing_queue) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -284,15 +337,31 @@ impl CoreClient {
         // reaches the core.
         tokio::spawn(async move {
             while let Some(frame) = outgoing_queue.recv().await {
-                if write_half.write_all(&frame).await.is_err() {
+                if writer
+                    .write_all(&compress_frame(compression, &frame))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                while let Ok(frame) = outgoing_queue.try_recv() {
+                    if writer
+                        .write_all(&compress_frame(compression, &frame))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                if writer.flush().await.is_err() {
                     return;
                 }
             }
-            let _ = write_half.shutdown().await;
+            let _ = writer.shutdown().await;
         });
         let reader_pending = pending.clone();
         let reader = tokio::spawn(async move {
-            while let Ok(Some(frame)) = read_frame(&mut reader).await {
+            while let Ok(Some(frame)) = read_frame_with(&mut reader, compression).await {
                 dispatch(frame, &reader_pending, sink.as_ref());
             }
             fail_pending(&reader_pending);
@@ -353,15 +422,99 @@ impl CoreClient {
         T: Send + 'static,
         F: FnOnce(Result<Reply, ClientError>) -> T + Send + 'static,
     {
+        struct CancelGuard {
+            pending: Pending,
+            request_id: RequestId,
+            armed: bool,
+        }
+        impl CancelGuard {
+            fn disarm(&mut self) {
+                self.armed = false;
+            }
+        }
+        impl Drop for CancelGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    if let Ok(mut pending) = self.pending.lock() {
+                        if let Some(pending) = pending.as_mut() {
+                            pending.remove(&self.request_id);
+                        }
+                    }
+                }
+            }
+        }
         let (sender, receiver) = oneshot::channel();
         self.queue(
             request_id,
             frame,
-            Box::new(move |reply| {
+            Waiter::Parsed(Box::new(move |reply| {
                 let _ = sender.send(on_reply(reply));
-            }),
+            })),
         )?;
-        Ok(async move { receiver.await.map_err(|_| ClientError::Disconnected) })
+        let mut guard = CancelGuard {
+            pending: self.pending.clone(),
+            request_id,
+            armed: true,
+        };
+        Ok(async move {
+            let result = receiver.await.map_err(|_| ClientError::Disconnected);
+            guard.disarm();
+            result
+        })
+    }
+
+    /// Sends a request now and resolves with the raw JSON bytes of the
+    /// `ServerMessage::Response` control frame, skipping `serde_json::Value`
+    /// materialization on the reader task.
+    pub fn submit_raw(
+        &self,
+        request: Request,
+    ) -> Result<impl Future<Output = Result<Vec<u8>, ClientError>> + Send + 'static, ClientError>
+    {
+        struct CancelGuard {
+            pending: Pending,
+            request_id: RequestId,
+            armed: bool,
+        }
+        impl CancelGuard {
+            fn disarm(&mut self) {
+                self.armed = false;
+            }
+        }
+        impl Drop for CancelGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    if let Ok(mut pending) = self.pending.lock() {
+                        if let Some(pending) = pending.as_mut() {
+                            pending.remove(&self.request_id);
+                        }
+                    }
+                }
+            }
+        }
+        let request_id = self.next_request.fetch_add(1, Ordering::Relaxed);
+        let frame = encode_control(&ClientMessage::Request {
+            request_id,
+            request,
+        })?;
+        let (sender, receiver) = oneshot::channel();
+        self.queue(
+            request_id,
+            frame,
+            Waiter::Raw(Box::new(move |reply| {
+                let _ = sender.send(reply);
+            })),
+        )?;
+        let mut guard = CancelGuard {
+            pending: self.pending.clone(),
+            request_id,
+            armed: true,
+        };
+        Ok(async move {
+            let result = receiver.await.map_err(|_| ClientError::Disconnected)?;
+            guard.disarm();
+            result
+        })
     }
 
     /// Sends a request now and runs `on_reply` on the reader task when the
@@ -612,6 +765,44 @@ fn unreadable_reply(payload: &[u8]) -> Option<RequestId> {
         .as_u64()
 }
 
+const CHAT_EVENT_PREFIX: &[u8] = br#"{"type":"event","event":{"kind":"chat","#;
+const RESPONSE_ID_PREFIX: &[u8] = br#"{"type":"response","requestId":"#;
+
+#[derive(serde::Deserialize)]
+struct RawChatEventFrame<'a> {
+    #[serde(borrow)]
+    event: RawChatEventBody<'a>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawChatEventBody<'a> {
+    agent_id: String,
+    seq: u64,
+    #[serde(borrow)]
+    changes: &'a serde_json::value::RawValue,
+}
+
+fn response_request_id(payload: &[u8]) -> Option<RequestId> {
+    let rest = payload.strip_prefix(RESPONSE_ID_PREFIX)?;
+    let end = rest.iter().position(|byte| !byte.is_ascii_digit())?;
+    if end == 0 {
+        return None;
+    }
+    std::str::from_utf8(rest.get(..end)?).ok()?.parse().ok()
+}
+
+fn take_raw_waiter(pending: &Pending, request_id: RequestId) -> Option<RawWaiter> {
+    let mut guard = pending.lock().ok()?;
+    let map = guard.as_mut()?;
+    if matches!(map.get(&request_id), Some(Waiter::Raw(_))) {
+        if let Some(Waiter::Raw(cb)) = map.remove(&request_id) {
+            return Some(cb);
+        }
+    }
+    None
+}
+
 fn dispatch(frame: sikemux_wire::protocol::Frame, pending: &Pending, sink: &dyn EventSink) {
     let resolve = |request_id: RequestId, reply: Result<Reply, ClientError>| {
         let waiter = pending
@@ -619,7 +810,13 @@ fn dispatch(frame: sikemux_wire::protocol::Frame, pending: &Pending, sink: &dyn 
             .ok()
             .and_then(|mut pending| pending.as_mut()?.remove(&request_id));
         if let Some(waiter) = waiter {
-            waiter(reply);
+            match waiter {
+                Waiter::Parsed(cb) => cb(reply),
+                Waiter::Raw(cb) => match reply {
+                    Err(error) => cb(Err(error)),
+                    Ok(_) => cb(Err(ClientError::UnexpectedReply)),
+                },
+            }
         }
     };
     match frame.kind {
@@ -649,37 +846,63 @@ fn dispatch(frame: sikemux_wire::protocol::Frame, pending: &Pending, sink: &dyn 
         FrameKind::Control if let Some(view) = device_view_json(&frame.payload) => {
             sink.device_view(view)
         }
-        FrameKind::Control => match serde_json::from_slice::<ServerMessage>(&frame.payload) {
-            Ok(ServerMessage::Response {
-                request_id,
-                response,
-            }) => resolve(request_id, Ok(Reply::Response(response))),
-            Ok(ServerMessage::Error {
-                request_id: Some(request_id),
-                message,
-                kind,
-                detail,
-            }) => {
-                let failure = match kind {
-                    Some(kind) => ClientError::Refused {
-                        kind,
-                        message,
-                        detail,
-                    },
-                    None => ClientError::Core(message),
-                };
-                resolve(request_id, Err(failure))
-            }
-            Ok(ServerMessage::Event { event }) => sink.event(event),
-            Ok(ServerMessage::WindowCall { call_id, call }) => sink.window_call(call_id, call),
-            Ok(_) => {}
-            // A reply this client cannot read still ends the wait for it.
-            Err(_) => {
-                if let Some(request_id) = unreadable_reply(&frame.payload) {
-                    resolve(request_id, Err(ClientError::UnexpectedReply));
+        FrameKind::Control => {
+            if frame.payload.starts_with(CHAT_EVENT_PREFIX) {
+                if let Ok(parsed) = serde_json::from_slice::<RawChatEventFrame<'_>>(&frame.payload)
+                {
+                    if sink.chat_event(
+                        &parsed.event.agent_id,
+                        parsed.event.seq,
+                        parsed.event.changes.get(),
+                    ) {
+                        return;
+                    }
                 }
             }
-        },
+            if let Some(request_id) = response_request_id(&frame.payload) {
+                if let Some(cb) = take_raw_waiter(pending, request_id) {
+                    cb(Ok(frame.payload));
+                    return;
+                }
+            }
+            match serde_json::from_slice::<ServerMessage>(&frame.payload) {
+                Ok(ServerMessage::Response {
+                    request_id,
+                    response,
+                }) => {
+                    if let Some(cb) = take_raw_waiter(pending, request_id) {
+                        cb(Ok(frame.payload));
+                    } else {
+                        resolve(request_id, Ok(Reply::Response(response)));
+                    }
+                }
+                Ok(ServerMessage::Error {
+                    request_id: Some(request_id),
+                    message,
+                    kind,
+                    detail,
+                }) => {
+                    let failure = match kind {
+                        Some(kind) => ClientError::Refused {
+                            kind,
+                            message,
+                            detail,
+                        },
+                        None => ClientError::Core(message),
+                    };
+                    resolve(request_id, Err(failure))
+                }
+                Ok(ServerMessage::Event { event }) => sink.event(event),
+                Ok(ServerMessage::WindowCall { call_id, call }) => sink.window_call(call_id, call),
+                Ok(_) => {}
+                // A reply this client cannot read still ends the wait for it.
+                Err(_) => {
+                    if let Some(request_id) = unreadable_reply(&frame.payload) {
+                        resolve(request_id, Err(ClientError::UnexpectedReply));
+                    }
+                }
+            }
+        }
         FrameKind::Input | FrameKind::Frozen => {}
     }
 }

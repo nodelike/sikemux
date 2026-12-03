@@ -5,6 +5,7 @@ pub mod cli_install;
 pub mod diagrams;
 pub mod drafts;
 pub mod faces;
+pub mod followed_spaces;
 pub mod gifs;
 pub mod model_providers;
 pub mod names;
@@ -14,13 +15,12 @@ pub mod preferences;
 pub mod project_files;
 pub mod project_roots;
 pub mod saved_sessions;
-pub mod search;
 pub mod seen;
 pub mod workspace;
 pub mod workspace_above;
 pub mod workspace_state;
 
 pub use sikemux_serve::server::{
-    access, changed, connection, kept, part, prepare, serving, session, wake, Core, CoreError,
-    CoreResult,
+    access, changed, connection, kept, part, prepare, serving, session, wake, watch_hub, Core,
+    CoreError, CoreResult,
 };

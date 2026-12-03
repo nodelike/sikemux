@@ -1,6 +1,7 @@
 import type { PersonCall, TurnPhase, TurnState, TurnStep, TurnWait, WorkAt } from "../wire.generated";
 import { clockLabel } from "../chat/messageMeta";
 import { elapsedLabel } from "../chat/durationLabel";
+import { formatAge } from "../lib/format";
 import { english, type Say } from "../lib/say";
 
 /**
@@ -20,7 +21,6 @@ export type Said = { word: string; phase: TurnPhase; parts: string[] };
  * on says nothing, so the chat shows its live activity instead.
  */
 export function said(turn: TurnState, maker: string, now = Date.now(), say: Say = english): Said | undefined {
-    const minutes = (from: number) => Math.max(1, Math.floor((now - from) / MINUTE));
     switch (turn.state) {
         case "working":
             if (!turn.on) return undefined;
@@ -33,7 +33,7 @@ export function said(turn: TurnState, maker: string, now = Date.now(), say: Say 
             const call = turn.call;
             if (!call) return undefined;
             const asked = call.count > 1 ? say("{question} and {more} more", { question: call.question, more: call.count - 1 }) : call.question;
-            return { word: say("Needs you"), phase: "needsYou", parts: [asked, say("{minutes} min", { minutes: minutes(call.waitingSince) })] };
+            return { word: say("Needs you"), phase: "needsYou", parts: [asked, formatAge(call.waitingSince, now, say)] };
         }
         case "done": {
             const done = turn.done;
@@ -47,7 +47,7 @@ export function said(turn: TurnState, maker: string, now = Date.now(), say: Say 
         }
         case "stopped": {
             const parts = turn.stopped?.left ? [lowered(turn.stopped.left)] : [];
-            parts.push(say("nothing set to wake it"));
+            parts.push(turn.stopped?.by ? say("by @{name}", { name: turn.stopped.by }) : say("nothing set to wake it"));
             return { word: say("Stopped"), phase: "stopped", parts };
         }
         case "failed": {
@@ -77,7 +77,7 @@ export function said(turn: TurnState, maker: string, now = Date.now(), say: Say 
  */
 export function docked(line: Said, waiting: number, say: Say = english): Said {
     if (line.phase !== "needsYou") return line;
-    return { ...line, parts: [...(waiting > 1 ? [say("{count} calls", { count: waiting })] : []), ...line.parts.slice(-1)] };
+    return { ...line, parts: [...(waiting > 1 ? [say("{count} asks", { count: waiting })] : []), ...line.parts.slice(-1)] };
 }
 
 /** The agent a wait names first, with how many more it waits on: `@Otter +14`. */
@@ -229,7 +229,7 @@ export function ringShare(wait: TurnWait | undefined, now = Date.now()): number 
  */
 export function rowMinutes(turn: TurnState, now = Date.now(), say: Say = english): string | undefined {
     if (turn.state === "needsYou") {
-        return turn.call ? say("{count}m", { count: Math.max(1, Math.floor((now - turn.call.waitingSince) / MINUTE)) }) : undefined;
+        return turn.call ? formatAge(turn.call.waitingSince, now, say) : undefined;
     }
     if (turn.state !== "waiting" || !turn.wait) return undefined;
     const wait = turn.wait;
@@ -339,8 +339,8 @@ export function weekCount(week: { decided: number; overruled: number; answered: 
     if (!week.answered) return first;
     const second =
         week.answered === 1
-            ? say("You answered {picked} of 1 call as I picked.", { picked: week.asPicked })
-            : say("You answered {picked} of {answered} calls as I picked.", { picked: week.asPicked, answered: week.answered });
+            ? say("You answered {picked} of 1 ask as I picked.", { picked: week.asPicked })
+            : say("You answered {picked} of {answered} asks as I picked.", { picked: week.asPicked, answered: week.answered });
     return say("{first} {second}", { first, second });
 }
 
@@ -351,9 +351,8 @@ export const AGAINST_IT = "Against it:";
 export const ADD_NOTE = "Add a note…";
 export const SECRET_FIELD = "Type or paste it…";
 export const GO_WITH_THIS = "Go with this";
-export const goWith = (option: string, say: Say = english) => say("Go with {option}", { option });
 export const OPEN_CHAT = "Open chat";
-export const NEXT_CALL = "Next call";
+export const NEXT_CALL = "Next ask";
 export const WHY_IT_CAME_UP = "Why it came up";
 export const WHAT_RUNS = "What runs";
 export const kept = (name: string, say: Say = english) => say("Kept private: @{name} reads it, and it never shows in the chat.", { name });
@@ -366,7 +365,7 @@ export const LOOK_SEEN = "seen";
 /** A do call's Go before an answer is chosen, and a look call's. */
 export const DONE = "Done";
 export const SEEN = "Seen";
-/** The field under Not doing on a do call. */
+/** What the composer asks for once Not doing is chosen on a do call. */
 export const WHY_NOT_DOING = "Say why you're not doing it…";
 /** A call's page title: its short title, else who asked it. */
 export function pageTitle(call: PersonCall): string {
@@ -374,24 +373,30 @@ export function pageTitle(call: PersonCall): string {
 }
 
 /** What the composer under a call's page says while it is empty. */
-export function composerHint(call: PersonCall, chosen: boolean, say: Say = english): string {
-    if (call.secret) return say(chosen ? ADD_NOTE : SECRET_FIELD);
-    if (!call.options.length) return say("Answer in your own words…");
-    if (!chosen) return say("Pick one above, or answer in your own words…");
+export function composerHint(call: PersonCall, chosen: string[], say: Say = english): string {
+    if (call.secret) return say(chosen.length ? ADD_NOTE : SECRET_FIELD);
+    if (chosen.includes(DO_NOT_DOING)) return say(WHY_NOT_DOING);
+    if (!call.options.length || call.kind === "look") return say("Answer in your own words…");
+    if (!chosen.length) return say("Pick one above, or answer in your own words…");
     return say(call.kind === "production" ? "Add a note, then tap Go…" : ADD_NOTE);
 }
 
 /** In a chat, the calls its agent waits on folded into one row. */
-export const waitingCalls = (count: number, say: Say = english) => say("{count} calls", { count });
+export const waitingCalls = (count: number, say: Say = english) => say("{count} asks", { count });
 export const newest = (question: string, say: Say = english) => say("Newest: {question}", { question });
 
-/** A do or look call goes by its kind and short title, `Do · Test purchase`; any other by its question. */
-export function headline(call: PersonCall, say: Say = english): string {
-    const title = call.title?.trim();
-    if (!title) return call.question;
-    if (call.kind === "do") return say("Do · {title}", { title });
-    if (call.kind === "look") return say("Look · {title}", { title });
-    return call.question;
+/** The question where one line shows. */
+export const headline = (call: PersonCall) => call.headline || call.question;
+
+/** The line that says what a call asks, and the lines under it; a do or look call's title stands over all of them. */
+export function questionLines(call: PersonCall): { first: string; rest: string[] } {
+    const lines = call.question
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => line);
+    const title = call.kind === "do" || call.kind === "look" ? call.title : undefined;
+    if (title != null) return { first: title, rest: lines };
+    return { first: (lines[0] ?? "").replace(/^#{1,6}\s+/, ""), rest: lines.slice(1) };
 }
 
 /** On the card when the answer sent from its notification did not go. */
@@ -418,7 +423,7 @@ export function context(call: PersonCall): string | undefined {
 
 // The calls tab
 
-export const CALLS = "Calls";
+export const CALLS = "Asks";
 export const ANSWERED = "Answered";
 export const NO_CALLS = "Nothing waits on you.";
 
@@ -434,7 +439,7 @@ export function cameOf(call: PersonCall, say: Say = english): string {
         case "mayHaveRun":
             return say("may have run, Sikemux restarted");
         case "withdrawn":
-            return say("went on without you");
+            return say(call.outcome.why === "takenBack" ? "took it back" : "went on without you");
     }
     const answer = call.answer;
     if (!answer) return say("closed");

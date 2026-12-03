@@ -396,7 +396,10 @@ fn sheet_of(
         .id("ask-sheet-scrim")
         .absolute()
         .inset_0()
-        .bg(t.surface_sunken.opacity(0.55))
+        .bg(Hsla {
+            a: 0.55,
+            ..t.surface_sunken
+        })
         .clicks(on(Workbench::close_sheet));
     let panel = div()
         .id("ask-sheet")

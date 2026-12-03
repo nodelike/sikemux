@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sikemux_loopback::{challenge, redirect_uri, LoopbackError};
 
-pub use sikemux_loopback::{new_state, Callback};
+pub use sikemux_loopback::{new_state, Callback, Endings, Page, Words};
 
 use crate::http::{read_body, Http};
 use crate::service::{Service, ServiceError};
@@ -52,6 +52,8 @@ pub enum TokenRequest {
 
 /// An app registered with a service, and how that service wants to be asked.
 pub struct OAuthApp {
+    /// An SVG of the service's mark, shown on the browser's page.
+    pub icon: &'static str,
     /// Registered as the app's callback, so it cannot move without changing it there too.
     pub callback: &'static str,
     pub client_id: &'static str,
@@ -70,7 +72,7 @@ pub struct Tokens {
     #[serde(default = "an_hour")]
     pub expires_in: u64,
     /// What the grant allows, for a service that says.
-    #[serde(default)]
+    #[serde(default, alias = "scope")]
     pub scopes: String,
 }
 
@@ -80,6 +82,15 @@ fn an_hour() -> u64 {
 
 fn refused<S>(error: LoopbackError) -> ServiceError<S> {
     ServiceError::Auth(error.0)
+}
+
+/// How a sign-in ended, in words for the browser's page.
+pub fn ended<T, S: Service>(result: &Result<T, ServiceError<S>>) -> Result<(), String> {
+    match result {
+        Ok(_) => Ok(()),
+        Err(ServiceError::Auth(reason)) => Err(reason.clone()),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// What a service said when it would not hand out tokens.
@@ -92,8 +103,11 @@ fn refusal(bytes: &[u8]) -> Option<String> {
 }
 
 impl OAuthApp {
-    /// A build without the secret a service needs can only take a pasted token.
+    /// A build without the client or secret a service needs can only take a pasted token.
     pub fn available(&self) -> bool {
+        if self.client_id.is_empty() {
+            return false;
+        }
         match self.secret {
             Secret::None => true,
             Secret::Compiled(secret) => secret.is_some_and(|secret| !secret.is_empty()),
@@ -101,6 +115,11 @@ impl OAuthApp {
     }
 
     fn secret<S>(&self) -> Result<Option<&'static str>, ServiceError<S>> {
+        if self.client_id.is_empty() {
+            return Err(ServiceError::Auth(
+                "this build cannot sign in through the browser; paste a token instead".into(),
+            ));
+        }
         match self.secret {
             Secret::None => Ok(None),
             Secret::Compiled(secret) => secret
@@ -138,15 +157,22 @@ impl OAuthApp {
     }
 
     /// Opens the service's sign-in in the browser, through the address sent
-    /// down the stream, and trades the code it comes back with. Stopping the
-    /// stream stops the wait.
-    pub async fn sign_in<S: Service, T: DeserializeOwned>(
+    /// down the stream, trades the code it comes back with, and has `keep` save
+    /// what it was traded for. The browser is shown how all of that ended.
+    /// Stopping the stream stops the wait.
+    pub async fn sign_in<S, T, R, Fut>(
         &self,
         http: &Http<S>,
         sink: &StreamSink,
-    ) -> Result<T, ServiceError<S>> {
+        keep: impl FnOnce(T) -> Fut,
+    ) -> Result<R, ServiceError<S>>
+    where
+        S: Service,
+        T: DeserializeOwned,
+        Fut: Future<Output = Result<R, ServiceError<S>>>,
+    {
         self.secret()?;
-        let callback = Callback::bind(self.callback, S::NAME)
+        let callback = Callback::bind(self.callback, Endings::sign_in(S::NAME, self.icon))
             .await
             .map_err(refused)?;
         let state = new_state().map_err(refused)?;
@@ -156,20 +182,25 @@ impl OAuthApp {
         };
         sink.send(json!({ "url": self.authorize_address(&state, verifier.as_deref()) }))
             .map_err(|_| ServiceError::Auth("the sign-in was closed".into()))?;
-        let code = tokio::time::timeout(BROWSER_WAIT, callback.code(&state))
+        let landed = tokio::time::timeout(BROWSER_WAIT, callback.code(&state))
             .await
             .map_err(|_| ServiceError::Auth("nobody finished signing in".into()))?
             .map_err(refused)?;
         drop(callback);
         let redirect = self.redirect_uri();
-        let mut fields = vec![("code", code.as_str()), ("redirect_uri", &redirect)];
+        let mut fields = vec![("code", landed.code()), ("redirect_uri", &redirect)];
         if let Authorize::Code(_) = self.authorize {
             fields.push(("grant_type", "authorization_code"));
         }
         if let Some(verifier) = &verifier {
             fields.push(("code_verifier", verifier));
         }
-        self.token_request(http, &fields).await
+        let kept = match self.token_request(http, &fields).await {
+            Ok(traded) => keep(traded).await,
+            Err(error) => Err(error),
+        };
+        landed.answer(ended(&kept)).await;
+        kept
     }
 
     /// Services hand back a new refresh token every time, and the old one stops working.

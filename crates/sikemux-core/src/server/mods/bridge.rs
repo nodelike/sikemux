@@ -175,7 +175,15 @@ pub(in super::super) async fn read(
         )
         .into());
     }
-    run(core, client, wanted.reach, asked.params, asked.project).await
+    run(
+        core,
+        client,
+        manifest.allows_all_projects(),
+        wanted.reach,
+        asked.params,
+        asked.project,
+    )
+    .await
 }
 
 /// Runs the write `asked.name` for the mod `asked.id`, or answers `ask` with every write it
@@ -217,18 +225,45 @@ pub(in super::super) async fn write(
             connect: manifest.connect,
         });
     }
-    let done = run(core, client, wanted.reach, asked.params, asked.project).await?;
+    let done = run(
+        core,
+        client,
+        manifest.allows_all_projects(),
+        wanted.reach,
+        asked.params,
+        asked.project,
+    )
+    .await?;
     Ok(BridgeWrite::Done(done))
 }
 
-/// `params` with the project the pane is in, unless they name one.
-fn in_project(mut params: Value, project: &Option<String>) -> CoreResult<Value> {
+/// `params` pinned to the project the pane is in, unless the mod declares `"projects": "all"`.
+fn in_project(
+    mut params: Value,
+    project: &Option<String>,
+    all_projects: bool,
+) -> CoreResult<Value> {
     if params.is_null() {
         params = json!({});
     }
     let fields = params
         .as_object_mut()
         .ok_or_else(|| CoreError::from("a mod's params must be an object"))?;
+    if !all_projects {
+        let pane_project = project
+            .as_deref()
+            .ok_or_else(|| CoreError::from("this mod's pane is in no project"))?;
+        if let Some(asked) = fields.get("project").and_then(Value::as_str) {
+            if asked != pane_project {
+                return Err(
+                    "this mod can only access its own project; declare \"projects\": \"all\" in mod.json for cross-project access"
+                        .into(),
+                );
+            }
+        }
+        fields.insert("project".into(), pane_project.into());
+        return Ok(params);
+    }
     if !fields.contains_key("project") {
         let project = project
             .clone()
@@ -241,13 +276,14 @@ fn in_project(mut params: Value, project: &Option<String>) -> CoreResult<Value> 
 async fn run(
     core: &Arc<Core>,
     client: &ClientConn,
+    all_projects: bool,
     reach: Reach,
     params: Value,
     project: Option<String>,
 ) -> CoreResult<Value> {
     match reach {
         Reach::Agents => {
-            let every = params.get("all").and_then(Value::as_bool).unwrap_or(false);
+            let every = all_projects && params.get("all").and_then(Value::as_bool).unwrap_or(false);
             let core = core.clone();
             blocking(move || {
                 let project = project.filter(|_| !every);
@@ -260,11 +296,11 @@ async fn run(
             .await
         }
         Reach::Tasks => {
-            let params = super::super::calls::parse(in_project(params, &project)?)?;
+            let params = super::super::calls::parse(in_project(params, &project, all_projects)?)?;
             Ok(serde_json::to_value(board::board(core, params).await?)?)
         }
         Reach::Processes => {
-            let project = (in_project(params, &project)?.get("project"))
+            let project = (in_project(params, &project, all_projects)?.get("project"))
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
@@ -280,7 +316,7 @@ async fn run(
         )?),
         Reach::Load => Ok(serde_json::to_value(super::super::host_stats::load(core))?),
         Reach::Repo => {
-            let project = (in_project(params, &project)?.get("project"))
+            let project = (in_project(params, &project, all_projects)?.get("project"))
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
@@ -302,7 +338,23 @@ async fn run(
             if params.is_null() {
                 params = json!({});
             }
-            if let (Some(fields), Some(project)) = (params.as_object_mut(), project) {
+            let fields = params
+                .as_object_mut()
+                .ok_or_else(|| CoreError::from("a mod's params must be an object"))?;
+            if !all_projects {
+                let pane_project = project
+                    .as_deref()
+                    .ok_or_else(|| CoreError::from("this mod's pane is in no project"))?;
+                if let Some(asked) = fields.get("repo").and_then(Value::as_str) {
+                    if asked != pane_project {
+                        return Err(
+                            "this mod can only read git for its own project; declare \"projects\": \"all\" in mod.json for cross-project access"
+                                .into(),
+                        );
+                    }
+                }
+                fields.insert("repo".into(), pane_project.into());
+            } else if let Some(project) = project {
                 fields.entry("repo").or_insert(project.into());
             }
             git::call(core, &client.peer, &method, params).await
@@ -335,13 +387,13 @@ async fn run(
             Ok(Value::Null)
         }
         Reach::TaskAdd => {
-            let params = super::super::calls::parse(in_project(params, &project)?)?;
+            let params = super::super::calls::parse(in_project(params, &project, all_projects)?)?;
             Ok(serde_json::to_value(
                 board::person_add(core, params).await?,
             )?)
         }
         Reach::TaskUpdate => {
-            let params = super::super::calls::parse(in_project(params, &project)?)?;
+            let params = super::super::calls::parse(in_project(params, &project, all_projects)?)?;
             Ok(serde_json::to_value(
                 board::person_update(core, params).await?,
             )?)

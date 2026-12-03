@@ -22,10 +22,6 @@ use super::{credential, footer, identity};
 const AGENT_BIN: &str = "agent-bin";
 /// The name the hook is linked under, outside the agents' PATH.
 const HOOK: &str = "sikemux-git-hook";
-/// Given to the hook where the shim is first on PATH, so it checks only what
-/// leaves this machine past the shim. Only Claude chats still running from
-/// before the core checked their commands itself pass it.
-const SHIP_ONLY: &str = "ship";
 /// macOS has no `timeout`, which agents reach for out of habit.
 const TIMEOUT: &str = "timeout";
 
@@ -54,7 +50,7 @@ pub fn install(data_dir: &Path, endpoint: Option<&Path>) {
     match link(&folder, "git") {
         Ok(()) => {
             let built_in = super::heavy::built_in_programs();
-            for program in crate::ship::PROGRAMS.iter().copied().chain(built_in) {
+            for program in std::iter::once("gh").chain(built_in) {
                 if let Err(error) = link(&folder, program) {
                     eprintln!("sikemux core: agents' {program} commands go unchecked: {error}");
                 }
@@ -93,6 +89,13 @@ fn link(folder: &Path, name: &str) -> std::io::Result<()> {
     let binary = std::env::current_exe()?;
     std::fs::create_dir_all(folder)?;
     let path = folder.join(program_file(name));
+    #[cfg(windows)]
+    let mirror_dir = folder.parent().unwrap_or(folder);
+    #[cfg(windows)]
+    if crate::os::is_shim_linked(&path, &binary, mirror_dir) {
+        return Ok(());
+    }
+    #[cfg(not(windows))]
     if std::fs::read_link(&path).is_ok_and(|target| target == binary)
         || crate::os::is_hard_link_of(&path, &binary)
     {
@@ -100,8 +103,22 @@ fn link(folder: &Path, name: &str) -> std::io::Result<()> {
     }
     let fresh = folder.join(format!("{name}.{}", std::process::id()));
     let _ = std::fs::remove_file(&fresh);
+    #[cfg(windows)]
+    crate::os::link_shim(&binary, mirror_dir, &fresh)?;
+    #[cfg(not(windows))]
     crate::os::symlink(&binary, &fresh)?;
-    std::fs::rename(&fresh, &path)
+    match std::fs::rename(&fresh, &path) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            let _ = std::fs::remove_file(&path);
+            std::fs::rename(&fresh, &path)
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&fresh);
+            Err(error)
+        }
+    }
 }
 
 fn program_file(name: &str) -> String {
@@ -263,7 +280,7 @@ pub fn run_if_git() -> Option<i32> {
     die_on_closed_pipe();
     Some(match name {
         "git" => run(args.collect()),
-        HOOK => run_hook(args.next().is_some_and(|arg| arg == SHIP_ONLY)),
+        HOOK => run_hook(),
         TIMEOUT => crate::timeout::run(args.collect()),
         footer::LINK => footer::run(args.collect()),
         identity::HELPER => credential::run(args.collect()),
@@ -283,8 +300,7 @@ fn die_on_closed_pipe() {
 
 /// Whether this build checks `program` on every host, whatever its projects list.
 fn stands_in_for(program: &str) -> bool {
-    crate::ship::PROGRAMS.contains(&program)
-        || super::heavy::built_in_programs().any(|known| known == program)
+    program == "gh" || super::heavy::built_in_programs().any(|known| known == program)
 }
 
 /// Whether this binary is linked as `program` in the shim's folder on PATH: for a project's
@@ -376,10 +392,9 @@ fn listed_programs(folder: &Path) -> Vec<String> {
 }
 
 /// Checks the shell command in the tool call a harness writes to stdin, in
-/// Claude's hook form, which Grok and Hermes share: for what the git guard
-/// refuses unless `ship_only`, and for what leaves this machine. Exit code 2
-/// refuses it, with the reason on stderr.
-fn run_hook(ship_only: bool) -> i32 {
+/// Claude's hook form, which Grok and Hermes share, for what the git guard
+/// refuses. Exit code 2 refuses it, with the reason on stderr.
+fn run_hook() -> i32 {
     let mut input = String::new();
     if std::io::stdin().read_to_string(&mut input).is_err() {
         return 0;
@@ -390,31 +405,11 @@ fn run_hook(ship_only: bool) -> i32 {
     let Some((command, cwd)) = hooked_command(&event) else {
         return 0;
     };
-    if let Some(refusal) = (!ship_only)
-        .then(|| super::refusal(command, &cwd, &others, &in_project))
-        .flatten()
-    {
+    if let Some(refusal) = super::refusal(command, &cwd, &others, &in_project) {
         eprintln!("{refusal}");
         return 2;
     }
-    let looks = match ship_only {
-        true => crate::ship::Looks::PastTheShim,
-        false => crate::ship::Looks::Every,
-    };
-    let ships = ships_of(command, looks, &cwd, &|name| std::env::var(name).ok());
-    let held = ships
-        .iter()
-        .find_map(|ship| match asked(ship, &cwd, false) {
-            Asked::Held(said) => Some(said),
-            Asked::Goes { .. } => None,
-        });
-    match held {
-        Some(held) => {
-            eprintln!("{held}");
-            2
-        }
-        None => 0,
-    }
+    0
 }
 
 /// The shell command of a tool call a harness is about to run, in Claude's
@@ -429,104 +424,13 @@ pub fn hooked_command(event: &Value) -> Option<(&str, PathBuf)> {
     Some((command, cwd))
 }
 
-/// Every command of the shell command line `command`, run in `cwd` under
-/// `env`, that leaves this machine, the project's own such commands among them.
-pub fn ships_of(
-    command: &str,
-    looks: crate::ship::Looks,
-    cwd: &Path,
-    env: &dyn Fn(&str) -> Option<String>,
-) -> Vec<crate::ship::Ship> {
-    crate::ship::of_command(command, &project_ships(cwd), looks, cwd, env)
-}
-
-/// The commands the project `cwd` is in lists in its sikemux.json as leaving
-/// this machine, such as `make deploy`.
-pub fn project_ships(cwd: &Path) -> Vec<String> {
-    let project = cwd
-        .ancestors()
-        .find(|dir| dir.join(crate::tasks::config::CONFIG_FILE).is_file());
-    match project.map(crate::tasks::config::load) {
-        Some(crate::tasks::config::ConfigLoad::Valid { config, .. }) => config.ship,
-        _ => Vec::new(),
-    }
-}
-
-/// What the core says of `ship`, run in `cwd`.
-enum Asked {
-    /// It may run now; the core wants to hear how it ended when it names a `went`.
-    Goes { went: Option<String> },
-    /// What the agent is told when it holds it for the person to allow first.
-    Held(String),
-}
-
-/// Asks the core about `ship`. `follows` when this program sees it end and can
-/// say how it went.
-fn asked(ship: &crate::ship::Ship, cwd: &Path, follows: bool) -> Asked {
-    let Some(endpoint) = footer::endpoint() else {
-        return Asked::Goes { went: None };
-    };
-    let answer = crate::cli::client::attempt(
-        &endpoint,
-        &cwd.to_string_lossy(),
-        None,
-        crate::cli::protocol::SHIP_CHECK_METHOD,
-        &json!({ "kind": ship.kind, "what": ship.what, "target": ship.target, "follows": follows }),
-        GUARD_WAIT,
-    );
-    match answer {
-        Ok(answer) if answer.get("allowed").and_then(Value::as_bool) == Some(true) => Asked::Goes {
-            went: answer
-                .get("went")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-        },
-        Ok(answer) => Asked::Held(
-            answer
-                .get("said")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-        ),
-        Err(_) => Asked::Held(format!(
-            "Sikemux could not ask whether `{}` may leave this machine. Run it again in a moment.",
-            ship.what
-        )),
-    }
-}
-
-fn tell_ran(went: &str, cwd: &Path, exit: Option<i32>) {
-    if let Some(endpoint) = footer::endpoint() {
-        let _ = crate::cli::client::attempt(
-            &endpoint,
-            &cwd.to_string_lossy(),
-            None,
-            crate::cli::protocol::SHIP_RAN_METHOD,
-            &json!({ "went": went, "exit": exit }),
-            GUARD_WAIT,
-        );
-    }
-}
-
-/// Runs `program`, which the shim stands in for, unless what it does leaves
-/// this machine and the core holds it for the person.
+/// Runs `program`, which the shim stands in for.
 fn run_program(program: &str, args: Vec<OsString>) -> i32 {
     let words: Vec<String> = args
         .iter()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
-    let mut watched = None;
     let cwd = std::env::current_dir().unwrap_or_default();
-    let env = |name: &str| std::env::var(name).ok();
-    if let Some(ship) = crate::ship::of_invocation(program, &words, &env, &cwd) {
-        match asked(&ship, &cwd, true) {
-            Asked::Held(said) => {
-                eprintln!("{said}");
-                return 1;
-            }
-            Asked::Goes { went } => watched = went,
-        }
-    }
     let rustup = (program == "cargo")
         .then(|| super::heavy::rustup_cargo(&cwd))
         .flatten();
@@ -550,20 +454,7 @@ fn run_program(program: &str, args: Vec<OsString>) -> i32 {
         command
     };
     if let (Some(gh), ["pr", "merge", rest @ ..]) = (&as_agents, words_of(&words).as_slice()) {
-        let code = gh_merge(command(&real), gh, rest, &cwd);
-        if let Some(went) = watched {
-            tell_ran(&went, &cwd, Some(code));
-        }
-        return code;
-    }
-    if let Some(went) = watched {
-        let status = command(&real).args(&args).status();
-        let code = status
-            .as_ref()
-            .ok()
-            .and_then(std::process::ExitStatus::code);
-        tell_ran(&went, &cwd, code);
-        return code.unwrap_or(1);
+        return gh_merge(command(&real), gh, rest, &cwd);
     }
     if let Some(heavy) = super::heavy::of_program(program, &words, &cwd) {
         return super::in_line::run(program, &real, &args, &words, &cwd, heavy);
@@ -867,27 +758,6 @@ fn run(args: Vec<OsString>) -> i32 {
         eprintln!("{refusal}");
         return 1;
     }
-    let alias = |name: &str| alias_of(&git, name);
-    if let Some(kind) = crate::ship::of_program(
-        "git",
-        &words,
-        &std::env::current_dir().unwrap_or_default(),
-        &alias,
-    ) {
-        let ship = crate::ship::Ship {
-            kind,
-            what: std::iter::once("git".to_owned())
-                .chain(words.iter().cloned())
-                .collect::<Vec<_>>()
-                .join(" "),
-            target: None,
-        };
-        let cwd = std::env::current_dir().unwrap_or_default();
-        if let Asked::Held(said) = asked(&ship, &cwd, false) {
-            eprintln!("{said}");
-            return 1;
-        }
-    }
     let mut command = sikemux_process::user_environment::command(&git);
     let subcommand = super::git_args(&words);
     if let Some(folder) = std::env::var_os(footer::HOOKS) {
@@ -951,18 +821,6 @@ fn in_project(dir: &Path) -> Option<bool> {
 }
 
 const GUARD_WAIT: Duration = Duration::from_secs(10);
-
-/// What the git alias `name` stands for, as git in this folder reads it.
-fn alias_of(git: &Path, name: &str) -> Option<String> {
-    let output = sikemux_process::user_environment::command(git)
-        .args(["config", "--get", &format!("alias.{name}")])
-        .stdin(sikemux_process::command::Stdio::null())
-        .stderr(sikemux_process::command::Stdio::null())
-        .output()
-        .ok()
-        .filter(|output| output.status.success())?;
-    Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-}
 
 /// Whether `path` is this shim rather than the program it stands in for.
 fn is_shim(path: &Path) -> bool {

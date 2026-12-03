@@ -7,7 +7,6 @@ use crate::server::workspace_state::WorkspaceParts;
 use std::ops::ControlFlow;
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
-use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -40,14 +39,14 @@ use super::super::rebind::{
 };
 #[cfg(unix)]
 use super::super::Asked;
-use super::super::{cap, handoff, rotation};
+use super::super::{cap, handoff, offers, rotation};
 use super::super::{reset, stall_later, Chat, ChatCommand, Delivery, Respond, Whose};
 use super::process::Released;
 #[cfg(unix)]
 use super::process::{AgentRecord, Process};
 use crate::server::activity_log::{Compaction, ModelCall};
 pub use sikemux_drivers::server::chat::native::session::{
-    slim, Backend, Prompt, ShipHeld, Sink, SinkPort, Steered, Telling, Told, TurnEnd,
+    slim, Backend, Prompt, Sink, SinkPort, Steered, Telling, Told, TurnEnd,
 };
 
 impl From<&Replay> for Prompt {
@@ -162,6 +161,15 @@ impl Told for ChatTelling {
             && (self.chat.core.upgrade()).is_some_and(|core| super::super::rotation::on(&core))
     }
 
+    fn spawned_worker(&self) -> bool {
+        !self.chat.chief()
+            && (self.chat.core.upgrade()).is_some_and(|core| {
+                core.workspaces()
+                    .agent(self.chat.agent_id())
+                    .is_some_and(|agent| agent.lead.is_some())
+            })
+    }
+
     fn compaction_over(&self) {
         self.chat.meter.compaction_over();
     }
@@ -175,6 +183,7 @@ impl Told for ChatTelling {
 
     fn after_compaction(&self) -> Option<String> {
         let core = self.chat.core.upgrade()?;
+        self.chat.meter.mark_after_compaction_delivered();
         cap::after_compaction(&core, &self.chat)
     }
 
@@ -205,6 +214,7 @@ pub struct ChatSink {
     broken: mpsc::UnboundedSender<String>,
     settled: mpsc::UnboundedSender<u64>,
     account: Option<String>,
+    tool_instructions: Option<String>,
 }
 
 impl std::ops::Deref for ChatSink {
@@ -215,6 +225,22 @@ impl std::ops::Deref for ChatSink {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
+pub fn complete_turn_for_test(chat: Arc<Chat>, answer: Value) {
+    let (failed, _) = mpsc::unbounded_channel();
+    let (broken, _) = mpsc::unbounded_channel();
+    let (settled, _) = mpsc::unbounded_channel();
+    let sink = ChatSink {
+        telling: ChatTelling::new(chat),
+        failed,
+        broken,
+        settled,
+        account: None,
+        tool_instructions: None,
+    };
+    sink.end_turn(1, TurnEnd::Completed(answer));
+}
+
 impl SinkPort for ChatSink {
     fn has_answered(&self) -> bool {
         self.chat.has_answered()
@@ -222,6 +248,10 @@ impl SinkPort for ChatSink {
 
     fn running(&self) -> bool {
         self.chat.prompted()
+    }
+
+    fn account_moved(&self) -> bool {
+        (self.chat.core.upgrade()).is_some_and(|core| core.workspaces().moved(self.chat.agent_id()))
     }
 
     fn cli_version(&self, version: &str) {
@@ -259,7 +289,7 @@ impl SinkPort for ChatSink {
         };
         if let (Some(answer), Some(core)) = (answer, chat.core.upgrade()) {
             core.activity_log()
-                .turn_answered(&chat.current_launch(), answer);
+                .turn_answered(&chat.current_now(), answer);
         }
         match end {
             TurnEnd::Completed(payload) => {
@@ -350,17 +380,6 @@ impl SinkPort for ChatSink {
         self.chat.approves()
     }
 
-    fn ship_held(&self, command: String, cwd: PathBuf) -> ShipHeld {
-        let Some(core) = self.chat.core.upgrade() else {
-            return Box::pin(std::future::ready(None));
-        };
-        let (agent_id, env) = (
-            self.chat.agent_id().to_owned(),
-            self.chat.current_launch().env,
-        );
-        (core.chat_above().ship_held)(core.clone(), agent_id, command, env, cwd)
-    }
-
     fn hold(&self, mut request: Value, kept: Value, respond: Respond) {
         let option_ids = request
             .get("options")
@@ -383,6 +402,10 @@ impl SinkPort for ChatSink {
 
     fn telling(&self) -> &Telling {
         &self.telling
+    }
+
+    fn tool_instructions(&self) -> Option<&str> {
+        self.tool_instructions.as_deref()
     }
 }
 
@@ -485,7 +508,7 @@ pub async fn run<B: Backend>(
     chat.at_rest.store(false, Ordering::Release);
     let provider = launch.provider.clone();
     let (failed_tx, mut failed_rx) = mpsc::unbounded_channel::<Failed>();
-    let (broken_tx, mut broken_rx) = mpsc::unbounded_channel::<String>();
+    let (broken_tx, broken_rx) = mpsc::unbounded_channel::<String>();
     let (settled_tx, mut settled_rx) = mpsc::unbounded_channel::<u64>();
     // The agent signs in as whoever owns the folder it runs in, so that folder names the
     // account its live limits and failures belong to, whatever the chat was labelled.
@@ -496,6 +519,36 @@ pub async fn run<B: Backend>(
             Some(book.account_in(&provider, folder)?.id)
         })
         .or_else(|| launch.account.as_ref().map(|account| account.id.clone()));
+    let tool_instructions = if matches!(
+        crate::agent_catalog::AgentKind::from_name(&provider),
+        Some(crate::agent_catalog::AgentKind::Antigravity | crate::agent_catalog::AgentKind::Muse)
+    ) && launch.mcp_servers.iter().any(|server| {
+        server.get("name").and_then(Value::as_str) == Some(crate::launch::tools::TOOLS_SERVER)
+    }) {
+        let instructions = match chat.core.upgrade() {
+            Some(core) => {
+                (core.chat_above().tool_instructions)(
+                    &core,
+                    &provider,
+                    &launch.agent_id,
+                    &launch.cwd,
+                )
+                .await
+            }
+            None => {
+                if crate::agent_catalog::AgentKind::from_name(&provider)
+                    == Some(crate::agent_catalog::AgentKind::Antigravity)
+                {
+                    sikemux_corekit::cli::manifest::gateway_instructions(false, false, &[])
+                } else {
+                    sikemux_corekit::cli::manifest::instructions(false)
+                }
+            }
+        };
+        Some(instructions)
+    } else {
+        None
+    };
     let sink = |quiet: bool| {
         Sink::new(Arc::new(ChatSink {
             telling: ChatTelling {
@@ -506,6 +559,7 @@ pub async fn run<B: Backend>(
             broken: broken_tx.clone(),
             settled: settled_tx.clone(),
             account: account.clone(),
+            tool_instructions: tool_instructions.clone(),
         }))
     };
     let (backend, state, replay) = match opening {
@@ -528,11 +582,55 @@ pub async fn run<B: Backend>(
             if first && chat.history_in_place() {
                 chat.feed.let_out();
             }
-            let brief = B::INSTRUCTIONS.then(|| chat.brief()).flatten();
+            let supports_instructions = B::supports_instructions(&launch);
+            let brief = supports_instructions.then(|| chat.brief()).flatten();
+            let start_rev = chat
+                .core
+                .upgrade()
+                .map_or(0, |core| (core.chat_above().memory_revision)(&core));
             let reaching_provider = chat.with_model_token(&launch)?;
-            let started = B::start(&reaching_provider, brief.as_deref(), sink.clone()).await;
+            let started = tokio::time::timeout(
+                super::super::START_TIMEOUT,
+                B::start(&reaching_provider, brief.as_deref(), sink.clone()),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(format!(
+                    "{provider} did not start within {} seconds",
+                    super::super::START_TIMEOUT.as_secs()
+                ))
+            });
             chat.feed.let_out();
             let (backend, opened) = started?;
+            let fresh_after_resume = launch
+                .resume_id
+                .as_deref()
+                .is_some_and(|old| old != opened.session_id);
+            if let Some(core) = chat.core.upgrade() {
+                core.workspaces().note_moved(chat.agent_id(), false);
+                if supports_instructions {
+                    let pin_rev = match chat.seen_mem_rev() {
+                        0 => {
+                            chat.set_seen_mem_rev(start_rev);
+                            start_rev
+                        }
+                        rev => rev,
+                    };
+                    core.chats().sessions.pin_brief(
+                        chat.agent_id(),
+                        &opened.session_id,
+                        brief,
+                        pin_rev,
+                    );
+                }
+                if fresh_after_resume && chat.has_answered() {
+                    if let Some(context) = handoff::for_fresh_session(&core, &chat) {
+                        core.chats()
+                            .handoffs
+                            .carry(chat.agent_id(), context, &opened.session_id);
+                    }
+                }
+            }
             sink.loaded();
             let state = SessionState {
                 session_id: opened.session_id,
@@ -555,9 +653,16 @@ pub async fn run<B: Backend>(
             }
             chat.note_agent(backend.pid());
             let start = state.start();
+            let shown = (chat.core.upgrade())
+                .filter(|_| first && launch.resume_id.is_none())
+                .and_then(|core| offers::waiting_options(&core, &chat));
             chat.mark_ready(start.clone());
+            let settled = shown.and_then(|shown| {
+                let core = chat.core.upgrade()?;
+                offers::settle_choices(&core, &chat, &shown, &state.setup)
+            });
             chat.emit(ChatEventKind::Ready, json!(start));
-            for update in carried.into_iter().chain(notice) {
+            for update in carried.into_iter().chain(notice).chain(settled) {
                 sink.update(&state.session_id, update);
             }
             (backend, state, replay)
@@ -572,7 +677,7 @@ pub async fn run<B: Backend>(
                 asked,
             } = *adopted;
             let [stdin, stdout, stderr] = pipes;
-            let adopted = Process::adopt(&agent, stdin, stdout, stderr)
+            let adopted = Process::adopt(&launch, &agent, stdin, stdout, stderr)
                 .inspect_err(|_| super::process::kill_and_reap(agent.pid))
                 .and_then(|process| B::adopt(&launch, sink(false), kept, process));
             match adopted {
@@ -606,7 +711,7 @@ pub async fn run<B: Backend>(
         backend,
         state,
         stalled: stalled_tx,
-        letter_turn: false,
+        broken: broken_rx,
         sink: telling,
     };
     rotation::runs_on(&running.chat, running.footing());
@@ -614,6 +719,7 @@ pub async fn run<B: Backend>(
     let end = loop {
         if !running.chat.prompted() && commands.is_empty() {
             running.ready_rotation(commands).await;
+            running.compact_over_cap().await;
         }
         running.rest();
         // What the agent already said is taken in before the next command,
@@ -621,7 +727,7 @@ pub async fn run<B: Backend>(
         // agent.
         let woke = tokio::select! {
             biased;
-            Some(reason) = broken_rx.recv() => Woke::Broken(reason),
+            Some(reason) = running.broken.recv() => Woke::Broken(reason),
             Some(failed) = failed_rx.recv() => Woke::Failed(failed),
             Some(stalled) = stalled_rx.recv() => Woke::Stalled(stalled),
             Some(settled) = settled_rx.recv() => Woke::Settled(settled),
@@ -640,6 +746,7 @@ pub async fn run<B: Backend>(
                         Err(error) => eprintln!("sikemux core: no handoff note was taken: {error}"),
                     }
                 }
+                running.chat.meter.compaction_over();
                 ControlFlow::Continue(())
             }
             Woke::Command(Some(command)) => running.command(command).await,
@@ -666,10 +773,15 @@ struct Running<'a, B> {
     backend: B,
     state: SessionState,
     stalled: mpsc::UnboundedSender<u64>,
-    /// The running turn was started by another agent's message.
-    letter_turn: bool,
+    broken: mpsc::UnboundedReceiver<String>,
     /// Tells the chat what a fresh session under it says.
     sink: Sink,
+}
+
+enum Summarise {
+    Ready,
+    Cancelled,
+    Stopped { broke: bool, reason: String },
 }
 
 impl<B: Backend> Running<'_, B> {
@@ -728,6 +840,21 @@ impl<B: Backend> Running<'_, B> {
         rotation::readied(&self.chat, &session, note);
     }
 
+    /// Compacts an Antigravity chat that finished a turn at or past its 150K cap while its
+    /// prompt cache is still hot.
+    async fn compact_over_cap(&mut self) {
+        let Some(core) = self.chat.core.upgrade() else {
+            return;
+        };
+        if !cap::compact_over_cap(&core, &self.chat, sikemux_process::clock::epoch_ms()) {
+            return;
+        }
+        if let Err(error) = self.backend.compact().await {
+            self.chat.meter.compaction_over();
+            eprintln!("sikemux core: an Antigravity chat over 150K was not compacted: {error}");
+        }
+    }
+
     /// Takes the session's handoff note, unless the person sends a message or Stop first: the
     /// note is then stopped, and what they sent is taken next in its turn.
     async fn take_note(
@@ -774,6 +901,7 @@ impl<B: Backend> Running<'_, B> {
                 side(self.footing().model),
             )
         });
+        let brief_rev = (core.chat_above().memory_revision)(&core);
         let brief = rotation::brief(&core, &self.chat);
         if !rotation::pays(&core, &self.chat, reason, &brief.whole) {
             rotation::stays(&self.chat, self.footing());
@@ -807,6 +935,18 @@ impl<B: Backend> Running<'_, B> {
             }
         };
         self.sink.loaded();
+        self.chat.set_seen_mem_rev(brief_rev);
+        if B::supports_instructions(self.launch) {
+            let rotated_brief =
+                (!brief.instructions.is_empty()).then(|| brief.instructions.clone());
+            self.chat.set_brief(rotated_brief.clone());
+            core.chats().sessions.pin_brief(
+                self.chat.agent_id(),
+                &opened.session_id,
+                rotated_brief,
+                brief_rev,
+            );
+        }
         let from = std::mem::replace(&mut self.state.session_id, opened.session_id);
         self.state.setup = opened.setup;
         self.state.capabilities = opened.capabilities;
@@ -836,22 +976,37 @@ impl<B: Backend> Running<'_, B> {
 
     /// Summarises a big chat whose prompt cache expired before its message goes, unless the
     /// person keeps the full history, so the message reads the summary rather than all of it.
-    /// Answers whether the message may go: not once the person stopped the turn meanwhile.
-    async fn summarise_first(&mut self) -> bool {
+    async fn summarise_first(&mut self) -> Summarise {
         const LOOK: std::time::Duration = std::time::Duration::from_millis(200);
         if !cap::summarises_first(&self.chat) {
-            return true;
+            return Summarise::Ready;
         }
         cap::summarising(&self.chat);
         if let Err(error) = self.backend.compact().await {
             eprintln!("sikemux core: the chat goes as it is, as it was not summarised: {error}");
             self.chat.meter.compaction_over();
-            return true;
+            return Summarise::Ready;
         }
         while self.chat.meter.compacting() && !cap::summarise_stopped(&self.chat) {
-            tokio::time::sleep(LOOK).await;
+            tokio::select! {
+                biased;
+                Some(reason) = self.broken.recv() => {
+                    self.chat.meter.compaction_over();
+                    return Summarise::Stopped { broke: true, reason };
+                }
+                reason = self.backend.closed() => {
+                    self.chat.meter.compaction_over();
+                    return Summarise::Stopped { broke: false, reason };
+                }
+                () = tokio::time::sleep(LOOK) => {}
+            }
         }
-        !cap::summarise_stopped(&self.chat)
+        if cap::summarise_stopped(&self.chat) {
+            let _ = self.backend.cancel().await;
+            self.chat.meter.compaction_over();
+            return Summarise::Cancelled;
+        }
+        Summarise::Ready
     }
 
     /// Writes down where the chat stands before the loop waits for what comes next.
@@ -887,6 +1042,7 @@ impl<B: Backend> Running<'_, B> {
     async fn send(&mut self, mut replay: Replay) {
         self.state.turn += 1;
         self.chat.begin_turn();
+        let mut pending_mem_rev: Option<(u64, u64)> = None;
         if !crate::server::chat::prompt::is_command(&replay.text) {
             if let Some(core) = self.chat.core.upgrade() {
                 let handoffs = &core.chats().handoffs;
@@ -908,6 +1064,28 @@ impl<B: Backend> Running<'_, B> {
                 (replay.context).retain(|context| own_session || !rotation::is_brief(context));
                 replay.brief_for = (own_session || new_brief).then(|| session.clone());
                 replay.context.extend(handoff);
+                if self.chat.meter.take_after_compaction() {
+                    replay
+                        .context
+                        .extend(cap::after_compaction_context(&core, &self.chat));
+                }
+                let seen = self.chat.seen_mem_rev();
+                if seen > 0 {
+                    let project = core.workspaces().project_of(&self.chat.launch.cwd);
+                    let (now_rev, delta) = (core.chat_above().memory_delta)(&core, &project, seen);
+                    if let Some(delta_text) = delta {
+                        replay
+                            .context
+                            .push(crate::sessions::for_agent::sikemux_context(
+                                "memory-delta",
+                                "Memory updates since session start",
+                                &delta_text,
+                            ));
+                        pending_mem_rev = Some((seen, now_rev));
+                    } else if now_rev > seen {
+                        self.chat.set_seen_mem_rev(now_rev);
+                    }
+                }
                 replay
                     .context
                     .extend((core.chat_above().turn_digest)(&core, self.chat.agent_id()).await);
@@ -915,19 +1093,35 @@ impl<B: Backend> Running<'_, B> {
         }
         // A slash command takes what follows it as its arguments, so the brief waits for
         // the next message. Kept on the replay, it goes again with the message.
-        let carries = !B::INSTRUCTIONS
+        let carries = !B::supports_instructions(self.launch)
             && replay.context.len() < MAX_CONTEXT_ITEMS
             && !crate::server::chat::prompt::is_command(&replay.text);
         if carries {
-            replay
-                .context
-                .extend(self.chat.take_brief().map(brief_context));
+            if let Some(brief) = self.chat.take_brief() {
+                if let Some(core) = self.chat.core.upgrade() {
+                    let now_rev = (core.chat_above().memory_revision)(&core);
+                    if self.chat.seen_mem_rev() == 0 {
+                        self.chat.set_seen_mem_rev(now_rev);
+                    }
+                }
+                replay.context.push(brief_context(brief));
+            }
         }
-        if let Err(error) = self
+        let prompt_res = self
             .backend
             .prompt(self.state.turn, Prompt::from(&replay))
-            .await
-        {
+            .await;
+        if let Some((old_rev, new_rev)) = pending_mem_rev {
+            if prompt_res.is_ok() {
+                self.chat.set_seen_mem_rev(new_rev);
+            } else {
+                self.chat.set_seen_mem_rev(old_rev);
+            }
+        }
+        if let Some(core) = self.chat.core.upgrade() {
+            (core.chat_above().turn_digest_result)(&core, self.chat.agent_id(), prompt_res.is_ok());
+        }
+        if let Err(error) = prompt_res {
             self.chat.fail_turn(error_message(error));
         }
         self.state.last_prompt = Some(Replay {
@@ -974,7 +1168,9 @@ impl<B: Backend> Running<'_, B> {
             .account
             .as_ref()
             .map(|account| account.id.clone());
+        let stopped = state.stopping == Some(state.turn);
         let at_limit = failed.failure.kind == FailureKind::Limit
+            && !stopped
             && state.reloadable
             && switches_at_limit(chat);
         let refilled = match (at_limit, chat.core.upgrade()) {
@@ -985,6 +1181,7 @@ impl<B: Backend> Running<'_, B> {
         };
         let person = (state.last_prompt.as_ref()).is_some_and(|prompt| prompt.person);
         let retry = match failed.failure.kind {
+            _ if stopped => None,
             FailureKind::Limit if refilled.is_some() && refilled == current => {
                 chat.relaunch(self.launch).map(|launch| Rebind {
                     launch,
@@ -1055,8 +1252,8 @@ impl<B: Backend> Running<'_, B> {
         if failed.failure.kind == FailureKind::Limit {
             crate::server::chat::handoff::offer_another_agent(chat, self.launch);
         }
-        if let (FailureKind::Limit, Some(prompt)) =
-            (failed.failure.kind, state.failed_prompt.clone())
+        if let (FailureKind::Limit, false, Some(prompt)) =
+            (failed.failure.kind, stopped, state.failed_prompt.clone())
         {
             reset::schedule(chat, self.launch, prompt, failed.failure.resets_at);
         }
@@ -1198,16 +1395,22 @@ impl<B: Backend> Running<'_, B> {
                 });
             }
             ChatCommand::Compact => {
-                if !self.chat.prompted() {
-                    if let Err(error) = self.backend.compact().await {
-                        eprintln!("sikemux core: an idle chat was not compacted: {error}");
-                    }
+                if self.chat.prompted() {
+                    self.chat.meter.compaction_over();
+                } else if let Err(error) = self.backend.compact().await {
+                    self.chat.meter.compaction_over();
+                    eprintln!("sikemux core: an idle chat was not compacted: {error}");
+                }
+            }
+            ChatCommand::Suggest => {
+                if !self.chat.turn_running() {
+                    self.backend.suggest();
                 }
             }
             ChatCommand::HandOver { reply } => {
                 let _ = reply.send(Err("the chat's loop hands it over itself".into()));
             }
-            ChatCommand::TakeHandoff => {}
+            ChatCommand::TakeHandoff => self.chat.meter.compaction_over(),
         }
         ControlFlow::Continue(())
     }
@@ -1257,9 +1460,7 @@ impl<B: Backend> Running<'_, B> {
         };
         let chat = &self.chat;
         if chat.start_prompted() {
-            // Another agent's message can start a turn just as the
-            // person sends one, so theirs goes next rather than lost.
-            if self.letter_turn || shown {
+            if shown || by_letter {
                 let held = ChatCommand::Prompt {
                     message_id,
                     text,
@@ -1276,7 +1477,6 @@ impl<B: Backend> Running<'_, B> {
             }
             return ControlFlow::Continue(());
         }
-        self.letter_turn = by_letter;
         self.state.fresh_turn(chat);
         let replay = Replay {
             announce: true,
@@ -1314,9 +1514,15 @@ impl<B: Backend> Running<'_, B> {
         }
         if !crate::server::chat::prompt::is_command(&replay.text) {
             self.rotate_if_due().await;
-            if !self.summarise_first().await {
-                self.chat.finish_turn(turn_answer(StopReason::Cancelled));
-                return ControlFlow::Continue(());
+            match self.summarise_first().await {
+                Summarise::Ready => {}
+                Summarise::Cancelled => {
+                    self.chat.finish_turn(turn_answer(StopReason::Cancelled));
+                    return ControlFlow::Continue(());
+                }
+                Summarise::Stopped { broke, reason } => {
+                    return ControlFlow::Break(self.stopped(broke, reason).await);
+                }
             }
         }
         self.send(replay).await;
@@ -1365,7 +1571,6 @@ impl<B: Backend> Running<'_, B> {
         };
         self.show(&replay);
         self.chat.start_prompted();
-        self.letter_turn = false;
         self.send(replay).await;
     }
 
@@ -1411,6 +1616,7 @@ impl<B: Backend> Running<'_, B> {
             .state
             .take_failed(chat)
             .or_else(|| chat.unprompted().then(Switching::carry_on_prompt));
+        chat.meter.suggests_nothing();
         match switch_to(chat, self.provider, self.launch, &account, replay) {
             Some(outcome) => {
                 say(Ok(()));
@@ -1454,9 +1660,12 @@ impl<B: Backend> Running<'_, B> {
             self.backend.set_config(&config_id, &value).await
         };
         if let Ok(options) = &result {
+            // Another model starts from a cold cache.
+            self.chat.meter.suggests_nothing();
             if let Some(setup) = self.state.setup.as_object_mut() {
                 setup.insert("configOptions".to_owned(), options.clone());
             }
+            self.chat.feed.set_start(self.state.start());
             self.chat.tell_options(&self.state.session_id, options);
         }
         let _ = reply.send(result.map(|options| json!({ "configOptions": options })));
@@ -1507,7 +1716,6 @@ impl<B: Backend> Running<'_, B> {
 
     /// Sends a prompt that ran before as a new turn.
     async fn again(&mut self, prompt: Replay) {
-        self.letter_turn = false;
         self.state.fresh_turn(&self.chat);
         self.send(prompt).await;
     }
@@ -1528,6 +1736,9 @@ impl<B: Backend> Running<'_, B> {
             switching.carry_on = false;
         }
         self.chat.moving_on.store(false, Ordering::Release);
+        if let Some(core) = self.chat.core.upgrade() {
+            reset::stop(&core, self.chat.agent_id());
+        }
         if self.chat.prompted() {
             self.state.stopping = Some(self.state.turn);
         }
@@ -1584,6 +1795,9 @@ fn switch_to(
     reset::cancel(chat);
     let moved = on_account(provider, launch, account);
     let launch = chat.relaunch(&moved)?;
+    if let Some(core) = chat.core.upgrade().filter(|_| moves) {
+        core.workspaces().note_moved(chat.agent_id(), true);
+    }
     if replay.is_some() {
         chat.start_prompted();
     }

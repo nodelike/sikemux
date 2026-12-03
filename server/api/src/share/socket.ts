@@ -10,7 +10,7 @@ import { ShareCloseCode } from "@sikemux/protocol";
 import { sql } from "kysely";
 import type { WebSocket } from "ws";
 
-import { checkStanding, type Identity } from "../auth.ts";
+import { checkStanding, isSession, type Identity } from "../auth.ts";
 import { shareMessage, shareViewerMessage } from "../devices/signature.ts";
 import { hostAccounts } from "../devices/standing.ts";
 import {
@@ -155,6 +155,8 @@ export class ShareSocket
   userId = "";
   private role: ShareHello["role"] = "viewer";
   private room: Room | null = null;
+  /** The share a viewer joins or watches, known before its row is read. */
+  private watches: string | null = null;
 
   private readonly context: ShareContext;
 
@@ -190,6 +192,10 @@ export class ShareSocket
 
   removed() {
     this.close(ShareCloseCode.unauthenticated, "no longer signed in");
+  }
+
+  needsSignIn(share: string) {
+    if (this.watches === share && !this.userId) this.removed();
   }
 
   bye(reconnectAfterMs: number) {
@@ -244,7 +250,11 @@ export class ShareSocket
           return;
         case "auth":
           if (!this.userId) break;
-          this.reauthenticate(message.token, this.userId, () => !this.key);
+          this.reauthenticate(
+            message.token,
+            this.userId,
+            (identity) => !this.key && isSession(identity),
+          );
           return;
       }
     }
@@ -328,8 +338,8 @@ export class ShareSocket
   }
 
   /**
-   * Who a viewer is: a phone or the web app by its token, a Mac by its host's key, or nobody
-   * signed in, with an empty account, when it sends neither.
+   * Who a viewer is: a phone or the web app by its session token, a Mac by its host's key, or
+   * nobody signed in, with an empty account, when it sends neither.
    */
   private async viewer(
     hello: ShareHello,
@@ -337,6 +347,8 @@ export class ShareSocket
     const { db, verifier } = this.context;
     if (hello.token) {
       const identity = await verifier.verify(hello.token);
+      if (!isSession(identity))
+        throw new HelloRefused("a viewer signs in with a session token");
       await checkStanding(db, identity);
       return { userId: identity.userId, key: "", identity };
     }
@@ -356,6 +368,9 @@ export class ShareSocket
     const { db, options } = this.context;
     if (!hello.share) throw new HelloRefused("a viewer names the share");
     const viewer = await this.viewer(hello);
+    this.key = viewer.key;
+    this.userId = viewer.userId;
+    this.watches = hello.share;
     const row = await db
       .selectFrom("shares")
       .select([
@@ -379,8 +394,6 @@ export class ShareSocket
       this.close(ShareCloseCode.unauthenticated, "sign in to watch this share");
       return undefined;
     }
-    this.key = viewer.key;
-    this.userId = viewer.userId;
     if (row.ended_at || row.expires_at.getTime() <= Date.now()) {
       this.send({
         type: "ended",
@@ -447,11 +460,9 @@ export class ShareSocket
           .set({ anyone })
           .where("id", "=", message.share)
           .execute();
-        const viewers = relay.rooms.get(message.share)?.viewers.values();
-        if (!anyone)
-          for (const viewer of viewers ?? [])
-            if (!viewer.userId) viewer.removed();
       }
+      if (!anyone)
+        for (const socket of relay.sockets) socket.needsSignIn(message.share);
     } else {
       const open = await db
         .selectFrom("shares")

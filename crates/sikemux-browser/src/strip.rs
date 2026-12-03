@@ -17,6 +17,13 @@ pub struct TabPage {
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub favicon: Option<String>,
+    pub profile_id: Option<String>,
+    pub profile_store: crate::ProfileStore,
+    pub profile_override: bool,
+    pub profile_override_by: Option<String>,
+    pub preview: bool,
+    pub pinned: bool,
+    pub artifact_group: Option<(String, String)>,
 }
 
 /// Which tab is shown and in what order the strip lists them. Kept apart from
@@ -42,13 +49,26 @@ pub struct TabStrip {
     /// The person's tabs besides those they clicked or typed in: ones they opened. Tidying up
     /// leaves these open.
     pub kept: HashSet<String>,
+    /// Tabs the agent worked in during its turn.
+    pub driven: HashSet<String>,
+    /// Tabs opened in the background, so a shut desk stays shut for them.
+    pub background: HashSet<String>,
 }
 
 impl TabStrip {
     pub fn insert(&mut self, id: String, page: TabPage) {
+        self.insert_tab(id, page, true, false);
+    }
+
+    pub fn insert_tab(&mut self, id: String, page: TabPage, activate: bool, background: bool) {
         self.order.push(id.clone());
         self.pages.insert(id.clone(), page);
-        self.active = Some(id);
+        if background {
+            self.background.insert(id.clone());
+        }
+        if activate || self.active.is_none() {
+            self.active = Some(id);
+        }
     }
 
     /// Closing the shown tab hands the spot to its right neighbour, or the
@@ -65,6 +85,8 @@ impl TabStrip {
         self.revealing.remove(id);
         self.hidden_since.remove(id);
         self.kept.remove(id);
+        self.driven.remove(id);
+        self.background.remove(id);
         if self.active.as_deref() == Some(id) {
             self.active = self
                 .order
@@ -79,14 +101,29 @@ impl TabStrip {
         if !self.pages.contains_key(id) {
             return false;
         }
+        self.background.remove(id);
         self.active = Some(id.to_owned());
         true
     }
 
-    pub fn mark_acting(&mut self, mark: u64) -> Option<String> {
-        let tab = self.active.clone()?;
+    pub fn mark_acting(&mut self, tab_id: Option<&str>, mark: u64) -> Option<String> {
+        let tab = match tab_id {
+            Some(id) if self.pages.contains_key(id) => id.to_owned(),
+            Some(_) => return None,
+            None => self.active.clone()?,
+        };
         self.acting.insert(tab.clone(), mark);
+        self.driven.insert(tab.clone());
         Some(tab)
+    }
+
+    /// Tabs whose pages are told they have focus: every tab the agent is driving this turn.
+    pub fn page_focus(&self) -> HashSet<String> {
+        self.driven
+            .iter()
+            .filter(|id| self.pages.contains_key(*id))
+            .cloned()
+            .collect()
     }
 
     pub fn release_acting(&mut self, tab: &str, mark: u64) -> bool {
@@ -117,24 +154,60 @@ impl TabStrip {
         true
     }
 
-    pub fn yours(&self, id: &str) -> bool {
-        self.kept.contains(id) || crate::person::has_touched(id)
+    pub fn is_pinned(&self, id: &str) -> bool {
+        self.pages.get(id).is_some_and(|page| page.pinned)
     }
 
-    /// The tabs tidying up may close: the agent's own, other than the one in front.
-    pub(crate) fn agents_spare(&self) -> impl Iterator<Item = &String> {
+    pub fn is_preview(&self, id: &str) -> bool {
+        self.pages
+            .get(id)
+            .is_some_and(|page| page.preview && !page.pinned)
+    }
+
+    pub fn is_artifact(&self, id: &str) -> bool {
+        self.pages
+            .get(id)
+            .is_some_and(|page| page.preview || page.artifact_group.is_some())
+    }
+
+    pub fn preview_tab(&self) -> Option<String> {
+        self.order.iter().find(|id| self.is_preview(id)).cloned()
+    }
+
+    pub fn tab_for_artifact_group(&self, group: &(String, String)) -> Option<String> {
         self.order
             .iter()
-            .filter(|id| !self.yours(id) && self.active.as_ref() != Some(*id))
+            .find(|id| {
+                self.pages
+                    .get(*id)
+                    .and_then(|page| page.artifact_group.as_ref())
+                    == Some(group)
+            })
+            .cloned()
+    }
+
+    pub fn yours(&self, id: &str) -> bool {
+        self.kept.contains(id)
+            || self.is_pinned(id)
+            || (!self.is_preview(id) && crate::person::has_touched(id))
+    }
+
+    /// The tabs tidying up may close: the agent's own, other than the one in front or any
+    /// actively running a tool call.
+    pub(crate) fn agents_spare(&self) -> impl Iterator<Item = &String> {
+        self.order.iter().filter(|id| {
+            !self.yours(id) && self.active.as_ref() != Some(*id) && !self.acting.contains_key(*id)
+        })
     }
 
     /// The agent's own tab on the same site as `url`, which it goes to rather than opening
-    /// another.
-    pub fn same_site(&self, url: &Url) -> Option<String> {
+    /// another. When `profile_id` is given, only tabs in the same profile match.
+    pub fn same_site(&self, url: &Url, profile_id: Option<&str>) -> Option<String> {
         let open_on_it = |id: &&String| {
-            self.pages
-                .get(*id)
-                .is_some_and(|page| crate::address::same_site(&page.url, url.as_str()))
+            self.pages.get(*id).is_some_and(|page| {
+                crate::address::same_site(&page.url, url.as_str())
+                    && profile_id.is_none_or(|wanted| page.profile_id.as_deref() == Some(wanted))
+            })
         };
         let theirs = |id: &&String| !crate::person::has_touched(id);
         self.active
@@ -144,16 +217,18 @@ impl TabStrip {
             .cloned()
     }
 
-    /// The agent's tab that has gone unused longest, once it holds `AGENT_TAB_LIMIT`.
-    pub fn over_limit(&self) -> Option<String> {
+    /// The agent's tab that has gone unused longest, once it holds `AGENT_TAB_LIMIT`,
+    /// skipping any tab in `pinned`.
+    pub fn over_limit(&self, pinned: &HashSet<String>) -> Option<String> {
         if self.order.iter().filter(|id| !self.yours(id)).count() < AGENT_TAB_LIMIT {
             return None;
         }
-        self.agents_spare()
+        let spare = || self.agents_spare().filter(|id| !pinned.contains(*id));
+        spare()
             .filter_map(|id| Some((self.hidden_since.get(id)?, id)))
             .min()
             .map(|(_, id)| id)
-            .or_else(|| self.agents_spare().next())
+            .or_else(|| spare().next())
             .cloned()
     }
 
@@ -182,6 +257,14 @@ impl TabStrip {
                         favicon: page.favicon.clone(),
                         acting: self.acting.contains_key(id),
                         local_file: None,
+                        background: self.background.contains(id),
+                        dialog: None,
+                        profile_id: page.profile_id.clone(),
+                        profile_override: page.profile_override,
+                        profile_override_by: page.profile_override_by.clone(),
+                        preview: page.preview,
+                        pinned: page.pinned,
+                        artifact_group: page.artifact_group.clone(),
                     })
                 })
                 .collect(),

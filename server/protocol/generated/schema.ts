@@ -28,6 +28,7 @@ export const schema = {
             "The plan the account holds, its own or through a seat; plan.changed says when it changes.",
           $ref: "#/$defs/PlanId",
         },
+        team: { $ref: "#/$defs/TeamAccess" },
       },
       required: ["status", "restorableDays", "staff", "plan"],
       additionalProperties: false,
@@ -155,12 +156,6 @@ export const schema = {
           type: "array",
           items: { $ref: "#/$defs/OrgId" },
         },
-        giftEnds: {
-          description:
-            "For a person holding the plan as a gift, with nothing paid: when it ends.",
-          type: "string",
-          format: "date-time",
-        },
       },
       required: ["plan", "features", "boxes"],
       additionalProperties: false,
@@ -286,9 +281,9 @@ export const schema = {
     },
     BillingPayer: {
       description:
-        "Who a product may be bought by: a person, an org, or either.",
+        "Who a product may be bought by: an org, or either a person or an org.",
       type: "string",
-      enum: ["person", "org", "either"],
+      enum: ["org", "either"],
     },
     BillingPlan: {
       description:
@@ -341,7 +336,7 @@ export const schema = {
     BillingProductId: {
       description: "What can be bought: a plan, or one of the Shed's boxes.",
       type: "string",
-      enum: ["pro", "team", "shed", "shed_always_on", "shed_large"],
+      enum: ["team", "shed", "shed_always_on", "shed_large"],
     },
     BillingProductKind: {
       description:
@@ -350,10 +345,9 @@ export const schema = {
       enum: ["plan", "shed"],
     },
     BillingUnit: {
-      description:
-        "What the quantity counts: the one account, a seat in an org, or a box.",
+      description: "What the quantity counts: a seat in an org, or a box.",
       type: "string",
-      enum: ["account", "seat", "box"],
+      enum: ["seat", "box"],
     },
     Challenge: {
       description: "A one-time value a device signs to prove it holds its key.",
@@ -739,6 +733,19 @@ export const schema = {
         "Why two accounts may be one person's. invite, share and browser: what the web app saw as the new account signed up. domain: an org proves the new account's address's domain. address: the address is proven on another account. seat: an account brings over a seat another of the person's accounts holds.",
       type: "string",
       enum: ["invite", "share", "browser", "domain", "address", "seat"],
+    },
+    FollowedChannel: {
+      description:
+        "Which releases a host follows, as chosen on it. Staff follows every build of main.",
+      type: "string",
+      enum: ["stable", "nightly", "staff"],
+    },
+    FollowedReleases: {
+      description: "What a host says about the releases it follows.",
+      type: "object",
+      properties: { channel: { $ref: "#/$defs/FollowedChannel" } },
+      required: ["channel"],
+      additionalProperties: false,
     },
     Health: {
       description:
@@ -1147,11 +1154,6 @@ export const schema = {
           type: "string",
           format: "date-time",
         },
-        partlyRefunded: {
-          description:
-            "What the provider paid back of a payment it did not refund in full, such as the unused days of a Pro paused for a seat.",
-          $ref: "#/$defs/Money",
-        },
         refundableUntil: {
           description:
             "Only on a plan's first payment, while the plan may still be refunded.",
@@ -1168,7 +1170,7 @@ export const schema = {
     },
     InvoiceLine: {
       description:
-        "One product a payment was for, and how many accounts, seats or boxes of it the subscription held after it.",
+        "One product a payment was for, and how many seats or boxes of it the subscription held after it.",
       type: "object",
       properties: {
         product: { $ref: "#/$defs/BillingProductId" },
@@ -1917,6 +1919,16 @@ export const schema = {
         role: { description: "Your role in it.", $ref: "#/$defs/OrgRole" },
         seats: { $ref: "#/$defs/OrgSeats" },
         createdAt: { type: "string", format: "date-time" },
+        preview: {
+          description:
+            "Only true: the org has its seats free while Team is in preview.",
+          type: "boolean",
+        },
+        logo: {
+          description:
+            "Only when the org has a logo, which GET /v1/orgs/{orgId}/logo answers.",
+          $ref: "#/$defs/OrgLogoId",
+        },
       },
       required: ["id", "name", "role", "seats", "createdAt"],
       additionalProperties: false,
@@ -1927,6 +1939,9 @@ export const schema = {
       type: "string",
       enum: [
         "created",
+        "renamed",
+        "logo_changed",
+        "logo_removed",
         "joined",
         "left",
         "removed",
@@ -1994,8 +2009,12 @@ export const schema = {
           description: "The team's name at the time.",
           $ref: "#/$defs/OrgTeamName",
         },
+        name: {
+          description: "What the org was renamed to.",
+          $ref: "#/$defs/OrgName",
+        },
         previousName: {
-          description: "A renamed team's old name.",
+          description: "A renamed org or team's old name.",
           $ref: "#/$defs/OrgTeamName",
         },
         domain: { $ref: "#/$defs/OrgDomainName" },
@@ -2216,6 +2235,19 @@ export const schema = {
           description: "The role whoever accepts it joins with.",
           $ref: "#/$defs/OrgRole",
         },
+        email: {
+          description:
+            "The address the invite was emailed to; omitted for a link-only invite.",
+          type: "string",
+          minLength: 3,
+          maxLength: 320,
+        },
+        sentAt: {
+          description:
+            "When the invite email was last sent; omitted for a link-only invite.",
+          type: "string",
+          format: "date-time",
+        },
         invitedBy: {
           description:
             "The name of who sent it, from their sign-in; null when it has none or cannot be read right now.",
@@ -2230,13 +2262,22 @@ export const schema = {
     },
     OrgInviteCreate: {
       type: "object",
-      properties: { role: { $ref: "#/$defs/OrgRole" } },
+      properties: {
+        role: { $ref: "#/$defs/OrgRole" },
+        email: {
+          description:
+            "Email the invite to this address. Omit to make a shareable link without sending mail.",
+          type: "string",
+          minLength: 3,
+          maxLength: 320,
+        },
+      },
       required: ["role"],
       additionalProperties: false,
     },
     OrgInviteCreated: {
       description:
-        "A new invite. Nothing is sent: the inviter copies the link and passes it on. The link is shown only now; it works once, for 7 days.",
+        "A new or resent invite. When created with an email, Sikemux emails the link as well; the link is shown only now and works once, for 7 days.",
       type: "object",
       properties: {
         invite: { $ref: "#/$defs/OrgInvite" },
@@ -2295,6 +2336,12 @@ export const schema = {
       required: ["orgs"],
       additionalProperties: false,
     },
+    OrgLogoId: {
+      description:
+        "A logo's id, a UUID in lowercase: a new picture has a new one.",
+      type: "string",
+      pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    },
     OrgMember: {
       description:
         "Someone in the org. name and imageUrl come from their sign-in, and are null when it has none or cannot be read right now.",
@@ -2304,13 +2351,27 @@ export const schema = {
         role: { $ref: "#/$defs/OrgRole" },
         name: { type: ["string", "null"], maxLength: 256 },
         imageUrl: { type: ["string", "null"], format: "uri", maxLength: 2048 },
+        avatarSeed: {
+          description:
+            "What their picture is drawn from when they have no imageUrl: a short hash of their account, the same in every org and for everyone who sees them.",
+          type: "string",
+          pattern: "^[0-9a-z]{1,6}$",
+        },
         joinedAt: { type: "string", format: "date-time" },
         you: {
           description: "True on the row of the person asking.",
           type: "boolean",
         },
       },
-      required: ["id", "role", "name", "imageUrl", "joinedAt", "you"],
+      required: [
+        "id",
+        "role",
+        "name",
+        "imageUrl",
+        "avatarSeed",
+        "joinedAt",
+        "you",
+      ],
       additionalProperties: false,
     },
     OrgMemberId: {
@@ -2340,6 +2401,16 @@ export const schema = {
         },
         plan: { $ref: "#/$defs/OrgPlan" },
         policy: { $ref: "#/$defs/OrgPolicy" },
+        preview: {
+          description:
+            "Only true: the org has its seats free while Team is in preview.",
+          type: "boolean",
+        },
+        hidden: {
+          description:
+            "Only true: the host keeps what it holds of the org and shows nothing of it.",
+          type: "boolean",
+        },
       },
       required: ["id", "name", "role", "plan", "policy"],
       additionalProperties: false,
@@ -2571,6 +2642,17 @@ export const schema = {
             "The after this answer starts from: entries and ended hold only what changed since then. Null when they hold everything.",
           anyOf: [{ $ref: "#/$defs/OrgVaultChanges" }, { type: "null" }],
         },
+        hosts: {
+          description:
+            "Every host in holders and waiting, with its membership.",
+          type: "array",
+          items: { $ref: "#/$defs/OrgVaultHost" },
+        },
+        vouches: {
+          description: "What the members' hosts signed of each other.",
+          type: "array",
+          items: { $ref: "#/$defs/OrgVaultVouch" },
+        },
       },
       required: [
         "generation",
@@ -2585,6 +2667,11 @@ export const schema = {
         "since",
       ],
       additionalProperties: false,
+    },
+    OrgVaultApprovedOnly: {
+      description:
+        "The asking host seals the key only for hosts a person let in. A host that does not say so is refused.",
+      type: "boolean",
     },
     OrgVaultChanges: {
       description: "A count of the changes to an org vault's entries.",
@@ -2605,6 +2692,7 @@ export const schema = {
           description: "The org's key sealed for the asking host.",
           $ref: "#/$defs/OrgVaultWrapped",
         },
+        approvedOnly: { $ref: "#/$defs/OrgVaultApprovedOnly" },
       },
       required: ["key"],
       additionalProperties: false,
@@ -2735,9 +2823,33 @@ export const schema = {
       ],
       additionalProperties: false,
     },
+    OrgVaultHost: {
+      description:
+        "A member's host and the membership its account has in the org.",
+      type: "object",
+      properties: {
+        hostKey: { $ref: "#/$defs/DeviceKey" },
+        member: { $ref: "#/$defs/OrgMemberId" },
+        computer: {
+          description:
+            "The computer's name, as its account named it. Only for the asking host's own account's, and for every host to an owner's or admin's.",
+          type: "string",
+        },
+      },
+      required: ["hostKey", "member"],
+      additionalProperties: false,
+    },
+    OrgVaultIntroduction: {
+      description:
+        "The hosts the signing host trusts, sealed for the host it lets in and bound to the code that host showed, in URL-safe base64.",
+      type: "string",
+      minLength: 1,
+      maxLength: 180000,
+      pattern: "^[A-Za-z0-9_-]+$",
+    },
     OrgVaultKeysAdd: {
       description:
-        "A member's host holding the org's key at the current generation seals it for other members' hosts: an owner's or admin's host for any, any other member's only for its own account's. A host that already has the key sealed for it keeps that one.",
+        "A member's host holding the org's key at the current generation seals it for other members' hosts: an owner's or admin's host for any, any other member's only for its own account's. A host that already has the key sealed for it keeps that one. One for a host that no host vouched for is left out.",
       type: "object",
       properties: {
         generation: { $ref: "#/$defs/VaultGeneration" },
@@ -2747,6 +2859,14 @@ export const schema = {
           minItems: 1,
           maxItems: 500,
         },
+        vouches: {
+          description:
+            "What the asking host signed of the hosts it lets in with this, added first.",
+          type: "array",
+          items: { $ref: "#/$defs/OrgVaultVouchPut" },
+          maxItems: 8,
+        },
+        approvedOnly: { $ref: "#/$defs/OrgVaultApprovedOnly" },
       },
       required: ["generation", "keys"],
       additionalProperties: false,
@@ -2765,6 +2885,7 @@ export const schema = {
             "The new key sealed for the asking host at the next generation.",
           $ref: "#/$defs/OrgVaultWrapped",
         },
+        approvedOnly: { $ref: "#/$defs/OrgVaultApprovedOnly" },
       },
       required: ["from", "key"],
       additionalProperties: false,
@@ -2780,18 +2901,34 @@ export const schema = {
         },
         keys: {
           description:
-            "The new key sealed for each member's host that keeps it, the asking host among them. Every other wrap is dropped.",
+            "The new key sealed for each member's host that keeps it, the asking host among them. One for a host that neither held the key nor was vouched for is left out. Every other wrap is dropped.",
           type: "array",
           items: { $ref: "#/$defs/OrgWrappedKey" },
           minItems: 1,
           maxItems: 500,
         },
         entries: {
-          description: "Every entry in the vault, each once.",
+          description:
+            "Every entry in the vault but those in drops, each once.",
           type: "array",
           items: { $ref: "#/$defs/VaultEntryReseal" },
           maxItems: 500,
         },
+        drops: {
+          description:
+            "A shared project's entries that do not open on the asking host, removed from the vault at the revision given.",
+          type: "array",
+          items: { $ref: "#/$defs/OrgVaultEntryRead" },
+          maxItems: 500,
+        },
+        vouches: {
+          description:
+            "What the asking host signed of the hosts it lets in with this, added first.",
+          type: "array",
+          items: { $ref: "#/$defs/OrgVaultVouchPut" },
+          maxItems: 8,
+        },
+        approvedOnly: { $ref: "#/$defs/OrgVaultApprovedOnly" },
       },
       required: ["from", "keys", "entries"],
       additionalProperties: false,
@@ -2805,6 +2942,83 @@ export const schema = {
         },
       },
       required: ["vault"],
+      additionalProperties: false,
+    },
+    OrgVaultVouch: {
+      description:
+        "What one member's host signed of another, kept after the signer leaves. Hosts seal the org's key only for hosts they let in themselves or reach through these, and check each signature: the server only passes them on.",
+      type: "object",
+      properties: {
+        hostKey: { $ref: "#/$defs/DeviceKey" },
+        member: {
+          $ref: "#/$defs/OrgMemberId",
+          description:
+            "The membership hostKey's account had when it was signed, and has now.",
+        },
+        by: { $ref: "#/$defs/DeviceKey" },
+        byMember: {
+          $ref: "#/$defs/OrgMemberId",
+          description:
+            "The membership by's account had when it was signed. It may have left since.",
+        },
+        at: {
+          description:
+            "When it was signed, in milliseconds since 1970 by the signing host's clock.",
+          type: "integer",
+          minimum: 1,
+          maximum: 9007199254740991,
+        },
+        signature: {
+          description:
+            "The signing host's Ed25519 signature, in URL-safe base64, over the org, both hosts, the membership of each and the time.",
+          type: "string",
+          pattern: "^[A-Za-z0-9_-]{86}$",
+        },
+        introduction: {
+          $ref: "#/$defs/OrgVaultIntroduction",
+          description: "Given to hostKey alone.",
+        },
+      },
+      required: ["hostKey", "member", "by", "byMember", "at", "signature"],
+      additionalProperties: false,
+    },
+    OrgVaultVouches: {
+      description:
+        "A host that holds the org's key adds what it signed of other members' hosts: an owner's or admin's host of any, any other member's only of its own account's and of a host that vouched for it. Each replaces what it signed of that host before, though an introduction stays until another comes. One it may not sign is left out.",
+      type: "object",
+      properties: {
+        vouches: {
+          type: "array",
+          items: { $ref: "#/$defs/OrgVaultVouchPut" },
+          minItems: 1,
+          maxItems: 500,
+        },
+      },
+      required: ["vouches"],
+      additionalProperties: false,
+    },
+    OrgVaultVouchPut: {
+      description:
+        "A host that holds the org's key says it trusts another member's host with it.",
+      type: "object",
+      properties: {
+        hostKey: { $ref: "#/$defs/DeviceKey" },
+        at: {
+          description:
+            "When it was signed, in milliseconds since 1970 by the signing host's clock.",
+          type: "integer",
+          minimum: 1,
+          maximum: 9007199254740991,
+        },
+        signature: {
+          description:
+            "The signing host's Ed25519 signature, in URL-safe base64, over the org, both hosts, the membership of each and the time.",
+          type: "string",
+          pattern: "^[A-Za-z0-9_-]{86}$",
+        },
+        introduction: { $ref: "#/$defs/OrgVaultIntroduction" },
+      },
+      required: ["hostKey", "at", "signature"],
       additionalProperties: false,
     },
     OrgVaultWrapped: {
@@ -2835,6 +3049,162 @@ export const schema = {
       additionalProperties: false,
     },
     PaddleEnvironment: { type: "string", enum: ["sandbox", "production"] },
+    PageAssetId: {
+      description: "An opaque asset identifier inside a chunked shared page.",
+      type: "string",
+      pattern: "^[A-Za-z0-9_-]{1,64}$",
+    },
+    PageAssetUrl: {
+      description:
+        "A short-lived presigned R2 GET URL for a chunked-AEAD asset.",
+      type: "object",
+      properties: {
+        url: { type: "string" },
+        expiresAt: {
+          description: "When the presigned URL expires, in Unix milliseconds.",
+          type: "integer",
+          minimum: 0,
+        },
+      },
+      required: ["url", "expiresAt"],
+      additionalProperties: false,
+    },
+    PageId: {
+      description:
+        "A shared page's id: 16 random bytes the host picks, in unpadded base64url.",
+      type: "string",
+      pattern: "^[A-Za-z0-9_-]{22}$",
+    },
+    PageShare: {
+      description:
+        "A page the host shared. Its HTML is sealed with the key in the link, so the server cannot read it.",
+      type: "object",
+      properties: {
+        id: { $ref: "#/$defs/PageId" },
+        expiresAt: {
+          description: "When the link stops working, in Unix milliseconds.",
+          type: "integer",
+          minimum: 0,
+        },
+        views: {
+          description: "How many times a viewer has opened the page.",
+          type: "integer",
+          minimum: 0,
+        },
+      },
+      required: ["id", "expiresAt", "views"],
+      additionalProperties: false,
+    },
+    PageShareState: {
+      description:
+        "A shared page as it stands, and whether the host stopped it.",
+      type: "object",
+      properties: {
+        id: { $ref: "#/$defs/PageId" },
+        expiresAt: {
+          description:
+            "When the link stops or stopped working, in Unix milliseconds.",
+          type: "integer",
+          minimum: 0,
+        },
+        views: { type: "integer", minimum: 0 },
+        ended: {
+          description:
+            "The host stopped sharing it. An expired page is not ended; its expiresAt is past.",
+          type: "boolean",
+        },
+      },
+      required: ["id", "expiresAt", "views", "ended"],
+      additionalProperties: false,
+    },
+    PageUploadAssetInput: {
+      description:
+        "A chunked-AEAD asset to upload directly to R2 for a shared page.",
+      type: "object",
+      properties: {
+        id: { $ref: "#/$defs/PageAssetId" },
+        size: {
+          description: "Encrypted ciphertext byte length of the asset.",
+          type: "integer",
+          minimum: 16,
+        },
+      },
+      required: ["id", "size"],
+      additionalProperties: false,
+    },
+    PageUploadAssetTarget: {
+      description: "A presigned R2 PUT URL for one chunked-AEAD asset.",
+      type: "object",
+      properties: {
+        id: { $ref: "#/$defs/PageAssetId" },
+        url: { type: "string" },
+        contentType: { type: "string" },
+      },
+      required: ["id", "url", "contentType"],
+      additionalProperties: false,
+    },
+    PageUploadSession: {
+      description:
+        "Presigned R2 PUT targets for a shared page manifest and its encrypted assets.",
+      type: "object",
+      properties: {
+        revision: { $ref: "#/$defs/PageId" },
+        expiresAt: {
+          description:
+            "When the presigned upload session expires, in Unix milliseconds.",
+          type: "integer",
+          minimum: 0,
+        },
+        manifest: { $ref: "#/$defs/PageUploadTarget" },
+        assets: {
+          type: "array",
+          items: { $ref: "#/$defs/PageUploadAssetTarget" },
+        },
+      },
+      required: ["revision", "expiresAt", "manifest", "assets"],
+      additionalProperties: false,
+    },
+    PageUploadStartRequest: {
+      description:
+        "Starts a direct-to-R2 upload session for a shared page and its chunked assets.",
+      type: "object",
+      properties: {
+        viewerCheck: {
+          description:
+            "SHA-256 hex of the viewer proof derived from the link key.",
+          type: "string",
+          pattern: "^[0-9a-f]{64}$",
+        },
+        anyone: { type: "boolean" },
+        expiresAt: {
+          description:
+            "When the share link stops working, in Unix milliseconds.",
+          type: "integer",
+          minimum: 0,
+        },
+        title: { type: "string" },
+        sharedBy: { type: "string" },
+        manifestSize: {
+          description:
+            "Byte length of the sealed manifest text to upload directly to R2.",
+          type: "integer",
+          minimum: 1,
+        },
+        assets: {
+          type: "array",
+          items: { $ref: "#/$defs/PageUploadAssetInput" },
+        },
+      },
+      required: ["viewerCheck", "manifestSize"],
+      additionalProperties: false,
+    },
+    PageUploadTarget: {
+      description: "A presigned R2 PUT URL for uploading a sealed object.",
+      type: "object",
+      properties: { url: { type: "string" }, contentType: { type: "string" } },
+      required: ["url", "contentType"],
+      additionalProperties: false,
+    },
     PaymentCard: {
       description:
         "The card a payer pays with, as the provider shows it. Nothing more of a card is ever sent or kept.",
@@ -2956,8 +3326,7 @@ export const schema = {
       additionalProperties: false,
     },
     PlanFeature: {
-      description:
-        "Something a paid plan includes. Free's are everyone's and are not listed.",
+      description: "Something a plan includes.",
       type: "string",
       enum: [
         "sync",
@@ -2978,7 +3347,7 @@ export const schema = {
       description:
         "A plan. Free is having no paid plan; Team is held through a seat in an org whose Team plan is paid.",
       type: "string",
-      enum: ["free", "pro", "team"],
+      enum: ["free", "team"],
     },
     PlanPayer: {
       description:
@@ -3159,27 +3528,6 @@ export const schema = {
       type: "string",
       pattern: "^[A-Za-z0-9_-]+$",
       maxLength: 6000000,
-    },
-    SeatPause: {
-      description:
-        "A person's own Pro, paused at the provider while a seat in an org includes Pro, so it is never paid twice. Its status stays active: the paid time it had left is kept and counts as Pro once no seat does.",
-      type: "object",
-      properties: {
-        orgs: {
-          description:
-            "The names of the orgs whose seat includes Pro now. Empty once the last seat ended and the kept time is running.",
-          type: "array",
-          items: { type: "string" },
-        },
-        resumesAt: {
-          description:
-            "Once no seat includes Pro: when the kept time runs out and the provider bills a new period.",
-          type: "string",
-          format: "date-time",
-        },
-      },
-      required: ["orgs"],
-      additionalProperties: false,
     },
     ShareAnswer: {
       description: "Host only: the sealed answer to one viewer's question.",
@@ -4031,7 +4379,6 @@ export const schema = {
             "What the refund returns, or returns once paid: every payment on the plan in its first refundDays.",
           $ref: "#/$defs/Money",
         },
-        seatPause: { $ref: "#/$defs/SeatPause" },
       },
       required: [
         "id",
@@ -4066,6 +4413,12 @@ export const schema = {
         "active: paid for the current period. lapsed: a payment failed and the provider is still trying; nothing it pays for is allowed meanwhile. ended: over for good.",
       type: "string",
       enum: ["active", "lapsed", "ended"],
+    },
+    TeamAccess: {
+      description:
+        "How far Team is open to the account. sold: to start by paying; preview: to start free; kept: not open, but the account is in an org it can read, hand over and leave; shut: not open, and nothing of it is shown.",
+      type: "string",
+      enum: ["sold", "preview", "kept", "shut"],
     },
     Vault: {
       description: "The account's vault, as the host that asked sees it.",

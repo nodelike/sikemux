@@ -3,19 +3,23 @@ import { sql, type Kysely } from "kysely";
 import type { Tables } from "../db.ts";
 import { appendEvents } from "../events/log.ts";
 import type { Logger } from "../log.ts";
-import { removeStashFiles, sweepStashFiles } from "./files.ts";
+import {
+  removeStashFiles,
+  sweepStashFiles,
+  type StashTarget,
+} from "./files.ts";
 import { TAKEN_KEPT_DAYS, UNFINISHED_PROMPT_DAYS } from "./items.ts";
 
 const BATCH = 1_000;
 
 /**
  * Deletes items taken more than 30 days ago, telling their accounts, and prompts whose
- * attachments never all arrived, then every file no item or mod holds: those of the attachments
+ * attachments never all arrived, then every file no item, mod or shared page holds: those of the attachments
  * deleted with their prompts, and of accounts purged before this ran.
  */
 export async function purgeStash(
   db: Kysely<Tables>,
-  dir: string | null,
+  target: string | StashTarget | null,
   log: Logger,
 ): Promise<void> {
   let taken = 0;
@@ -50,9 +54,9 @@ export async function purgeStash(
       return gone;
     });
     taken += gone.length;
-    if (dir)
+    if (target)
       await removeStashFiles(
-        dir,
+        target,
         gone.filter((row) => row.size !== null).map((row) => row.id),
       );
     if (gone.length < BATCH) break;
@@ -72,9 +76,9 @@ export async function purgeStash(
       { prompts: Number(unfinished.numDeletedRows) },
       "purged prompts whose attachments never arrived",
     );
-  if (!dir) return;
+  if (!target) return;
   await sweepStashFiles(
-    dir,
+    target,
     async (ids) =>
       new Set(
         (
@@ -87,6 +91,20 @@ export async function purgeStash(
                 .selectFrom("mod_files")
                 .select("stored_as as id")
                 .where("stored_as", "in", ids),
+            )
+            .union(
+              db
+                .selectFrom("pages")
+                .select("stored_as as id")
+                .where("stored_as", "in", ids)
+                .$narrowType<{ id: string }>(),
+            )
+            .union(
+              db
+                .selectFrom("page_uploads")
+                .select("stored_as as id")
+                .where("stored_as", "in", ids)
+                .where("expires_at", ">", new Date()),
             )
             .execute()
         ).map((row) => row.id),

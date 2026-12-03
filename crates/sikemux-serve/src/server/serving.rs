@@ -12,14 +12,17 @@ use sikemux_pty::task::{
     task_reclamation_plan, TaskRetentionCandidate, MAX_RETAINED_EXITED_TASK_PTYS,
 };
 use sikemux_wire::protocol::{BuildIdentity, SessionId};
+use tokio::sync::Notify;
 
 use super::changed::{self, ChangedCore, What};
 use super::connection::{ClientConn, ClientId};
 use super::session::{self, Session};
-use super::{waits, window, Capacity, Core};
+use super::{waits, watch_hub, window, Capacity, Core};
 
 pub struct ServeFields {
     pub sessions: Mutex<HashMap<SessionId, Arc<Session>>>,
+    pub sessions_wake: Notify,
+    pub idle_wake: Notify,
     pub next_session_id: AtomicU64,
     pub capacity: Arc<Capacity>,
     pub connections: Mutex<HashMap<ClientId, Arc<ClientConn>>>,
@@ -27,6 +30,7 @@ pub struct ServeFields {
     pub detection: RwLock<ManifestRegistry>,
     pub window: window::Window,
     pub waits: waits::Waits,
+    pub watch_hub: Arc<watch_hub::WatchHub>,
     pub changes: changed::Changes,
     pub updating: super::updating::Updating,
     /// The rail numbers running loose terminals have.
@@ -38,6 +42,8 @@ pub struct ServeFields {
 
 pub trait ServeParts {
     fn sessions(&self) -> &Mutex<HashMap<SessionId, Arc<Session>>>;
+    fn sessions_wake(&self) -> &Notify;
+    fn idle_wake(&self) -> &Notify;
     fn next_session_id(&self) -> &AtomicU64;
     fn capacity(&self) -> &Arc<Capacity>;
     fn connections(&self) -> &Mutex<HashMap<ClientId, Arc<ClientConn>>>;
@@ -45,6 +51,7 @@ pub trait ServeParts {
     fn detection(&self) -> &RwLock<ManifestRegistry>;
     fn window(&self) -> &window::Window;
     fn waits(&self) -> &waits::Waits;
+    fn watch_hub(&self) -> &Arc<watch_hub::WatchHub>;
     fn changes(&self) -> &changed::Changes;
     fn updating(&self) -> &super::updating::Updating;
     fn rail_numbers(&self) -> &Mutex<BTreeSet<u32>>;
@@ -55,6 +62,14 @@ pub trait ServeParts {
 impl ServeParts for Core {
     fn sessions(&self) -> &Mutex<HashMap<SessionId, Arc<Session>>> {
         &self.kept::<ServeFields>().sessions
+    }
+
+    fn sessions_wake(&self) -> &Notify {
+        &self.kept::<ServeFields>().sessions_wake
+    }
+
+    fn idle_wake(&self) -> &Notify {
+        &self.kept::<ServeFields>().idle_wake
     }
 
     fn next_session_id(&self) -> &AtomicU64 {
@@ -83,6 +98,10 @@ impl ServeParts for Core {
 
     fn waits(&self) -> &waits::Waits {
         &self.kept::<ServeFields>().waits
+    }
+
+    fn watch_hub(&self) -> &Arc<watch_hub::WatchHub> {
+        &self.kept::<ServeFields>().watch_hub
     }
 
     fn changes(&self) -> &changed::Changes {
@@ -176,6 +195,8 @@ impl ServeCore for Core {
         }
         let ssh = session.ssh_link().is_some();
         self.sessions().locked().insert(session.id, session);
+        self.sessions_wake().notify_one();
+        self.idle_wake().notify_one();
         if ssh {
             (self.above().ssh_moved)(self);
         }
@@ -194,6 +215,7 @@ impl ServeCore for Core {
         };
         if removed {
             session::detach_all(session);
+            self.idle_wake().notify_one();
         }
         removed
     }
@@ -206,6 +228,7 @@ impl ServeCore for Core {
             sessions.remove(&id);
             drop(sessions);
             session::detach_all(&session);
+            self.idle_wake().notify_one();
         }
         Some(session)
     }
@@ -216,6 +239,7 @@ impl ServeCore for Core {
 
     fn register_client(&self, client: Arc<ClientConn>) {
         self.connections().locked().insert(client.id, client);
+        self.idle_wake().notify_one();
         (self.above().client_joined)(self);
     }
 
@@ -228,6 +252,7 @@ impl ServeCore for Core {
                 session::detach(&session, stream);
             }
         }
+        self.idle_wake().notify_one();
         self.changed(What::View);
     }
 

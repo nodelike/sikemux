@@ -5,16 +5,19 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    actions, div, list, px, AnyElement, AnyView, App, ClipboardItem, Context, ElementId,
-    EventEmitter, FocusHandle, FollowMode, InteractiveElement, IntoElement, KeyBinding,
-    ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ParentElement, Pixels, Point, Render, SharedString, Styled, Window,
+    actions, canvas, div, list, px, AnyElement, AnyView, App, ClipboardItem, Context,
+    DispatchPhase, ElementId, Entity, EventEmitter, FocusHandle, FollowMode, InteractiveElement,
+    IntoElement, KeyBinding, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, SharedString, Styled,
+    Subscription, Window,
 };
 
 use crate::draw::{LayoutBudget, Pen, Style};
 use crate::find::{ranges_in, FoundChanged, Hit, Query};
-use crate::markdown::Markdown;
-use crate::select::{picked, spot_at, word_at, Key, Place, RowHit, Selecting, Shown, Span, Spot};
+use crate::markdown::{Markdown, Passage};
+use crate::select::{
+    edge_step, picked, spot_at, word_at, Key, Mark, Place, RowHit, Selecting, Shown, Span, Spot,
+};
 
 actions!(transcript, [Copy]);
 
@@ -52,6 +55,13 @@ pub trait Row: 'static {
     fn doc_named(&self, _name: &str) -> Option<usize> {
         None
     }
+
+    /// Whether the row still draws something that has left it, until `let_go`.
+    fn letting_go(&self) -> bool {
+        false
+    }
+
+    fn let_go(&mut self) {}
 }
 
 /// One change to a transcript's rows, as a host maps its own feed onto them.
@@ -98,6 +108,7 @@ pub struct Transcript<R: Row> {
     draw_row: DrawRow<R>,
     /// Drawn after the last row, scrolling with the rows.
     footer: Option<AnyView>,
+    _footer: Option<Subscription>,
     layout_budget: Rc<LayoutBudget>,
     on_reach_top: Option<Ask>,
     asked_earlier: bool,
@@ -108,6 +119,9 @@ pub struct Transcript<R: Row> {
     focus: FocusHandle,
     ends: Option<(Spot, Spot)>,
     dragging: bool,
+    /// Where the pointer was last seen while dragging a selection, in or out of the view.
+    pointer: Point<Pixels>,
+    edge_scrolling: bool,
     /// The reader scrolled up from the latest rows.
     away: bool,
     shown: Rc<RefCell<Vec<Shown>>>,
@@ -122,6 +136,8 @@ pub struct Transcript<R: Row> {
     /// A place found to go to once the rows hold it: the row, its doc by name, and which of the
     /// places found in that doc.
     pending: Option<(SharedString, SharedString, usize)>,
+    /// The passage shown for a moment.
+    lit: Option<Lit>,
     /// Where each row was last placed in the window, as its texts were.
     row_tops: Rc<RefCell<HashMap<SharedString, Pixels>>>,
     /// The first and last rows the frame being drawn holds, the list's extra ones around the view too.
@@ -130,6 +146,8 @@ pub struct Transcript<R: Row> {
     rise: Option<Rc<dyn Fn(f32) -> f32>>,
     /// The rows that just arrived, and when.
     arrived: Vec<(SharedString, Instant)>,
+    /// The rows that draw something that left them, while the reader would see it go.
+    letting_go: Vec<SharedString>,
 }
 
 /// How long a row that just arrived takes to rise into place, and from how far below.
@@ -141,12 +159,32 @@ const MOST_RISING: usize = 2;
 /// Bringing a place found into view, over the frames it takes its row to be laid out and
 /// its block drawn.
 struct Chase {
-    hit: usize,
+    hit: Hit,
     steps: u8,
+    /// Until when it aims again even once the place is in view, as rows around it still open.
+    settles: Option<Instant>,
 }
+
+/// A passage marked for a moment: its row, its doc and its parts there, and since when it has
+/// been in view.
+struct Lit {
+    row: SharedString,
+    doc: usize,
+    passages: Vec<Passage>,
+    since: Option<Instant>,
+}
+
+/// How long a passage stays marked once it is in view, and how long its mark takes to fade.
+const LIT: Duration = Duration::from_millis(1400);
+const LIT_FADE: Duration = Duration::from_millis(600);
+/// How long the folds opened around a passage take to open.
+const SETTLE: Duration = Duration::from_millis(350);
 
 /// The most frames spent bringing a place found into view.
 const MOST_CHASE_STEPS: u8 = 8;
+
+/// How often a selection dragged past the top or bottom scrolls the view.
+const EDGE_TICK: Duration = Duration::from_millis(16);
 /// Room kept above a place brought into view, under the find bar drawn over the rows, and below.
 const ROOM_ABOVE: Pixels = px(96.);
 const ROOM_BELOW: Pixels = px(40.);
@@ -194,6 +232,7 @@ impl<R: Row> Transcript<R> {
             style,
             draw_row: Rc::new(draw_row),
             footer: None,
+            _footer: None,
             on_reach_top: None,
             asked_earlier: false,
             on_reach_bottom: None,
@@ -202,6 +241,8 @@ impl<R: Row> Transcript<R> {
             focus: cx.focus_handle(),
             ends: None,
             dragging: false,
+            pointer: Point::default(),
+            edge_scrolling: false,
             away: false,
             shown: Rc::default(),
             query: None,
@@ -211,10 +252,12 @@ impl<R: Row> Transcript<R> {
             chasing: None,
             layout_budget: Rc::default(),
             pending: None,
+            lit: None,
             row_tops: Rc::default(),
             drawn: None,
             rise: None,
             arrived: Vec::new(),
+            letting_go: Vec::new(),
         }
     }
 
@@ -333,11 +376,93 @@ impl<R: Row> Transcript<R> {
 
     /// Brings the place the reader is on into view as the transcript next draws.
     fn reveal(&mut self) {
-        if self.hits.get(self.current).is_some() {
+        if let Some(hit) = self.hits.get(self.current) {
             self.chasing = Some(Chase {
-                hit: self.current,
+                hit: hit.clone(),
                 steps: 0,
+                settles: None,
             });
+        }
+    }
+
+    /// The rows with every change pushed so far in them.
+    pub fn settled(&mut self, cx: &mut Context<Self>) -> &[R] {
+        self.apply(cx);
+        &self.rows
+    }
+
+    /// Brings `passages` of doc `doc` of row `row` into view and marks them for a moment.
+    pub fn show_passages(
+        &mut self,
+        row: SharedString,
+        doc: &str,
+        passages: Vec<Passage>,
+        cx: &mut Context<Self>,
+    ) {
+        let place = (self.position(&row)).and_then(|ix| {
+            let doc = self.rows.get(ix)?.doc_named(doc)?;
+            Some((ix, doc, passages.first()?))
+        });
+        let Some((ix, doc, first)) = place else {
+            return;
+        };
+        self.chasing = Some(Chase {
+            hit: Hit {
+                at: (ix, doc, first.block, first.texts.start),
+                range: 0..0,
+            },
+            steps: 0,
+            settles: Some(Instant::now() + SETTLE),
+        });
+        self.lit = Some(Lit {
+            row,
+            doc,
+            passages,
+            since: None,
+        });
+        cx.notify();
+    }
+
+    /// The passage's marks in row `row`, as strong as they are now.
+    fn lit_in(&self, row: &str) -> Vec<RowHit> {
+        let Some(lit) = self.lit.as_ref().filter(|lit| lit.row == row) else {
+            return Vec::new();
+        };
+        let fading =
+            (lit.since).map_or(Duration::ZERO, |since| since.elapsed().saturating_sub(LIT));
+        let strength = 1. - fading.as_secs_f32() / LIT_FADE.as_secs_f32();
+        (lit.passages.iter())
+            .flat_map(|passage| {
+                passage.texts.clone().map(|n| RowHit {
+                    text: (lit.doc, passage.block, n),
+                    range: 0..usize::MAX,
+                    mark: Mark::Passage(strength.max(0.)),
+                })
+            })
+            .collect()
+    }
+
+    /// Fades the passage shown once it has been in view a moment, and lets go of it after.
+    fn fade_lit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chasing.is_some() {
+            return;
+        }
+        let Some(lit) = &mut self.lit else {
+            return;
+        };
+        let Some(since) = lit.since else {
+            lit.since = Some(Instant::now());
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(LIT).await;
+                this.update(cx, |_, cx| cx.notify()).ok();
+            })
+            .detach();
+            return;
+        };
+        match since.elapsed() {
+            past if past >= LIT + LIT_FADE => self.lit = None,
+            past if past >= LIT => window.request_animation_frame(),
+            _ => {}
         }
     }
 
@@ -352,13 +477,12 @@ impl<R: Row> Transcript<R> {
         let Some(mut chase) = self.chasing.take() else {
             return;
         };
-        if chase.steps >= MOST_CHASE_STEPS {
+        let settling = (chase.settles).is_some_and(|settles| Instant::now() < settles);
+        if chase.steps >= MOST_CHASE_STEPS && !settling {
             return;
         }
-        chase.steps += 1;
-        let Some(hit) = self.hits.get(chase.hit) else {
-            return;
-        };
+        chase.steps = chase.steps.saturating_add(1);
+        let hit = &chase.hit;
         let (row, doc, block, n) = hit.at;
         let Some(found) = self.rows.get(row) else {
             return;
@@ -404,6 +528,10 @@ impl<R: Row> Transcript<R> {
         if let Some((top, height)) = line {
             let view = self.list.viewport_bounds();
             if top >= view.top() + ROOM_ABOVE && top + height <= view.bottom() - ROOM_BELOW {
+                if settling {
+                    self.chasing = Some(chase);
+                    window.request_animation_frame();
+                }
                 return;
             }
         }
@@ -503,8 +631,15 @@ impl<R: Row> Transcript<R> {
     }
 
     /// Draws `footer` after the last row, scrolling with the rows.
-    pub fn set_footer(&mut self, footer: AnyView, cx: &mut Context<Self>) {
-        self.footer = Some(footer);
+    pub fn set_footer<V: 'static + Render>(&mut self, footer: Entity<V>, cx: &mut Context<Self>) {
+        self._footer = Some(cx.observe(&footer, |this, _, cx| {
+            let ix = this.rows.len();
+            this.list.remeasure_items(ix..ix + 1);
+            cx.notify();
+        }));
+        self.footer = Some(footer.into());
+        let ix = self.rows.len();
+        self.list.remeasure_items(ix..ix + 1);
         cx.notify();
     }
 
@@ -598,6 +733,9 @@ impl<R: Row> Transcript<R> {
                     if let Some(ix) = self.position(&id) {
                         if let Some(row) = self.rows.get_mut(ix) {
                             change(row);
+                            if row.letting_go() && !self.letting_go.contains(&id) {
+                                self.letting_go.push(id);
+                            }
                         }
                         self.list.remeasure_items(ix..ix + 1);
                         self.stale.row(ix);
@@ -680,6 +818,58 @@ impl<R: Row> Transcript<R> {
         }
     }
 
+    /// What has left row `ix` can go with nothing moving under the reader: the row is out of
+    /// view, or the reader is at the latest rows with the pointer off this one.
+    fn can_let_go(&self, ix: usize, pointer: Point<Pixels>) -> bool {
+        if !(self.drawn.as_ref()).is_some_and(|drawn| drawn.contains(&ix)) {
+            return true;
+        }
+        let view = self.list.viewport_bounds();
+        let top_of = |ix: usize| {
+            let row = self.rows.get(ix)?;
+            self.row_tops.borrow().get(row.id()).copied()
+        };
+        let Some(top) = top_of(ix) else {
+            return true;
+        };
+        let next = top_of(ix + 1).filter(|next| *next > top);
+        let bottom = next.unwrap_or(view.bottom());
+        if bottom <= view.top() || top >= view.bottom() {
+            return true;
+        }
+        let under = view.contains(&pointer) && (top..bottom).contains(&pointer.y);
+        !self.away && !under
+    }
+
+    /// The rows that can let go of what has left them at `pointer`.
+    fn can_go(&self, pointer: Point<Pixels>) -> Vec<usize> {
+        (self.letting_go.iter())
+            .filter_map(|id| self.position(id))
+            .filter(|ix| self.can_let_go(*ix, pointer))
+            .collect()
+    }
+
+    fn let_go(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.letting_go.is_empty() {
+            return;
+        }
+        for ix in self.can_go(window.mouse_position()) {
+            if let Some(row) = self.rows.get_mut(ix) {
+                row.let_go();
+            }
+            self.list.remeasure_items(ix..ix + 1);
+            self.stale.row(ix);
+            cx.emit(RowsChanged);
+        }
+        let mut letting_go = std::mem::take(&mut self.letting_go);
+        letting_go.retain(|id| {
+            (self.position(id))
+                .and_then(|ix| self.rows.get(ix))
+                .is_some_and(Row::letting_go)
+        });
+        self.letting_go = letting_go;
+    }
+
     fn scrolled(
         &mut self,
         visible: Range<usize>,
@@ -694,6 +884,9 @@ impl<R: Row> Transcript<R> {
         let near_top = visible.start < NEAR_TOP;
         let near_bottom = visible.end + NEAR_TOP > self.rows.len();
         self.visible = visible;
+        if !self.letting_go.is_empty() {
+            cx.notify();
+        }
         if !near_top {
             self.asked_earlier = false;
         }
@@ -763,6 +956,7 @@ impl<R: Row> Transcript<R> {
             Some((anchor, _)) if event.modifiers.shift => Some((anchor, spot)),
             _ => Some((spot.clone(), spot)),
         };
+        self.pointer = event.position;
         self.dragging = true;
         cx.notify();
     }
@@ -773,23 +967,61 @@ impl<R: Row> Transcript<R> {
         texts.get((*n as usize).checked_sub(1)?).cloned()
     }
 
-    /// Moves the selection's free end, scrolling when the pointer is past the top or bottom.
+    /// Moves the selection's free end, and keeps scrolling while the pointer is past the top
+    /// or bottom.
     fn drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        if !self.dragging || !event.dragging() {
+        if !self.dragging {
             return;
         }
-        let view = self.list.viewport_bounds();
-        let (y, top, bottom) = (event.position.y, view.top(), view.bottom());
-        if y < top || y > bottom {
-            self.list
-                .scroll_by(if y < top { y - top } else { y - bottom });
+        if !event.dragging() {
+            self.dragging = false;
+            return;
         }
-        let inside = Point::new(event.position.x, y.clamp(top, bottom - px(1.)));
+        self.pointer = event.position;
+        self.move_head();
+        if self.edge_step() != Pixels::ZERO && !self.edge_scrolling {
+            self.edge_scrolling = true;
+            cx.spawn(async move |this, cx| {
+                while this
+                    .update(cx, |this, cx| this.scroll_toward_pointer(cx))
+                    .unwrap_or(false)
+                {
+                    cx.background_executor().timer(EDGE_TICK).await;
+                }
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn edge_step(&self) -> Pixels {
+        let view = self.list.viewport_bounds();
+        edge_step(self.pointer.y, view.top(), view.bottom())
+    }
+
+    fn move_head(&mut self) {
+        let view = self.list.viewport_bounds();
+        let inside = Point::new(
+            self.pointer.x,
+            self.pointer.y.clamp(view.top(), view.bottom() - px(1.)),
+        );
         let spot = spot_at(&self.shown.borrow(), inside);
         if let (Some(spot), Some((_, head))) = (spot, self.ends.as_mut()) {
             *head = spot;
         }
+    }
+
+    /// Scrolls one step toward a pointer held past the top or bottom. Answers whether to go on.
+    fn scroll_toward_pointer(&mut self, cx: &mut Context<Self>) -> bool {
+        let step = self.edge_step();
+        if !self.dragging || step == Pixels::ZERO {
+            self.edge_scrolling = false;
+            return false;
+        }
+        self.list.scroll_by(step);
+        self.move_head();
         cx.notify();
+        true
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {
@@ -842,6 +1074,7 @@ impl<R: Row> Render for Transcript<R> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.layout_budget.reset();
         self.apply(cx);
+        self.let_go(window, cx);
         if self.query.is_some() {
             self.find_again(cx);
             self.resolve_pending(cx);
@@ -849,11 +1082,58 @@ impl<R: Row> Render for Transcript<R> {
             self.stale = Stale::None;
         }
         self.chase(window);
+        self.fade_lit(window, cx);
+        if self.dragging {
+            self.move_head();
+        }
         self.shown.borrow_mut().clear();
         self.drawn = None;
         let span = self.span();
+        let width = Some(self.list.viewport_bounds().size.width).filter(|width| *width > px(0.));
         let this = cx.entity();
         let moved = this.downgrade();
+        let watch = (!self.letting_go.is_empty()).then(|| {
+            let this = this.downgrade();
+            let moved =
+                move |event: &MouseMoveEvent, _: DispatchPhase, _: &mut Window, cx: &mut App| {
+                    let _ = this.update(cx, |this, cx| {
+                        if !this.can_go(event.position).is_empty() {
+                            cx.notify();
+                        }
+                    });
+                };
+            canvas(
+                |_, _, _| (),
+                move |_, _, window, _| window.on_mouse_event(moved),
+            )
+            .absolute()
+        });
+        let follow_drag = self.dragging.then(|| {
+            let this = this.downgrade();
+            canvas(
+                |_, _, _| (),
+                move |_, _, window, _| {
+                    let moved = this.clone();
+                    window.on_mouse_event(
+                        move |event: &MouseMoveEvent, phase, _: &mut Window, cx: &mut App| {
+                            if phase == DispatchPhase::Capture {
+                                let _ = moved.update(cx, |this, cx| this.drag(event, cx));
+                            }
+                        },
+                    );
+                    let released = this.clone();
+                    window.on_mouse_event(
+                        move |event: &MouseUpEvent, phase, _: &mut Window, cx: &mut App| {
+                            if phase == DispatchPhase::Capture && event.button == MouseButton::Left
+                            {
+                                let _ = released.update(cx, |this, _| this.dragging = false);
+                            }
+                        },
+                    );
+                },
+            )
+            .absolute()
+        });
         let rows = list(self.list.clone(), move |ix, window, cx| {
             this.update(cx, |this, cx| {
                 if ix == this.rows.len() {
@@ -882,13 +1162,17 @@ impl<R: Row> Render for Transcript<R> {
                             RowHit {
                                 text: (doc, block, n),
                                 range: hit.range.clone(),
-                                current: at == this.current,
+                                mark: match at == this.current {
+                                    true => Mark::Current,
+                                    false => Mark::Found,
+                                },
                             }
                         })
+                        .chain(this.lit_in(row.id()))
                         .collect(),
                     budget: this.layout_budget.clone(),
                 });
-                let pen = Pen::selecting(this.style.clone(), selecting);
+                let pen = Pen::selecting(this.style.clone(), selecting).within(width);
                 let draw_row = this.draw_row.clone();
                 #[cfg(feature = "counts")]
                 crate::counts::add(&crate::counts::ROWS, 1);
@@ -953,19 +1237,23 @@ impl<R: Row> Render for Transcript<R> {
                 MouseButton::Left,
                 cx.listener(|this, event, window, cx| this.press(event, window, cx)),
             )
-            .on_mouse_move(cx.listener(|this, event, _, cx| this.drag(event, cx)))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| this.dragging = false),
-            )
             .key_context(CONTEXT)
             .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy(cx)))
             .child(rows.size_full())
+            .children(watch)
+            .children(follow_drag)
             .on_children_prepainted(move |_, window, cx| {
                 let moved = moved.clone();
                 window.defer(cx, move |window, cx| {
                     moved
-                        .update(cx, |this, cx| this.ask_earlier_when_short(window, cx))
+                        .update(cx, |this, cx| {
+                            let now = Some(this.list.viewport_bounds().size.width)
+                                .filter(|width| *width > px(0.));
+                            if now != width {
+                                cx.notify();
+                            }
+                            this.ask_earlier_when_short(window, cx);
+                        })
                         .ok();
                 });
             })

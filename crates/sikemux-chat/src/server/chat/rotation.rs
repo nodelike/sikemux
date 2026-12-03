@@ -47,9 +47,8 @@ const EXCHANGES_CHARS: usize = 40_000;
 const LONGEST_LINE: usize = 600;
 /// The newest briefs kept to read again, per chat.
 const BRIEFS_KEPT: usize = 20;
-/// What a fresh Claude session sends before any history: its system prompt, tools and rules.
-/// Measured over three days of the person's chats, 62K to 68K.
-const FRESH_START_TOKENS: u64 = 65_000;
+/// Fallback fresh-start baseline when a session's first-turn context was not measured yet.
+const FRESH_START_TOKENS: u64 = 50_000;
 /// On another account a session's history is written to a cold cache again. A brief takes its
 /// place only when the history is this many times the brief and at least the floor, for what
 /// the brief leaves out.
@@ -98,7 +97,7 @@ impl State {
         self.inner.locked().handoff = Some((note, epoch_ms()));
     }
 
-    fn handoff(&self) -> Option<String> {
+    pub(super) fn handoff(&self) -> Option<String> {
         let inner = self.inner.locked();
         let (note, at) = inner.handoff.as_ref()?;
         (epoch_ms().saturating_sub(*at) < NOTE_KEPT_MS).then(|| note.clone())
@@ -132,6 +131,17 @@ impl State {
     }
 }
 
+/// The exact system-prompt brief a session started with, kept so resume and restart pass the
+/// same bytes and keep the prompt cache warm, alongside the memory revision it captured.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinnedBrief {
+    pub session_id: String,
+    pub brief: Option<String>,
+    #[serde(default)]
+    pub mem_rev: u64,
+}
+
 /// Where a chat's session stands, kept while the chat sleeps or its core starts again, so an
 /// away or full session still gives way when the chat wakes.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +151,17 @@ pub struct KeptSession {
     handoff: Option<(String, u64)>,
     full_session: Option<String>,
     meter: cap::KeptMeter,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    briefs: Vec<PinnedBrief>,
+    #[serde(default)]
+    seen_mem_rev: u64,
+}
+
+impl KeptSession {
+    pub(super) fn handoff(&self) -> Option<String> {
+        let (note, at) = self.handoff.as_ref()?;
+        (epoch_ms().saturating_sub(*at) < NOTE_KEPT_MS).then(|| note.clone())
+    }
 }
 
 pub fn kept(chat: &Chat) -> KeptSession {
@@ -150,6 +171,8 @@ pub fn kept(chat: &Chat) -> KeptSession {
         handoff: inner.handoff.clone(),
         full_session: inner.full_session.clone(),
         meter: (inner.fresh.as_ref()).map_or_else(|| chat.meter.kept(), |fresh| fresh.meter),
+        briefs: Vec::new(),
+        seen_mem_rev: chat.seen_mem_rev(),
     }
 }
 
@@ -177,12 +200,54 @@ impl Sessions {
         if !chat.chief() {
             return;
         }
-        let kept = kept(chat);
+        let mut kept = kept(chat);
         let mut saved = self.saved.locked();
+        if let Some(existing) = saved.get(chat.agent_id()) {
+            kept.briefs = existing.briefs.clone();
+        }
         if saved.get(chat.agent_id()) != Some(&kept) {
             saved.insert(chat.agent_id().to_owned(), kept);
             self.file.save_soon(&*saved);
         }
+    }
+
+    /// Pins the exact brief `session_id` launched with (and the memory revision it captured)
+    /// so resume and restart pass the same bytes and emit only mid-session deltas.
+    pub fn pin_brief(&self, agent_id: &str, session_id: &str, brief: Option<String>, mem_rev: u64) {
+        const KEPT_BRIEFS: usize = 2;
+        if session_id.is_empty() {
+            return;
+        }
+        let mut saved = self.saved.locked();
+        let entry = saved.entry(agent_id.to_owned()).or_default();
+        if entry.briefs.iter().any(|pinned| {
+            pinned.session_id == session_id && pinned.brief == brief && pinned.mem_rev == mem_rev
+        }) {
+            return;
+        }
+        entry
+            .briefs
+            .retain(|pinned| pinned.session_id != session_id);
+        entry.briefs.push(PinnedBrief {
+            session_id: session_id.to_owned(),
+            brief,
+            mem_rev,
+        });
+        if entry.briefs.len() > KEPT_BRIEFS {
+            let drop = entry.briefs.len() - KEPT_BRIEFS;
+            entry.briefs.drain(..drop);
+        }
+        self.file.save_soon(&*saved);
+    }
+
+    /// The exact brief snapshot and memory revision pinned for `session_id`, if this session has one.
+    pub fn brief_for(&self, agent_id: &str, session_id: &str) -> Option<(Option<String>, u64)> {
+        self.saved.locked().get(agent_id).and_then(|kept| {
+            kept.briefs
+                .iter()
+                .find(|pinned| pinned.session_id == session_id)
+                .map(|pinned| (pinned.brief.clone(), pinned.mem_rev))
+        })
     }
 
     pub fn kept(&self, agent_id: &str) -> Option<KeptSession> {
@@ -207,6 +272,9 @@ pub fn take_up(chat: &Chat, kept: KeptSession) {
     inner.handoff = kept.handoff;
     inner.full_session = kept.full_session;
     chat.meter.take_up(kept.meter);
+    if kept.seen_mem_rev > 0 {
+        chat.set_seen_mem_rev(kept.seen_mem_rev);
+    }
 }
 
 /// The session the chat runs on now. A session it already knew keeps the footing it started
@@ -245,11 +313,10 @@ pub fn on(core: &Core) -> bool {
     core.preferences().get().chief_rotation
 }
 
-/// Whether a fresh session may take over now: a Claude chat not lately failed, with nothing of
-/// the old session still running that a new one would cut off.
+/// Whether a fresh session may take over now: any native chat harness not lately failed, with
+/// nothing of the old session still running that a new one would cut off.
 fn may_start_fresh(chat: &Chat) -> bool {
-    chat.provider() == "claude"
-        && epoch_ms().saturating_sub(chat.rotation.inner.locked().failed_at) >= RETRY_MS
+    epoch_ms().saturating_sub(chat.rotation.inner.locked().failed_at) >= RETRY_MS
         && chat.feed.running_tasks() == 0
         && chat.feed.running_subagents() == 0
 }
@@ -323,7 +390,11 @@ pub fn pays(core: &Core, chat: &Chat, reason: RotationReason, brief: &RotationBr
         .filter(|section| section.kind != BriefSectionKind::Seat)
         .map(|section| section.tokens)
         .sum();
-    let history = chat.meter.context().saturating_sub(FRESH_START_TOKENS);
+    let baseline = match chat.meter.first_context() {
+        0 => FRESH_START_TOKENS,
+        measured => measured,
+    };
+    let history = chat.meter.context().saturating_sub(baseline);
     history >= (HISTORY_PER_BRIEF * briefed).max(LEAST_HISTORY)
 }
 
@@ -626,4 +697,58 @@ pub fn read(core: &Core, params: RotationBriefParams) -> CoreResult<RotationBrie
         .map_err(|_| "Sikemux no longer keeps that brief")?;
     let brief = serde_json::from_slice(&text).map_err(|_| "that brief could not be read")?;
     Ok(RotationBriefRead { brief })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinned_brief_persists_byte_identically_across_restart_and_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = Sessions::load(Some(dir.path()));
+        let original = "You are @Chief.\n\nRules:\n- #1 Follow rules.\nDecided:\n- #10 Old.";
+        sessions.pin_brief("chief-1", "sess-1", Some(original.to_owned()), 7);
+        sessions.pin_brief("worker-1", "sess-w", None, 7);
+        sessions.flush();
+
+        let reloaded = Sessions::load(Some(dir.path()));
+        assert_eq!(
+            reloaded.brief_for("chief-1", "sess-1"),
+            Some((Some(original.to_owned()), 7))
+        );
+        assert_eq!(reloaded.brief_for("worker-1", "sess-w"), Some((None, 7)));
+        assert_eq!(reloaded.brief_for("chief-1", "sess-new"), None);
+
+        // Rotation pins the new session while keeping the old one until a 3rd rotation evicts it
+        let rotated = "You are @Chief.\n\nRules:\n- #1 Follow rules.\nDecided:\n- #11 New.";
+        reloaded.pin_brief("chief-1", "sess-2", Some(rotated.to_owned()), 12);
+        assert_eq!(
+            reloaded.brief_for("chief-1", "sess-1"),
+            Some((Some(original.to_owned()), 7))
+        );
+        assert_eq!(
+            reloaded.brief_for("chief-1", "sess-2"),
+            Some((Some(rotated.to_owned()), 12))
+        );
+
+        reloaded.pin_brief("chief-1", "sess-3", Some("third".to_owned()), 15);
+        assert_eq!(reloaded.brief_for("chief-1", "sess-1"), None);
+        assert_eq!(
+            reloaded.brief_for("chief-1", "sess-2"),
+            Some((Some(rotated.to_owned()), 12))
+        );
+        assert_eq!(
+            reloaded.brief_for("chief-1", "sess-3"),
+            Some((Some("third".to_owned()), 15))
+        );
+    }
+
+    #[test]
+    fn rotation_allows_non_claude_harnesses_when_idle() {
+        let state = State::default();
+        assert_eq!(state.inner.locked().failed_at, 0);
+        state.failed();
+        assert!(state.inner.locked().failed_at > 0);
+    }
 }

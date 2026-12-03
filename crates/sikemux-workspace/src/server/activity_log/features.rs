@@ -1,7 +1,7 @@
 //! Which features were used each UTC day, for the usage report: the core's
-//! calls whose row says so and the window's commands. Each counts by name, with
-//! who asked: the app, a program on this host such as an agent's tools or the
-//! CLI, or a paired device.
+//! calls whose row says so and the window's commands, never what the window
+//! asks by itself. Each counts by name, with who asked: the app, a program on
+//! this host such as an agent's tools or the CLI, or a paired device.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -21,7 +21,6 @@ const WRITE_EVERY: Duration = Duration::from_secs(10 * 60);
 const COMMANDS: &[&str] = &[
     "palette.commands",
     "palette.files",
-    "search.global",
     "settings.toggle",
     "view.focusMode",
     "desk.toggle",
@@ -33,17 +32,17 @@ const COMMANDS: &[&str] = &[
     "window.terminal",
     "window.git",
     "window.agents",
-    "window.search",
-    "window.board",
     "window.goals",
     "window.hosts",
     "window.playbook",
+    "window.pages",
     "chat.openWorker",
     "browser.tabNew",
     "browser.snip",
     "chat.snapshot",
     "browser.width",
     "browser.widthAll",
+    "editor.goTo",
     "text.sizeIncrease",
 ];
 
@@ -54,6 +53,8 @@ pub enum Counted {
     Yes,
     /// Under the name the call's params give in this field, as a plugin's.
     ByField(&'static str),
+    /// Unless the call's params set this field, as the window does when it calls by itself.
+    Unless(&'static str),
 }
 
 #[derive(Default)]
@@ -94,6 +95,7 @@ impl ActivityLog {
         let feature = match counted {
             Counted::No => None,
             Counted::Yes => Some(method.to_owned()),
+            Counted::Unless(field) => (params[field] != true).then(|| method.to_owned()),
             Counted::ByField(field) => params[field]
                 .as_str()
                 .filter(|name| plain(name))
@@ -148,7 +150,7 @@ impl ActivityLog {
         if counts.is_empty() {
             return;
         }
-        self.with_database(|db| {
+        self.with_database_write(|db| {
             let mut add = db.prepare_cached(
                 "INSERT INTO features (day, feature, via, count) VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(day, feature, via) DO UPDATE SET count = count + excluded.count",

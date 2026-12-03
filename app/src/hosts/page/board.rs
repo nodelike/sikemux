@@ -15,8 +15,8 @@ use super::{hair, ink};
 use crate::icons::Icon;
 use crate::keymap;
 use crate::theme::{
-    self, radius_4, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_3H, SPACE_4,
-    SPACE_6, TEXT_2XS, TEXT_2XS_H, TEXT_3XS, TEXT_3XS_H, TEXT_MD, TEXT_XL, TEXT_XS, TEXT_XS_H,
+    radius_4, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_3H, SPACE_4, SPACE_6,
+    TEXT_2XS, TEXT_2XS_H, TEXT_3XS, TEXT_3XS_H, TEXT_MD, TEXT_XL, TEXT_XS, TEXT_XS_H,
 };
 use crate::ui::{self, Button, Field, Segmented, Toggle, Variant};
 use crate::workbench::actions;
@@ -275,7 +275,7 @@ fn cards(
 
 /// The ground of a host's card or table, `share` of the ink mixed in for hover and choice.
 pub(super) fn lifted(t: &Tokens, share: f32) -> Hsla {
-    theme::mix(t.text_primary, t.surface_sunken, share).opacity(0.85)
+    crate::see_through::mix_on_tier(t.text_primary, t.surface_sunken, share).opacity(0.85)
 }
 
 fn state_mark(host: &Listed, tint: Hsla) -> AnyElement {
@@ -364,7 +364,7 @@ fn host_card(
                         .items_center()
                         .gap(SPACE_1H)
                         .text_color(t.text_tertiary)
-                        .child(ui::icon(Icon::Agents, 12.).text_color(t.text_tertiary))
+                        .child(ui::icon(Icon::Agent, 12.).text_color(t.text_tertiary))
                         .child(ui::text(t!("Agents"), TEXT_XS, FontWeight::NORMAL)),
                 )
                 .child(div().ml_auto().child(counts(host.counts(), t))),
@@ -381,7 +381,7 @@ pub const METERS: [HostAlertKind; 3] = [
 
 /// A host's logo on its tile, greyed while it is out of reach.
 pub fn tile(host: &Listed, size: f32, glyph: f32, t: &Tokens) -> Div {
-    let (logo, tint) = model::logo(host.mark(), t);
+    let (logo, tint) = model::logo(host.mark(), host.kind(), t);
     let online = host.online();
     div()
         .size(px(size))
@@ -646,7 +646,7 @@ fn table(
         (t!("CPU"), Some(Icon::Activity)),
         (t!("Memory"), Some(Icon::Stack)),
         (t!("Disk"), Some(Icon::Database)),
-        (t!("Agents"), Some(Icon::Agents)),
+        (t!("Agents"), Some(Icon::Agent)),
     ];
     div()
         .rounded(radius_4())

@@ -6,22 +6,38 @@
 	}
 }
 
+(sikemux_preview) {
+	lb_try_duration 2s
+	lb_try_interval 250ms
+	header_down -X-Request-Id
+}
+
+# Cloudflare edge IPv4/IPv6 ranges (https://www.cloudflare.com/ips/) so Caddy keeps the real
+# visitor IP in X-Forwarded-For when HTTP hostnames are proxied through Cloudflare CDN.
+(sikemux_cloudflare_proxies) {
+	trusted_proxies 173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32
+}
+
 api.sikemux.com {
 	import sikemux_headers
 	header Referrer-Policy "no-referrer"
 	encode zstd gzip
-	# A stashed file may be 25 MiB; every other body stays small.
-	@stash_upload {
-		method POST
-		path /v1/stash
+	# Vault rotations may be ~46 MiB, stashed files, shared pages and mod files 25 MiB, and
+	# mod document pushes or vault keys/vouches up to ~4.3 MiB; the API holds each to its own
+	# limit. Every other body stays small.
+	@vault_rotate `method('POST') && path('/v1/vault/rotate', '/v1/orgs/*/vault/rotate')`
+	request_body @vault_rotate {
+		max_size 50MiB
 	}
-	request_body @stash_upload {
+	@upload `(method('POST') && path('/v1/stash')) || (method('PUT') && path('/v1/pages/*', '/v1/mods/*/files/*'))`
+	request_body @upload {
 		max_size 26MiB
 	}
-	@small_body not {
-		method POST
-		path /v1/stash
+	@batch `(method('POST') && path('/v1/mods/documents')) || (method('PUT') && path('/v1/vault/keys', '/v1/orgs/*/vault/keys', '/v1/orgs/*/vault/vouches'))`
+	request_body @batch {
+		max_size 5MiB
 	}
+	@small_body `!(method('POST') && path('/v1/stash', '/v1/mods/documents', '/v1/vault/rotate', '/v1/orgs/*/vault/rotate')) && !(method('PUT') && path('/v1/pages/*', '/v1/mods/*/files/*', '/v1/vault/keys', '/v1/orgs/*/vault/keys', '/v1/orgs/*/vault/vouches'))`
 	request_body @small_body {
 		max_size 1MiB
 	}
@@ -33,6 +49,7 @@ api.sikemux.com {
 	# While the API restarts on a deploy, a request waits for it instead of failing. Caddy sends
 	# a request again only if the API never received it, or if it is a GET.
 	reverse_proxy 127.0.0.1:4000 {
+		import sikemux_cloudflare_proxies
 		stream_close_delay 5m
 		lb_try_duration 15s
 		lb_try_interval 250ms
@@ -42,7 +59,18 @@ api.sikemux.com {
 			roll_size 10MiB
 			roll_keep 10
 		}
-		format json
+		format filter {
+			wrap json
+			fields {
+				request>uri regexp ^/v1/(pages|shares)/[^/?#]+ /v1/${1}/-
+				request>headers>X-Page-Proof delete
+				request>headers>X-Page-Title delete
+				request>headers>X-Page-Shared-By delete
+				request>headers>Authorization delete
+				request>headers>Cookie delete
+				request>headers>Referer delete
+			}
+		}
 	}
 }
 
@@ -54,16 +82,73 @@ app.sikemux.com {
 	header {
 		Referrer-Policy "strict-origin-when-cross-origin"
 		X-Frame-Options "DENY"
-		Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://clerk.sikemux.com https://challenges.cloudflare.com https://cdn.paddle.com; connect-src 'self' https://clerk.sikemux.com https://api.sikemux.com wss://api.sikemux.com https://relay.sikemux.com wss://relay.sikemux.com; img-src 'self' data: blob: https://img.clerk.com; style-src 'self' 'unsafe-inline' https://cdn.paddle.com https://sandbox-cdn.paddle.com; font-src 'self' data:; worker-src 'self' blob:; frame-src https://challenges.cloudflare.com https://buy.paddle.com https://sandbox-buy.paddle.com; form-action 'self' https://clerk.sikemux.com http://127.0.0.1:*; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
 	}
+	@app not path /p/*
+	header @app Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://clerk.sikemux.com https://challenges.cloudflare.com https://cdn.paddle.com; connect-src 'self' https://clerk.sikemux.com https://api.sikemux.com wss://api.sikemux.com https://relay.sikemux.com wss://relay.sikemux.com; img-src 'self' data: blob: https://img.clerk.com; style-src 'self' 'unsafe-inline' https://cdn.paddle.com https://sandbox-cdn.paddle.com; font-src 'self' data:; worker-src 'self' blob:; frame-src https://challenges.cloudflare.com https://buy.paddle.com https://sandbox-buy.paddle.com; form-action 'self' https://clerk.sikemux.com http://127.0.0.1:*; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
+	# A shared page is drawn in a sandboxed frame whose local assets are inlined as data:/blob:
+	# URIs; no remote https: origins are permitted beyond Clerk and Turnstile on the host page.
+	@page path /p/*
+	header @page Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://clerk.sikemux.com https://challenges.cloudflare.com; connect-src 'self' https://clerk.sikemux.com https://api.sikemux.com https://*.r2.cloudflarestorage.com https://assets.sikemux.com; img-src 'self' data: blob: https://img.clerk.com; style-src 'self' 'unsafe-inline'; font-src 'self' data: blob:; media-src 'self' data: blob:; worker-src 'self' blob:; frame-src https://challenges.cloudflare.com; form-action 'self' https://clerk.sikemux.com; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
 	root * /srv/sikemux/current/app
 	encode zstd gzip
 	@assets path /assets/*
 	header @assets Cache-Control "public, max-age=31536000, immutable"
-	@pages not path /assets/*
-	header @pages Cache-Control "no-cache"
-	try_files {path} /index.html
-	file_server
+	@static path /fonts/* /file-icons/* /favicon.svg /favicon-64.png /apple-touch-icon.png /robots.txt
+	header @static Cache-Control "public, max-age=604800, stale-while-revalidate=2592000"
+	@pages not path /assets/* /fonts/* /file-icons/* /favicon.svg /favicon-64.png /apple-touch-icon.png /robots.txt
+	header @pages Cache-Control "public, max-age=0, must-revalidate"
+	# A share link has its own page only for what it previews as. Any id gets the same one.
+	map {path} {built_page} {
+		~^/p/ /shared-artifact.html
+		~^/s/ /shared-chat.html
+		default /index.html
+	}
+	# The API knows what a live share with a title previews as. Anything else, the API being down
+	# too, is answered alike, so nobody learns whether an id was ever shared.
+	@titled path_regexp id ^/p/([A-Za-z0-9_-]{22})$
+	handle @titled {
+		rewrite * /internal/shared-pages/{re.id.1}
+		reverse_proxy 127.0.0.1:4000 {
+			import sikemux_preview
+			@untitled status 4xx 5xx
+			handle_response @untitled {
+				rewrite * /shared-artifact.html
+				file_server
+			}
+		}
+	}
+	@picture path_regexp id ^/p/([A-Za-z0-9_-]{22})/preview\.png$
+	handle @picture {
+		rewrite * /internal/shared-pages/{re.id.1}/preview.png
+		reverse_proxy 127.0.0.1:4000 {
+			import sikemux_preview
+			header_down Cache-Control "public, max-age=300, stale-while-revalidate=3600"
+			@undrawn status 4xx 5xx
+			handle_response @undrawn {
+				error 404
+			}
+		}
+	}
+	handle {
+		try_files {path} {built_page} /index.html
+		file_server
+	}
+	handle_errors 502 504 {
+		header -Server
+		@undrawn path */preview.png
+		handle @undrawn {
+			respond 404
+		}
+		handle {
+			rewrite * /shared-artifact.html
+			file_server {
+				status 200
+			}
+		}
+	}
+	handle_errors {
+		header -Server
+	}
 	log {
 		output file /var/log/caddy/sikemux-app.log {
 			roll_size 10MiB
@@ -72,7 +157,7 @@ app.sikemux.com {
 		format filter {
 			wrap json
 			fields {
-				request>uri regexp ^/s/[^/?#]+ /s/-
+				request>uri regexp ^/(s|p)/[^/?#]+ /${1}/-
 				request>headers>Referer delete
 			}
 		}
@@ -86,12 +171,14 @@ updates.sikemux.com {
 	handle /manifest {
 		rewrite * /updates/manifest
 		reverse_proxy 127.0.0.1:4000 {
+			import sikemux_cloudflare_proxies
 			lb_try_duration 15s
 			lb_try_interval 250ms
 		}
 	}
-	# Assets are stored as <sha256>.<type>.<subtype>, such as <sha256>.image.png, and served at
-	# /assets/<sha256> with the media type their name carries.
+	# Existing assets still on citadel disk are stored as <sha256>.<type>.<subtype> and served with
+	# immutable caching (absorbed by Cloudflare CDN). Assets stored in R2 fall through to the API,
+	# which redirects phones straight to R2 ($0 egress).
 	@asset {
 		path_regexp ^/assets/[0-9a-f]{64}$
 		file {
@@ -106,6 +193,15 @@ updates.sikemux.com {
 		header @typed Content-Type {re.type.1}/{re.type.2}
 		header Cache-Control "public, max-age=31536000, immutable"
 		file_server
+	}
+	@r2_asset path_regexp ^/assets/[0-9a-f]{64}$
+	handle @r2_asset {
+		rewrite * /updates{path}
+		reverse_proxy 127.0.0.1:4000 {
+			import sikemux_cloudflare_proxies
+			lb_try_duration 15s
+			lb_try_interval 250ms
+		}
 	}
 	respond 404
 	log {

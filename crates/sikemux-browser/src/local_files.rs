@@ -2,10 +2,10 @@
 //! Each folder gets its own loopback server that answers only under a random
 //! first path segment, so other pages and processes cannot guess its address.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use sikemux_process::sync::Locked;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -17,6 +17,18 @@ use sikemux_base::http::{content_type, parse_range, percent_decode};
 /// How many files and folders may be shown at once. Shares no tab shows are let go first.
 const MAX_SHARES: usize = 64;
 const MAX_REQUEST_HEAD: usize = 16 * 1024;
+
+/// An in-memory page served over loopback until dropped.
+pub struct TemporaryPage {
+    url: String,
+    _stop: tokio::sync::oneshot::Sender<()>,
+}
+
+impl TemporaryPage {
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+}
 
 #[derive(Default)]
 pub struct LocalFiles {
@@ -48,7 +60,24 @@ impl LocalFiles {
         media: Option<&Path>,
         written_in: Option<&Path>,
     ) -> Result<String, String> {
-        let mut path = sikemux_process::files::real_path(path)
+        self.page_url_within(path, None, media, written_in)
+    }
+
+    pub fn page_url_within(
+        &self,
+        path: &Path,
+        allowed_roots: Option<&[PathBuf]>,
+        media: Option<&Path>,
+        written_in: Option<&Path>,
+    ) -> Result<String, String> {
+        let resolved = if path.exists() {
+            path.to_path_buf()
+        } else if let Some((id, dir)) = sikemux_base::pages::page_id_of(path).zip(path.parent()) {
+            sikemux_base::pages::page_file(dir, id).unwrap_or_else(|| path.to_path_buf())
+        } else {
+            path.to_path_buf()
+        };
+        let mut path = sikemux_process::files::real_path(&resolved)
             .map_err(|_| format!("{} does not exist", path.display()))?;
         if path.is_dir() {
             path = path.join("index.html");
@@ -57,6 +86,31 @@ impl LocalFiles {
                     "{} has no index.html to show; open a file inside it",
                     path.parent().unwrap_or(&path).display()
                 ));
+            }
+        }
+        if let Some(roots) = allowed_roots {
+            let canonical_roots: Vec<PathBuf> = roots
+                .iter()
+                .filter_map(|root| sikemux_process::files::real_path(root).ok())
+                .collect();
+            let matching_root = canonical_roots
+                .iter()
+                .find(|root| path.starts_with(root))
+                .ok_or_else(|| {
+                    format!(
+                        "{} is outside the project folder and cannot be opened in the browser",
+                        path.display()
+                    )
+                })?;
+            if let Ok(rel) = path.strip_prefix(matching_root) {
+                if rel.components().any(|component| {
+                    component
+                        .as_os_str()
+                        .to_str()
+                        .is_some_and(|part| part.starts_with('.'))
+                }) {
+                    return Err("hidden files are not shown in a tab".into());
+                }
             }
         }
         let root = path
@@ -70,7 +124,8 @@ impl LocalFiles {
         if name.starts_with('.') {
             return Err("hidden files are not shown in a tab".into());
         }
-        let only = (!serves_its_folder(&root)).then(|| path.clone());
+        let only = (sikemux_base::pages::page_id_of(&path).is_some() || !serves_its_folder(&root))
+            .then(|| path.clone());
         let media = media.and_then(|media| {
             let name = media.file_name()?.to_string_lossy().into_owned();
             Some((name, sikemux_process::files::real_path(media).ok()?))
@@ -87,6 +142,61 @@ impl LocalFiles {
             .push(&token)
             .push(&name);
         Ok(url.into())
+    }
+
+    /// Serves `html` directly from memory over loopback, with relative assets from `written_in`.
+    pub fn temporary_html(
+        &self,
+        name: &str,
+        html: Vec<u8>,
+        written_in: Option<&Path>,
+    ) -> Result<TemporaryPage, String> {
+        let written_in = written_in
+            .and_then(|folder| sikemux_process::files::real_path(folder).ok())
+            .filter(|folder| !is_broad(folder));
+        let listener =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|error| error.to_string())?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| error.to_string())?;
+        let port = listener
+            .local_addr()
+            .map_err(|error| error.to_string())?
+            .port();
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let folder = Folder {
+            root: PathBuf::new(),
+            only: None,
+            memory: Some((name.to_owned(), Arc::new(html))),
+            media: None,
+            written_in,
+            token: token.clone(),
+            port,
+        };
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        crate::spawn(async move {
+            let Ok(listener) = TcpListener::from_std(listener) else {
+                return;
+            };
+            let serving = tokio::spawn(folder.serve(listener));
+            let _ = stopped.await;
+            serving.abort();
+        });
+        let mut url =
+            Url::parse(&format!("http://127.0.0.1:{port}/")).map_err(|error| error.to_string())?;
+        url.path_segments_mut()
+            .map_err(|()| "the loopback address has no path")?
+            .pop_if_empty()
+            .push(&token)
+            .push(name);
+        Ok(TemporaryPage {
+            url: url.into(),
+            _stop: stop,
+        })
+    }
+
+    pub fn active_paths(&self) -> HashSet<PathBuf> {
+        self.shares.locked().keys().cloned().collect()
     }
 
     pub fn path_of(&self, url: &str) -> Option<PathBuf> {
@@ -146,6 +256,7 @@ impl LocalFiles {
         let folder = Folder {
             root: root.to_path_buf(),
             only,
+            memory: None,
             media: media.clone(),
             written_in: written_in.clone(),
             token: token.clone(),
@@ -228,6 +339,7 @@ const TEMPORARY_FOLDERS: &[&str] = &["/private/tmp", "/private/var/folders"];
 struct Folder {
     root: PathBuf,
     only: Option<PathBuf>,
+    memory: Option<(String, Arc<Vec<u8>>)>,
     /// A folder's name and where it is, served whole under that name.
     media: Option<(String, PathBuf)>,
     written_in: Option<PathBuf>,
@@ -238,6 +350,7 @@ struct Folder {
 #[derive(Debug, PartialEq)]
 enum Answer {
     File(PathBuf),
+    Bytes(Arc<Vec<u8>>, &'static str),
     Redirect(String),
     Refused(u16),
 }
@@ -260,7 +373,24 @@ impl Folder {
         let head_only = request.method == "HEAD";
         let answer = self.answer(&request);
         match answer {
-            Answer::File(path) => send_file(&mut stream, &path, request.range, head_only).await,
+            Answer::File(path) => {
+                if sikemux_base::pages::is_compressed_page(&path) {
+                    if let Ok(html) = sikemux_base::pages::read_file_html(&path) {
+                        return send_bytes(
+                            &mut stream,
+                            html.as_bytes(),
+                            "text/html; charset=utf-8",
+                            request.range,
+                            head_only,
+                        )
+                        .await;
+                    }
+                }
+                send_file(&mut stream, &path, request.range, head_only).await
+            }
+            Answer::Bytes(bytes, kind) => {
+                send_bytes(&mut stream, &bytes, kind, request.range, head_only).await
+            }
             Answer::Redirect(location) => {
                 let head = response_head(
                     301,
@@ -313,6 +443,11 @@ impl Folder {
         let Some(relative) = safe_relative(rest) else {
             return Answer::Refused(404);
         };
+        if let Some((name, bytes)) = &self.memory {
+            if relative == Path::new(name) {
+                return Answer::Bytes(bytes.clone(), content_type(Path::new(name)));
+            }
+        }
         let media = (self.media.as_ref())
             .and_then(|(name, media)| Some((media, relative.strip_prefix(name).ok()?)));
         if let Some((media, inside)) = media {
@@ -321,9 +456,23 @@ impl Folder {
                 _ => Answer::Refused(404),
             };
         }
-        let found = sikemux_process::files::real_path(self.root.join(&relative)).ok();
+        let found = (!self.root.as_os_str().is_empty())
+            .then(|| {
+                let direct = self.root.join(&relative);
+                sikemux_process::files::real_path(&direct).ok().or_else(|| {
+                    let id = sikemux_base::pages::page_id_of(&direct)?;
+                    let resolved = sikemux_base::pages::page_file(&self.root, id)?;
+                    sikemux_process::files::real_path(&resolved).ok()
+                })
+            })
+            .flatten();
         let found = found.filter(|found| {
-            found.starts_with(&self.root) && self.only.as_ref().is_none_or(|only| only == found)
+            found.starts_with(&self.root)
+                && self.only.as_ref().is_none_or(|only| {
+                    only == found
+                        || sikemux_base::pages::page_id_of(only)
+                            .is_some_and(|id| sikemux_base::pages::page_id_of(found) == Some(id))
+                })
         });
         let found = found.or_else(|| {
             let folder = self.written_in.as_ref()?;
@@ -411,6 +560,56 @@ async fn read_head(stream: &mut TcpStream) -> std::io::Result<Option<String>> {
     Ok(Some(String::from_utf8_lossy(&head).into_owned()))
 }
 
+async fn send_bytes(
+    stream: &mut TcpStream,
+    bytes: &[u8],
+    kind: &str,
+    range: Option<(u64, Option<u64>)>,
+    head_only: bool,
+) -> std::io::Result<()> {
+    let size = bytes.len() as u64;
+    let (start, end) = match range {
+        Some((start, end)) if start < size => (start, end.unwrap_or(size - 1).min(size - 1)),
+        Some(_) => {
+            let range = format!("bytes */{size}");
+            let head = response_head(
+                416,
+                "Range Not Satisfiable",
+                kind,
+                0,
+                &[("Content-Range", &range)],
+            );
+            return stream.write_all(head.as_bytes()).await;
+        }
+        None => (0, size.saturating_sub(1)),
+    };
+    let length = if size == 0 {
+        0
+    } else {
+        end.saturating_sub(start) + 1
+    };
+    let head = if range.is_some() {
+        let content_range = format!("bytes {start}-{end}/{size}");
+        response_head(
+            206,
+            "Partial Content",
+            kind,
+            length,
+            &[("Content-Range", &content_range)],
+        )
+    } else {
+        response_head(200, "OK", kind, length, &[])
+    };
+    stream.write_all(head.as_bytes()).await?;
+    if head_only || length == 0 {
+        return Ok(());
+    }
+    let slice = bytes
+        .get(start as usize..(start + length) as usize)
+        .unwrap_or_default();
+    stream.write_all(slice).await
+}
+
 async fn send_file(
     stream: &mut TcpStream,
     path: &Path,
@@ -478,7 +677,7 @@ fn response_head(
     extra: &[(&str, &str)],
 ) -> String {
     let mut head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {length}\r\nCache-Control: no-store\r\nAccept-Ranges: bytes\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n"
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {length}\r\nCache-Control: no-store\r\nAccept-Ranges: bytes\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n"
     );
     for (name, value) in extra {
         head.push_str(&format!("{name}: {value}\r\n"));
@@ -501,6 +700,7 @@ mod tests {
         let folder = Folder {
             root,
             only: None,
+            memory: None,
             media: None,
             written_in: None,
             token: "t0k".into(),
@@ -647,5 +847,39 @@ mod tests {
         assert!(files.url_for(&dir.path().join("assets")).is_err());
         assert!(files.url_for(&dir.path().join(".env")).is_err());
         assert!(files.url_for(&dir.path().join("nope.html")).is_err());
+    }
+
+    #[tokio::test]
+    async fn compressed_pages_are_decompressed_over_loopback() {
+        let dir = tempfile::tempdir().unwrap();
+        let pages = dir.path().join("pages");
+        let source = dir.path().join("card.html");
+        std::fs::write(&source, "<!doctype html><p>zstd page</p>").unwrap();
+        let published = sikemux_base::pages::publish(&pages, &source, "Card").unwrap();
+        let zst_path = sikemux_base::pages::compressed_file(&pages, &published.id);
+        let legacy_path = sikemux_base::pages::plain_file(&pages, &published.id);
+        assert!(zst_path.is_file());
+        assert!(!legacy_path.exists());
+
+        let files = LocalFiles::default();
+        // Opening via legacy `.html` path resolves transparently to `.html.zst`.
+        let url = files.page_url(&legacy_path, None, None).unwrap();
+        let parsed = Url::parse(&url).unwrap();
+        let port = parsed.port().unwrap();
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let request = format!(
+            "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n",
+            parsed.path()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(
+            response.contains("Content-Type: text/html; charset=utf-8"),
+            "{response}"
+        );
+        assert!(!response.contains("id=\"sikemux-theme\""), "{response}");
+        assert!(response.contains("<p>zstd page</p>"), "{response}");
     }
 }

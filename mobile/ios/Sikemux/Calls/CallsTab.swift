@@ -1,8 +1,109 @@
 import SwiftUI
 
-/// The calls a host puts to the person, in the project in view or in every project: those open, each its question
-/// with the project and how long it has waited, then those answered lately, with what came of each. An open call's
-/// row opens it to be answered, and an answered one's its asker's chat.
+struct AskListRow: View {
+    @Environment(\.palette) private var palette
+    let call: PersonCall
+    let project: String
+    let now: Date
+    let onOpen: () -> Void
+
+    var body: some View {
+        let askerName = call.asker.name
+        let asker: String? =
+            askerName.isEmpty
+            ? nil
+            : (askerName.hasPrefix("@") ? askerName : "@\(askerName)")
+        let subtitle = [project.isEmpty ? nil : project, asker]
+            .compactMap { $0 }
+            .joined(separator: " · ")
+        Button(action: onOpen) {
+            HStack(alignment: .center, spacing: 10) {
+                AskerMark(
+                    agentId: call.asker.agentId, provider: call.asker.cli,
+                    chief: call.asker.chief == true, asking: true
+                )
+                .frame(width: 24, height: 24)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(CallWords.title(call))
+                        .font(Theme.ui(15, .medium))
+                        .tracking(-0.15)
+                        .foregroundStyle(palette.ink)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(Theme.meta)
+                            .foregroundStyle(palette.tertiary)
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Text(Format.age(Format.date(millis: call.raisedAt), now: now))
+                    .font(Theme.ui(12.5))
+                    .monospacedDigit()
+                    .foregroundStyle(palette.warn)
+                    .fixedSize()
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 12)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(RowPressStyle())
+    }
+}
+
+/// An ask snoozed out of the list, dimmed: its question, when it comes back, and Unsnooze.
+struct SnoozedAskRow: View {
+    @Environment(\.palette) private var palette
+    let call: PersonCall
+    let onOpen: () -> Void
+    let onUnsnooze: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button(action: onOpen) {
+                HStack(spacing: 10) {
+                    AskerMark(
+                        agentId: call.asker.agentId, provider: call.asker.cli,
+                        chief: call.asker.chief == true, asking: false
+                    )
+                    .frame(width: 20, height: 20)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(CallWords.title(call))
+                            .font(Theme.ui(14))
+                            .foregroundStyle(palette.inkDim)
+                            .lineLimit(1)
+                        if let until = call.snoozedUntil {
+                            Text("Until \(AwaySheet.clock(Format.date(millis: until)))")
+                                .font(Theme.meta)
+                                .foregroundStyle(palette.tertiary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(RowPressStyle())
+            Button(action: onUnsnooze) {
+                Text("Unsnooze")
+                    .font(Theme.ui(13, .medium))
+                    .foregroundStyle(palette.secondary)
+                    .padding(.horizontal, 10)
+                    .frame(height: 30)
+                    .background(Capsule().fill(palette.raised))
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(RowPressStyle())
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 8)
+        .opacity(0.85)
+    }
+}
+
+/// Open calls a host puts to the person, in the project in view or in every project: each its question with the
+/// project and how long it has waited. Tapping opens the call to answer it.
 struct CallsTab: View {
     @Environment(\.palette) private var palette
     let core: String
@@ -12,67 +113,36 @@ struct CallsTab: View {
     var body: some View {
         let calls = HostCalls.of(core)
         let open = calls.open(in: scope)
-        let settled = calls.settled(in: scope)
-        TimelineView(.periodic(from: .now, by: 60)) { _ in
+        let snoozed = calls.snoozed(in: scope)
+        TimelineView(.periodic(from: .now, by: 60)) { timeline in
             VStack(alignment: .leading, spacing: 0) {
+                AwayNoteView()
                 if open.isEmpty {
-                    Text(CallWords.noCalls)
-                        .font(Theme.ui(14))
-                        .foregroundStyle(palette.tertiary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.vertical, 18)
-                        .padding(.horizontal, 4)
+                    EmptyState(icon: Icons.message, text: CallWords.noCalls)
                 } else {
-                    Rows {
-                        ForEach(open, id: \.id) { call in
-                            row(call) {
-                                HStack(spacing: 4) {
-                                    IconView(icon: Icons.folder, size: 11).foregroundStyle(palette.live)
-                                    Text(projectName(call)).foregroundStyle(palette.tertiary).lineLimit(1)
-                                }
-                                Text(Format.age(Format.date(millis: call.raisedAt)))
-                                    .monospacedDigit()
-                                    .foregroundStyle(palette.warn)
+                    VStack(spacing: 0) {
+                        ForEach(Array(open.enumerated()), id: \.element.id) { index, call in
+                            if index > 0 {
+                                Hairline(color: palette.border).padding(.leading, 38)
+                            }
+                            AskListRow(call: call, project: projectName(call), now: timeline.date) {
+                                Router.shared.push(.call(core: core, call: call.id))
                             }
                         }
                     }
+                    .padding(.top, 4)
                 }
-                if !settled.isEmpty {
-                    SectionLabel(text: CallWords.answered) { EmptyView() }
-                        .padding(.top, 22)
-                    Rows {
-                        ForEach(settled, id: \.id) { call in
-                            row(call) {
-                                Text(CallWords.cameOf(call)).foregroundStyle(palette.tertiary).lineLimit(1)
-                            }
+                AwayGroup(label: String(localized: "Snoozed"), fold: .snoozedAsks, count: snoozed.count) {
+                    ForEach(snoozed, id: \.id) { call in
+                        SnoozedAskRow(call: call) {
+                            Router.shared.push(.call(core: core, call: call.id))
+                        } onUnsnooze: {
+                            calls.snooze(call, until: nil)
                         }
                     }
                 }
             }
         }
-    }
-
-    /// A call as one line: the asker's mark and the question, then at its end what the call's state says.
-    private func row<End: View>(_ call: PersonCall, @ViewBuilder end: () -> End) -> some View {
-        Row(
-            title: CallWords.headline(call),
-            onPress: press(call),
-            mark: {
-                AskerMark(
-                    agentId: call.asker.agentId, provider: call.asker.cli, chief: call.asker.chief == true,
-                    asking: call.state == .open)
-            },
-            end: { HStack(spacing: 8) { end() }.font(Theme.ui(12.5)).fixedSize() }
-        )
-    }
-
-    /// Opens the calls waiting at an open call, to answer it, and an answered call's chat while this host still lists it.
-    private func press(_ call: PersonCall) -> (() -> Void)? {
-        if call.state == .open {
-            return { Router.shared.push(.call(core: core, call: call.id)) }
-        }
-        guard view.chats.contains(where: { $0.agentId == call.asker.agentId }) else { return nil }
-        return { Router.shared.push(.chat(core: core, agent: call.asker.agentId)) }
     }
 
     private func projectName(_ call: PersonCall) -> String {

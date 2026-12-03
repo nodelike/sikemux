@@ -7,8 +7,8 @@ import { platform } from 'node:os';
 import { loadSurface, REPO, SIGNED_IN_PLUGINS } from './lib/surface.mjs';
 import { startCore } from './lib/core.mjs';
 import { prepareCase, writeAgentProfile, CLAUDE, DEFAULT_SHELL } from './lib/sandbox.mjs';
-import { MODELS, mcpServers, runClaude, readClaude, killAll } from './lib/runners.mjs';
-import { startTools } from './lib/tools.mjs';
+import { MODELS, mcpServers, runClaude, readClaude, runAntigravity, readAntigravity, killAll } from './lib/runners.mjs';
+import { startTools, readGatewayInstructions } from './lib/tools.mjs';
 import { runOmp, readOmp } from './lib/omp.mjs';
 import { grade } from './lib/grade.mjs';
 import { servedCalls } from './lib/calls.mjs';
@@ -30,7 +30,9 @@ const { values: options } = parseArgs({
     models: { type: 'string', default: 'sonnet' },
     search: { type: 'string', default: 'on' },
     surface: { type: 'string', default: 'mcp' },
+    gateway: { type: 'boolean', default: false },
     'claude-config': { type: 'string' },
+    'antigravity-config': { type: 'string' },
     cases: { type: 'string' },
     'cases-dir': { type: 'string' },
     'results-dir': { type: 'string' },
@@ -55,9 +57,11 @@ const { values: options } = parseArgs({
 
 if (options.help) {
   console.log(`pnpm eval:tools [options]
-  --models sonnet,opus,deepseek   models to run (also haiku)
-  --search on|off|both            Claude tool search; DeepSeek ignores it
+  --models sonnet,opus,deepseek,neon  models to run (also haiku)
+  --search on|off|both            Claude tool search; DeepSeek and Neon ignore it
+  --gateway                       serve sikemux-tools through the two-tool gateway (default on for neon)
   --claude-config <folder>        sign Claude in as the account whose config folder this is, instead of the default one
+  --antigravity-config <folder>   use this Antigravity account folder's file-store token instead of auto-detecting
   --surface mcp|cli               how the agent reaches Sikemux's tools: the sikemux-tools MCP, or the sikemux CLI with
                                   its skill and session-start hook; both are graded on the calls the tool server answered
   --cases id,id,prefix*           cases to run (default: every replayable case)
@@ -82,6 +86,7 @@ if (options.help) {
 }
 
 if (options['claude-config']) process.env.TOOL_EVAL_CLAUDE_CONFIG = realpathSync(options['claude-config']);
+if (options['antigravity-config']) process.env.TOOL_EVAL_ANTIGRAVITY_CONFIG = realpathSync(options['antigravity-config']);
 if (!['mcp', 'cli'].includes(options.surface)) throw new Error(`--surface is mcp or cli, not ${options.surface}`);
 const SURFACE_NAME = options.surface === 'cli' ? ' cli' : '';
 const GRADING = {
@@ -129,10 +134,18 @@ const variants = options.models.split(',').flatMap((alias) => {
   if (!model) throw new Error(`no model called ${alias}; pick from ${Object.keys(MODELS).join(', ')}`);
   if (model.runner !== 'claude') {
     if (options.surface === 'cli') throw new Error(`the cli surface runs only Claude models, not ${alias}`);
-    return [{ label: alias, alias, surface: 'mcp', ...model }];
+    const gateway = Boolean(options.gateway || model.gateway);
+    return [{ label: gateway ? `${alias} (gateway)` : alias, alias, surface: 'mcp', ...model, gateway }];
   }
   const searches = options.search === 'both' ? [true, false] : [options.search !== 'off'];
-  return searches.map((search) => ({ label: `${alias}${SURFACE_NAME}${search ? '' : ' (no tool search)'}`, alias, search, surface: options.surface, ...model }));
+  return searches.map((search) => ({
+    label: `${alias}${SURFACE_NAME}${options.gateway ? ' (gateway)' : ''}${search ? '' : ' (no tool search)'}`,
+    alias,
+    search,
+    surface: options.surface,
+    gateway: Boolean(options.gateway),
+    ...model,
+  }));
 });
 
 const trialCount = Number(options.trials);
@@ -360,7 +373,13 @@ function repoOf(dir, testCase) {
 function readFinished(variant, testCase, dir) {
   const transcript = join(dir, 'transcript.jsonl');
   if (!existsSync(transcript)) return null;
-  const outcome = variant.runner === 'claude' ? readClaude(transcript) : readOmp(transcript, ['sikemux-tools', ...(testCase.fixture?.rivals ?? [])]);
+  const servers = ['sikemux-tools', ...(testCase.fixture?.rivals ?? [])];
+  const outcome =
+    variant.runner === 'claude'
+      ? readClaude(transcript)
+      : variant.runner === 'antigravity'
+        ? readAntigravity(transcript, servers)
+        : readOmp(transcript, servers);
   const ended = variant.runner === 'claude' ? outcome.stop !== 'no result' : !outcome.failed;
   return ended ? { ...outcome, exit: { timedOut: false } } : null;
 }
@@ -400,7 +419,9 @@ async function runAgent(variant, testCase, dir) {
   const endpoint = join(dir, 'endpoint.json');
   const core = await startCore({ surface, fixture, project: sandbox.repo, endpointFile: endpoint, logFile: join(dir, 'core.jsonl'), previewProfile: join(dir, 'preview.sb') });
   roots.add(sandbox.root);
-  const tools = await startTools({ host: HOST, endpoint, sandbox, profile: join(dir, 'tools.sb'), log: join(dir, 'calls.jsonl') });
+  const gateway = Boolean(variant.gateway);
+  const omitInstructions = variant.runner === 'antigravity' && gateway;
+  const tools = await startTools({ host: HOST, endpoint, sandbox, profile: join(dir, 'tools.sb'), log: join(dir, 'calls.jsonl'), gateway, omitInstructions });
   writeAgentProfile(dir, sandbox, tools.port);
   sandbox.env.SIKEMUX_TOOLS_PORT = String(tools.port);
   const servers = mcpServers({ tools: variant.surface === 'cli' ? null : tools.config, dir, rivals: fixture.rivals });
@@ -408,10 +429,14 @@ async function runAgent(variant, testCase, dir) {
   let outcome;
   const began = Date.now();
   try {
-    outcome =
-      variant.runner === 'claude'
-        ? await runClaude({ model: variant.id, search: variant.search, dir, sandbox, servers, prompt: testCase.prompt, at, ...limits })
-        : await runOmp({ model: variant.id, dir, sandbox, servers, prompt: testCase.prompt, ...limits });
+    if (variant.runner === 'claude') {
+      outcome = await runClaude({ model: variant.id, search: variant.search, dir, sandbox, servers, prompt: testCase.prompt, at, ...limits });
+    } else if (variant.runner === 'antigravity') {
+      const gatewayInstructions = gateway ? await readGatewayInstructions({ host: HOST, endpoint, sandbox, profile: join(dir, 'tools.sb') }) : null;
+      outcome = await runAntigravity({ model: variant.id, dir, sandbox, servers, prompt: testCase.prompt, gatewayInstructions, ...limits });
+    } else {
+      outcome = await runOmp({ model: variant.id, dir, sandbox, servers, prompt: testCase.prompt, ...limits });
+    }
   } finally {
     tools.close();
     core.close();

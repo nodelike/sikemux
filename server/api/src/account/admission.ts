@@ -16,6 +16,9 @@ export type Refusal =
 export type SignUpRefusal = Refusal & { address: string; verified: boolean };
 
 const REFUSAL_SECONDS = 60;
+const MAX_ADMITTED = 50_000;
+const ADMITTED_TTL_MS = 60 * 60_000;
+const MAX_REFUSED = 10_000;
 
 const refusingSince = new WeakMap<Kysely<Tables>, Promise<Date | null>>();
 
@@ -154,12 +157,34 @@ export function admittingVerifier(
   proofKey: Buffer | null,
   log: Logger,
 ): Verifier {
-  const admitted = new Set<string>();
+  const admitted = new Map<string, number>();
   const refused = new Map<string, { until: number; words: string }>();
   if (!clerk)
     log.warn(
       "CLERK_SECRET_KEY is not set: every new account is admitted without checking its address",
     );
+
+  const rememberAdmitted = (userId: string, now: number) => {
+    admitted.delete(userId);
+    if (admitted.size >= MAX_ADMITTED) {
+      const oldest = admitted.keys().next().value;
+      if (oldest !== undefined) admitted.delete(oldest);
+    }
+    admitted.set(userId, now + ADMITTED_TTL_MS);
+  };
+
+  const rememberRefused = (userId: string, words: string, now: number) => {
+    refused.delete(userId);
+    if (refused.size >= MAX_REFUSED) {
+      for (const [id, entry] of refused)
+        if (entry.until <= now) refused.delete(id);
+      if (refused.size >= MAX_REFUSED) {
+        const oldest = refused.keys().next().value;
+        if (oldest !== undefined) refused.delete(oldest);
+      }
+    }
+    refused.set(userId, { until: now + REFUSAL_SECONDS * 1000, words });
+  };
 
   const check = async (userId: string) => {
     const row = await db
@@ -176,10 +201,7 @@ export function admittingVerifier(
       : null;
     if (refusal) {
       const words = refusalWords(refusal);
-      refused.set(userId, {
-        until: Date.now() + REFUSAL_SECONDS * 1000,
-        words,
-      });
+      rememberRefused(userId, words, Date.now());
       throw new ApiFailure(403, "address_proven", words);
     }
     await markAdmitted(db, userId);
@@ -188,13 +210,22 @@ export function admittingVerifier(
   return {
     async verify(token) {
       const identity = await verifier.verify(token);
-      if (admitted.has(identity.userId)) return identity;
+      const now = Date.now();
+      const until = admitted.get(identity.userId);
+      if (until !== undefined) {
+        if (until > now) {
+          admitted.delete(identity.userId);
+          admitted.set(identity.userId, until);
+          return identity;
+        }
+        admitted.delete(identity.userId);
+      }
       const held = refused.get(identity.userId);
-      if (held && held.until > Date.now())
+      if (held && held.until > now)
         throw new ApiFailure(403, "address_proven", held.words);
       refused.delete(identity.userId);
       await check(identity.userId);
-      admitted.add(identity.userId);
+      rememberAdmitted(identity.userId, Date.now());
       return identity;
     },
   };

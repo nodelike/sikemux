@@ -13,11 +13,13 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use super::AgentWorktree;
+use super::build_output::LEFT_UNTOUCHED_FOR;
+use super::{branch_exists, left, own, published, take_folder, AgentWorktree};
 use crate::git::Git;
 use crate::server::connection::blocking;
 use crate::server::ports;
 use crate::server::{Core, CoreError, CoreResult};
+use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::workspace::WorkspaceAgent;
 use sikemux_wire::protocol::AgentState;
@@ -55,7 +57,15 @@ fn count(output: Result<String, String>) -> usize {
     })
 }
 
+/// Whether the worktree already went with its branch, as an agent that slept for days leaves it.
+fn gone(worktree: &AgentWorktree) -> bool {
+    !worktree.path.exists() && !branch_exists(&worktree.repo, &worktree.branch)
+}
+
 fn costs(worktree: &AgentWorktree) -> (usize, usize) {
+    if gone(worktree) {
+        return (0, 0);
+    }
     let dirty = count(Git::at(&worktree.path).text(&["status", "--porcelain"]));
     let base = worktree.base.as_deref().unwrap_or(&worktree.start_sha);
     let unmerged = Git::at(&worktree.repo)
@@ -255,6 +265,9 @@ pub async fn remove(core: &Arc<Core>, params: RemoveWorktreeParams) -> CoreResul
     let deleted = {
         let worktree = worktree.clone();
         blocking(move || {
+            if gone(&worktree) {
+                return Ok(false);
+            }
             let path = worktree.path.to_string_lossy().into_owned();
             let mut args = vec!["worktree", "remove"];
             if discard {
@@ -278,69 +291,125 @@ pub async fn remove(core: &Arc<Core>, params: RemoveWorktreeParams) -> CoreResul
         agent.worktree = None;
         agent.cwd = outside(&worktree, &agent.cwd);
     })?;
+    if deleted {
+        published::clear_landed(core, &worktree.repo, &worktree.branch);
+    }
     Ok(WorktreeRemoved {
         branch_deleted: deleted,
     })
 }
 
-/// Removes the worktree at `tree` that no agent works in any more, with its branch. Git
-/// refuses while anything in it is uncommitted, so only build output and other ignored
-/// folders go with it.
-pub async fn remove_left(core: &Arc<Core>, repo: &Path, tree: &Path) {
-    let _removal = core.build_outputs().removal.lock().await;
+/// The work in a worktree no agent works in any more.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Work {
+    /// All on the base branch, so the worktree's own branch goes with it.
+    Landed,
+    /// Not all on the base branch, so it is kept on a branch first.
+    Left,
+}
+
+/// Removes the worktree at `tree` that no agent works in any more, when Sikemux made it and it is
+/// still there. Git refuses while anything in it is uncommitted, which [`left::keep`] commits
+/// first, and one with an ignored file only it has stays, so what goes can be made again.
+pub async fn remove_left(core: &Arc<Core>, repo: &Path, tree: &Path, work: Work) {
+    let removal = core.build_outputs().removal.lock().await;
+    let (main, path) = (repo.to_owned(), tree.to_owned());
+    let kept_for = blocking(move || {
+        if !own::made_here(&path) {
+            return Ok(None);
+        }
+        Ok(Some(own::only_here(&main, &path)?))
+    })
+    .await;
+    match kept_for {
+        Ok(None) => return,
+        Ok(Some(None)) => {}
+        Ok(Some(Some(file))) => {
+            eprintln!(
+                "sikemux core: kept the worktree {}, as Git ignores {} and only it has that",
+                tree.display(),
+                file.display()
+            );
+            return;
+        }
+        Err(error) => {
+            eprintln!(
+                "sikemux core: kept the worktree {}: {error}",
+                tree.display()
+            );
+            return;
+        }
+    }
     if let Some(holder) = held_now(core, tree) {
         eprintln!(
-            "sikemux core: kept the landed worktree {}, as {holder} works in it again",
+            "sikemux core: kept the worktree {}, as {holder} works in it again",
             tree.display()
         );
         return;
     }
     ports::checkout::removing(core, tree).await;
-    let (repo, tree) = (repo.to_owned(), tree.to_owned());
+    let (main, tree) = (repo.to_owned(), tree.to_owned());
     let removed = blocking(move || {
-        let branch = (Git::quick(&tree)
-            .trimmed(&["branch", "--show-current"])
-            .ok())
-        .filter(|branch| !branch.is_empty());
         let path = tree.to_string_lossy().into_owned();
-        Git::at(&repo)
-            .text(&["worktree", "remove", &path])
-            .map_err(CoreError::from)?;
-        if let Some(branch) = &branch {
-            Git::at(&repo)
+        let branch = match work {
+            Work::Landed => published::branch_of(&tree),
+            Work::Left => Some(left::keep(&main, &tree).map_err(|why| format!("{path}: {why}"))?),
+        };
+        take_folder(&main, &tree, work == Work::Left).map_err(CoreError::from)?;
+        if let (Some(branch), Work::Landed) = (&branch, work) {
+            Git::at(&main)
                 .text(&["branch", "-D", branch])
                 .map_err(CoreError::from)?;
         }
-        Ok(path)
+        Ok((path, branch))
     })
     .await;
+    drop(removal);
     match removed {
-        Ok(path) => {
-            eprintln!("sikemux core: removed the worktree {path}, as all its work is landed")
+        Ok((path, Some(branch))) if work == Work::Left => eprintln!(
+            "sikemux core: removed the worktree {path}, as nothing touched it for days; its work is on {branch}"
+        ),
+        Ok((path, branch)) => {
+            eprintln!("sikemux core: removed the worktree {path}, as all its work is landed");
+            if let Some(branch) = branch {
+                published::clear_landed(core, repo, &branch);
+            }
         }
-        Err(error) => eprintln!("sikemux core: kept a landed worktree: {error}"),
+        Err(error) => eprintln!("sikemux core: kept a worktree no agent works in: {error}"),
     }
 }
 
-/// Who works in `tree` at this moment: an open agent, or one being reopened there.
 fn held_now(core: &Core, tree: &Path) -> Option<String> {
     let reopening =
         (core.build_outputs().reopening.locked().iter()).any(|cwd| cwd.starts_with(tree));
     if reopening {
-        return Some("an agent being reopened".into());
+        return Some("an agent being reopened or woken".into());
     }
     (core.workspaces().agent_ids().into_iter())
         .filter_map(|id| core.workspaces().agent(&id))
-        .find(|agent| {
-            agent.cwd.starts_with(tree)
-                || (agent.worktree.as_ref()).is_some_and(|held| held.path == tree)
-        })
+        .find(|agent| works_in(agent, tree) && !rests(core, agent))
         .map(|agent| agent.id)
 }
 
-/// Keeps the folder an agent is being reopened in from removal until this is dropped, by which
-/// time the agent's record holds it. A removal already under way finishes first, so the reopen
-/// finds the folder gone and makes it again.
+pub(super) fn works_in(agent: &WorkspaceAgent, tree: &Path) -> bool {
+    agent.cwd.starts_with(tree)
+        || (agent.worktree.as_ref()).is_some_and(|held| held.path.starts_with(tree))
+}
+
+/// Whether the agent finished its last turn and has slept since, for days, so it needs its
+/// folder only once it wakes, which makes it again.
+pub(super) fn rests(core: &Core, agent: &WorkspaceAgent) -> bool {
+    agent.asleep
+        && core.agent_now(&agent.id).chat_state().is_none()
+        && !core.agent_now(&agent.id).waits_on_something()
+        && (core.repo_above().turn_state_done_at)(core, &agent.id).is_some_and(|at| {
+            epoch_ms().saturating_sub(at) >= LEFT_UNTOUCHED_FOR.as_millis() as u64
+        })
+}
+
+/// Keeps the folder an agent is being reopened or woken in from removal until this is dropped, by
+/// which time the agent's record holds it or the agent is awake. A removal already under way
+/// finishes first, so the agent finds the folder gone and makes it again.
 pub struct Reopening {
     core: Arc<Core>,
     cwd: PathBuf,

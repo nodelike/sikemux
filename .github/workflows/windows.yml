@@ -93,7 +93,6 @@ jobs:
         if: steps.crates.outputs.packages != ''
         uses: ./.github/actions/setup-rust
         with:
-          cache: "true"
           components: clippy
 
       - name: Check
@@ -146,11 +145,15 @@ jobs:
 
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
-        with:
-          cache: "true"
 
       - name: Build the app
         run: cargo build --locked -p sikemux-app --bin sikemux
+
+      - name: Check the embedded icon and static CRT
+        shell: pwsh
+        run: |
+          packaging\windows\check-icon.ps1 -Path target\debug\sikemux.exe -RequireId1
+          packaging\windows\check-runtime.ps1 -Path target\debug\sikemux.exe
 
       # Windows PowerShell, which carries System.Drawing for the picture.
       - name: Open the app in a real window and take a picture
@@ -213,13 +216,17 @@ jobs:
 
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
-        with:
-          cache: "true"
 
       - name: Build the host
         run: |
           cargo build --locked -p sikemux-host --bin sikemux-host --example sign --example probe
           cargo build --locked -p sikemux-core --example remote
+
+      - name: Check the embedded icon and static CRT
+        shell: pwsh
+        run: |
+          packaging\windows\check-icon.ps1 -Path target\debug\sikemux-host.exe -RequireId1
+          packaging\windows\check-runtime.ps1 -Path target\debug\sikemux-host.exe
 
       - name: Install the service and check the core it starts
         shell: powershell

@@ -3,7 +3,7 @@ import Foundation
 extension DeviceView {
     static let empty = DeviceView(
         workspace: Workspace(projects: [], launchers: [], palette: [:]), attentions: [],
-        inbox: Inbox(items: [], working: 0, agents: [], rollup: nil), calls: [], now: nil,
+        inbox: Inbox(items: [], working: 0, remoteAgents: [], agents: [], rollup: nil, teamNeedsYou: nil), calls: [], now: nil,
         faceStyle: FaceStyle(motion: true), load: nil
     )
 }
@@ -74,26 +74,54 @@ struct Ask: Equatable {
 /// One row of the island: an open agent as the core shows it, with what the inbox says about it, or an item of an
 /// agent on another host.
 struct Entry: Identifiable, Equatable {
+    let id: String
     let item: InboxItem?
     let agent: AgentShown?
     let ask: Ask?
     var question: AgentQuestion? = nil
+    var host: String? = nil
+    var reachable: Bool = true
+    var depth: Int = 0
+    var leadName: String? = nil
+    var teamNeedsYou: Bool = false
 
-    var id: String { item?.id ?? "agent:\(agent?.agentId ?? "")" }
+    init(
+        item: InboxItem?,
+        agent: AgentShown?,
+        ask: Ask?,
+        question: AgentQuestion? = nil,
+        host: String? = nil,
+        reachable: Bool = true,
+        depth: Int = 0,
+        leadName: String? = nil,
+        teamNeedsYou: Bool = false
+    ) {
+        self.id = item?.id ?? "agent:\(agent?.agentId ?? "")"
+        self.item = item
+        self.agent = agent
+        self.ask = ask
+        self.question = question
+        self.host = host
+        self.reachable = reachable
+        self.depth = depth
+        self.leadName = leadName
+        self.teamNeedsYou = teamNeedsYou
+    }
+
     var agentId: String? { agent?.agentId ?? item?.agentId }
     var name: String? { item?.name ?? agent?.name }
+    var lead: String? { agent?.lead }
     var provider: String { item?.cli ?? agent?.cli ?? "" }
     var project: String { item?.projectName ?? agent?.projectName ?? "" }
     /// The workspace project it is in, by id, which tells apart two projects of one name.
     var projectId: String? { agent?.project ?? item?.project }
     /// What the core says its row leads with; an agent the inbox has nothing about goes by its title.
-    var title: String { item?.heading ?? agent?.title ?? "" }
+    var title: String { item?.heading ?? (isChief ? "Chief of staff" : agent?.title) ?? "" }
     /// The attempt its agent is retrying a failed request on, 0 when it did not say.
     var reconnecting: Int? { agent?.reconnecting }
     /// Subagents, and shells or monitors, its agent still has going.
     var subagents: Int { agent?.subagents ?? 0 }
     var tasks: Int { agent?.tasks ?? 0 }
-    var inLine: InLine? { agent?.line }
     /// When its agent was last named with `@` or messaged by another agent.
     var calledAt: Int? { agent?.calledAt }
     /// It is its project's chief, @Chief.
@@ -149,49 +177,182 @@ extension DeviceView {
     /// and the question it asks from `questions`. Agents on other hosts the inbox lists follow; items that are not about
     /// an agent are left out.
     func entries(_ questions: [AgentQuestion]) -> [Entry] {
-        let agents = inbox.agents.filter { $0.snoozedUntil == nil && $0.settledAt == nil }
-        let hidden = Set(inbox.agents.map(\.agentId)).subtracting(agents.map(\.agentId))
+        let localAgents = inbox.agents.filter { $0.snoozedUntil == nil && $0.settledAt == nil }
+        let hidden = Set(inbox.agents.map(\.agentId)).subtracting(localAgents.map(\.agentId))
+        let remoteById = Dictionary(
+            inbox.remoteAgents
+                .filter { $0.snoozedUntil == nil && $0.settledAt == nil && !hidden.contains($0.agentId) }
+                .map { ($0.agentId, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let localIds = Set(localAgents.map(\.agentId))
+        let remotes = inbox.remoteAgents
+            .filter { $0.snoozedUntil == nil && $0.settledAt == nil && !localIds.contains($0.agentId) && !hidden.contains($0.agentId) }
+            .map { $0.shown }
+        let agents = localAgents + remotes
         let listed = Set(agents.map(\.agentId))
         var seen = Set<String>()
         let others = inbox.items.compactMap(\.agentId)
             .filter { !listed.contains($0) && !hidden.contains($0) && seen.insert($0).inserted }
+        let teamNeeds = Set(inbox.teamNeedsYou ?? [])
+        let projectsById = Dictionary(workspace.projects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let entries = (agents.map(\.agentId) + others).map { agentId in
             let item = inbox.items.first { $0.agentId == agentId }
+            let agent = agents.first { $0.agentId == agentId }
+            let remote = remoteById[agentId]
+            let projectId = agent?.project ?? item?.project
+            let chiefHome = (agent?.chief == true) ? projectId.flatMap { projectsById[$0]?.chiefHome } : nil
+            let host = remote?.host ?? item?.host ?? chiefHome?.hostName
+            let reachable = remote?.reachable ?? (chiefHome.map { $0.awaySince == nil } ?? true)
+            let needsTeam = (agent?.chief == true) && projectId.map { teamNeeds.contains($0) } == true
             return Entry(
                 item: item,
-                agent: agents.first { $0.agentId == agentId },
+                agent: agent,
                 ask: attentions.first { $0.id == item?.requestId }.map(Ask.init),
-                question: questions.first { $0.id == item?.questionId }
+                question: questions.first { $0.id == item?.questionId },
+                host: host,
+                reachable: reachable,
+                teamNeedsYou: needsTeam
             )
         }
-        return byProject(entries)
+        return inGlobalTrees(entries)
     }
 
-    /// The entries project by project, each project's @Chief first and its agents after it in
-    /// the order given, projects in the order of how the core says they stand: needs you, then at
-    /// work, then the rest, each in the order the core lists them. Entries of no listed project
-    /// follow, as they were.
-    func byProject(_ entries: [Entry]) -> [Entry] {
-        let projects = workspace.projects
-        func belongs(_ entry: Entry, _ project: ProjectInfo) -> Bool { entry.projectId == project.id }
-        func rank(_ project: ProjectInfo) -> Int {
-            switch project.standing {
-            case .needsYou: 0
-            case .atWork: 1
-            default: 2
+    func inGlobalTrees(_ entries: [Entry]) -> [Entry] {
+        let namesById = Dictionary(
+            entries.compactMap { entry -> (String, String)? in
+                guard let id = entry.agentId, let name = entry.name else { return nil }
+                return (id, name)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return Self.withHierarchy(entries, rootDepth: 0, namesById: namesById)
+    }
+
+    private static let maxDepth = 3
+
+    private static func urgencyRank(_ entry: Entry) -> Int {
+        if let agent = entry.agent {
+            if agent.group == .blocked || agent.turn?.state == .needsYou { return 0 }
+            if agent.group == .working || agent.turn?.state == .working || agent.turn?.state == .waiting { return 1 }
+            if agent.group == .done
+                || agent.failed
+                || (agent.turn?.state == .done && agent.turn?.seen != true)
+                || agent.turn?.state == .failed
+            {
+                return 2
+            }
+            return 3
+        }
+        return switch entry.item?.tier {
+        case .needs: 0
+        case .progress: 1
+        case .review, .finished: 2
+        case .unknown, nil: 3
+        }
+    }
+
+    private static func activityAt(_ entry: Entry) -> Int {
+        max(
+            entry.agent?.activeAt ?? 0,
+            max(
+                entry.agent?.turn?.since ?? 0,
+                max(entry.agent?.startedAt ?? 0, entry.item?.at ?? 0)
+            )
+        )
+    }
+
+    private static func withHierarchy(_ rows: [Entry], rootDepth: Int, namesById: [String: String]) -> [Entry] {
+        let indexById = Dictionary(
+            rows.enumerated().compactMap { ix, row in row.agentId.map { ($0, ix) } },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let parent: [Int?] = rows.enumerated().map { ix, row in
+            guard let lead = row.lead, let parentIx = indexById[lead], parentIx != ix else { return nil }
+            return parentIx
+        }
+        var children = Array(repeating: [Int](), count: rows.count)
+        for (ix, lead) in parent.enumerated() {
+            if let lead { children[lead].append(ix) }
+        }
+        var rollups: [(Int, Int)?] = Array(repeating: nil, count: rows.count)
+        var visiting = Array(repeating: false, count: rows.count)
+        func computeRollup(_ ix: Int) -> (Int, Int) {
+            if let cached = rollups[ix] { return cached }
+            let own = (urgencyRank(rows[ix]), activityAt(rows[ix]))
+            if visiting[ix] { return own }
+            visiting[ix] = true
+            var best = own
+            for child in children[ix] {
+                let sub = computeRollup(child)
+                best.0 = min(best.0, sub.0)
+                best.1 = max(best.1, sub.1)
+            }
+            visiting[ix] = false
+            rollups[ix] = best
+            return best
+        }
+        for ix in rows.indices { _ = computeRollup(ix) }
+        func comesBefore(_ lhs: Int, _ rhs: Int) -> Bool {
+            let a = rollups[lhs] ?? (3, 0)
+            let b = rollups[rhs] ?? (3, 0)
+            if a.1 != b.1 { return a.1 > b.1 }
+            if a.0 != b.0 { return a.0 < b.0 }
+            let ownA = activityAt(rows[lhs])
+            let ownB = activityAt(rows[rhs])
+            if ownA != ownB { return ownA > ownB }
+            return lhs < rhs
+        }
+        func childComesBefore(_ lhs: Int, _ rhs: Int) -> Bool {
+            let startA = rows[lhs].agent?.startedAt ?? 0
+            let startB = rows[rhs].agent?.startedAt ?? 0
+            if startA != startB { return startA > startB }
+            let idA = rows[lhs].agentId ?? rows[lhs].id
+            let idB = rows[rhs].agentId ?? rows[rhs].id
+            if idA != idB { return idA < idB }
+            return lhs < rhs
+        }
+        for ix in children.indices {
+            children[ix].sort(by: childComesBefore)
+        }
+        let roots = rows.indices.filter { parent[$0] == nil }.sorted(by: comesBefore)
+        var placed = Array(repeating: false, count: rows.count)
+        var order: [(Int, Int)] = []
+        func walk(_ ix: Int, _ depth: Int) {
+            placed[ix] = true
+            order.append((ix, depth))
+            for child in children[ix] where !placed[child] {
+                walk(child, depth + 1)
             }
         }
-        let ranked = projects.enumerated()
-            .filter { _, project in entries.contains { belongs($0, project) } }
-            .sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }
-            .map(\.element)
-        var ordered: [Entry] = []
-        for project in ranked {
-            let mine = entries.filter { belongs($0, project) }
-            ordered += mine.filter(\.isChief) + mine.filter { !$0.isChief }
+        for ix in roots where !placed[ix] {
+            walk(ix, 0)
         }
-        let placed = Set(ordered.map(\.id))
-        return ordered + entries.filter { !placed.contains($0.id) }
+        for ix in rows.indices where !placed[ix] {
+            walk(ix, 0)
+        }
+        return order.map { ix, depth in
+            var entry = rows[ix]
+            let raw = rootDepth + depth
+            let drawn = min(raw, Self.maxDepth)
+            entry.depth = drawn
+            if let lead = entry.lead, parent[ix] == nil || raw > drawn {
+                entry.leadName = namesById[lead]
+            }
+            return entry
+        }
+    }
+}
+
+private extension RemoteAgent {
+    var shown: AgentShown {
+        AgentShown(
+            agentId: agentId, chief: chief, name: name, cli: cli, title: title, titled: titled,
+            session: session, group: group, turn: turn, subagents: subagents, tasks: tasks,
+            failed: failed, activeAt: activeAt, startedAt: startedAt, nextTrigger: nextTrigger,
+            calledAt: calledAt, face: face, lead: lead, project: project, projectName: projectName,
+            reconnecting: reconnecting, snoozedUntil: snoozedUntil, settledAt: settledAt
+        )
     }
 }
 

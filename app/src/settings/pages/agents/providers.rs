@@ -5,8 +5,8 @@
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, App, AppContext, Context, Entity, IntoElement, ParentElement,
-    SharedString, Styled, Subscription, Window,
+    div, px, Anchor, AnyElement, App, AppContext, ClipboardItem, Context, Entity, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, SharedString, Styled, Subscription, Window,
 };
 
 use serde::de::DeserializeOwned;
@@ -22,43 +22,62 @@ use sikemux_calls::model_providers::ModelProvider;
 use sikemux_calls::model_providers::ProviderParams;
 use sikemux_calls::params::NoParams;
 use sikemux_calls::vault::{
-    OrgEntryParams, OrgModelKeyAdd, OrgParams, OrgVaultStatus, ShownOrgModelKey, ShownOrgOpener,
-    ShownOrgVault,
+    OrgEntryParams, OrgLetIn, OrgModelKeyAdd, OrgParams, OrgVaultStatus, ShownOrgModelKey,
+    ShownOrgOpener, ShownOrgVault,
 };
 use sikemux_calls::Call;
 
 use crate::core;
 use crate::core::Target;
+use crate::icons::Icon;
 use crate::settings::rows::{self, Choice};
 use crate::settings::Settings;
 use crate::theme::{
-    Tokens, SPACE_0, SPACE_1, SPACE_2, SPACE_2H, SPACE_3, SPACE_4, TEXT_2XS_H, TEXT_SM,
+    Tokens, SPACE_0, SPACE_1, SPACE_2, SPACE_2H, SPACE_4, TEXT_2XS, TEXT_2XS_H, TEXT_XS,
 };
-use crate::ui;
 use crate::ui::numbers::compact;
 use crate::ui::time::{ago, now_ms};
+use crate::ui::{self, sign_in, Clicks, MenuRow};
 use crate::workbench::Workbench;
 
 /// What a search finds on this page.
 pub(in crate::settings) const HELPERS: &[crate::settings::index::Entry] = &[
     crate::settings::index::section(
-        crate::settings::index::Page::Agents,
-        "Helpers",
-        "cheap model workers scouts reviewers subagents spawn paid by provider",
+        crate::settings::index::Page::Models,
+        "Helper agents",
+        "helpers subagents workers scouts reviewers spawn cheap model paid by provider",
     ),
     crate::settings::index::row(
-        crate::settings::index::Page::Agents,
-        "Helpers",
-        "Agent",
-        "helper worker scout reviewer subagent cheap model provider",
+        crate::settings::index::Page::Models,
+        "Helper agents",
+        "Helpers run on",
+        "helper agent worker scout reviewer subagent",
+    ),
+    crate::settings::index::row(
+        crate::settings::index::Page::Models,
+        "Helper agents",
+        "Paid by",
+        "helper provider account key",
+    ),
+    crate::settings::index::row(
+        crate::settings::index::Page::Models,
+        "Helper agents",
+        "Model",
+        "helper cheap model default",
     ),
 ];
 
 /// What a search finds on this page.
 pub(in crate::settings) const MODELS: &[crate::settings::index::Entry] = &[
-    crate::settings::index::section(crate::settings::index::Page::Models, "Coding plans", "zai glm zhipu minimax kimi code alibaba qwen volcengine ark xiaomi mimo stepfun tencent china opencode go synthetic ollama subscription plan key claude codex"),
-    crate::settings::index::section(crate::settings::index::Page::Models, "API providers", "openrouter baseten together fireworks groq cerebras deepseek moonshot kimi alibaba qwen dashscope volcengine ark doubao xiaomi mimo stepfun tencent hunyuan china mistral vercel api key hosted open models opencode pi omp claude codex"),
-    crate::settings::index::section(crate::settings::index::Page::Models, "Local models", "ollama lm studio lmstudio local offline runner claude codex"),
+    crate::settings::index::section(crate::settings::index::Page::Models, "Connected", "connected providers key replace key disconnect remove starts on context price models address download with agents"),
+    crate::settings::index::row(crate::settings::index::Page::Models, "Connected", "Check again", "check tool calls works with agents failed"),
+    crate::settings::index::section(crate::settings::index::Page::Models, "Org keys", "the org's keys org vault admin shared key add key"),
+    crate::settings::index::row(crate::settings::index::Page::Models, "Org keys", "Add a host", "let a host in code vault"),
+    crate::settings::index::row(crate::settings::index::Page::Models, "Org keys", "Reset org vault", "make the vault again reset vault recovery"),
+    crate::settings::index::within(crate::settings::Sub::AddModels, crate::settings::index::section(crate::settings::index::Page::Models, "Coding plans", "add models all filter coding plans api keys on this host zai glm zhipu minimax kimi code alibaba qwen volcengine ark xiaomi mimo stepfun tencent china opencode go synthetic ollama subscription plan key claude codex")),
+    crate::settings::index::within(crate::settings::Sub::AddModels, crate::settings::index::row(crate::settings::index::Page::Models, "Coding plans", "Custom provider", "add provider custom openai anthropic compatible address")),
+    crate::settings::index::within(crate::settings::Sub::AddModels, crate::settings::index::section(crate::settings::index::Page::Models, "API keys", "api providers openrouter baseten together fireworks groq cerebras deepseek moonshot kimi alibaba qwen dashscope volcengine ark doubao xiaomi mimo stepfun tencent hunyuan china mistral vercel api key hosted open models opencode pi omp claude codex")),
+    crate::settings::index::within(crate::settings::Sub::AddModels, crate::settings::index::section(crate::settings::index::Page::Models, "On this host", "local models ollama lm studio lmstudio local offline runner download claude codex")),
 ];
 
 pub struct Fields {
@@ -66,14 +85,23 @@ pub struct Fields {
     orgs: Vec<ShownOrgVault>,
     /// The org a key is being added for, while its provider and key are being chosen.
     org_adding: Option<OrgAdding>,
+    /// The org a host is being let in to, while its code is being pasted into `code`.
+    org_letting: Option<String>,
+    code: Entity<InputState>,
     helper: Option<Helper>,
     /// The provider whose key is being typed into `key`.
     editing: Option<String>,
+    /// The connected provider whose details show under its row.
+    open: Option<String>,
+    /// The kind of provider the add models view shows, or every kind.
+    narrowed: Option<Kind>,
     key: Entity<InputState>,
     busy: Option<String>,
     failure: Option<(String, String)>,
     checking: bool,
     helper_model: Entity<InputState>,
+    /// What the add models view is narrowed to.
+    finding: Entity<InputState>,
     /// The helper's agent and who pays for it, made again whenever the helper changes.
     helper_choices: Option<(Option<Helper>, Choice, Option<Choice>)>,
     _entering: Vec<Subscription>,
@@ -81,11 +109,9 @@ pub struct Fields {
 
 struct OrgAdding {
     org: String,
-    kind: Kind,
-    /// The providers offered, in the order `choice` lists them.
-    offered: Vec<String>,
-    picked: usize,
-    choice: Choice,
+    /// The id and name of each provider offered.
+    offered: Vec<(String, String)>,
+    picked: String,
 }
 
 impl Fields {
@@ -95,7 +121,11 @@ impl Fields {
                 .placeholder(t!("Paste the API key or its op:// reference"))
                 .masked(true)
         });
+        let code = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t!("Paste the code the other host shows"))
+        });
         let helper_model = cx.new(|cx| InputState::new(window, cx));
+        let finding = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Search providers")));
         let entering = vec![
             super::super::follow_typing(bench, &key, cx),
             cx.subscribe(&key, |bench, _, event: &InputEvent, cx| {
@@ -104,6 +134,13 @@ impl Fields {
                         true => add_org_key(bench, cx),
                         false => connect(bench, cx),
                     }
+                }
+            }),
+            super::super::follow_typing(bench, &code, cx),
+            super::super::follow_typing(bench, &finding, cx),
+            cx.subscribe(&code, |bench, _, event: &InputEvent, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    let_host_in(bench, cx);
                 }
             }),
             cx.subscribe(&helper_model, |bench, model, event: &InputEvent, cx| {
@@ -117,13 +154,18 @@ impl Fields {
             providers: Vec::new(),
             orgs: Vec::new(),
             org_adding: None,
+            org_letting: None,
+            code,
             helper: None,
             editing: None,
+            open: None,
+            narrowed: None,
             key,
             busy: None,
             failure: None,
             checking: false,
             helper_model,
+            finding,
             helper_choices: None,
             _entering: entering,
         }
@@ -176,6 +218,20 @@ fn change<C: Call + 'static>(
     C::Params: Serialize,
     C::Answer: DeserializeOwned + 'static,
 {
+    change_then::<C>(bench, id, params, cx, |_, _, _| ());
+}
+
+/// As `change`, running `then` on the answer once it went through.
+fn change_then<C: Call + 'static>(
+    bench: &mut Workbench,
+    id: String,
+    params: C::Params,
+    cx: &mut Context<Workbench>,
+    then: impl FnOnce(&mut Workbench, C::Answer, &mut Context<Workbench>) + 'static,
+) where
+    C::Params: Serialize,
+    C::Answer: DeserializeOwned + 'static,
+{
     change_fields(bench, cx, |fields, _| {
         fields.busy = Some(id.clone());
         fields.failure = None;
@@ -186,14 +242,18 @@ fn change<C: Call + 'static>(
         let _ = bench.update(cx, |bench, cx| {
             change_fields(bench, cx, |fields, _| {
                 fields.busy = None;
-                match answer {
+                match &answer {
                     Ok(_) => {
                         fields.editing = None;
                         fields.org_adding = None;
+                        fields.org_letting = None;
                     }
-                    Err(message) => fields.failure = Some((id, message)),
+                    Err(message) => fields.failure = Some((id, message.clone())),
                 }
             });
+            if let Ok(answer) = answer {
+                then(bench, answer, cx);
+            }
             read(bench, cx);
         });
     })
@@ -219,6 +279,7 @@ fn edit(
     change_fields(bench, cx, |fields, cx| {
         fields.editing = id;
         fields.org_adding = None;
+        fields.org_letting = None;
         fields.failure = None;
         fields.key.update(cx, |key, cx| {
             key.set_value("", window, cx);
@@ -297,6 +358,13 @@ fn model_lines(provider: &ModelProvider) -> Vec<String> {
         let words = [vec![model.to_owned()], model_words(provider, model)].concat();
         lines.push(t!("Starts on {model}", model = words.join(" · ")));
     }
+    lines.extend(check_lines(provider));
+    lines
+}
+
+/// Each model checked so far, whether it works with agents, and when it was checked.
+fn check_lines(provider: &ModelProvider) -> Vec<String> {
+    let mut lines = Vec::new();
     for (model, check) in &provider.checks {
         let day = chrono::DateTime::from_timestamp_millis(check.at as i64)
             .map(|at| {
@@ -343,7 +411,7 @@ fn check_button(
     let label = if busy {
         t!("Checking…")
     } else {
-        t!("Check tool calls")
+        t!("Check again")
     };
     Some(button(
         format!("provider-check-{id}"),
@@ -384,7 +452,6 @@ fn keyed_row(
     this: &Entity<Workbench>,
     cx: &App,
 ) -> AnyElement {
-    let t = Tokens::get(cx).clone();
     let id = provider.id.clone();
     let label = provider.label.clone();
     let connected = provider.connected;
@@ -510,53 +577,365 @@ fn keyed_row(
                     move |bench, window, cx| edit(bench, Some(open.clone()), window, cx),
                 ))
         });
-    row(label, about, controls, &t)
+    let mark = provider_mark(&id, connected.then_some(ui::Tone::Ok), cx);
+    row(Some(mark), label, about, controls, cx)
 }
 
-/// A provider's row: its name, the lines under it, and its buttons.
+/// A provider's row: its mark, its name, the lines under it, and its buttons.
 fn row(
-    label: String,
-    about: Option<AnyElement>,
-    controls: impl IntoElement,
-    t: &Tokens,
-) -> AnyElement {
-    marked_row(None, label, about, controls, t)
-}
-
-/// A [`row`] with `mark` before its name.
-fn marked_row(
     mark: Option<AnyElement>,
     label: String,
     about: Option<AnyElement>,
     controls: impl IntoElement,
-    t: &Tokens,
+    cx: &App,
 ) -> AnyElement {
-    div()
+    let name = div().font_weight(FontWeight::MEDIUM).child(label);
+    rows::row_parts(mark, name, about, controls, cx).into_any_element()
+}
+
+/// The brand picture of a provider, by its id or the family its id starts with.
+fn provider_icon(id: &str) -> Icon {
+    let family = match id.split('-').next().unwrap_or(id) {
+        "zai" => "zhipu",
+        "alibaba" => "bailian",
+        "xiaomi" => "xiaomimimo",
+        "tencent" => "hunyuan",
+        family => family,
+    };
+    Icon::named(id)
+        .or_else(|| Icon::named(family))
+        .unwrap_or(Icon::Cube)
+}
+
+/// A provider's mark: a dot while it is connected, then its brand on a tile.
+fn provider_mark(id: &str, tone: Option<ui::Tone>, cx: &App) -> AnyElement {
+    super::lead(tone, super::tile(provider_icon(id), false, cx), cx)
+}
+
+/// Checks the provider's model with agents, or looks again for a local runner without one.
+fn check_again(
+    bench: &mut Workbench,
+    id: String,
+    model: Option<String>,
+    cx: &mut Context<Workbench>,
+) {
+    match model {
+        Some(model) => {
+            change::<call::ModelProviderCheck>(bench, id.clone(), CheckParams { id, model }, cx)
+        }
+        None => {
+            change_fields(bench, cx, |fields, _| fields.checking = true);
+            read(bench, cx);
+        }
+    }
+}
+
+/// Opens or closes the details under a connected provider's row.
+fn toggle_open(bench: &mut Workbench, id: &str, cx: &mut Context<Workbench>) {
+    change_fields(bench, cx, |fields, _| {
+        let open = fields.open.as_deref() == Some(id);
+        fields.open = (!open).then(|| id.to_owned());
+        if fields.editing.as_deref() == Some(id) {
+            fields.editing = None;
+        }
+    });
+}
+
+fn disconnect(bench: &mut Workbench, id: String, custom: bool, cx: &mut Context<Workbench>) {
+    let params = ProviderParams { id: id.clone() };
+    match custom {
+        true => change::<call::ModelProviderRemove>(bench, id, params, cx),
+        false => change::<call::ModelProviderDisconnect>(bench, id, params, cx),
+    }
+}
+
+/// Opens the provider's details with its key field, to save a new key over the old one.
+fn replace_key(bench: &mut Workbench, id: &str, window: &mut Window, cx: &mut Context<Workbench>) {
+    change_fields(bench, cx, |fields, _| fields.open = Some(id.to_owned()));
+    edit(bench, Some(id.to_owned()), window, cx);
+}
+
+/// A provider the person connected: its brand, what kind it is, and a ⋯ menu. It opens to the
+/// model it starts on, its key or address, and how it does with agents.
+fn connected_row(
+    bench: &Workbench,
+    fields: &Fields,
+    provider: &ModelProvider,
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> AnyElement {
+    let t = Tokens::get(cx).clone();
+    let id = provider.id.clone();
+    let local = provider.kind == Kind::Local;
+    let open = fields.open.as_deref() == Some(id.as_str());
+    let busy = fields.busy.as_deref() == Some(id.as_str()) || (local && fields.checking);
+    let failed = (fields.failure.as_ref())
+        .filter(|(at, _)| *at == id)
+        .map(|(_, message)| message.clone());
+    let bad = provider.checks.values().any(|check| !check.works);
+    let tone = match (&failed, bad) {
+        (Some(_), _) => ui::Tone::Failed,
+        (None, true) => ui::Tone::Pending,
+        (None, false) => ui::Tone::Ok,
+    };
+    let kind = match (bad, provider.kind) {
+        (true, _) => t!("Tool calls failed"),
+        (false, Kind::Plan) => t!("Plan"),
+        (false, Kind::Api) => t!("API key"),
+        (false, Kind::Local) => t!("On this host"),
+    };
+    let menu = {
+        let this = this.clone();
+        let (id, model, local, custom) =
+            (id.clone(), checked_model(provider), local, provider.custom);
+        let trigger = ui::IconButton::new(
+            SharedString::from(format!("provider-more-{id}")),
+            Icon::More,
+            t!("More"),
+        );
+        ui::menu_button(
+            SharedString::from(format!("provider-menu-{id}")),
+            Anchor::BottomRight,
+            trigger,
+            move |mut popup, _, cx| {
+                let (checking, checked, model) = (this.clone(), id.clone(), model.clone());
+                popup = popup.item(
+                    MenuRow::new(t!("Check again"))
+                        .icon(Icon::Refresh)
+                        .item(cx)
+                        .disabled(busy)
+                        .on_click(move |_, _, cx| {
+                            let (id, model) = (checked.clone(), model.clone());
+                            checking.update(cx, |bench, cx| check_again(bench, id, model, cx))
+                        }),
+                );
+                if !local {
+                    let (replacing, id) = (this.clone(), id.clone());
+                    popup = popup.item(
+                        MenuRow::new(t!("Replace key…"))
+                            .icon(Icon::Key)
+                            .item(cx)
+                            .on_click(move |_, window, cx| {
+                                replacing
+                                    .update(cx, |bench, cx| replace_key(bench, &id, window, cx))
+                            }),
+                    );
+                }
+                let (removing, removed) = (this.clone(), id.clone());
+                popup.separator().item(
+                    MenuRow::new(if custom {
+                        t!("Remove")
+                    } else {
+                        t!("Disconnect")
+                    })
+                    .icon(if custom { Icon::Trash } else { Icon::Unlink })
+                    .danger(true)
+                    .item(cx)
+                    .disabled(busy)
+                    .on_click(move |_, _, cx| {
+                        let id = removed.clone();
+                        removing.update(cx, |bench, cx| disconnect(bench, id, custom, cx))
+                    }),
+                )
+            },
+        )
+    };
+    let controls = div()
         .flex()
         .items_center()
-        .gap(SPACE_3)
-        .px(SPACE_4)
-        .py(SPACE_2H)
-        .border_b(crate::theme::border())
-        .border_color(t.line_soft)
-        .children(mark)
+        .gap(SPACE_2)
         .child(
             div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(SPACE_0)
-                .child(
-                    div()
-                        .text_size(crate::theme::ui_text(TEXT_SM))
-                        .text_color(t.text_primary)
-                        .child(label),
-                )
-                .children(about),
+                .text_size(crate::theme::ui_text(TEXT_2XS_H))
+                .text_color(if bad { t.warn } else { t.text_tertiary })
+                .child(kind),
         )
-        .child(controls)
+        .child(rows::chevron(format!("provider-chevron-{id}"), open, cx))
+        .child(super::kept_menu(format!("provider-menu-holder-{id}"), menu));
+    let about = failed.map(|message| rows::about_line(message.into(), t.danger));
+    let toggle = this.clone();
+    let toggled = id.clone();
+    div()
+        .child(
+            div()
+                .id(SharedString::from(format!("provider-row-{id}")))
+                .hover(|row| row.bg(t.surface_hover))
+                .clicks(move |_, _, cx| {
+                    toggle.update(cx, |bench, cx| toggle_open(bench, &toggled, cx))
+                })
+                .child(row(
+                    Some(provider_mark(&id, Some(tone), cx)),
+                    provider.label.clone(),
+                    about,
+                    controls,
+                    cx,
+                )),
+        )
+        .when(open, |shown| {
+            shown.child(details(bench, fields, provider, busy, this, cx))
+        })
         .into_any_element()
+}
+
+/// What an opened provider row shows: the model it starts on, its key or address and models,
+/// and whether its models work with agents.
+fn details(
+    bench: &Workbench,
+    fields: &Fields,
+    provider: &ModelProvider,
+    busy: bool,
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> AnyElement {
+    let t = Tokens::get(cx).clone();
+    let id = provider.id.clone();
+    let quiet = |text: String| {
+        div()
+            .text_size(crate::theme::ui_text(TEXT_2XS_H))
+            .text_color(t.text_tertiary)
+            .child(text)
+            .into_any_element()
+    };
+    let mono = |text: String| {
+        div()
+            .truncate()
+            .font_family(crate::theme::mono_font())
+            .child(text)
+            .into_any_element()
+    };
+    let gap = || div().flex_1().into_any_element();
+    let address = (provider.openai.split_once("://"))
+        .map_or(provider.openai.as_str(), |(_, rest)| rest)
+        .trim_end_matches('/')
+        .to_owned();
+    let mut parts: Vec<(SharedString, AnyElement)> = Vec::new();
+    if let Some(model) = provider.choices.model.as_deref() {
+        parts.push((
+            t!("Starts on").into(),
+            div()
+                .flex()
+                .items_center()
+                .gap(SPACE_2)
+                .child(mono(model.to_owned()))
+                .child(quiet(model_words(provider, model).join(" · ")))
+                .into_any_element(),
+        ));
+    }
+    match provider.kind {
+        Kind::Local => {
+            parts.push((t!("Address").into(), mono(address)));
+            let models: Vec<&str> = (provider.models.iter().flatten())
+                .map(String::as_str)
+                .collect();
+            let listed = match models.is_empty() {
+                true => quiet(t!("None downloaded yet").into()),
+                false => div().child(models.join(", ")).into_any_element(),
+            };
+            let sign_up = provider.sign_up_url.clone();
+            parts.push((
+                t!("Models").into(),
+                div()
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .gap(SPACE_2)
+                    .child(listed)
+                    .child(gap())
+                    .when(!provider.custom, |models| {
+                        models.child(button(
+                            format!("runner-download-{id}"),
+                            t!("Download…"),
+                            ui::Variant::Ghost,
+                            false,
+                            this,
+                            move |_, _, cx| cx.open_url(&sign_up),
+                        ))
+                    })
+                    .into_any_element(),
+            ));
+        }
+        _ => {
+            if provider.custom {
+                parts.push((t!("Address").into(), mono(address)));
+            }
+            let editing = fields.editing.as_deref() == Some(id.as_str());
+            let key = match editing {
+                true => {
+                    let empty = fields.key.read(cx).value().trim().is_empty();
+                    div()
+                        .flex()
+                        .flex_1()
+                        .items_center()
+                        .gap(SPACE_2)
+                        .child(div().flex_1().min_w_0().child(ui::Field::new(&fields.key)))
+                        .child(button(
+                            format!("provider-cancel-{id}"),
+                            t!("Cancel"),
+                            ui::Variant::Ghost,
+                            busy,
+                            this,
+                            |bench, window, cx| edit(bench, None, window, cx),
+                        ))
+                        .child(button(
+                            format!("provider-connect-{id}"),
+                            if busy { t!("Checking…") } else { t!("Save") },
+                            ui::Variant::Primary,
+                            busy || empty,
+                            this,
+                            |bench, _, cx| connect(bench, cx),
+                        ))
+                }
+                false => {
+                    let replacing = id.clone();
+                    div()
+                        .flex()
+                        .flex_1()
+                        .items_center()
+                        .gap(SPACE_2)
+                        .child(quiet(t!("Saved on this host").into()))
+                        .child(gap())
+                        .child(button(
+                            format!("provider-replace-{id}"),
+                            t!("Replace…"),
+                            ui::Variant::Ghost,
+                            busy,
+                            this,
+                            move |bench, window, cx| replace_key(bench, &replacing, window, cx),
+                        ))
+                }
+            };
+            parts.push((t!("Key").into(), key.into_any_element()));
+        }
+    }
+    let said: Vec<String> = [chats_on(bench, provider)]
+        .into_iter()
+        .filter(|line| !line.is_empty())
+        .chain(check_lines(provider))
+        .collect();
+    let model = checked_model(provider);
+    parts.push((
+        t!("With agents").into(),
+        div()
+            .flex()
+            .flex_1()
+            .items_center()
+            .gap(SPACE_2)
+            .child(div().flex_1().min_w_0().child(lines(said, false, cx)))
+            .child(button(
+                format!("provider-check-{id}"),
+                if busy {
+                    t!("Checking…")
+                } else {
+                    t!("Check again")
+                },
+                ui::Variant::Ghost,
+                busy,
+                this,
+                move |bench, _, cx| check_again(bench, id.clone(), model.clone(), cx),
+            ))
+            .into_any_element(),
+    ));
+    super::inset(parts, cx)
 }
 
 fn local_row(
@@ -566,7 +945,6 @@ fn local_row(
     this: &Entity<Workbench>,
     cx: &App,
 ) -> AnyElement {
-    let t = Tokens::get(cx).clone();
     let id = provider.id.clone();
     let label = provider.label.clone();
     let connected = provider.connected;
@@ -660,20 +1038,13 @@ fn local_row(
                 },
             ))
         });
-    row(label, Some(about), controls, &t)
-}
-
-/// The kind of page a catalogue provider's keys live on.
-fn kind_of(fields: &Fields, provider: &str) -> Option<Kind> {
-    (fields.providers.iter())
-        .find(|own| own.id == provider && own.org.is_none())
-        .map(|own| own.kind)
+    let mark = provider_mark(&id, connected.then_some(ui::Tone::Ok), cx);
+    row(Some(mark), label, Some(about), controls, cx)
 }
 
 fn start_org_add(
     bench: &mut Workbench,
     org: String,
-    kind: Kind,
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) {
@@ -685,32 +1056,23 @@ fn start_org_add(
         .flat_map(|vault| vault.model_keys.iter().map(|key| key.provider.as_str()))
         .collect();
     let offered: Vec<(String, String)> = (fields.providers.iter())
-        .filter(|provider| provider.kind == kind && provider.org.is_none() && !provider.custom)
+        .filter(|provider| {
+            provider.kind != Kind::Local && provider.org.is_none() && !provider.custom
+        })
         .filter(|provider| !held.contains(&provider.id.as_str()))
         .map(|provider| (provider.id.clone(), provider.label.clone()))
         .collect();
-    let choice = Choice::new(
-        offered.iter().map(|(_, label)| label.clone()).collect(),
-        0,
-        |bench, at, cx| {
-            change_fields(bench, cx, |fields, _| {
-                if let Some(adding) = &mut fields.org_adding {
-                    adding.picked = at;
-                }
-            });
-        },
-        window,
-        cx,
-    );
     change_fields(bench, cx, |fields, cx| {
         fields.editing = None;
         fields.failure = None;
+        fields.org_letting = None;
         fields.org_adding = Some(OrgAdding {
             org,
-            kind,
-            offered: offered.into_iter().map(|(id, _)| id).collect(),
-            picked: 0,
-            choice,
+            picked: offered
+                .first()
+                .map(|(id, _)| id.clone())
+                .unwrap_or_default(),
+            offered,
         });
         fields.key.update(cx, |key, cx| {
             key.set_value("", window, cx);
@@ -725,7 +1087,7 @@ fn add_org_key(bench: &mut Workbench, cx: &mut Context<Workbench>) {
         let key = fields.key.read(cx).value().trim().to_owned();
         Some(OrgModelKeyAdd {
             org: adding.org.clone(),
-            provider: adding.offered.get(adding.picked)?.clone(),
+            provider: Some(adding.picked.clone()).filter(|id| !id.is_empty())?,
             key,
         })
         .filter(|params| !params.key.is_empty())
@@ -803,121 +1165,326 @@ fn org_key_row(
         .when(vault.active && !vault.writes, |controls| {
             controls.child(ui::icon(crate::icons::Icon::Lock, 14.).text_color(t.text_tertiary))
         });
-    row(label, Some(about), controls, &t)
+    let tone = match vault.active {
+        true => ui::Tone::Ok,
+        false => ui::Tone::Idle,
+    };
+    let mark = super::lead(
+        Some(tone),
+        super::tile(provider_icon(&key.provider), !vault.active, cx),
+        cx,
+    );
+    row(Some(mark), label, Some(about), controls, cx)
 }
 
-fn org_add_row(
+fn start_let_in(
+    bench: &mut Workbench,
+    org: String,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    change_fields(bench, cx, |fields, cx| {
+        fields.editing = None;
+        fields.failure = None;
+        fields.org_adding = None;
+        fields.org_letting = Some(org);
+        fields.code.update(cx, |code, cx| {
+            code.set_value("", window, cx);
+            code.focus(window, cx);
+        });
+    });
+}
+
+fn let_host_in(bench: &mut Workbench, cx: &mut Context<Workbench>) {
+    let Some((params, name)) = fields(bench, cx).and_then(|fields| {
+        let org = fields.org_letting.clone()?;
+        let code = fields.code.read(cx).value().trim().to_owned();
+        let vault = fields.orgs.iter().find(|vault| vault.org == org)?;
+        let name = vault.name.clone();
+        Some((OrgLetIn { org, code }, name)).filter(|(params, _)| !params.code.is_empty())
+    }) else {
+        return;
+    };
+    let id = let_in_id(&params.org);
+    change_then::<call::OrgVaultLetIn>(bench, id, params, cx, move |bench, answer, cx| {
+        let said = match (answer.computer, answer.member) {
+            (Some(host), Some(member)) => t!(
+                "Let in {member}'s {host}. {org}'s vault opens there shortly.",
+                member = member,
+                host = host,
+                org = name
+            ),
+            (Some(host), None) => t!(
+                "Let in {host}. {org}'s vault opens there shortly.",
+                host = host,
+                org = name
+            ),
+            (None, Some(member)) => t!(
+                "Let in a host of {member}'s. {org}'s vault opens there shortly.",
+                member = member,
+                org = name
+            ),
+            (None, None) => t!("Let in. {org}'s vault opens there shortly.", org = name),
+        };
+        bench.notify(crate::toast::success(said), cx);
+    });
+}
+
+fn let_in_id(org: &str) -> String {
+    format!("org-let-in-{org}")
+}
+
+/// An entry that does not open here, which an owner or admin may remove.
+fn unreadable_row(
     fields: &Fields,
     vault: &ShownOrgVault,
-    kind: Kind,
+    id: &str,
     this: &Entity<Workbench>,
     cx: &App,
 ) -> AnyElement {
-    let adding = (fields.org_adding.as_ref())
-        .filter(|adding| adding.org == vault.org && adding.kind == kind);
-    let Some(adding) = adding else {
-        let this = this.clone();
-        let org = vault.org.clone();
-        return div()
-            .flex()
-            .px(SPACE_4)
-            .py(SPACE_2H)
-            .child(
-                ui::Button::new(
-                    SharedString::from(format!("org-key-add-{org}")),
-                    t!("Add a key for {org}", org = vault.name),
-                    ui::Variant::Outline,
-                )
-                .icon(crate::icons::Icon::Plus)
-                .on_click(move |_, window, cx| {
-                    let org = org.clone();
-                    this.update(cx, |bench, cx| start_org_add(bench, org, kind, window, cx))
-                }),
-            )
-            .into_any_element();
+    let busy_id = format!("org-unreadable-{id}");
+    let busy = fields.busy.as_deref() == Some(busy_id.as_str());
+    let failed = (fields.failure.as_ref())
+        .filter(|(at, _)| *at == busy_id)
+        .map(|(_, message)| lines(vec![message.clone()], true, cx));
+    let about = failed.unwrap_or_else(|| {
+        let said = t!(
+            "Remove it, then add it again. {org}'s vault key isn't replaced until then.",
+            org = vault.name
+        );
+        lines(vec![said], false, cx)
+    });
+    let (org, id) = (vault.org.clone(), id.to_owned());
+    let controls = button(
+        busy_id.clone(),
+        t!("Remove"),
+        ui::Variant::Outline,
+        busy,
+        this,
+        move |bench, _, cx| {
+            let params = OrgEntryParams {
+                org: org.clone(),
+                id: id.clone(),
+            };
+            change::<call::OrgModelKeyRemove>(bench, busy_id.clone(), params, cx)
+        },
+    );
+    row(
+        None,
+        t!("A key that doesn't open here").to_owned(),
+        Some(about),
+        controls,
+        cx,
+    )
+}
+
+/// What this host shows while it waits, to be pasted on a host that holds the vault.
+fn code_row(vault: &ShownOrgVault, code: &str, this: &Entity<Workbench>, cx: &App) -> AnyElement {
+    let copied = code.to_owned();
+    div()
+        .flex()
+        .items_center()
+        .gap(SPACE_2)
+        .px(SPACE_4)
+        .pb(SPACE_2H)
+        .child(super::super::account_vault::key_box(code, cx))
+        .child(button(
+            format!("org-code-copy-{}", vault.org),
+            t!("Copy"),
+            ui::Variant::Outline,
+            false,
+            this,
+            move |bench, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+                bench.notify(crate::toast::success(t!("Copied")), cx);
+            },
+        ))
+        .into_any_element()
+}
+
+fn close_org_dialog(bench: &mut Workbench, cx: &mut Context<Workbench>) {
+    change_fields(bench, cx, |fields, _| {
+        fields.org_adding = None;
+        fields.org_letting = None;
+        fields.failure = None;
+    });
+}
+
+/// The box that adds a key to an org's vault or lets a host in to it, while either is under way.
+pub(super) fn org_dialog(
+    bench: &Workbench,
+    this: &Entity<Workbench>,
+    cx: &mut App,
+) -> Option<AnyElement> {
+    let (screen, answer) = match let_in_screen(bench, this, cx) {
+        Some(screen) => (
+            screen,
+            let_host_in as fn(&mut Workbench, &mut Context<Workbench>),
+        ),
+        None => (key_add_screen(bench, this, cx)?, add_org_key as _),
     };
+    let screen = screen.child(sign_in::links().child(
+        sign_in::link("org-dialog-cancel", t!("Cancel"), cx).clicks({
+            let this = this.clone();
+            move |_, _, cx| this.update(cx, close_org_dialog)
+        }),
+    ));
+    let (answering, closing) = (this.clone(), this.clone());
+    let yes: ui::dialog::Answer = std::rc::Rc::new(move |_, cx| answering.update(cx, answer));
+    let no: ui::dialog::Answer =
+        std::rc::Rc::new(move |_, cx| closing.update(cx, close_org_dialog));
+    let body = div().px(px(4.)).pt(px(4.)).child(screen);
+    Some(ui::dialog::floating(px(440.), body, yes, no).into_any_element())
+}
+
+fn let_in_screen(
+    bench: &Workbench,
+    this: &Entity<Workbench>,
+    cx: &mut App,
+) -> Option<sign_in::Screen> {
+    let fields = fields(bench, cx)?;
+    let org = fields.org_letting.as_ref()?;
+    let vault = fields.orgs.iter().find(|vault| vault.org == *org)?;
+    let id = let_in_id(org);
+    let busy = fields.busy.as_deref() == Some(id.as_str());
+    let failed = (fields.failure.as_ref())
+        .filter(|(at, _)| *at == id)
+        .map(|(_, message)| sign_in::error(message.clone(), cx));
+    let empty = fields.code.read(cx).value().trim().is_empty();
+    let lede = match vault.writes {
+        true => t!(
+            "Only paste a code you copied yourself, or that a member of {org} gave you directly. The host it names can then read every key in the vault.",
+            org = vault.name
+        ),
+        false => t!(
+            "Only paste a code you copied from another of your hosts. The host it names can then read every key in {org}'s vault.",
+            org = vault.name
+        ),
+    };
+    let screen = sign_in::Screen::new(
+        "org-let-in",
+        ui::org_mark(&vault.name, &vault.org, 26.).into_any_element(),
+        t!("Add a host to {org}'s vault", org = vault.name),
+    )
+    .lede(lede)
+    .child(sign_in::Field::new(t!("Code"), &fields.code).mono())
+    .children(failed)
+    .child(
+        ui::Button::new(
+            "org-let-in-go",
+            if busy {
+                t!("Letting in…")
+            } else {
+                t!("Let in")
+            },
+            ui::Variant::Primary,
+        )
+        .wide()
+        .disabled(busy || empty)
+        .on_click({
+            let this = this.clone();
+            move |_, _, cx| this.update(cx, let_host_in)
+        }),
+    );
+    Some(screen)
+}
+
+fn key_add_screen(
+    bench: &Workbench,
+    this: &Entity<Workbench>,
+    cx: &mut App,
+) -> Option<sign_in::Screen> {
+    let fields = fields(bench, cx)?;
+    let adding = fields.org_adding.as_ref()?;
+    let vault = (fields.orgs.iter()).find(|vault| vault.org == adding.org)?;
     let t = Tokens::get(cx).clone();
     let id = format!("org-add-{}", vault.org);
     let busy = fields.busy.as_deref() == Some(id.as_str());
     let failed = (fields.failure.as_ref())
         .filter(|(at, _)| *at == id)
-        .map(|(_, message)| lines(vec![message.clone()], true, cx));
+        .map(|(_, message)| sign_in::error(message.clone(), cx));
     let empty = fields.key.read(cx).value().trim().is_empty() || adding.offered.is_empty();
-    let controls = div()
-        .flex()
-        .items_center()
-        .gap(SPACE_2)
-        .child(div().w(px(160.)).child(adding.choice.view()))
-        .child(div().w(px(220.)).child(ui::Field::new(&fields.key)))
-        .child(button(
-            format!("org-key-cancel-{}", vault.org),
-            t!("Cancel"),
-            ui::Variant::Outline,
-            busy,
-            this,
-            |bench, window, cx| edit(bench, None, window, cx),
-        ))
-        .child(button(
-            format!("org-key-connect-{}", vault.org),
-            if busy { t!("Checking…") } else { t!("Add") },
-            ui::Variant::Primary,
-            busy || empty,
-            this,
-            |bench, _, cx| add_org_key(bench, cx),
-        ));
-    row(
+    let mark = crate::icons::Icon::named(&adding.picked).map_or_else(
+        || ui::org_mark(&vault.name, &vault.org, 26.).into_any_element(),
+        |icon| ui::picture(icon, 26., t.text_primary).into_any_element(),
+    );
+    let screen = sign_in::Screen::new(
+        "org-key-add",
+        mark,
         t!("Add a key for {org}", org = vault.name),
-        failed,
-        controls,
-        &t,
     )
-}
-
-/// A group's name in spaced capitals over its card, after the org's mark when it is an org's.
-fn grouped(
-    mark: Option<AnyElement>,
-    name: &str,
-    after: Option<AnyElement>,
-    card: AnyElement,
-    cx: &App,
-) -> AnyElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap(SPACE_2)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(SPACE_2)
-                .px(SPACE_4)
-                .children(mark)
-                .child(ui::caps(name, cx))
-                .children(after),
+    .lede(t!(
+        "Everyone in {org} can run agents on this key. Nobody sees it.",
+        org = vault.name
+    ))
+    .child(sign_in::pick(
+        "org-key-provider",
+        (adding.offered.iter())
+            .find(|(id, _)| *id == adding.picked)
+            .map(|(_, name)| name.clone())
+            .unwrap_or_default(),
+        (adding.offered.iter())
+            .map(|(id, name)| ui::Pick::new(id.clone(), name.clone()))
+            .collect(),
+        Some(adding.picked.clone().into()),
+        busy,
+        {
+            let this = this.clone();
+            move |key, _, cx| {
+                let provider = key.to_string();
+                this.update(cx, |bench, cx| {
+                    change_fields(bench, cx, |fields, _| {
+                        if let Some(adding) = &mut fields.org_adding {
+                            adding.picked = provider;
+                        }
+                    });
+                })
+            }
+        },
+        cx,
+    ))
+    .child(sign_in::Field::new(t!("API key"), &fields.key).mono())
+    .children(failed)
+    .child(
+        ui::Button::new(
+            "org-key-connect",
+            if busy {
+                t!("Checking…")
+            } else {
+                t!("Add key")
+            },
+            ui::Variant::Primary,
         )
-        .child(card)
-        .into_any_element()
+        .wide()
+        .disabled(busy || empty)
+        .on_click({
+            let this = this.clone();
+            move |_, _, cx| this.update(cx, add_org_key)
+        }),
+    );
+    Some(screen)
 }
 
-/// An org's keys of `kind`, while there are any to show or its admin may add one. Its API
-/// group also says when the vault is shut here or was just made again, and who could open it.
+/// An org's keys, while there are any to show or its admin may add one. It also says when the
+/// vault is shut here or was just made again, and lets another host in.
 fn org_group(
     bench: &Workbench,
     fields: &Fields,
     vault: &ShownOrgVault,
-    kind: Kind,
+    flash: bool,
     this: &Entity<Workbench>,
     cx: &App,
 ) -> Option<AnyElement> {
-    let keys: Vec<&ShownOrgModelKey> = (vault.model_keys.iter())
-        .filter(|key| kind_of(fields, &key.provider) == Some(kind))
-        .collect();
-    let states = kind == Kind::Api;
-    let waiting = states && vault.status == OrgVaultStatus::Waiting;
-    let adds = vault.writes && vault.status != OrgVaultStatus::Waiting;
-    let remade =
-        (vault.remade_at).filter(|at| states && !waiting && now_ms().saturating_sub(*at) < WEEK_MS);
-    if keys.is_empty() && !waiting && !adds {
+    let keys: Vec<&ShownOrgModelKey> = vault.model_keys.iter().collect();
+    let waiting = vault.status == OrgVaultStatus::Waiting;
+    let adds = vault.writes && !waiting;
+    let remade = (vault.remade_at).filter(|at| !waiting && now_ms().saturating_sub(*at) < WEEK_MS);
+    let full = vault.full.clone();
+    let failed = vault.failed.clone().filter(|_| full.is_none());
+    let lets_in = vault.active && vault.status == OrgVaultStatus::Open && full.is_none();
+    let unreadable = vault.unreadable.iter();
+    let removes = unreadable.clone().next().is_some();
+    if keys.is_empty() && !waiting && !adds && !lets_in && !removes && full.is_none() {
         return None;
     }
     let sub = match (vault.active, vault.writes) {
@@ -925,12 +1492,8 @@ fn org_group(
             "{org}'s plan has lapsed, so its keys are paused and no chat can pick them. Nothing was deleted: they come back when an owner renews.",
             org = vault.name
         ),
-        (true, true) => t!(
-            "Keys {org}'s admins added. A chat runs on one only when it's picked; it never stands in for your own. You're an admin.",
-            org = vault.name
-        ),
-        (true, false) => t!(
-            "Keys {org}'s admins added. A chat runs on one only when it's picked; it never stands in for your own. You're a member.",
+        (true, _) => t!(
+            "Everyone in {org} can run agents on these keys. Nobody sees them.",
             org = vault.name
         ),
     };
@@ -940,14 +1503,14 @@ fn org_group(
             .py(SPACE_2H)
             .child(lines(words, failed, cx))
     };
-    let shut = match vault.writes && !vault.openers.is_empty() {
-        true => t!("Not open on this host yet. It opens with every key kept once one of these hosts is online.").to_owned(),
-        false if vault.writes => t!(
-            "Not open on this host yet. It opens once one of your hosts that has it, or a host of one of {org}'s owners or admins, is online.",
+    let shut = match vault.writes {
+        true if vault.openers.is_empty() => t!(
+            "Not open on this host. Paste this code once under Add a host on one of your hosts that has it, or give it privately to another of {org}'s owners or admins to paste.",
             org = vault.name
         ),
+        true => t!("Not open on this host. Paste this code once under Add a host on one of these hosts, and it opens with every key kept. If that's someone else's, give them the code privately.").to_owned(),
         false => t!(
-            "Not open on this host yet. It opens by itself once a host of one of {org}'s owners or admins is online. There's nothing to do here. If it stays shut, an owner or admin can make it again.",
+            "Not open on this host. Paste this code once under Add a host on another of your hosts that has it, or give it privately to one of {org}'s owners or admins to paste.",
             org = vault.name
         ),
     };
@@ -962,36 +1525,125 @@ fn org_group(
             when = when(at)
         ),
     });
-    let remaking = waiting && vault.writes;
+    let asks = waiting && full.is_none();
+    let remaking = asks && vault.writes;
     let body = div()
-        .when(waiting, |body| body.child(note(vec![shut], false)))
+        .when(asks, |body| body.child(note(vec![shut], false)))
+        .children(
+            (vault.code.as_deref())
+                .filter(|_| waiting)
+                .map(|code| code_row(vault, code, this, cx)),
+        )
         .children(after.map(|after| note(vec![after], false)))
-        .children(vault.failed.clone().map(|failed| note(vec![failed], true)))
+        .children(full.map(|full| note(vec![full], true)))
+        .children(failed.map(|failed| note(vec![failed], true)))
         .when(remaking, |body| {
             body.children(vault.openers.iter().map(|opener| opener_row(opener, cx)))
-                .child(remake_row(fields, vault, this, cx))
+                .child(remake_note(fields, vault, cx))
         })
         .children(
             keys.iter()
                 .map(|key| org_key_row(bench, fields, vault, key, this, cx)),
         )
-        .when(adds, |body| {
-            body.child(org_add_row(fields, vault, kind, this, cx))
+        .children(unreadable.map(|id| unreadable_row(fields, vault, id, this, cx)));
+    let lapsed = (!vault.active).then(|| t!("Plan lapsed").to_owned());
+    let meta = [
+        Some(vault.name.clone()),
+        lapsed,
+        (!keys.is_empty()).then(|| keys.len().to_string()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ");
+    let action = div()
+        .flex()
+        .items_center()
+        .gap(SPACE_1)
+        .when(adds, |action| action.child(org_add_button(vault, this)))
+        .when(lets_in || remaking, |action| {
+            action.child(org_menu(fields, vault, lets_in, remaking, this))
         });
-    let card = rows::section("", None, Some(sub.into()), false, body, cx);
-    let mark = ui::org_mark(&vault.name, &vault.org, 14.).into_any_element();
-    let lapsed = (!vault.active).then(|| {
-        div()
-            .flex()
-            .items_center()
-            .gap(SPACE_1)
-            .text_size(crate::theme::ui_text(TEXT_2XS_H))
-            .text_color(Tokens::get(cx).warn)
-            .child(ui::plan_lapsed_mark(10., cx))
-            .child(t!("Plan lapsed"))
-            .into_any_element()
-    });
-    Some(grouped(Some(mark), &vault.name, lapsed, card, cx))
+    Some(rows::section_with(
+        n!("Org keys"),
+        Some(meta.into()),
+        Some(action.into_any_element()),
+        Some(sub.into()),
+        flash,
+        body,
+        cx,
+    ))
+}
+
+fn org_add_button(vault: &ShownOrgVault, this: &Entity<Workbench>) -> AnyElement {
+    let org = vault.org.clone();
+    button(
+        format!("org-key-add-{org}"),
+        t!("Add key"),
+        ui::Variant::Outline,
+        false,
+        this,
+        move |bench, window, cx| start_org_add(bench, org.clone(), window, cx),
+    )
+    .icon(crate::icons::Icon::Plus)
+    .into_any_element()
+}
+
+/// The org's ⋯ menu: let another host in to its vault, and make the vault again while it waits.
+fn org_menu(
+    fields: &Fields,
+    vault: &ShownOrgVault,
+    lets_in: bool,
+    remaking: bool,
+    this: &Entity<Workbench>,
+) -> AnyElement {
+    let org = vault.org.clone();
+    let remake_id = format!("org-remake-{org}");
+    let resets = vault.remakes && fields.busy.as_deref() != Some(remake_id.as_str());
+    let this = this.clone();
+    let vault = vault.clone();
+    let trigger = ui::IconButton::new(
+        SharedString::from(format!("org-more-{org}")),
+        crate::icons::Icon::More,
+        t!("More"),
+    );
+    ui::menu_button(
+        SharedString::from(format!("org-menu-{org}")),
+        Anchor::BottomRight,
+        trigger,
+        move |mut popup, _, cx| {
+            if lets_in {
+                let (this, org) = (this.clone(), vault.org.clone());
+                popup = popup.item(
+                    MenuRow::new(t!("Add a host…"))
+                        .icon(crate::icons::Icon::Laptop)
+                        .item(cx)
+                        .on_click(move |_, window, cx| {
+                            let org = org.clone();
+                            this.update(cx, |bench, cx| start_let_in(bench, org, window, cx))
+                        }),
+                );
+            }
+            if remaking {
+                let (this, vault) = (this.clone(), vault.clone());
+                if lets_in {
+                    popup = popup.separator();
+                }
+                popup = popup.item(
+                    MenuRow::new(t!("Reset org vault…"))
+                        .icon(crate::icons::Icon::Rotate)
+                        .danger(true)
+                        .item(cx)
+                        .disabled(!resets)
+                        .on_click(move |_, _, cx| {
+                            this.update(cx, |bench, cx| remake(bench, &vault, cx))
+                        }),
+                );
+            }
+            popup
+        },
+    )
+    .into_any_element()
 }
 
 /// How long the notes about a vault made again stay up.
@@ -1015,8 +1667,8 @@ fn opener_row(opener: &ShownOrgOpener, cx: &App) -> AnyElement {
         (false, None, _) => None,
     };
     let seen = match (opener.online, opener.last_online, whose.is_some()) {
-        (true, _, true) => t!("online now, the vault opens here shortly").to_owned(),
-        (true, _, false) => t!("Online now, the vault opens here shortly").to_owned(),
+        (true, _, true) => t!("online now").to_owned(),
+        (true, _, false) => t!("Online now").to_owned(),
         (false, Some(at), true) => t!("last online {ago}", ago = when(at)),
         (false, Some(at), false) => t!("Last online {ago}", ago = when(at)),
         (false, None, true) => t!("not online since it was linked").to_owned(),
@@ -1033,98 +1685,84 @@ fn opener_row(opener: &ShownOrgOpener, cx: &App) -> AnyElement {
             t.text_tertiary
         })
         .into_any_element();
-    marked_row(
+    row(
         Some(mark),
         opener.host.clone(),
         Some(lines(vec![about], false, cx)),
         div(),
-        &t,
+        cx,
     )
 }
 
-/// Makes the org's vault again, off while a host that could open it is online.
-fn remake_row(
-    fields: &Fields,
-    vault: &ShownOrgVault,
-    this: &Entity<Workbench>,
-    cx: &App,
-) -> AnyElement {
-    let t = Tokens::get(cx).clone();
+/// When making the org's vault again costs nothing, and why it failed if it did.
+fn remake_note(fields: &Fields, vault: &ShownOrgVault, cx: &App) -> AnyElement {
     let id = format!("org-remake-{}", vault.org);
-    let busy = fields.busy.as_deref() == Some(id.as_str());
     let online = vault.openers.iter().find(|opener| opener.online);
     let about = vec![match (online, vault.openers.is_empty()) {
         (Some(opener), _) => t!(
-            "{host} is online, so the vault opens here shortly with nothing lost.",
+            "{host} is online. Paste this host's code there and nothing is lost.",
             host = opener.host
         ),
-        (None, false) => t!("Only if none of these hosts is coming back.").to_owned(),
-        (None, true) => t!("Only if no host that has it is coming back.").to_owned(),
+        (None, false) => {
+            t!("Only reset the org vault if none of these hosts is coming back.").to_owned()
+        }
+        (None, true) => {
+            t!("Only reset the org vault if no host that has it is coming back.").to_owned()
+        }
     }];
     let failed = (fields.failure.as_ref())
         .filter(|(at, _)| *at == id)
         .map(|(_, message)| lines(vec![message.clone()], true, cx));
-    let (org, name) = (vault.org.clone(), vault.name.clone());
-    let wake = (vault.openers.iter())
-        .max_by_key(|opener| opener.last_online)
-        .map(|opener| (opener.host.clone(), opener.last_online));
-    let lost: Vec<String> = vault
-        .openers
-        .iter()
-        .map(|opener| opener.host.clone())
-        .collect();
-    let controls = button(
-        id.clone(),
-        t!("Make it again…"),
-        ui::Variant::Outline,
-        busy || !vault.remakes,
-        this,
-        move |bench, _, cx| {
-            let (org, id) = (org.clone(), id.clone());
-            bench.confirm(
-                t!("Make {org}'s vault again?", org = name),
-                remake_said(wake.as_ref(), &lost),
-                t!("Make it again"),
-                true,
-                move |bench, yes, _, cx| {
-                    if yes {
-                        change::<call::OrgVaultRemake>(
-                            bench,
-                            id.clone(),
-                            OrgParams { org: org.clone() },
-                            cx,
-                        );
-                    }
-                },
-                cx,
-            );
-        },
-    );
-    let about = div()
+    div()
+        .px(SPACE_4)
+        .py(SPACE_2H)
         .flex()
         .flex_col()
         .gap(SPACE_0)
         .child(lines(about, false, cx))
         .children(failed)
-        .into_any_element();
-    row(
-        t!("Make the vault again").to_owned(),
-        Some(about),
-        controls,
-        &t,
-    )
+        .into_any_element()
 }
 
-/// What making the vault again costs, naming the host whose waking would spare it.
+/// Asks, then makes the org's vault again.
+fn remake(bench: &mut Workbench, vault: &ShownOrgVault, cx: &mut Context<Workbench>) {
+    let id = format!("org-remake-{}", vault.org);
+    let org = vault.org.clone();
+    let wake = (vault.openers.iter())
+        .max_by_key(|opener| opener.last_online)
+        .map(|opener| (opener.host.clone(), opener.last_online));
+    let lost: Vec<String> = (vault.openers.iter())
+        .map(|opener| opener.host.clone())
+        .collect();
+    bench.confirm(
+        t!("Reset {org}'s vault?", org = vault.name),
+        remake_said(wake.as_ref(), &lost),
+        t!("Reset"),
+        true,
+        move |bench, yes, _, cx| {
+            if yes {
+                change::<call::OrgVaultRemake>(
+                    bench,
+                    id.clone(),
+                    OrgParams { org: org.clone() },
+                    cx,
+                );
+            }
+        },
+        cx,
+    );
+}
+
+/// What making the vault again costs, naming the host that could spare it.
 fn remake_said(wake: Option<&(String, Option<u64>)>, hosts: &[String]) -> String {
     let wake = wake.map(|(host, seen)| match seen {
         Some(at) => t!(
-            "Do this only if no host that has it is coming back. Waking {host}, last online {ago}, opens the vault here with nothing lost.",
+            "Do this only if no host that has it is coming back. Pasting this host's code on {host}, last online {ago}, opens the vault here with nothing lost.",
             host = host,
             ago = when(*at)
         ),
         None => t!(
-            "Do this only if no host that has it is coming back. Waking {host} opens the vault here with nothing lost.",
+            "Do this only if no host that has it is coming back. Pasting this host's code on {host} opens the vault here with nothing lost.",
             host = host
         ),
     });
@@ -1195,7 +1833,7 @@ pub(in crate::settings::pages) fn rebuild_choices(
         .as_ref()
         .and_then(|agent| agents.iter().position(|(kind, _)| kind == agent))
         .map_or(0, |at| at + 1);
-    let labels: Vec<String> = std::iter::once(t!("As the agent that starts them").to_owned())
+    let labels: Vec<String> = std::iter::once(t!("The agent that starts them").to_owned())
         .chain(agents.iter().map(|(_, label)| label.clone()))
         .collect();
     let kinds: Vec<String> = agents.iter().map(|(kind, _)| kind.clone()).collect();
@@ -1266,7 +1904,7 @@ pub(in crate::settings::pages) fn rebuild_choices(
             .find(|each| Some(&each.id) == helper.provider.as_ref())?;
         route.choices.defaults.get(&helper.agent).cloned()
     });
-    let placeholder = route.unwrap_or_else(|| t!("The agent's own").into());
+    let placeholder = route.unwrap_or_else(|| t!("Its default").into());
     change_fields(bench, cx, |fields, cx| {
         fields.helper_model.update(cx, |input, cx| {
             input.set_placeholder(placeholder, window, cx);
@@ -1276,21 +1914,26 @@ pub(in crate::settings::pages) fn rebuild_choices(
     });
 }
 
-fn helpers(bench: &Workbench, fields: &Fields, cx: &App) -> AnyElement {
+fn helpers(fields: &Fields, connected: bool, cx: &App) -> AnyElement {
     let Some((_, agent, paid)) = &fields.helper_choices else {
         return div().into_any_element();
     };
-    let _ = bench;
+    let paid_about = (!connected).then_some(t!("Add models to pay another way."));
     div()
-        .child(rows::row(t!("Agent"), None, agent.view(), cx))
+        .child(rows::row(
+            t!("Helpers run on"),
+            Some(t!("The small agents a chat starts for side jobs.")),
+            agent.view(),
+            cx,
+        ))
         .children(
             paid.as_ref()
-                .map(|paid| rows::row(t!("Paid by"), None, paid.view(), cx)),
+                .map(|paid| rows::row(t!("Paid by"), paid_about, paid.view(), cx)),
         )
         .when(fields.helper.is_some(), |body| {
             body.child(rows::row(
                 t!("Model"),
-                None,
+                Some(t!("Leave empty for its default.")),
                 div()
                     .w(px(220.))
                     .child(ui::Field::new(&fields.helper_model)),
@@ -1300,6 +1943,20 @@ fn helpers(bench: &Workbench, fields: &Fields, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// Opens the view that adds plans, keys and local models.
+fn add_models_button(id: &'static str, this: &Entity<Workbench>) -> AnyElement {
+    let this = this.clone();
+    ui::Button::new(id, t!("Add models"), ui::Variant::Outline)
+        .icon(crate::icons::Icon::Plus)
+        .on_click(move |_, _, cx| {
+            this.update(cx, |bench, cx| {
+                crate::settings::open_sub(bench, Some(crate::settings::Sub::AddModels), cx)
+            })
+        })
+        .into_any_element()
+}
+
+/// The person's own providers that are connected, then each org's keys.
 pub fn render(
     bench: &Workbench,
     fields: &Fields,
@@ -1307,102 +1964,192 @@ pub fn render(
     this: &Entity<Workbench>,
     cx: &App,
 ) -> Vec<AnyElement> {
+    let mut connected: Vec<&ModelProvider> = (fields.providers.iter())
+        .filter(|provider| provider.org.is_none() && provider.connected)
+        .collect();
+    connected.sort_by_key(|provider| provider.kind == Kind::Local);
+    let orgs: Vec<AnyElement> = (fields.orgs.iter())
+        .filter_map(|vault| org_group(bench, fields, vault, lit("Org keys"), this, cx))
+        .collect();
+    let body: AnyElement = match connected.is_empty() {
+        true => rows::note(
+            t!("Agents run on their own sign-ins until you add a key, a plan or a local model."),
+            cx,
+        ),
+        false => div()
+            .children(
+                (connected.iter()).map(|provider| connected_row(bench, fields, provider, this, cx)),
+            )
+            .into_any_element(),
+    };
+    let title = match orgs.is_empty() {
+        true => n!("Connected"),
+        false => n!("Yours"),
+    };
+    std::iter::once(rows::section_with(
+        title,
+        (!connected.is_empty()).then(|| connected.len().to_string().into()),
+        Some(add_models_button("provider-add-models", this)),
+        None,
+        lit("Connected"),
+        body,
+        cx,
+    ))
+    .chain(orgs)
+    .collect()
+}
+
+/// The header button of the add models view, which adds a provider of the person's own.
+pub(in crate::settings::pages) fn add_models_action(this: &Entity<Workbench>) -> AnyElement {
+    let this = this.clone();
+    ui::Button::new(
+        "provider-add-own",
+        t!("Custom provider"),
+        ui::Variant::Outline,
+    )
+    .icon(crate::icons::Icon::Plus)
+    .on_click(move |_, window, cx| {
+        this.update(cx, |bench, cx| {
+            let here = core::Target::here(&bench.asks);
+            bench.add_provider_to(here, None, window, cx)
+        })
+    })
+    .into_any_element()
+}
+
+/// A filter over the add models view: every provider, or one kind, with how many it holds.
+fn narrow_chip(
+    kind: Option<Kind>,
+    label: SharedString,
+    count: usize,
+    fields: &Fields,
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> AnyElement {
+    let t = Tokens::get(cx);
+    let active = fields.narrowed == kind;
+    let picking = this.clone();
+    div()
+        .id(SharedString::from(format!("add-models-kind-{label}")))
+        .flex()
+        .items_center()
+        .gap(SPACE_1)
+        .h(px(26.))
+        .px(SPACE_2H)
+        .rounded(crate::theme::radius_2())
+        .text_size(crate::theme::ui_text(TEXT_XS))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if active {
+            t.text_primary
+        } else {
+            t.text_secondary
+        })
+        .when(active, |pill| pill.bg(t.surface_chosen))
+        .when(!active, |pill| {
+            pill.hover(|style| style.bg(t.surface_hover).text_color(t.text_primary))
+        })
+        .clicks(move |_, _, cx| {
+            picking.update(cx, |bench, cx| {
+                change_fields(bench, cx, |fields, _| fields.narrowed = kind);
+            })
+        })
+        .child(label)
+        .child(
+            div()
+                .text_size(crate::theme::ui_text(TEXT_2XS))
+                .font_weight(FontWeight::NORMAL)
+                .text_color(t.text_tertiary)
+                .child(count.to_string()),
+        )
+        .into_any_element()
+}
+
+/// Every plan, keyed provider and local runner, to connect one.
+pub fn add_models(
+    bench: &Workbench,
+    fields: &Fields,
+    lit: &dyn Fn(&str) -> bool,
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> Vec<AnyElement> {
+    let t = Tokens::get(cx).clone();
+    let query = fields.finding.read(cx).value().trim().to_lowercase();
     let of_kind = |kind: Kind| -> Vec<&ModelProvider> {
-        let mut providers: Vec<&ModelProvider> = fields
-            .providers
-            .iter()
+        let mut providers: Vec<&ModelProvider> = (fields.providers.iter())
             .filter(|provider| provider.kind == kind && provider.org.is_none())
+            .filter(|provider| query.is_empty() || provider.label.to_lowercase().contains(&query))
             .collect();
         providers.sort_by_key(|provider| !provider.custom);
         providers
     };
-    let connected = |providers: &[&ModelProvider]| {
-        providers
-            .iter()
-            .filter(|provider| provider.connected)
-            .count()
-    };
-    let keyed = |kind: Kind, title: &'static str, sub: &'static str, cx: &App| {
-        let providers = of_kind(kind);
-        let count = connected(&providers);
-        let adds = (kind == Kind::Api).then(|| {
-            let this = this.clone();
-            div().flex().px(SPACE_4).py(SPACE_2H).child(
-                ui::Button::new("provider-add-own", t!("Add provider"), ui::Variant::Outline)
-                    .icon(crate::icons::Icon::Plus)
-                    .on_click(move |_, window, cx| {
-                        this.update(cx, |bench, cx| {
-                            let here = core::Target::here(&bench.asks);
-                            bench.add_provider_to(here, None, window, cx)
-                        })
-                    }),
-            )
-        });
-        let body = div()
-            .children(
-                providers
-                    .iter()
-                    .map(|provider| keyed_row(bench, fields, provider, this, cx)),
-            )
-            .children(adds);
-        rows::section(
-            title,
-            (count > 0).then(|| t!("{count} connected", count = count).into()),
-            Some(sub.into()),
-            lit(title),
-            body,
+    let quiet = |provider: &ModelProvider| {
+        row(
+            Some(provider_mark(&provider.id, Some(ui::Tone::Ok), cx)),
+            provider.label.clone(),
+            None,
+            div()
+                .text_size(crate::theme::ui_text(TEXT_2XS_H))
+                .text_color(t.text_tertiary)
+                .child(t!("Connected")),
             cx,
         )
     };
-    let with_orgs = |kind: Kind, own: AnyElement| -> Vec<AnyElement> {
-        let orgs: Vec<AnyElement> = (fields.orgs.iter())
-            .filter_map(|vault| org_group(bench, fields, vault, kind, this, cx))
-            .collect();
-        match orgs.is_empty() {
-            true => vec![own],
-            false => std::iter::once(grouped(None, t!("Yours"), None, own, cx))
-                .chain(orgs)
-                .collect(),
-        }
+    const KINDS: [(Kind, &str); 3] = [
+        (Kind::Plan, n!("Coding plans")),
+        (Kind::Api, n!("API keys")),
+        (Kind::Local, n!("On this host")),
+    ];
+    let count = |kind: Option<Kind>| {
+        (KINDS.iter())
+            .filter(|(each, _)| kind.is_none_or(|kind| kind == *each))
+            .map(|(each, _)| of_kind(*each).len())
+            .sum::<usize>()
     };
-    let local = of_kind(Kind::Local);
-    let running = connected(&local);
-    let mut sections = with_orgs(Kind::Plan, keyed(
-        Kind::Plan,
-        n!("Coding plans"),
-        t!("Monthly subscriptions made for coding agents. Once its key is saved here, a plan's models show in every chat's model picker, run by an agent that can use them. Keys stay in your Keychain."),
-        cx,
-    ));
-    sections.extend(with_orgs(Kind::Api, keyed(
-        Kind::Api,
-        n!("API providers"),
-        t!("Hosted models you pay the provider for by the token. Once its key is saved here, a provider's models show in every chat's model picker, run by an agent that can use them. Keys stay in your Keychain."),
-        cx,
-    )));
-    sections.push(rows::section(
-        n!("Local models"),
-        (running > 0).then(|| t!("{count} running", count = running).into()),
-        Some(t!("Models served on this host by Ollama or LM Studio. They need no key, and nothing leaves this host.").into()),
-        lit("Local models"),
-        div().children(local.iter().map(|provider| local_row(bench, fields, provider, this, cx))),
-        cx,
-    ));
+    let chips = [(None, t!("All"))]
+        .into_iter()
+        .chain(KINDS.map(|(kind, title)| (Some(kind), crate::i18n::tr(title))))
+        .map(|(kind, label)| narrow_chip(kind, label.into(), count(kind), fields, this, cx));
+    let field = div()
+        .px(SPACE_4)
+        .pb(SPACE_2)
+        .flex()
+        .flex_col()
+        .gap(SPACE_2H)
+        .child(ui::Field::new(&fields.finding).icon(crate::icons::Icon::Search))
+        .child(div().flex().flex_wrap().gap(SPACE_1).children(chips));
+    let mut sections = vec![field.into_any_element()];
+    for (kind, title) in KINDS {
+        let providers = of_kind(kind);
+        if providers.is_empty() || fields.narrowed.is_some_and(|narrowed| narrowed != kind) {
+            continue;
+        }
+        let body =
+            div().children(
+                providers
+                    .iter()
+                    .map(|provider| match (kind, provider.connected) {
+                        (Kind::Local, _) => local_row(bench, fields, provider, this, cx),
+                        (_, true) => quiet(provider),
+                        (_, false) => keyed_row(bench, fields, provider, this, cx),
+                    }),
+            );
+        sections.push(rows::section(title, None, None, lit(title), body, cx));
+    }
+    if sections.len() == 1 {
+        sections.push(rows::note(t!("No provider matches."), cx));
+    }
     sections
 }
 
 /// The model agents start their helpers on.
-pub fn helpers_section(
-    bench: &Workbench,
-    fields: &Fields,
-    lit: &dyn Fn(&str) -> bool,
-    cx: &App,
-) -> AnyElement {
+pub fn helpers_section(fields: &Fields, lit: &dyn Fn(&str) -> bool, cx: &App) -> AnyElement {
+    let connected = fields.providers.iter().any(|provider| provider.connected);
     rows::section(
-        n!("Helpers"),
+        n!("Helper agents"),
         None,
-        Some(t!("Agents that other agents start without naming a model run as set here, and Claude Code's own subagents take this model when their chat runs where helpers do. The agent you build with keeps the model you pick.").into()),
-        lit("Helpers"),
-        helpers(bench, fields, cx),
+        None,
+        lit("Helper agents"),
+        helpers(fields, connected, cx),
         cx,
     )
 }

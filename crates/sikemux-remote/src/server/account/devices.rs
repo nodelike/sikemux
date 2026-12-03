@@ -6,6 +6,7 @@ use crate::server::serving::ServeCore;
 use crate::server::workspace_state::WorkspaceParts;
 pub use sikemux_calls::account::DeviceParams;
 use std::sync::Arc;
+use std::time::Duration;
 
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -241,17 +242,22 @@ pub async fn rename_device(core: &Core, params: DeviceParams) -> CoreResult<()> 
 }
 
 /// Takes a device or host off the account, which revokes it on every host at once.
-/// A host the account already lost is only forgotten here.
+/// A host the account already lost is only forgotten here, and a device it never listed is
+/// taken off this host and the hosts linked with it.
 pub async fn remove_device(core: &Core, params: DeviceParams) -> CoreResult<()> {
     let Err(error) = host_request(core, Method::DELETE, &device_path(&params.key)?, None).await
     else {
         return Ok(());
     };
-    let hosts: DeviceList = as_host(core, Method::GET, "/v1/devices?role=host", None).await?;
+    let mut hosts: DeviceList = as_host(core, Method::GET, "/v1/devices?role=host", None).await?;
     (core.remote_above().forget_hosts_off_account)(core, &hosts)?;
-    if hosts.devices.iter().any(|host| host.key == params.key) {
+    let clients: DeviceList = as_host(core, Method::GET, "/v1/devices?role=client", None).await?;
+    hosts.devices.extend(clients.devices);
+    if hosts.devices.iter().any(|listed| listed.key == params.key) {
         return Err(error);
     }
+    crate::server::remote::revoke(core, &params.key)?;
+    (core.remote_above().hosts_remove_device)(core, &params.key);
     Ok(())
 }
 
@@ -297,8 +303,26 @@ fn unpaired_phones(devices: Vec<Device>, paired: &[DeviceInfo]) -> Vec<Device> {
         .collect()
 }
 
+/// How long signing in waits to learn who is on the account already.
+const LISTED_WAIT: Duration = Duration::from_secs(5);
+
+/// Notes who the account lists as this host signs in, so the person hears of them in one notice.
+/// Without the list they hear of each as it comes.
+pub async fn note_listed(core: &Core) {
+    let listed = as_host::<DeviceList>(core, Method::GET, "/v1/devices", None);
+    let Ok(Ok(list)) = tokio::time::timeout(LISTED_WAIT, listed).await else {
+        return;
+    };
+    let named = (list.devices.into_iter())
+        .map(|device| (device.key, device.name))
+        .collect();
+    if let Err(error) = core.remote().note_listed(named) {
+        eprintln!("sikemux core: could not note who is on the account: {error}");
+    }
+}
+
 /// Tells the app that a device or host joined the account, by the name the
-/// account gives it.
+/// account gives it, unless it was told when the device came to a host.
 pub fn tell_joined(core: &Arc<Core>, key: String) {
     let core = core.clone();
     tokio::spawn(async move {
@@ -310,6 +334,9 @@ pub fn tell_joined(core: &Arc<Core>, key: String) {
         else {
             return;
         };
+        if !core.remote().first_told(&key) {
+            return;
+        }
         core.changed(What::Event(&Event::AccountDevice {
             key,
             name: device.name,

@@ -47,11 +47,7 @@ impl Claims {
     }
 
     fn path(&self, udid: &str) -> Option<PathBuf> {
-        let plain = !udid.is_empty()
-            && udid
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
-        plain.then(|| self.dir.join(udid))
+        (!udid.is_empty()).then(|| self.dir.join(encode_udid(udid)))
     }
 
     fn mine(&self, claim: &Claim, agent_id: &str) -> bool {
@@ -77,7 +73,10 @@ impl Claims {
             .flatten()
             .filter_map(|entry| entry.file_name().into_string().ok())
             .filter(|name| !name.starts_with('.'))
-            .filter_map(|udid| Some((udid.clone(), self.holder(&udid)?)))
+            .filter_map(|name| {
+                let udid = decode_udid(&name)?;
+                Some((udid.clone(), self.holder(&udid)?))
+            })
             .collect()
     }
 
@@ -131,6 +130,55 @@ impl Claims {
                 self.release(&udid, &claim.agent_id);
             }
         }
+    }
+}
+
+fn hex_digit(nibble: u8) -> char {
+    match nibble {
+        0..=9 => char::from(b'0' + nibble),
+        _ => char::from(b'A' + (nibble - 10)),
+    }
+}
+
+fn encode_udid(udid: &str) -> String {
+    let mut encoded = String::with_capacity(udid.len());
+    for byte in udid.bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push(hex_digit(byte >> 4));
+            encoded.push(hex_digit(byte & 0x0f));
+        }
+    }
+    encoded
+}
+
+fn decode_udid(name: &str) -> Option<String> {
+    let bytes = name.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while let Some(&byte) = bytes.get(index) {
+        if byte == b'%' {
+            let hi = hex_value(*bytes.get(index + 1)?)?;
+            let lo = hex_value(*bytes.get(index + 2)?)?;
+            decoded.push((hi << 4) | lo);
+            index += 3;
+        } else {
+            decoded.push(byte);
+            index += 1;
+        }
+    }
+    let udid = String::from_utf8(decoded).ok()?;
+    (!udid.is_empty() && encode_udid(&udid) == name).then_some(udid)
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
     }
 }
 
@@ -277,5 +325,42 @@ mod tests {
         assert_eq!(other.holder("U9").unwrap().agent_id, "agent-x");
         let _ = sleeper.kill();
         let _ = sleeper.wait();
+    }
+
+    #[test]
+    fn android_avd_and_adb_udids_are_claimed_listed_and_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let claims = Claims::at(dir.path().to_path_buf(), std::process::id());
+        let avd = "avd:Pixel_10_Pro_XL";
+        let wifi = "adb:192.168.1.5:5555";
+
+        claims
+            .claim(avd, "agent-sanemi", "/work/academy-mobile")
+            .expect("claim AVD");
+        claims
+            .claim(wifi, "agent-tianzi", "/work/academy-mobile")
+            .expect("claim network adb device");
+
+        let conflict = claims
+            .claim(avd, "agent-tianzi", "/work/academy-mobile")
+            .unwrap_err();
+        assert_eq!(conflict.agent_id, "agent-sanemi");
+        assert_eq!(conflict.project_name(), "academy-mobile");
+
+        let listed = claims.all();
+        assert_eq!(listed.get(avd).unwrap().agent_id, "agent-sanemi");
+        assert_eq!(listed.get(wifi).unwrap().agent_id, "agent-tianzi");
+
+        // Filenames on disk must stay portable (no ':' or '.' characters).
+        for entry in std::fs::read_dir(dir.path()).unwrap().flatten() {
+            let name = entry.file_name().into_string().unwrap();
+            assert!(!name.contains(':') && !name.contains('.'), "{name}");
+        }
+
+        claims.release(avd, "agent-tianzi");
+        assert!(claims.holder(avd).is_some(), "only the holder can release");
+        claims.release(avd, "agent-sanemi");
+        assert_eq!(claims.holder(avd), None);
+        assert!(!claims.all().contains_key(avd));
     }
 }

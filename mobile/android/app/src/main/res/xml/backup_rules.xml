@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <include domain="sharedpref" path="." />
+    <exclude domain="sharedpref" path="SecureStore.xml" />
+    <exclude domain="sharedpref" path="sikemux.account.xml" />
+    <exclude domain="sharedpref" path="sikemux-notify.xml" />
+    <exclude domain="sharedpref" path="sikemux-push.xml" />
+    <exclude domain="sharedpref" path="sikemux_secure.xml" />
+</full-backup-content>

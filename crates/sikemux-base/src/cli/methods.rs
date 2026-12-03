@@ -6,7 +6,7 @@ pub const BROWSER_METHODS: &[&str] = &[
     "browser.click",
     "browser.type",
     "browser.press",
-    "browser.act",
+    "browser.drive",
     "browser.drag",
     "browser.upload",
     "browser.dialog",
@@ -19,7 +19,6 @@ pub const BROWSER_METHODS: &[&str] = &[
     "browser.annotate",
     "browser.record",
     "browser.wait",
-    "browser.tab.switch",
     "browser.tab.close",
     "browser.page",
 ];
@@ -37,12 +36,15 @@ pub const SIM_METHODS: &[&str] = &[
     "sim.launch",
     "sim.terminate",
     "sim.install",
+    "sim.uninstall",
     "sim.openUrl",
     "sim.touchPath",
     "sim.touch2Path",
     "sim.logs",
     "sim.detach",
 ];
+
+pub const DESKTOP_METHODS: &[&str] = &["desktop.drive"];
 
 pub const HARNESS_METHODS: &[&str] = &[
     "workspace.inspect",
@@ -57,6 +59,7 @@ pub const HARNESS_METHODS: &[&str] = &[
     "mod.write",
     "page.show",
     "page.list",
+    "page.share",
     "events.wait",
     "agent.list",
     "agent.send",
@@ -67,8 +70,10 @@ pub const HARNESS_METHODS: &[&str] = &[
     "agent.read",
     "agent.wait",
     "agent.close",
+    "agent.stop",
     "agent.account",
     "agent.hire",
+    "plugins.signin",
     "agent.ask",
     "task.add",
     "task.list",
@@ -83,7 +88,11 @@ pub const HARNESS_METHODS: &[&str] = &[
     "trigger.remove",
     "git.commit",
     "skills.manage",
+    "room.call",
     "app.console",
     "theme.read",
     "theme.set",
+    "vault.list",
+    "vault.request",
+    "vault.fill",
 ];

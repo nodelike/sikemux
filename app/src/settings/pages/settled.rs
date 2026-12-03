@@ -1,4 +1,4 @@
-//! The chats settled out of the rail's main list on the host in front, to find and restore.
+//! The chats archived out of the rail's main list on the host in front, to find and restore.
 
 use gpui_kit::component::input::InputState;
 use gpui_kit::{
@@ -9,17 +9,20 @@ use sikemux_view::inbox::AgentShown;
 
 use crate::icons::Icon;
 use crate::settings::index::Page::Agents;
-use crate::settings::index::{section, Entry};
+use crate::settings::index::{section, within, Entry, Sub};
 use crate::settings::rows;
 use crate::theme::{SPACE_2, SPACE_4};
 use crate::ui;
 use crate::workbench::Workbench;
 
 /// What a search finds on this page.
-pub(in crate::settings) const ENTRIES: &[Entry] = &[section(
-    Agents,
-    "Settled chats",
-    "settled archived archive hidden done restore unsettle snooze",
+pub(in crate::settings) const ENTRIES: &[Entry] = &[within(
+    Sub::Archived,
+    section(
+        Agents,
+        "Archived",
+        "archived chats settled archive hidden done restore unsettle snooze",
+    ),
 )];
 
 pub struct Fields {
@@ -28,7 +31,7 @@ pub struct Fields {
 }
 
 pub(super) fn make(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) {
-    let filter = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Find a settled chat")));
+    let filter = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Find an archived chat")));
     let typing = super::follow_typing(bench, &filter, cx);
     let fields = Fields {
         filter,
@@ -37,14 +40,29 @@ pub(super) fn make(bench: &mut Workbench, window: &mut Window, cx: &mut Context<
     super::change_pages(bench, cx, |pages, _| pages.settled = Some(fields));
 }
 
-/// When it was settled, after its name.
+fn archived(bench: &Workbench) -> impl Iterator<Item = &AgentShown> {
+    bench
+        .shown()
+        .into_iter()
+        .flat_map(|view| view.inbox.agents.iter().chain(&view.inbox.kept))
+        .filter(|agent| agent.settled_at.is_some())
+}
+
+/// How many chats are archived on the host in front.
+pub(in crate::settings) fn count(bench: &Workbench) -> usize {
+    archived(bench).count()
+}
+
+/// Its agent's name, its project and when it was archived.
 fn about(agent: &AgentShown) -> SharedString {
-    let when = agent.settled_at.map(ui::time::ago).unwrap_or_default();
-    match &agent.name {
-        Some(name) => format!("@{name} · {when}"),
-        None => when,
-    }
-    .into()
+    let when = agent.settled_at.map(ui::time::ago);
+    (agent.name.as_ref().map(|name| format!("@{name}")))
+        .into_iter()
+        .chain(agent.project_name.clone())
+        .chain(when)
+        .collect::<Vec<_>>()
+        .join(" · ")
+        .into()
 }
 
 fn restore(agent: &AgentShown, this: &Entity<Workbench>) -> AnyElement {
@@ -74,11 +92,8 @@ pub fn render(
         return Vec::new();
     };
     let query = fields.filter.read(cx).value().trim().to_lowercase();
-    let mut settled: Vec<&AgentShown> = bench
-        .shown()
-        .into_iter()
-        .flat_map(|view| view.inbox.agents.iter().chain(&view.inbox.kept))
-        .filter(|agent| agent.settled_at.is_some())
+    let any = archived(bench).next().is_some();
+    let mut found: Vec<&AgentShown> = archived(bench)
         .filter(|agent| {
             agent.title.to_lowercase().contains(&query)
                 || agent
@@ -87,62 +102,48 @@ pub fn render(
                     .is_some_and(|name| name.to_lowercase().contains(&query))
         })
         .collect();
-    settled.sort_by_key(|agent| std::cmp::Reverse(agent.settled_at));
+    found.sort_by_key(|agent| std::cmp::Reverse(agent.settled_at));
+    if !any {
+        return vec![rows::note(t!("Nothing is archived."), cx)];
+    }
     let field = div()
         .px(SPACE_4)
         .pb(SPACE_2)
         .child(ui::Field::new(&fields.filter).icon(Icon::Search));
-    let mut sections = vec![rows::section(
-        n!("Settled chats"),
-        None,
-        Some(
-            t!("Chats you or Sikemux settled out of the rail. One comes back by itself when its agent asks you something, or when you write to it.")
-                .into(),
-        ),
-        lit("Settled chats"),
-        div().child(field).children(settled.is_empty().then(|| {
-            rows::note(
-                match query.is_empty() {
-                    true => t!("Nothing is settled."),
-                    false => t!("No settled chat matches."),
-                },
-                cx,
-            )
-        })),
-        cx,
-    )];
-    for project in bench.projects() {
-        let in_project: Vec<&&AgentShown> = (settled.iter())
-            .filter(|agent| agent.project.as_ref() == Some(&project.id))
-            .collect();
-        if in_project.is_empty() {
-            continue;
-        }
-        let body = div().children(in_project.into_iter().map(|agent| {
-            let mark = ui::agent_mark(
-                &agent.agent_id,
-                &agent.cli,
-                agent.face.as_ref(),
-                agent.group,
-                16.,
-                cx,
-            );
-            rows::row_with(
-                Some(mark),
-                agent.title.clone(),
-                Some(about(agent)),
-                restore(agent, this),
-                cx,
-            )
-        }));
-        sections.push(rows::section(
-            project.name.clone(),
-            None,
-            None,
-            false,
-            body.into_any_element(),
+    let listed = found.iter().map(|agent| {
+        let mark = ui::agent_mark(
+            &agent.agent_id,
+            &agent.cli,
+            agent.face.as_ref(),
+            agent.group,
+            16.,
             cx,
-        ));
-    }
-    sections
+        );
+        rows::row_with(
+            Some(mark),
+            agent.title.clone(),
+            Some(about(agent)),
+            restore(agent, this),
+            cx,
+        )
+    });
+    let body = div().child(field).children(listed).children(
+        found
+            .is_empty()
+            .then(|| rows::note(t!("No archived chat matches."), cx)),
+    );
+    vec![
+        rows::section(
+            n!("Archived"),
+            Some(found.len().to_string().into()),
+            None,
+            lit("Archived"),
+            body,
+            cx,
+        ),
+        rows::note(
+            t!("A chat comes back by itself when its agent asks you something, or when you write to it."),
+            cx,
+        ),
+    ]
 }

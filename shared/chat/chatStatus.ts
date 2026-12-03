@@ -42,6 +42,10 @@ export function activityDoing(activity: ChatRows["activity"], say: Say = english
         }
         case "call":
             return callDoing(activity.row, say);
+        case "subagent": {
+            const count = activity.count ?? 1;
+            return count > 1 ? { verb: say("Waiting for {count} subagents", { count }) } : on(say("Waiting for {what}"), activity.name);
+        }
         case "thinking":
             return { verb: say("Thinking") };
         case "starting":
@@ -156,9 +160,9 @@ export function composerPlaceholder(
                 : say("Send to queue behind the running turn")
             : to
               ? to.commands && commands
-                  ? say("{words}, or type / for commands", { words: to.words })
+                  ? say("{words}, / for commands, $ for skills", { words: to.words })
                   : to.words
               : commands
-                ? say("Ask about this project, or type / for commands")
+                ? say("Ask about this project, / for commands, $ for skills")
                 : say("Ask about this project");
 }

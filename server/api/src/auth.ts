@@ -17,7 +17,90 @@ import {
   type Env,
 } from "./http.ts";
 import { standingDevices } from "./devices/standing.ts";
+import type { AccountWatcher } from "./live/listener.ts";
 import { reportAs } from "./sentry.ts";
+
+const STANDING_CACHE_TTL_MS = 30_000;
+const STANDING_CACHE_MAX = 50_000;
+
+export class StandingCache implements AccountWatcher {
+  private readonly entries = new Map<
+    string,
+    { userId: string; until: number }
+  >();
+  private readonly byUser = new Map<string, Set<string>>();
+  private readonly now: () => number;
+  private readonly ttlMs: number;
+  private readonly maxEntries: number;
+
+  constructor({
+    now = Date.now,
+    ttlMs = STANDING_CACHE_TTL_MS,
+    maxEntries = STANDING_CACHE_MAX,
+  }: {
+    now?: () => number;
+    ttlMs?: number;
+    maxEntries?: number;
+  } = {}) {
+    this.now = now;
+    this.ttlMs = ttlMs;
+    this.maxEntries = maxEntries;
+  }
+
+  has(key: string): boolean {
+    const entry = this.entries.get(key);
+    if (!entry) return false;
+    if (entry.until > this.now()) return true;
+    this.remove(key);
+    return false;
+  }
+
+  remember(userId: string, key: string) {
+    const now = this.now();
+    if (this.entries.has(key)) this.remove(key);
+    if (this.entries.size >= this.maxEntries) this.sweep(now);
+    this.entries.set(key, { userId, until: now + this.ttlMs });
+    let keys = this.byUser.get(userId);
+    if (!keys) {
+      keys = new Set();
+      this.byUser.set(userId, keys);
+    }
+    keys.add(key);
+  }
+
+  changed(userId: string) {
+    const keys = this.byUser.get(userId);
+    if (!keys) return;
+    for (const key of keys) this.entries.delete(key);
+    this.byUser.delete(userId);
+  }
+
+  missed() {
+    this.entries.clear();
+    this.byUser.clear();
+  }
+
+  private remove(key: string) {
+    const entry = this.entries.get(key);
+    if (!entry) return;
+    this.entries.delete(key);
+    const keys = this.byUser.get(entry.userId);
+    keys?.delete(key);
+    if (keys?.size === 0) this.byUser.delete(entry.userId);
+  }
+
+  private sweep(now: number) {
+    for (const [key, entry] of this.entries)
+      if (entry.until <= now) this.remove(key);
+    if (this.entries.size >= this.maxEntries) this.missed();
+  }
+}
+
+const standingCaches = new WeakMap<Kysely<Tables>, StandingCache>();
+
+export function attachStandingCache(db: Kysely<Tables>, cache: StandingCache) {
+  standingCaches.set(db, cache);
+}
 
 export interface Identity {
   userId: string;
@@ -172,7 +255,8 @@ export const MAC_SIGN_IN_CODE_MS = 11 * 60_000;
 /**
  * Refuses a token that is still unexpired but no longer stands: its account was deleted or frozen, it
  * belongs to the session of a phone removed from the account or of one the strip ended, or it is
- * a Mac's sign-in made while such a session was open, or any Mac's while the strip has yet to end one.
+ * a Mac's sign-in made while a session the strip ended was open, or any Mac's while the strip has yet
+ * to end one or during `waitAfterEndedSessions`.
  */
 export async function checkStanding(
   db: Kysely<Tables>,
@@ -189,6 +273,15 @@ export async function checkStanding(
   const macSignedInAt =
     identity.macSignedInAt ??
     (identity.via === "mac" ? identity.issuedAt : undefined);
+  const cache =
+    identity.via === "session" && macSignedInAt === undefined
+      ? standingCaches.get(db)
+      : undefined;
+  const cacheKey = cache
+    ? `${identity.userId}\0${identity.sessionId ?? ""}\0${allowDeleted ? 1 : 0}`
+    : undefined;
+  if (cache && cacheKey && cache.has(cacheKey)) return;
+
   const { rows } = await sql<{
     deleted: boolean;
     frozen: boolean;
@@ -204,10 +297,16 @@ export async function checkStanding(
         where clerk_session_id = ${identity.sessionId ?? null}
           and user_id = ${identity.userId}
           and reason = 'removed'
+        union all
+        select 1 from ended_sessions
+        where session_id = ${identity.sessionId ?? null}
+          and user_id = ${identity.userId}
+          and cause = 'device_removed'
       ) as removed,
       exists (
         select 1 from ended_sessions
         where user_id = ${identity.userId}
+          and cause = 'work_address'
           and (
             session_id = ${identity.sessionId ?? null}
             or ${macSignedInAt ?? null}::timestamptz between made_at - ${`${CLERK_CLOCK_SLACK_MS} milliseconds`}::interval
@@ -216,12 +315,13 @@ export async function checkStanding(
       ) as ended,
       ${macSignedInAt !== undefined} and exists (
         select 1 from ended_sessions
-        where user_id = ${identity.userId} and ended_at is null
+        where user_id = ${identity.userId} and cause = 'work_address' and ended_at is null
       ) as ending`.execute(db);
   if (rows[0]?.deleted && !allowDeleted) throw accountDeleted();
   if (rows[0]?.frozen) throw accountFrozen();
   if (rows[0]?.removed)
     throw unauthorized("This sign-in was removed from the account.");
+  if (identity.via === "mac") await waitAfterEndedSessions(db, identity.userId);
   if (rows[0]?.ended)
     throw unauthorized(
       "This sign-in was ended because it came through a work address. Sign in again with your own.",
@@ -230,6 +330,52 @@ export async function checkStanding(
     throw unauthorized(
       "This account is still being signed out of what a removed work address opened. Try again in a few minutes.",
     );
+  if (cache && cacheKey) cache.remember(identity.userId, cacheKey);
+}
+
+/**
+ * Refuses, until a sign-in code made before it can no longer be traded, while a session the API ended
+ * outside the strip may still have made one: a host removal's sign-out or a removed device's session,
+ * kept on the device's row or, once the device registers again, on the session's own, from the moment
+ * it is recorded until Clerk has ended it and a code's life after.
+ */
+export async function waitAfterEndedSessions(
+  db: Kysely<Tables>,
+  userId: string,
+): Promise<void> {
+  const codeLife = `${MAC_SIGN_IN_CODE_MS} milliseconds`;
+  const { rows } = await sql<{ wait_s: number | null }>`
+    select ceil(extract(epoch from
+      case when bool_or(ended_at is null) then ${codeLife}::interval
+      else max(ended_at) + ${codeLife}::interval - now() end
+    ))::int as wait_s
+    from (
+      select done_at as ended_at from host_removal_sign_outs
+      where user_id = ${userId}
+        and (done_at is null or done_at > now() - ${codeLife}::interval)
+      union all
+      select clerk_revoked_at from removed_devices
+      where user_id = ${userId}
+        and reason = 'removed'
+        and clerk_session_id is not null
+        and (clerk_revoked_at > now() - ${codeLife}::interval
+          or clerk_revoked_at is null and clerk_retry_at is not null)
+      union all
+      select ended_at from ended_sessions
+      where user_id = ${userId}
+        and cause = 'device_removed'
+        and (ended_at is null or ended_at > now() - ${codeLife}::interval)
+    ) ended`.execute(db);
+  const wait = rows[0]?.wait_s;
+  if (wait === null || wait === undefined) return;
+  const minutes = Math.max(1, Math.ceil(wait / 60));
+  throw new ApiFailure(
+    401,
+    "unauthorized",
+    `This account was just signed out somewhere. Try again in ${minutes} ${minutes === 1 ? "minute" : "minutes"}.`,
+    {},
+    minutes * 60,
+  );
 }
 
 export type AuthEnv = Env & {
@@ -244,15 +390,10 @@ export type AuthEnv = Env & {
 };
 
 /**
- * The ways in a route takes. The Mac app's OAuth token is only for adding its host, right after
- * the person signs in in the browser; from then on the host signs its own requests, so removing
- * it from the account cuts it off. "mac" takes that token at any age, for the routes Macs on
- * 0.5.3 and earlier call with it.
+ * The ways in a route takes. A Mac's OAuth token is taken by none: the Mac adds its host through
+ * /v1/mac-sign-ins and signs its own requests, so removing it from the account cuts it off.
  */
-export type SignIn = "session" | "host" | "device" | "macRegistration" | "mac";
-
-/** How long after its sign-in the Mac app's OAuth token may add its host. */
-const MAC_REGISTRATION_MINUTES = 10;
+export type SignIn = Exclude<Identity["via"], "mac">;
 /** How far a signed request's time may be from the server's. */
 const HOST_CLOCK_SECONDS = 60;
 const SIGNED_SCHEME =
@@ -337,16 +478,9 @@ async function signedIdentity(
 
 /** Refuses a sign-in that is none of the ways in `accept`. */
 function admit(identity: Identity, accept: readonly SignIn[]) {
-  const admitted =
-    identity.via === "mac"
-      ? accept.includes("macRegistration") || accept.includes("mac")
-      : accept.includes(identity.via);
-  if (!admitted)
-    throw forbidden(
-      identity.via === "mac"
-        ? "The Mac app's sign-in only adds its host to your account."
-        : "Only the phone app and app.sikemux.com may do this.",
-    );
+  if (identity.via === "mac") throw unauthorized("Update Sikemux to sign in.");
+  if (!accept.includes(identity.via))
+    throw forbidden("Only the phone app and app.sikemux.com may do this.");
 }
 
 /**
@@ -411,15 +545,6 @@ export function allow(...accept: SignIn[]): MiddlewareHandler<AuthEnv> {
   return async (c, next) => {
     const identity = c.get("identity");
     admit(identity, accept);
-    if (
-      identity.via === "mac" &&
-      !accept.includes("mac") &&
-      Date.now() - (identity.issuedAt?.getTime() ?? 0) >
-        MAC_REGISTRATION_MINUTES * 60_000
-    )
-      throw unauthorized(
-        "The Mac app's sign-in is too old to add a host; sign in again.",
-      );
     await next();
   };
 }

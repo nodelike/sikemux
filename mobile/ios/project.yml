@@ -1,5 +1,7 @@
 name: Sikemux
 options:
+  postGenCommand: >-
+    echo 'Signature: 8a477f597d28d172789f06886806bc55' > Sikemux.xcodeproj/CACHEDIR.TAG
   bundleIdPrefix: com.nodelike.sikemux
   deploymentTarget:
     iOS: "17.0"
@@ -104,6 +106,7 @@ targets:
       - target: SikemuxShare
       - target: SikemuxWidgets
       - sdk: SystemConfiguration.framework
+      - sdk: WebKit.framework
       - package: Sentry
         product: Sentry
     info:
@@ -220,6 +223,8 @@ targets:
       - path: Shared/ExtensionFonts.swift
       - path: Sikemux/UI/Theme.swift
       - path: Sikemux/UI/Format.swift
+      - path: Sikemux/UI/Haptics.swift
+      - path: Sikemux/UI/List.swift
       - path: ../../helpers/notch/Sources/NotchKit/IconView.swift
         group: Sikemux/UI/Notch
       - path: ../../helpers/notch/Sources/NotchKit/Icons.generated.swift
@@ -234,6 +239,7 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         SikemuxAppGroup: group.$(SIKEMUX_BUNDLE_ID)
         SikemuxStashKeychainGroup: $(DEVELOPMENT_TEAM).$(SIKEMUX_BUNDLE_ID).stash
+        NSFaceIDUsageDescription: Sikemux asks for Face ID before sharing into your locked stash.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         NSExtension:

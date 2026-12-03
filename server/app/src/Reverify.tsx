@@ -1,10 +1,11 @@
-import { useReverification, useSession } from "@clerk/react";
+import { useClerk, useReverification, useSession } from "@clerk/react";
 import { chooseFactor } from "@shared/account/account";
-import { useEffect, useRef, useState, type SubmitEvent } from "react";
+import { useEffect, useRef, useState } from "react";
 
+import "./account.css";
 import { problemText } from "./api.ts";
-import { Panel } from "./Consent.tsx";
 import { CodeEntry, PasswordField } from "./SignIn.tsx";
+import { Btn, Dialog, Problem } from "./ui.tsx";
 
 type Ask = {
   level: "first_factor" | "second_factor" | "multi_factor" | undefined;
@@ -13,8 +14,8 @@ type Ask = {
 };
 
 /**
- * Clerk's `useReverification`, with our own card in place of Clerk's prompt, which this app never
- * loads. `confirm` is the card while a recent sign-in is being asked for, to show instead of the page.
+ * Clerk's `useReverification`, with our own dialog in place of Clerk's prompt, which this app never
+ * loads. `confirm` is the dialog while a recent sign-in is being asked for, to show over the page.
  */
 export function useReverified<
   Fetcher extends Parameters<typeof useReverification>[0],
@@ -46,6 +47,7 @@ type Step =
 
 function Reverify({ ask }: { ask: Ask }) {
   const { session } = useSession();
+  const { signOut } = useClerk();
   const [step, setStep] = useState<Step>({ kind: "starting" });
   const [code, setCode] = useState("");
   const [password, setPassword] = useState("");
@@ -114,8 +116,7 @@ function Reverify({ ask }: { ask: Ask }) {
     );
   };
 
-  const submitPassword = (event: SubmitEvent<HTMLFormElement>) => {
-    event.preventDefault();
+  const submitPassword = () => {
     if (!session || !password) return;
     void attempt(() =>
       session.attemptFirstFactorVerification({
@@ -125,77 +126,80 @@ function Reverify({ ask }: { ask: Ask }) {
     );
   };
 
-  const cancel = (
-    <button
-      type="button"
-      className="button"
-      onClick={ask.cancel}
+  const digits = (
+    <CodeEntry
+      code={code}
+      onChange={typeCode}
       disabled={busy}
-    >
-      Cancel
-    </button>
+      failed={problem !== undefined && code.length === 0}
+    />
   );
 
   return (
-    <Panel>
-      <h1>Confirm it&rsquo;s you</h1>
-      {step.kind === "starting" ? (
-        <p className="quiet">{problem ? "" : "One moment…"}</p>
+    <Dialog
+      title="Confirm it's you"
+      busy={busy}
+      onClose={ask.cancel}
+      onSubmit={step.kind === "password" ? submitPassword : undefined}
+      foot={
+        <>
+          <Btn quiet onClick={ask.cancel} disabled={busy}>
+            Cancel
+          </Btn>
+          {step.kind === "password" ? (
+            <Btn type="submit" disabled={!password} busy={busy}>
+              Confirm
+            </Btn>
+          ) : step.kind === "unsupported" ? (
+            <Btn
+              disabled={busy}
+              onClick={() => void signOut({ redirectUrl: "/" })}
+            >
+              Sign out
+            </Btn>
+          ) : null}
+        </>
+      }
+    >
+      {step.kind === "starting" && !problem ? (
+        <p className="rv-busy">
+          <span className="rv-spin" aria-hidden="true" />
+          One moment…
+        </p>
       ) : null}
       {step.kind === "email" ? (
         <>
-          <p className="lede">
+          <p>
             This needs a recent sign-in. Sikemux sent a code to{" "}
-            <span className="ink">{step.email}</span>.
+            <span className="lit">{step.email}</span>.
           </p>
-          <CodeEntry
-            code={code}
-            onChange={typeCode}
-            disabled={busy}
-            failed={problem !== undefined && code.length === 0}
-          />
+          {digits}
         </>
       ) : null}
       {step.kind === "authenticator" ? (
         <>
-          <p className="lede">Enter the code from your authenticator app.</p>
-          <CodeEntry
-            code={code}
-            onChange={typeCode}
-            disabled={busy}
-            failed={problem !== undefined && code.length === 0}
-          />
+          <p>Enter the code from your authenticator app.</p>
+          {digits}
         </>
       ) : null}
       {step.kind === "password" ? (
-        <form className="form" onSubmit={submitPassword}>
-          <p className="lede">
-            This needs a recent sign-in. Enter your password.
-          </p>
+        <>
+          <p>This needs a recent sign-in. Enter your password.</p>
           <PasswordField
             value={password}
             onChange={setPassword}
             autoComplete="current-password"
           />
-          <button
-            type="submit"
-            className="button primary"
-            disabled={busy || !password}
-            data-busy={busy || undefined}
-          >
-            Confirm
-          </button>
-        </form>
+        </>
       ) : null}
       {step.kind === "unsupported" ? (
-        <p className="lede">
+        <p>
           Your account can&rsquo;t confirm here. Sign out and sign in again,
           then try once more.
         </p>
       ) : null}
-      {problem ? <p className="problem">{problem}</p> : null}
-      {cancel}
-    </Panel>
+      <Problem>{problem}</Problem>
+    </Dialog>
   );
 }
 

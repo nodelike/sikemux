@@ -1,0 +1,98 @@
+name: Promote nightly to stable
+run-name: Promote ${{ inputs.nightly_tag }}${{ inputs.version != '' && format(' to v{0}', inputs.version) || '' }}${{ inputs.dry_run && ' (dry run)' || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      nightly_tag:
+        description: Nightly tag to promote, such as v0.6.4-nightly.1087
+        required: true
+        type: string
+      version:
+        description: Stable version to tag (empty uses the nightly's base version)
+        required: false
+        type: string
+        default: ""
+      dry_run:
+        description: Preview the promotion commits and notes without pushing or tagging
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: promote-stable
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    name: Promote nightly
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check push capability
+        if: ${{ inputs.dry_run != true }}
+        env:
+          NIGHTLY_TAG: ${{ inputs.nightly_tag }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          cmd="scripts/promote.sh ${NIGHTLY_TAG}${VERSION:+ $VERSION}"
+          echo "::error::promote.yml cannot push release/* or v* tags with GITHUB_TOKEN (protected by owner-only rulesets, and GITHUB_TOKEN pushes do not trigger release.yml). Run \`$cmd\` locally as the repository owner, or re-run with dry_run=true to preview."
+          cat <<EOF >>"$GITHUB_STEP_SUMMARY"
+          ### Promotion blocked: owner-only protected refs
+
+          \`promote.yml\` runs with \`GITHUB_TOKEN\`, which cannot push \`release/*\` branches or \`v*\` tags (owner-only rulesets) and cannot trigger \`release.yml\` on tag push.
+
+          Run locally as the repository owner instead:
+
+          \`\`\`bash
+          $cmd
+          \`\`\`
+
+          Or re-run this workflow with \`dry_run: true\` to preview the promotion diff and release notes.
+          EOF
+          exit 1
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+
+      - name: Configure git author
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Promote nightly to release branch and tag
+        env:
+          NIGHTLY_TAG: ${{ inputs.nightly_tag }}
+          VERSION: ${{ inputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          args=("$NIGHTLY_TAG")
+          if [[ -n "$VERSION" ]]; then
+            args+=("$VERSION")
+          fi
+          if [[ "$DRY_RUN" == true ]]; then
+            args+=(--dry-run)
+          fi
+          scripts/promote.sh "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"

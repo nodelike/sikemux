@@ -39,7 +39,7 @@
       "path": "/v1/devices/challenge",
       "operationId": "createChallenge",
       "summary": "A one-time value for a device to sign before it registers",
-      "auth": "signedIn",
+      "auth": "sessionOrHost",
       "responses": {
         "200": {
           "description": "The challenge, valid for two minutes.",
@@ -52,7 +52,7 @@
       "path": "/v1/devices",
       "operationId": "registerDevice",
       "summary": "Add a device to your account, or update it",
-      "auth": "signedIn",
+      "auth": "sessionOrHost",
       "request": "DeviceRegistration",
       "responses": {
         "200": {
@@ -70,7 +70,7 @@
       "path": "/v1/devices",
       "operationId": "listDevices",
       "summary": "Your devices",
-      "auth": "sessionHostOrMac",
+      "auth": "sessionOrHost",
       "query": {
         "role": "DeviceRole"
       },
@@ -158,7 +158,7 @@
       "path": "/v1/devices/{key}/join",
       "operationId": "createJoinTicket",
       "summary": "A ticket for this phone to join one of your hosts without a code",
-      "auth": "sessionHostOrMac",
+      "auth": "sessionOrHost",
       "request": "JoinRequest",
       "responses": {
         "200": {
@@ -633,15 +633,15 @@
       "path": "/v1/account/folds",
       "operationId": "startFold",
       "summary": "Start folding one of your accounts into another",
-      "auth": "session",
+      "auth": "sessionOrHost",
       "request": "FoldStart",
       "responses": {
         "201": {
-          "description": "The fold waits for the other account to confirm it within ten minutes. Why seat: this account stays and the other is folded into it; otherwise this account is folded.",
+          "description": "The fold waits for the other account to confirm it within ten minutes. Why seat: this account stays and the other is folded into it (a host may start this too); otherwise this account is folded.",
           "body": "FoldIntent"
         },
         "403": {
-          "description": "The sign-in was not verified again within the error's reverifyWithinMinutes.",
+          "description": "The sign-in was not verified again within the error's reverifyWithinMinutes, or a host asked for a fold other than seat.",
           "body": "ApiError"
         },
         "409": {
@@ -724,6 +724,19 @@
         "200": {
           "description": "The allowance; plan.changed says when to read it again. Until billing is live, every feature is allowed.",
           "body": "Allowance"
+        }
+      }
+    },
+    {
+      "method": "put",
+      "path": "/v1/account/followed-releases",
+      "operationId": "reportFollowedReleases",
+      "summary": "Say which releases this host follows, which decides whether previews open to the account",
+      "auth": "host",
+      "request": "FollowedReleases",
+      "responses": {
+        "204": {
+          "description": "Kept. orgs.changed follows when what the host follows changed."
         }
       }
     },
@@ -957,6 +970,97 @@
         "404": {
           "description": "You are not in an org with that id, or your account is not one plans are open to yet.",
           "body": "ApiError"
+        },
+        "409": {
+          "description": "The org's Team plan lapsed, so its features are frozen until it is renewed.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/orgs/{orgId}/logo",
+      "operationId": "getOrgLogo",
+      "summary": "An org's logo, as anyone in it",
+      "auth": "session",
+      "bytes": "response",
+      "responses": {
+        "200": {
+          "description": "The picture's bytes, with its Content-Type and the org's `logo` id as its ETag."
+        },
+        "304": {
+          "description": "If-None-Match holds the logo's ETag: it has not changed."
+        },
+        "404": {
+          "description": "You are not in an org with that id, or it has no logo.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "put",
+      "path": "/v1/orgs/{orgId}/logo",
+      "operationId": "putOrgLogo",
+      "summary": "Set an org's logo, as its owner or an admin: the body is a PNG, JPEG or WebP picture, told by its own bytes",
+      "auth": "session",
+      "bytes": "request",
+      "responses": {
+        "200": {
+          "description": "The org with its new logo.",
+          "body": "Org"
+        },
+        "400": {
+          "description": "The body is not a PNG, JPEG or WebP picture.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Your role in the org does not allow it.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "You are not in an org with that id, or your account is not one plans are open to yet.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "The org's Team plan lapsed, so its features are frozen until it is renewed.",
+          "body": "ApiError"
+        },
+        "413": {
+          "description": "The picture is over 1,000,000 bytes.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "You changed logos more than 30 times in the last minute.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "delete",
+      "path": "/v1/orgs/{orgId}/logo",
+      "operationId": "removeOrgLogo",
+      "summary": "Remove an org's logo, as its owner or an admin",
+      "auth": "session",
+      "responses": {
+        "200": {
+          "description": "The org without a logo.",
+          "body": "Org"
+        },
+        "403": {
+          "description": "Your role in the org does not allow it.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "You are not in an org with that id, or your account is not one plans are open to yet.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "The org's Team plan lapsed, so its features are frozen until it is renewed.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "You changed logos more than 30 times in the last minute.",
+          "body": "ApiError"
         }
       }
     },
@@ -1079,7 +1183,7 @@
       "method": "post",
       "path": "/v1/orgs/{orgId}/invites",
       "operationId": "createOrgInvite",
-      "summary": "Make an invite link, as an owner or an admin",
+      "summary": "Create an org invite link or email invite, as an owner or an admin",
       "auth": "session",
       "request": "OrgInviteCreate",
       "responses": {
@@ -1088,7 +1192,7 @@
           "body": "OrgInviteCreated"
         },
         "400": {
-          "description": "The body is not a valid OrgInviteCreate.",
+          "description": "The body is not a valid OrgInviteCreate, or the email address is invalid.",
           "body": "ApiError"
         },
         "403": {
@@ -1100,7 +1204,11 @@
           "body": "ApiError"
         },
         "409": {
-          "description": "Every seat is held by a member or a pending invite; add seats to the Team plan first.",
+          "description": "Every seat is held by a member or a pending invite, or a pending invite already exists for that email.",
+          "body": "ApiError"
+        },
+        "503": {
+          "description": "Email invites are not configured, or the mail service could not send the email.",
           "body": "ApiError"
         }
       }
@@ -1122,6 +1230,39 @@
         },
         "404": {
           "description": "You are not in an org with that id, or your account is not one plans are open to yet.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/orgs/{orgId}/invites/{inviteId}/resend",
+      "operationId": "resendOrgInvite",
+      "summary": "Resend an email invite with a fresh link, as an owner or an admin",
+      "auth": "session",
+      "responses": {
+        "200": {
+          "description": "A fresh invite link was emailed to the address and expires in 7 days.",
+          "body": "OrgInviteCreated"
+        },
+        "400": {
+          "description": "The invite is link-only and has no email address.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Your role in the org does not allow it. Only an owner resends an invite to be an owner.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "You are not in an org with that id, or the org has no pending invite with that id.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Too many invite emails resent.",
+          "body": "ApiError"
+        },
+        "503": {
+          "description": "Email invites are not configured, or the mail service could not send the email.",
           "body": "ApiError"
         }
       }
@@ -1563,6 +1704,206 @@
         },
         "409": {
           "description": "The org's Team plan lapsed, so its policy is frozen until it is renewed.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "put",
+      "path": "/v1/pages/{id}",
+      "operationId": "putPage",
+      "summary": "Share a page, or replace a shared page's HTML and settings. The body is the page sealed with the key in its link, as unpadded base64url text. X-Page-Viewer-Check holds the hex SHA-256 of the proof a viewer's link makes, X-Page-Anyone says whether a viewer need not sign in, and X-Page-Expires when the link stops working, in Unix milliseconds, at most 30 days ahead. X-Page-Title and X-Page-Shared-By, percent-encoded UTF-8, are what the link previews as, readable by this server and by whoever has the id: the title's first 200 characters and the sharer's name, dropped if it holds an email address. A request without them drops what an earlier one sent, and so does the share's end.",
+      "auth": "host",
+      "bytes": "request",
+      "responses": {
+        "200": {
+          "description": "Shared.",
+          "body": "PageShare"
+        },
+        "400": {
+          "description": "The id, a header or the body is not valid, or the expiry is past or more than 30 days ahead.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "The share has ended or expired.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "Another account shares a page under that id, or this account already shares 50 pages.",
+          "body": "ApiError"
+        },
+        "413": {
+          "description": "The sealed page is over 25 MiB.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "This host shared more than 60 pages in the last minute.",
+          "body": "ApiError"
+        },
+        "503": {
+          "description": "The server keeps no files.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "delete",
+      "path": "/v1/pages/{id}",
+      "operationId": "stopPage",
+      "summary": "Stop sharing a page; its sealed HTML is deleted at once",
+      "auth": "host",
+      "responses": {
+        "200": {
+          "description": "Stopped, or stopped already.",
+          "body": "PageShareState"
+        },
+        "404": {
+          "description": "The account shares no page with that id.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/pages/{id}/uploads",
+      "operationId": "startPageUpload",
+      "summary": "Start a direct-to-R2 upload session for a shared page manifest and its chunked-AEAD assets.",
+      "auth": "host",
+      "request": "PageUploadStartRequest",
+      "responses": {
+        "200": {
+          "description": "Presigned PUT targets for the manifest and assets.",
+          "body": "PageUploadSession"
+        },
+        "400": {
+          "description": "The page id, settings or asset declarations are invalid.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "The share has ended or expired.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "Another account shares that id, or this account already shares 50 pages.",
+          "body": "ApiError"
+        },
+        "413": {
+          "description": "The manifest, an asset, asset count, or total page size exceeds bounds.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Too many page uploads in flight or rate limited.",
+          "body": "ApiError"
+        },
+        "503": {
+          "description": "Direct R2 uploads are not configured on this server.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/pages/{id}/uploads/{revision}/commit",
+      "operationId": "commitPageUpload",
+      "summary": "Verify all uploaded manifest and asset objects in R2 and atomically publish the revision.",
+      "auth": "host",
+      "responses": {
+        "200": {
+          "description": "Published.",
+          "body": "PageShare"
+        },
+        "400": {
+          "description": "One or more declared objects are missing or do not match their declared size.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "The upload session or share is missing, ended, or expired.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "Another account shares that id, or this account already shares 50 pages.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Too many page upload commits in the last minute.",
+          "body": "ApiError"
+        },
+        "503": {
+          "description": "Direct R2 uploads are not configured on this server.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/pages/{id}/state",
+      "operationId": "getPageState",
+      "summary": "How a page the account shared stands: its views, expiry and whether it was stopped",
+      "auth": "host",
+      "responses": {
+        "200": {
+          "description": "The page's share.",
+          "body": "PageShareState"
+        },
+        "404": {
+          "description": "The account shares no page with that id.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/pages/{id}/assets/{assetId}",
+      "operationId": "getPageAssetUrl",
+      "summary": "Presigned R2 GET URL for a chunked-AEAD asset belonging to a shared page; does not count a view.",
+      "auth": "none",
+      "responses": {
+        "200": {
+          "description": "A short-lived presigned GET URL for the encrypted asset object.",
+          "body": "PageAssetUrl"
+        },
+        "401": {
+          "description": "The page is only for people signed in to Sikemux.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No live page matches the id and viewer proof, or the asset id is invalid.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Too many asset URL requests from this address.",
+          "body": "ApiError"
+        },
+        "503": {
+          "description": "The server keeps no files.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/pages/{id}",
+      "operationId": "viewPage",
+      "summary": "A shared page, sealed, for a viewer holding its link. X-Page-Proof holds the hex HMAC-SHA256 of `sikemux-share-viewer|v1|<id>` under the link's key. A page not open to anyone also needs a sign-in. Each answer counts a view.",
+      "auth": "none",
+      "bytes": "response",
+      "responses": {
+        "200": {
+          "description": "The sealed page, as unpadded base64url text, with an ETag for its current version."
+        },
+        "304": {
+          "description": "The page has not changed since the ETag in If-None-Match; no view is counted."
+        },
+        "401": {
+          "description": "The page is only for people signed in to Sikemux.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No page is shared under that id with that proof, or its share ended or expired.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "This address opened more than 120 pages in the last minute.",
           "body": "ApiError"
         }
       }
@@ -2062,7 +2403,7 @@
           "body": "OrgVaultState"
         },
         "403": {
-          "description": "The account is not the org's owner or admin, or the org's Team plan has lapsed.",
+          "description": "The account is not the org's owner or admin, or the org's Team plan has lapsed, or the host does not say it seals only for hosts let in.",
           "body": "ApiError"
         },
         "404": {
@@ -2084,15 +2425,15 @@
       "request": "OrgVaultKeysAdd",
       "responses": {
         "200": {
-          "description": "The vault with the new holders. Every member's host hears orgs.changed.",
+          "description": "The vault with the new holders. A key for a host that no host vouched for is left out. Every member's host hears orgs.changed.",
           "body": "OrgVaultState"
         },
         "400": {
-          "description": "A key is for a device that is not a host of one of the org's members.",
+          "description": "A key is for a device that is not a host of one of the org's members. A vouch sent along is for a device that is not a host of one of the org's members or for this host itself, or two are for one host.",
           "body": "ApiError"
         },
         "403": {
-          "description": "This host does not hold the key at that generation.",
+          "description": "This host does not hold the key at that generation, does not say it seals only for hosts let in, or seals it for another account's host without being an owner's or admin's. A vouch sent along is for a host this account may not let in or that vaults are not open to, or the org's Team plan has lapsed.",
           "body": "ApiError"
         },
         "404": {
@@ -2106,23 +2447,49 @@
       }
     },
     {
+      "method": "put",
+      "path": "/v1/orgs/{orgId}/vault/vouches",
+      "operationId": "putOrgVaultVouches",
+      "summary": "Vouch for other members' hosts, as a host holding the org's key",
+      "auth": "host",
+      "request": "OrgVaultVouches",
+      "responses": {
+        "200": {
+          "description": "The vault with the new vouches. A vouch for a host this one may not vouch for is left out. Every member's host hears orgs.changed.",
+          "body": "OrgVaultState"
+        },
+        "400": {
+          "description": "A vouch is for this host itself, or two are for one host.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "This host does not hold the key now, or the org's Team plan has lapsed or is not open to its account now.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "Your account is in no org with that id, or plans are not open to it yet.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
       "method": "post",
       "path": "/v1/orgs/{orgId}/vault/rotate",
       "operationId": "rotateOrgVault",
-      "summary": "Replace the org's key, as an owner's or admin's host, sealing every entry again under the new one",
+      "summary": "Replace the org's key, as an owner's or admin's host, sealing every entry again under the new one and dropping the projects' entries that do not open",
       "auth": "host",
       "request": "OrgVaultRotate",
       "responses": {
         "200": {
-          "description": "The vault at the next generation. Every member's host hears orgs.changed.",
+          "description": "The vault at the next generation. A key for a host that neither held the key nor was vouched for is left out. Every member's host hears orgs.changed.",
           "body": "OrgVaultState"
         },
         "400": {
-          "description": "A key is for a device that is not a host of one of the org's members, or leaves out this host.",
+          "description": "A key is for a device that is not a host of one of the org's members, or leaves out this host. A vouch sent along is for a device that is not a host of one of the org's members or for this host itself, or two are for one host.",
           "body": "ApiError"
         },
         "403": {
-          "description": "The account is not the org's owner or admin, or this host does not hold the key at that generation.",
+          "description": "The account is not the org's owner or admin, this host does not hold the key at that generation, or it does not say it seals only for hosts let in. An entry to drop is not a shared project's. A vouch sent along is for a host this account may not let in or that vaults are not open to, or the org's Team plan has lapsed.",
           "body": "ApiError"
         },
         "404": {
@@ -2130,7 +2497,7 @@
           "body": "ApiError"
         },
         "409": {
-          "description": "The generation is not the current one, or the entries are not every current entry at its current revision.",
+          "description": "The generation is not the current one, or the entries with those dropped are not every current entry at its current revision.",
           "body": "ApiError"
         }
       }
@@ -2148,7 +2515,7 @@
           "body": "OrgVaultState"
         },
         "403": {
-          "description": "The account is not the org's owner or admin, or its Team plan has lapsed.",
+          "description": "The account is not the org's owner or admin, its Team plan has lapsed, or the host does not say it seals only for hosts let in.",
           "body": "ApiError"
         },
         "404": {
@@ -2183,6 +2550,10 @@
         },
         "409": {
           "description": "The revision is not the entry's current one, the generation is not current, or the vault already holds 500 entries.",
+          "body": "ApiError"
+        },
+        "503": {
+          "description": "A host that holds the key is no longer a member's, so nothing is written until the key is replaced. Try again later.",
           "body": "ApiError"
         }
       }
@@ -2541,6 +2912,35 @@
         },
         "409": {
           "description": "The subscription has ended.",
+          "body": "ApiError"
+        },
+        "503": {
+          "description": "No payment provider is set up.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/billing/orgs/{orgId}/preview",
+      "operationId": "moveOrgToPreview",
+      "summary": "End an org's test Team plan at once and give it the preview's free seats",
+      "auth": "session",
+      "responses": {
+        "200": {
+          "description": "The org, unchanged but for its seats. Repeating it changes nothing.",
+          "body": "Org"
+        },
+        "403": {
+          "description": "Only the org's owner acts for its billing.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "Billing is not live and the account is not staff.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "Billing is live, so the preview has ended.",
           "body": "ApiError"
         },
         "503": {

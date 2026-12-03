@@ -1,8 +1,8 @@
 use serde_json::json;
 use sikemux_view::chat::{
     ChatActivity, ChatChange, ChatView, DecidedLine, DiffLine, DiffSummary, EndedTask, OutputImage,
-    OutputSummary, PageRef, PlanEntry, PlanPriority, PlanStatus, RowMeta, StopReason, ToolCall,
-    ToolOutput, ToolStatus,
+    OutputSummary, PageRef, PlanEntry, PlanPriority, PlanStatus, RowMeta, SentChip, SentChipKind,
+    StopReason, ToolCall, ToolOutput, ToolStatus,
 };
 
 use super::*;
@@ -286,6 +286,40 @@ mod reducer {
     }
 
     #[test]
+    fn a_chiefs_head_title_is_chief_of_staff_never_its_sessions_title() {
+        let mut before = Chat::new();
+        before.update(json!({
+            "sessionUpdate": "session_info_update",
+            "title": "t3code Antigravity gaps"
+        }));
+        assert_eq!(
+            before.head().title.as_deref(),
+            Some("t3code Antigravity gaps")
+        );
+        before.fold.set_chief(true);
+        assert_eq!(before.head().title.as_deref(), Some("Chief of staff"));
+        before.update(json!({
+            "sessionUpdate": "session_info_update",
+            "title": "Another session title"
+        }));
+        assert_eq!(before.head().title.as_deref(), Some("Chief of staff"));
+    }
+
+    #[test]
+    fn session_info_update_ignores_agent_message_envelopes() {
+        let mut chat = Chat::new();
+        chat.update(json!({
+            "sessionUpdate": "session_info_update",
+            "title": "Fix tab rail bug"
+        }));
+        chat.update(json!({
+            "sessionUpdate": "session_info_update",
+            "title": "<agent-message from=\"@Chief\" agent-id=\"agent-1\" cli=\"antigravity\" note=\"...\">"
+        }));
+        assert_eq!(chat.head().title.as_deref(), Some("Fix tab rail bug"));
+    }
+
+    #[test]
     fn rebuilds_from_a_replay_with_streamed_text_joined_the_transcript_a_watching_client_built() {
         let tool = json!({ "sessionUpdate": "tool_call", "toolCallId": "call-1", "title": "Read file", "status": "in_progress" });
         let tool_done = json!({ "sessionUpdate": "tool_call_update", "toolCallId": "call-1", "status": "completed" });
@@ -411,6 +445,51 @@ mod reducer {
             Some(ChatActivity::Call { .. })
         ));
         chat.update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "tool-1", "status": "completed" }));
+        chat.flush();
+        assert_eq!(chat.head().activity, Some(ChatActivity::Thinking));
+    }
+
+    #[test]
+    fn activity_shows_waiting_subagent_after_parent_answer_until_subagent_finishes() {
+        let mut chat = Chat::running();
+        chat.update(json!({
+            "sessionUpdate": "subagent_spawned",
+            "subagentSessionId": "sub-1",
+            "name": "Progress Calculation Researcher",
+            "task": "Verify coverage calculation"
+        }));
+        chat.flush();
+        assert_eq!(
+            chat.head().activity,
+            Some(ChatActivity::Subagent {
+                name: "Progress Calculation Researcher".into(),
+                count: 1,
+            })
+        );
+
+        chat.update(json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "messageId": "m-thought",
+            "content": { "type": "text", "text": "Checking live records" }
+        }));
+        chat.flush();
+        assert_eq!(chat.head().activity, Some(ChatActivity::Thinking));
+
+        chat.update(chunk("Yes, it's accurate — no bug.", "m-answer"));
+        chat.flush();
+        assert_eq!(
+            chat.head().activity,
+            Some(ChatActivity::Subagent {
+                name: "Progress Calculation Researcher".into(),
+                count: 1,
+            })
+        );
+
+        chat.update(json!({
+            "sessionUpdate": "subagent_state_update",
+            "subagentSessionId": "sub-1",
+            "state": "completed"
+        }));
         chat.flush();
         assert_eq!(chat.head().activity, Some(ChatActivity::Thinking));
     }
@@ -1080,10 +1159,7 @@ mod reducer {
         watched.at(1_000).update(chunk("Hel", "m1"));
         watched.at(1_500).update(chunk("lo", "m1"));
         let stream = watched.fold.main.rows[0].stream.expect("timed");
-        assert_eq!(
-            (stream.started, stream.ended, stream.chars),
-            (1_000, 1_500, 5)
-        );
+        assert_eq!(stream.totals(), (5, 500));
 
         let mut replayed = Chat::new();
         replayed.update(chunk("Hello", "m1"));
@@ -1254,6 +1330,26 @@ mod reducer {
     }
 
     #[test]
+    fn re_spawning_a_completed_subagent_wakes_its_card_back_to_running() {
+        let mut chat = Chat::new();
+        chat.update(json!({ "sessionUpdate": "subagent_spawned", "subagentSessionId": "sub-1", "name": "Option A", "task": "Round 1" }))
+            .update(json!({ "sessionUpdate": "subagent_state_update", "subagentSessionId": "sub-1", "state": "completed" }));
+        assert!(chat.head().running_subagents.is_empty());
+
+        chat.update(json!({ "sessionUpdate": "subagent_spawned", "subagentSessionId": "sub-1", "name": "Option A", "task": "Round 3", "canStop": true }))
+            .update_in("sub-1", json!({ "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Read", "status": "pending" }))
+            .update_in("sub-1", json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed" }));
+        let view = chat.view();
+        assert_eq!(view.rows.len(), 1);
+        let card = card_of(&view.rows[0].parts[0]);
+        assert_eq!(card.state, SubagentState::Running);
+        assert!(card.can_stop);
+        assert_eq!(card.calls, 1);
+        assert_eq!(chat.head().running_subagents.len(), 1);
+        assert_eq!(chat.head().running_subagents[0].session_id, "sub-1");
+    }
+
+    #[test]
     fn ignores_a_subagent_state_it_does_not_know_or_for_a_session_it_never_saw() {
         let mut chat = Chat::new();
         chat.update(json!({ "sessionUpdate": "subagent_spawned", "subagentSessionId": "sub-1" }));
@@ -1403,8 +1499,8 @@ mod reducer {
                     week: None,
                     rule_change: None,
                     decided: None,
-                    worker_page: None,
                     closed_card: None,
+                    sign_in: None,
                 }
             ),
             other => panic!("expected an agent notice, got {other:?}"),
@@ -2112,6 +2208,58 @@ mod row_meta {
     }
 
     #[test]
+    fn excludes_tool_waits_and_discrete_thought_summaries_when_message_id_is_absent() {
+        let mut chat = Chat::running();
+        chat.at(5_000)
+            .update(say("agent_thought_chunk", &"t".repeat(300)));
+        chat.at(9_500)
+            .update(say("agent_thought_chunk", &"t".repeat(450)));
+        chat.at(14_000)
+            .update(say("agent_thought_chunk", &"t".repeat(600)));
+        chat.at(20_000).update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "t1",
+            "title": "Read file",
+            "status": "in_progress",
+        }));
+        chat.at(35_000).update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "t1",
+            "status": "completed",
+        }));
+        chat.at(40_000)
+            .update(say("agent_message_chunk", &"a".repeat(200)));
+        chat.at(40_500)
+            .update(say("agent_message_chunk", &"b".repeat(200)));
+        chat.at(41_000)
+            .update(say("agent_message_chunk", &"c".repeat(200)))
+            .turn_completed(None);
+        let rate = rate(&mut chat).expect("a rate");
+        assert!((rate - 150.0).abs() < 1e-9, "{rate}");
+    }
+
+    #[test]
+    fn ignores_instantaneous_thought_bursts_when_measuring_stream_rate() {
+        let mut chat = Chat::running();
+        chat.at(0).update(json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "messageId": "m1",
+            "content": { "type": "text", "text": "t".repeat(400) },
+        }));
+        chat.at(2).update(json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "messageId": "m1",
+            "content": { "type": "text", "text": "t".repeat(400) },
+        }));
+        chat.at(5_000).update(chunk(&"a".repeat(200), "m1"));
+        chat.at(6_000)
+            .update(chunk(&"b".repeat(200), "m1"))
+            .turn_completed(None);
+        let rate = rate(&mut chat).expect("a rate");
+        assert!((rate - 100.0).abs() < 1e-9, "{rate}");
+    }
+
+    #[test]
     fn gives_no_rate_for_a_burst_too_short_to_measure() {
         let mut chat = Chat::running();
         chat.at(0).update(chunk("hello", "m1"));
@@ -2565,6 +2713,85 @@ mod prompt_context {
     }
 
     #[test]
+    fn a_sent_reply_keeps_its_pill_where_it_was_typed() {
+        const REPLY: &str = "sikemux://reply/m4#m4:t1.2";
+        const QUOTE: &str =
+            "**Teammates' messages:** they reach the lead as one letter once its turn ends.";
+        const WRITTEN: &str = "why do “Teammates' messages: they…” wait";
+        let sent = [
+            Chat::new()
+                .prompt(json!({
+                    "text": WRITTEN,
+                    "context": [{ "uri": REPLY, "title": "Earlier answer", "quote": QUOTE }],
+                }))
+                .rows(),
+            Chat::new()
+                .update(say(
+                    "user_message_chunk",
+                    &format!("{WRITTEN}{REPLY}\n<context ref=\"{REPLY}\">\n{QUOTE}\n</context>"),
+                ))
+                .rows(),
+        ];
+        for rows in sent {
+            let spans: Vec<_> = (rows[0].spans.iter())
+                .map(|span| (span.text.as_str(), span.chip.clone()))
+                .collect();
+            assert_eq!(
+                spans,
+                [
+                    ("why do ", None),
+                    (
+                        "“Teammates' messages: they…”",
+                        Some(SentChip {
+                            kind: SentChipKind::Reply,
+                            label: "Teammates' messages: they…".into(),
+                            carried: Some(REPLY.into()),
+                        })
+                    ),
+                    (" wait", None),
+                ]
+            );
+            assert_eq!(rows[0].context[0].quote.as_deref(), Some(QUOTE));
+        }
+    }
+
+    #[test]
+    fn a_call_reply_folds_to_clean_words_and_a_call_chip() {
+        const CALL: &str = "sikemux://call/question-b7de9e7a6be144c88d7a66300c01dc84";
+        const TITLE: &str = "Browser Profiles UI";
+        const WRITTEN: &str = "Yeah but there is no edit spaces section in side rail";
+        let body = format!(
+            "{TITLE}\nOn your call question-b7de9e7a6be144c88d7a66300c01dc84 \"{TITLE}\", which stays open."
+        );
+        let sent = [
+            Chat::new()
+                .prompt(json!({
+                    "text": WRITTEN,
+                    "context": [{ "uri": CALL, "title": TITLE }],
+                }))
+                .rows(),
+            Chat::new()
+                .update(say(
+                    "user_message_chunk",
+                    &format!("{WRITTEN}{CALL}\n<context ref=\"{CALL}\">\n{body}\n</context>"),
+                ))
+                .rows(),
+        ];
+        for rows in sent {
+            assert_eq!(rows[0].parts.len(), 1);
+            assert!(
+                matches!(&rows[0].parts[0], ChatPart::Text { text, .. } if text == WRITTEN),
+                "visible bubble text must not carry the call prefix: {:?}",
+                rows[0].parts
+            );
+            assert_eq!(
+                rows[0].context,
+                vec![SentContext::new(CALL.into(), TITLE.into())]
+            );
+        }
+    }
+
+    #[test]
     fn leaves_ordinary_text_alone() {
         assert_eq!(
             prompt::split_sent_context("### Heading\nnot a section"),
@@ -2662,6 +2889,36 @@ mod transcript {
         listed.turn_completed(Some("end_turn"));
         assert_eq!(texts(&listed.rows()), ["- one thing"]);
     }
+
+    /// @Reach on Antigravity said "\n\n-" between its tool calls and thoughts on
+    /// 22 Nov, with no message id, and each drew an empty bullet mid-turn.
+    #[test]
+    fn a_lone_dash_mid_turn_goes_when_the_next_part_opens() {
+        let said = |text: &str| json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": text } });
+        let mut chat = Chat::running();
+        chat.update(json!({ "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "ls", "kind": "execute", "status": "completed" }))
+            .update(said("\n\n-"));
+        chat.flush();
+        chat.update(json!({ "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": "Next, the OG card." } }))
+            .update(json!({ "sessionUpdate": "tool_call", "toolCallId": "t2", "title": "cp", "kind": "execute", "status": "in_progress" }));
+        let changes = chat.flush();
+        assert!(
+            changes.iter().any(
+                |change| matches!(change, ChatChange::Row { row, .. } if row.parts.len() == 3)
+            ),
+            "the client is sent the dash's row again without it: {changes:?}"
+        );
+        let rows = chat.rows();
+        let kinds: Vec<&str> = (rows.iter().flat_map(|row| &row.parts))
+            .map(|part| match part {
+                ChatPart::Text { .. } => "text",
+                ChatPart::Thought { .. } => "thought",
+                ChatPart::Tool { .. } => "tool",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, ["tool", "thought", "tool"]);
+    }
 }
 
 mod tool_labels {
@@ -2691,11 +2948,11 @@ mod tool_labels {
         );
         assert_eq!(kept.as_ref().map(|kept| &kept["index"]), Some(&json!(3)));
 
-        let (_, steps) = kept_while_running_and_once_finished(
-            "mcp__sikemux-tools__browser_act",
-            json!({ "steps": [{ "action": "click" }, { "action": "press" }] }),
+        let (_, drive) = kept_while_running_and_once_finished(
+            "mcp__sikemux-tools__browser_drive",
+            json!({ "script": "return browser.tabs()" }),
         );
-        assert_eq!(steps, Some(json!({ "steps": 2 })));
+        assert_eq!(drive, Some(json!({ "script": "return browser.tabs()" })));
     }
 
     #[test]
@@ -2837,12 +3094,12 @@ fn our_tools_show_paths_by_name_lists_joined_or_counted_and_waits_as_durations()
         json!({ "paths": ["/tmp/a.png", "/tmp/b.pdf"] }),
     );
     assert_eq!(upload.target, "a.png, b.pdf");
-    let act = row_of(
-        "mcp__sikemux-tools__browser_act",
+    let drive = row_of(
+        "mcp__sikemux-tools__browser_drive",
         None,
-        json!({ "steps": [{ "action": "click" }, { "action": "press" }] }),
+        json!({ "script": "return browser.tabs()" }),
     );
-    assert_eq!(act.target, "2-step sequence");
+    assert_eq!(drive.target, "return browser.tabs()");
     assert_eq!(
         row_of("mcp__sikemux-tools__browser_screenshot", None, json!({})).target,
         ""
@@ -2903,6 +3160,135 @@ fn a_plugins_tool_wears_its_plugin() {
 }
 
 #[test]
+fn bitbucket_and_sibling_plugin_tools_keep_targets_when_optional_args_are_omitted() {
+    let bb = |input: Value| row_of("mcp__sikemux-tools__bitbucket", Some("other"), input);
+
+    let pulls = bb(json!({ "action": "pulls" }));
+    assert_eq!(
+        (
+            pulls.verb.as_deref(),
+            pulls.target.as_str(),
+            pulls.detail.as_deref(),
+            pulls.plugin.as_deref()
+        ),
+        (
+            Some("list"),
+            "pull requests",
+            None,
+            Some("sikemux.bitbucket")
+        )
+    );
+
+    let named_pulls = bb(json!({ "action": "pulls", "name": "api", "state": "open" }));
+    assert_eq!(
+        (named_pulls.target.as_str(), named_pulls.detail.as_deref()),
+        ("api pull requests", Some("open"))
+    );
+
+    let diff = bb(json!({ "action": "pull_files", "number": 123 }));
+    assert_eq!(
+        (
+            diff.verb.as_deref(),
+            diff.target.as_str(),
+            diff.plugin.as_deref()
+        ),
+        (Some("diff"), "PR #123", Some("sikemux.bitbucket"))
+    );
+
+    let named_diff = bb(json!({
+        "action": "pull_files",
+        "name": "api",
+        "number": 123,
+        "paths": ["src/main.rs"]
+    }));
+    assert_eq!(
+        (named_diff.target.as_str(), named_diff.detail.as_deref()),
+        ("api#123", Some("main.rs"))
+    );
+
+    let pipelines = bb(json!({ "action": "pipelines", "branch": "main" }));
+    assert_eq!(
+        (
+            pipelines.verb.as_deref(),
+            pipelines.target.as_str(),
+            pipelines.detail.as_deref()
+        ),
+        (Some("list"), "pipelines", Some("main"))
+    );
+
+    assert_eq!(
+        bb(json!({ "action": "pull", "number": 42 })).target,
+        "PR #42"
+    );
+    assert_eq!(
+        bb(json!({ "action": "comments", "number": 42 })).target,
+        "comments on #42"
+    );
+    assert_eq!(
+        bb(json!({ "action": "comment", "number": 42, "body": "LGTM" })).target,
+        "on #42"
+    );
+    assert_eq!(bb(json!({ "action": "issues" })).target, "issues");
+    assert_eq!(
+        bb(json!({ "action": "review", "number": 42, "event": "APPROVE" })).target,
+        "PR #42"
+    );
+    assert_eq!(
+        bb(json!({ "action": "edit_pull", "number": 42 })).target,
+        "PR #42"
+    );
+    assert_eq!(
+        bb(json!({ "action": "merge", "number": 42, "sha": "abc" })).target,
+        "PR #42"
+    );
+    assert_eq!(
+        bb(json!({ "action": "decline", "number": 42, "state": "closed" })).target,
+        "PR #42"
+    );
+    assert_eq!(
+        bb(json!({ "action": "issue_state", "number": 7, "state": "closed" })).target,
+        "issue #7 to closed"
+    );
+
+    assert_eq!(
+        row_of(
+            "mcp__sikemux-tools__signoz",
+            Some("other"),
+            json!({ "action": "fields" }),
+        )
+        .target,
+        "all fields"
+    );
+    assert_eq!(
+        row_of(
+            "mcp__sikemux-tools__gitlab",
+            Some("other"),
+            json!({ "action": "mr_files", "number": 9 }),
+        )
+        .target,
+        "MR !9"
+    );
+    assert_eq!(
+        row_of(
+            "mcp__sikemux-tools__forgejo",
+            Some("other"),
+            json!({ "action": "pulls" }),
+        )
+        .target,
+        "pull requests"
+    );
+    assert_eq!(
+        row_of(
+            "mcp__sikemux-tools__slack",
+            Some("other"),
+            json!({ "action": "thread" }),
+        )
+        .target,
+        "thread"
+    );
+}
+
+#[test]
 fn a_row_opens_the_file_the_call_reported_or_the_one_its_title_names() {
     let reported = |path: &str| {
         let raw = json!({ "toolCallId": "t1", "title": "Read", "locations": [{ "path": path, "line": 12 }] });
@@ -2948,6 +3334,168 @@ fn an_answer_followed_by_a_wait_and_a_short_message_stays_out_of_the_fold() {
     );
 }
 
+/// @Saikawa's turn on 24 Nov: thinking, one message to the agent that asked, and a closing dash.
+#[test]
+fn a_turn_that_ends_on_a_message_to_another_agent_folds_around_it() {
+    let turn = |sends: &[&str], stop: &str| {
+        let mut chat = Chat::running();
+        chat.update(say(
+            "agent_thought_chunk",
+            "Here's the character count check for the draft: ",
+        ))
+        .update(say(
+            "agent_thought_chunk",
+            "Ranking focuses on performance and cost.",
+        ));
+        for (index, text) in sends.iter().enumerate() {
+            let id = format!("call_{index}");
+            let input = json!({ "text": text, "to": "agent-d05bd3a205564860ac6acba8dd6763df", "toolSummary": "Send ranking" });
+            chat.update(json!({ "sessionUpdate": "tool_call", "toolCallId": id, "name": "mcp_sikemux-tools_agent_send", "title": "mcp__sikemux-tools__agent_send", "kind": "other", "status": "in_progress", "args": input, "rawInput": input }))
+                .update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": id, "name": "mcp_sikemux-tools_agent_send", "title": "mcp__sikemux-tools__agent_send", "status": "completed", "args": input, "rawInput": input }))
+                .update(say("agent_thought_chunk", "Sent."));
+        }
+        chat.update(say("agent_message_chunk", "-"))
+            .turn_completed(Some(stop));
+        chat.rows()
+    };
+    let view = |rows: &[ChatMessage]| -> Vec<String> {
+        rows.iter()
+            .flat_map(|row| {
+                (row.parts.iter().enumerate()).filter(|(at, _)| {
+                    (row.fold.as_ref()).is_none_or(|fold| fold.shown.contains(&(*at as u64)))
+                })
+            })
+            .map(|(_, part)| match part {
+                ChatPart::Thought { .. } => "thought".into(),
+                ChatPart::Tool { sent, .. } => serde_json::to_string(sent).unwrap(),
+                other => panic!("unexpected part {other:?}"),
+            })
+            .collect()
+    };
+    let shown = view(&turn(
+        &["Ranking:\n1. Leading-edge quad", "Told Mira"],
+        "end_turn",
+    ));
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    assert!(shown[0].contains("Leading-edge quad"), "{shown:?}");
+    assert!(shown[1].contains("Told Mira"), "{shown:?}");
+    let fold = turn(&["Ranking"], "end_turn")[0].fold.clone();
+    assert_eq!(fold.map(|fold| (fold.calls, fold.thought)), Some((0, true)));
+
+    assert_eq!(view(&turn(&[], "end_turn")), Vec::<String>::new());
+    assert_eq!(view(&turn(&[], "cancelled")), ["thought"]);
+}
+
+#[test]
+fn worker_page_notices_are_ignored_in_parent_transcript() {
+    let legacy_worker_page = json!({
+        "sessionUpdate": "agent_notice",
+        "severity": "info",
+        "title": "Page shown",
+        "workerPage": {
+            "id": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+            "title": "Per-Project IA Review: Playbook vs Project Home",
+            "agentId": "agent-hannes",
+            "name": "Hannes",
+        },
+    });
+    let mut chat = Chat::new();
+    chat.prompt(json!({ "text": "check the IA review", "paths": [] }))
+        .turn_started()
+        .update(legacy_worker_page.clone())
+        .update(chunk("Asked @Hannes.", "m1"))
+        .turn_completed(Some("end_turn"))
+        .update(legacy_worker_page);
+
+    let notices: Vec<String> = chat
+        .rows()
+        .iter()
+        .flat_map(|row| &row.parts)
+        .filter_map(|part| match part {
+            ChatPart::AgentNotice { notice, .. } => Some(notice.title.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        notices.is_empty(),
+        "legacy workerPage notices must not render: {notices:?}"
+    );
+}
+
+/// A client's copy of the rows after `changes`.
+fn take(held: &mut Vec<Value>, changes: &[ChatChange]) {
+    let at = |held: &[Value], id: &str| held.iter().position(|row| row["id"] == id);
+    for change in changes {
+        match change {
+            ChatChange::Row { row, .. } => match at(held, &row.id) {
+                Some(at) => held[at] = json!(row),
+                None => held.push(json!(row)),
+            },
+            ChatChange::Set { row, set, .. } => {
+                let at = at(held, row).expect("a held row");
+                for (field, value) in set.as_object().expect("fields") {
+                    held[at][field] = value.clone();
+                }
+            }
+            ChatChange::Part { row, part, .. } => {
+                let at = at(held, row).expect("a held row");
+                let parts = held[at]["parts"].as_array_mut().expect("parts");
+                match parts.iter().position(|held| held["id"] == part.id()) {
+                    Some(at) => parts[at] = json!(part),
+                    None => parts.push(json!(part)),
+                }
+            }
+            ChatChange::Text { .. } => panic!("the test writes no text on to a part"),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn a_page_shown_again_keeps_one_card_where_it_was_last_shown() {
+    let page = "5dc71c02819c4ba09f523e337eb87c0b";
+    let lead_shows = |chat: &mut Chat, call: &str| {
+        let shown = json!({ "page": { "id": page, "title": "Should we use BAML?" } });
+        chat.update(json!({ "sessionUpdate": "tool_call", "toolCallId": call, "title": "mcp__sikemux-tools__page_show", "status": "in_progress" }))
+            .update(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": call,
+                "status": "completed",
+                "rawOutput": shown.to_string(),
+            }));
+    };
+    let cards = |rows: &[Value]| -> Vec<String> {
+        (rows.iter())
+            .flat_map(|row| row["parts"].as_array().into_iter().flatten())
+            .filter(|part| !part["page"].is_null())
+            .map(|part| part["id"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+    let mut chat = Chat::new();
+    let mut held = Vec::new();
+    let mut seen = Vec::new();
+    chat.prompt(json!({ "text": "should we use it?", "paths": [] }));
+    for (turn, call) in ["page-1", "page-2"].into_iter().enumerate() {
+        chat.turn_started();
+        lead_shows(&mut chat, call);
+        chat.update(chunk("Here it is.", &format!("told-{turn}")))
+            .turn_completed(Some("end_turn"));
+        take(&mut held, &chat.flush());
+        seen.push(cards(&held));
+    }
+    for cards in &seen {
+        assert_eq!(cards.len(), 1, "{seen:?}");
+    }
+    assert!(
+        seen.is_sorted_by(|before, after| before != after),
+        "{seen:?}"
+    );
+    let rows: Vec<Value> = chat.rows().iter().map(|row| json!(row)).collect();
+    let parts =
+        |rows: &[Value]| -> Vec<Value> { rows.iter().map(|row| row["parts"].clone()).collect() };
+    assert_eq!(parts(&held), parts(&rows));
+}
+
 #[test]
 fn pages_shown_during_a_turn_stay_out_of_its_fold() {
     let page = json!({ "id": "0123456789abcdef0123456789abcdef", "title": "Revenue" });
@@ -2962,12 +3510,6 @@ fn pages_shown_during_a_turn_stay_out_of_its_fold() {
             "status": "completed",
             "rawOutput": json!({ "page": page, "note": "shown" }).to_string(),
         }))
-        .update(crate::update::worker_page_notice(WorkerPage {
-            id: "fedcba9876543210fedcba9876543210".into(),
-            title: "Segmented switch: darker fills".into(),
-            agent_id: "agent-ogami".into(),
-            name: "Ogami".into(),
-        }))
         .update(json!({ "sessionUpdate": "tool_call", "toolCallId": "send-1", "title": "agent_send", "status": "in_progress" }))
         .update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "send-1", "status": "completed" }))
         .update(chunk("The gap above the tabs is 5 pt.", "m1"))
@@ -2981,18 +3523,59 @@ fn pages_shown_during_a_turn_stay_out_of_its_fold() {
     let mut pages = Vec::new();
     for (row, fold) in folded {
         for at in &fold.shown {
-            match &row.parts[*at as usize] {
-                ChatPart::Tool {
-                    page: Some(page), ..
-                } => pages.push(page.title.clone()),
-                ChatPart::AgentNotice { notice, .. } => {
-                    pages.extend(notice.worker_page.as_ref().map(|page| page.title.clone()))
-                }
-                _ => {}
+            if let ChatPart::Tool {
+                page: Some(page), ..
+            } = &row.parts[*at as usize]
+            {
+                pages.push(page.title.clone());
             }
         }
     }
-    assert_eq!(pages, vec!["Revenue", "Segmented switch: darker fills"]);
+    assert_eq!(pages, vec!["Revenue"]);
+}
+
+#[test]
+fn a_sign_in_card_stays_in_view_where_it_was_last_asked() {
+    let ask = |id: &str| {
+        crate::update::sign_in_notice(sikemux_view::chat::SignInCard {
+            id: id.into(),
+            agent_id: "agent-lead".into(),
+            name: "Chief".into(),
+            why: "push the update".into(),
+            connectors: vec![sikemux_view::chat::SignInConnector {
+                id: "sikemux.aws".into(),
+                name: "AWS".into(),
+                state: sikemux_view::chat::SignInState::Waiting,
+            }],
+            harnesses: Vec::new(),
+            skipped: false,
+        })
+    };
+    let in_view = |chat: &mut Chat| -> Vec<String> {
+        (chat.rows().iter())
+            .flat_map(|row| {
+                (row.parts.iter().enumerate()).filter(|(at, _)| {
+                    (row.fold.as_ref()).is_none_or(|fold| fold.shown.contains(&(*at as u64)))
+                })
+            })
+            .filter_map(|(_, part)| match part {
+                ChatPart::AgentNotice { notice, .. } => {
+                    notice.sign_in.as_ref().map(|card| card.id.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let mut chat = Chat::new();
+    for (turn, card) in ["first", "second"].into_iter().enumerate() {
+        chat.prompt(json!({ "text": "push it", "paths": [] }))
+            .turn_started()
+            .update(say("agent_thought_chunk", "AWS signed out."))
+            .update(ask(card))
+            .update(chunk("Waiting on you.", &format!("m{turn}")))
+            .turn_completed(Some("end_turn"));
+        assert_eq!(in_view(&mut chat), [card]);
+    }
 }
 
 mod window {
@@ -3286,4 +3869,497 @@ fn a_decision_held_for_a_turn_that_fails_goes_under_its_reply() {
         "{:?}",
         last.parts
     );
+}
+
+#[test]
+fn keeps_streaming_markdown_doc_warm_across_mid_turn_notices_until_tool_or_end() {
+    let mut chat = Chat::running();
+    chat.update(chunk("First paragraph.\n\n", "m1"));
+    let _ = chat.flush();
+    assert!(
+        chat.fold.main.rows[0].sides[0].doc.is_some(),
+        "initial streaming text opens a markdown doc"
+    );
+
+    chat.update(json!({
+        "sessionUpdate": "async_task_spawned",
+        "asyncTaskId": "task-1",
+        "name": "cargo test",
+        "taskType": "shell",
+        "description": "Run tests",
+        "canStop": true,
+    }));
+    chat.update(json!({
+        "sessionUpdate": "async_task_state_update",
+        "asyncTaskId": "task-1",
+        "state": "completed",
+    }));
+    let _ = chat.flush();
+    assert!(matches!(
+        chat.fold.main.rows[0].msg.parts.last(),
+        Some(ChatPart::Tasks { .. })
+    ));
+    assert!(
+        chat.fold.main.rows[0].sides[0].doc.is_some(),
+        "side.doc must stay warm across trailing Tasks part"
+    );
+
+    chat.update(update::overruled_notice(
+        "Overruled",
+        OverruledDecision {
+            project: "/p".into(),
+            goal: Some(1),
+            decision: 2,
+            text: "Test decision".into(),
+            rule: None,
+            org: None,
+            waiting: false,
+            undone: false,
+            still_kept: false,
+            stopped_auto: false,
+        },
+    ));
+    let _ = chat.flush();
+    assert!(matches!(
+        chat.fold.main.rows[0].msg.parts.last(),
+        Some(ChatPart::AgentNotice { .. })
+    ));
+    assert!(
+        chat.fold.main.rows[0].sides[0].doc.is_some(),
+        "side.doc must stay warm across trailing AgentNotice part"
+    );
+
+    chat.update(chunk("Second paragraph.", "m1"));
+    let changes = chat.flush();
+    assert!(
+        chat.fold.main.rows[0].sides[0].doc.is_some(),
+        "side.doc must remain warm after streaming past trailing notices"
+    );
+    let md_patches: Vec<&Value> = changes
+        .iter()
+        .filter_map(|change| match change {
+            ChatChange::Text { md: Some(md), .. } => Some(md),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(md_patches.len(), 1, "expected one incremental md patch");
+    let patch_json = serde_json::to_string(md_patches[0]).expect("serialize patch");
+    assert!(
+        patch_json.contains("Second paragraph."),
+        "patch should include newly streamed text: {patch_json}"
+    );
+    assert!(
+        !patch_json.contains("First paragraph."),
+        "incremental stream past notice must not re-parse and rebroadcast earlier paragraphs: {patch_json}"
+    );
+
+    chat.update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "tool-1",
+        "title": "Read file",
+        "status": "in_progress",
+    }));
+    let _ = chat.flush();
+    assert!(
+        chat.fold.main.rows[0].sides[0].doc.is_none(),
+        "side.doc should drop once a Tool part starts"
+    );
+
+    let mut ending = Chat::running();
+    ending.update(chunk("Short answer.", "m2"));
+    let _ = ending.flush();
+    assert!(ending.fold.main.rows[0].sides[0].doc.is_some());
+    ending.turn_completed(Some("end_turn"));
+    let _ = ending.flush();
+    assert!(
+        ending.fold.main.rows[0].sides[0].doc.is_none(),
+        "side.doc should drop once ended_at is set"
+    );
+}
+
+#[test]
+fn consecutive_silent_wakes_fold_into_one_team_run_with_clean_preview() {
+    let mut chat = Chat::new();
+    let mut at = 1_795_487_800_000u64;
+    let mut tick = |chat: &mut Chat| {
+        at += 1_000;
+        chat.at(at);
+    };
+    let calm_wake = |line: &str| {
+        json!({
+            "paths": [],
+            "text": format!(
+                "<agent-message from=\"Sikemux\" agent-id=\"sikemux\" cli=\"sikemux\" note=\"Sent by Sikemux itself about agents you started, not by the person or another agent.\">\n{CALM_HEADING}\n{line}\n</agent-message>"
+            )
+        })
+    };
+
+    tick(&mut chat);
+    chat.prompt(json!({ "text": "Keep an eye on @Kei." }))
+        .turn_started()
+        .update(chunk("-", "a0"))
+        .turn_completed(Some("end_turn"));
+    chat.flush();
+    assert!(
+        chat.fold.main.rows[1].msg.team.is_none(),
+        "a silent reply to the person never opens a team fold"
+    );
+
+    tick(&mut chat);
+    chat.prompt(calm_wake(
+        "- @Kei: Landed \"First commit\" on main and origin/main.",
+    ))
+    .turn_started()
+    .update(chunk("-", "a1"))
+    .turn_completed(Some("end_turn"));
+    chat.flush();
+
+    tick(&mut chat);
+    chat.prompt(calm_wake(
+        "- @Kei: Landed \"Second commit\" on main and origin/main.",
+    ))
+    .turn_started()
+    .update(json!({
+        "sessionUpdate": "agent_thought_chunk",
+        "messageId": "a2",
+        "content": { "type": "text", "text": "Still working, staying quiet." }
+    }))
+    .update(chunk("-", "a2"))
+    .turn_completed(Some("end_turn"));
+    chat.flush();
+
+    let run_rows = &chat.fold.main.rows[2..6];
+    let run_id = run_rows[0]
+        .msg
+        .team
+        .as_ref()
+        .expect("first wake starts team run")
+        .id
+        .clone();
+    for (offset, row) in run_rows.iter().enumerate() {
+        let team = row
+            .msg
+            .team
+            .as_ref()
+            .unwrap_or_else(|| panic!("row {offset} should stay inside the team run"));
+        assert_eq!(team.id, run_id);
+        assert!(team.shown.is_empty());
+        if offset + 1 < run_rows.len() {
+            assert!(team.line.is_none());
+        }
+    }
+    let line = run_rows
+        .last()
+        .and_then(|row| row.msg.team.as_ref())
+        .and_then(|team| team.line.as_ref())
+        .expect("last absorbed row carries TeamLine");
+    assert_eq!(line.messages, 2);
+    let latest = line.latest.as_ref().expect("latest update");
+    assert_eq!(latest.name, "Sikemux");
+    assert_eq!(
+        latest.text,
+        "@Kei: Landed \"Second commit\" on main and origin/main."
+    );
+    assert!(!latest
+        .text
+        .contains("How turns of agents you started ended"));
+
+    tick(&mut chat);
+    chat.prompt(calm_wake("- @Kei: finished its turn: \"All green.\""))
+        .turn_started()
+        .update(chunk("Closing @Kei now.", "a3"))
+        .turn_completed(Some("end_turn"));
+    chat.flush();
+
+    assert_eq!(
+        chat.fold.main.rows[6]
+            .msg
+            .team
+            .as_ref()
+            .map(|team| team.id.as_str()),
+        Some(run_id.as_str())
+    );
+    assert_eq!(
+        chat.fold.main.rows[6]
+            .msg
+            .team
+            .as_ref()
+            .and_then(|team| team.line.as_ref())
+            .map(|line| line.messages),
+        Some(3)
+    );
+    assert!(
+        chat.fold.main.rows[7].msg.team.is_none(),
+        "an assistant row that actually speaks ends the team run"
+    );
+}
+
+struct StubAgents {
+    known: Vec<(String, String)>,
+}
+
+impl AgentBook for StubAgents {
+    fn called(&self, named: &str) -> Option<(String, String)> {
+        self.known
+            .iter()
+            .find(|(id, name)| id == named || name.eq_ignore_ascii_case(named))
+            .cloned()
+    }
+
+    fn hired(&self, _task: &str) -> Option<(String, String)> {
+        None
+    }
+
+    fn model(&self, _agent_id: &str) -> Option<String> {
+        None
+    }
+
+    fn mention(&self, name: &str) -> Option<sikemux_view::chat::NamedAgent> {
+        let (agent_id, canonical) = self.called(name)?;
+        Some(sikemux_view::chat::NamedAgent {
+            agent_id,
+            name: canonical,
+            cli: Some("antigravity".into()),
+            face: None,
+        })
+    }
+}
+
+fn folded_tools(chat: &mut Chat) -> Vec<ToolCall> {
+    chat.rows()
+        .into_iter()
+        .flat_map(|row| row.parts)
+        .filter_map(|part| match part {
+            ChatPart::Tool { tool, .. } => Some(tool),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn agent_tools_resolve_pills_across_aliases_gateway_calls_and_settled_outputs() {
+    let book: Agents = std::sync::Arc::new(StubAgents {
+        known: vec![
+            ("agent-sho".into(), "Sho".into()),
+            ("agent-toyohiro".into(), "Toyohiro".into()),
+            ("agent-marketer".into(), "Marketer".into()),
+        ],
+    });
+
+    // Direct MCP and unwrapped/wrapped gateway calls with agentId/agentIds aliases while in_progress.
+    let mut live = Chat::running();
+    live.fold.know_agents(book.clone());
+    live.update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "read-direct",
+        "title": "mcp__sikemux-tools__agent_read",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": { "agentId": "agent-sho" }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "read-gateway",
+        "name": "mcp_sikemux-tools_call",
+        "title": "Run mcp_sikemux-tools_call",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": { "name": "agent_read", "arguments": { "agentId": "agent-toyohiro" } }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "close-ids",
+        "title": "mcp__sikemux-tools__agent_close",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": { "agentIds": ["agent-sho", "agent-toyohiro"] }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "send-alias",
+        "title": "mcp__sikemux-tools__agent_send",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": { "recipient": "agent-sho", "message": "Check status" }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "stop-alias",
+        "title": "mcp__sikemux-tools__agent_stop",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": { "agentIds": ["agent-sho"] }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "wait-alias",
+        "title": "mcp__sikemux-tools__agent_wait",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": { "agentIds": ["agent-sho", "agent-toyohiro"], "until": "done" }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "account-alias",
+        "title": "mcp__sikemux-tools__agent_account",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": { "agentIds": ["agent-sho"], "account": "work" }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "hire-direct",
+        "title": "mcp__sikemux-tools__agent_hire",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": { "agentId": "agent-marketer", "name": "Marketer", "role": "Growth" }
+    }));
+
+    let tools = folded_tools(&mut live);
+    let by_id = |id: &str| {
+        tools
+            .iter()
+            .find(|tool| tool.tool_call_id == id)
+            .unwrap_or_else(|| panic!("missing tool {id}"))
+    };
+
+    assert_eq!(by_id("read-direct").row.verb.as_deref(), Some("read"));
+    assert_eq!(by_id("read-direct").row.target, "@Sho");
+    assert_eq!(by_id("read-direct").row.agents, vec!["agent-sho"]);
+
+    assert_eq!(by_id("read-gateway").row.verb.as_deref(), Some("read"));
+    assert_eq!(by_id("read-gateway").row.target, "@Toyohiro");
+    assert_eq!(by_id("read-gateway").row.agents, vec!["agent-toyohiro"]);
+
+    assert_eq!(by_id("close-ids").row.target, "@Sho, @Toyohiro");
+    assert_eq!(
+        by_id("close-ids").row.agents,
+        vec!["agent-sho", "agent-toyohiro"]
+    );
+
+    assert_eq!(by_id("send-alias").row.target, "@Sho");
+    assert_eq!(by_id("send-alias").row.agents, vec!["agent-sho"]);
+    assert_eq!(
+        by_id("send-alias").row.detail.as_deref(),
+        Some("Check status")
+    );
+
+    assert_eq!(by_id("stop-alias").row.target, "@Sho");
+    assert_eq!(by_id("stop-alias").row.agents, vec!["agent-sho"]);
+
+    assert_eq!(by_id("wait-alias").row.target, "@Sho, @Toyohiro");
+    assert_eq!(
+        by_id("wait-alias").row.agents,
+        vec!["agent-sho", "agent-toyohiro"]
+    );
+
+    assert_eq!(by_id("account-alias").row.target, "@Sho");
+    assert_eq!(by_id("account-alias").row.agents, vec!["agent-sho"]);
+
+    assert_eq!(by_id("hire-direct").row.target, "@Marketer");
+    assert_eq!(by_id("hire-direct").row.agents, vec!["agent-marketer"]);
+    assert_eq!(by_id("hire-direct").row.detail.as_deref(), Some("Growth"));
+
+    let named_ids: Vec<String> = live
+        .rows()
+        .into_iter()
+        .flat_map(|row| row.named)
+        .map(|agent| agent.agent_id)
+        .collect();
+    assert!(named_ids.contains(&"agent-sho".to_owned()), "{named_ids:?}");
+    assert!(
+        named_ids.contains(&"agent-toyohiro".to_owned()),
+        "{named_ids:?}"
+    );
+    assert!(
+        named_ids.contains(&"agent-marketer".to_owned()),
+        "{named_ids:?}"
+    );
+
+    // Settled outputs resolve pills even without an AgentBook (e.g., closed/evicted agents).
+    let mut settled = Chat::running();
+    settled
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "read-out",
+            "title": "mcp__sikemux-tools__agent_read",
+            "kind": "other",
+            "status": "in_progress",
+            "rawInput": { "agentId": "agent-sho" }
+        }))
+        .update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "read-out",
+            "status": "completed",
+            "rawOutput": "{\"name\":\"@Sho\",\"agentId\":\"agent-sho\",\"turns\":[]}"
+        }))
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "close-out",
+            "title": "mcp__sikemux-tools__agent_close",
+            "kind": "other",
+            "status": "in_progress",
+            "rawInput": { "agentIds": ["agent-sho", "agent-toyohiro"] }
+        }))
+        .update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "close-out",
+            "status": "completed",
+            "rawOutput": "{\"closed\":[\"@Sho\",\"@Toyohiro\"]}"
+        }))
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "spawn-out",
+            "title": "mcp__sikemux-tools__agent_spawn",
+            "kind": "other",
+            "status": "in_progress",
+            "rawInput": { "title": "Fix pills", "cli": "antigravity" }
+        }))
+        .update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "spawn-out",
+            "status": "completed",
+            "rawOutput": "{\"name\":\"@Sho\",\"agentId\":\"agent-sho\",\"model\":\"gemini-4-neon\"}"
+        }))
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "send-out",
+            "title": "mcp__sikemux-tools__agent_send",
+            "kind": "other",
+            "status": "in_progress",
+            "rawInput": { "agentId": "agent-toyohiro", "text": "Update?" }
+        }))
+        .update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "send-out",
+            "status": "completed",
+            "rawOutput": "{\"to\":\"@Toyohiro\",\"agentId\":\"agent-toyohiro\"}"
+        }));
+
+    let tools = folded_tools(&mut settled);
+    let by_id = |id: &str| {
+        tools
+            .iter()
+            .find(|tool| tool.tool_call_id == id)
+            .unwrap_or_else(|| panic!("missing tool {id}"))
+    };
+
+    assert_eq!(by_id("read-out").row.target, "@Sho");
+    assert_eq!(by_id("read-out").row.agents, vec!["agent-sho"]);
+
+    assert_eq!(by_id("close-out").row.target, "@Sho, @Toyohiro");
+    assert_eq!(
+        by_id("close-out").row.agents,
+        vec!["agent-sho", "agent-toyohiro"]
+    );
+
+    assert_eq!(by_id("spawn-out").row.target, "@Sho");
+    assert_eq!(by_id("spawn-out").row.agents, vec!["agent-sho"]);
+    assert_eq!(
+        by_id("spawn-out").row.model.as_deref(),
+        Some("gemini-4-neon")
+    );
+
+    assert_eq!(by_id("send-out").row.target, "@Toyohiro");
+    assert_eq!(by_id("send-out").row.agents, vec!["agent-toyohiro"]);
 }

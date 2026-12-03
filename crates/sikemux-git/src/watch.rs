@@ -8,7 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+#[cfg(any(not(target_os = "macos"), test))]
+use notify::{Event, EventKind};
+#[cfg(not(target_os = "macos"))]
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use sikemux_process::sync::Locked;
 
 /// The longest repository path a client may name.
@@ -53,38 +56,44 @@ pub fn repo_key(repo: &str) -> Result<String, String> {
 /// Folders of build output, dependencies and caches, whose churn nobody wants
 /// to hear of and which the file palette never lists.
 pub fn should_skip_dir(name: &str) -> bool {
-    matches!(
-        name,
-        // dependency / package managers
-        "node_modules" | "bower_components" | "vendor"
-        | ".pnpm-store" | ".yarn" | ".npm" | ".pnpm" | ".bun" | ".deno"
-        // VCS
-        | ".git" | ".hg" | ".svn"
-        // build outputs (js / rust / generic)
-        | "target" | "dist" | "build" | "out" | "_build"
-        | ".next" | ".nuxt" | ".svelte-kit" | ".vercel" | ".turbo" | ".astro"
-        | ".output"
-        // caches (js / generic)
-        | ".cache" | ".parcel-cache" | ".eslintcache" | ".vite"
-        | "coverage" | ".nyc_output"
-        // go
-        | ".gocache" | ".go-cache" | "gocache" | "go-build"
-        // rust
-        | ".cargo" | ".rustup"
-        // python
-        | ".venv" | "venv" | ".env_venv" | "__pycache__"
-        | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" | ".tox"
-        // jvm / scala
-        | ".gradle" | ".m2" | ".bloop" | ".metals" | ".bsp"
-        // infra / cloud
-        | ".terraform" | ".serverless" | ".firebase" | ".vagrant"
-        // ios / xcode
-        | "Pods" | "Carthage" | "DerivedData" | "xcuserdata"
-        // editor / OS junk
-        | ".idea" | ".vscode-test" | ".DS_Store"
-        // cmake / clion
-        | "cmake-build-debug" | "cmake-build-release"
-    )
+    name.starts_with(".gemini")
+        || matches!(
+            name,
+            // dependency / package managers
+            "node_modules" | "bower_components" | "vendor"
+            | ".pnpm-store" | ".yarn" | ".npm" | ".pnpm" | ".bun" | ".deno"
+            // VCS
+            | ".git" | ".hg" | ".svn"
+            // build outputs (js / rust / swift / generic)
+            | "target" | "dist" | "build" | ".build" | "out" | "_build"
+            | ".next" | ".nuxt" | ".svelte-kit" | ".vercel" | ".turbo" | ".astro"
+            | ".output"
+            // caches (js / generic)
+            | ".cache" | ".parcel-cache" | ".eslintcache" | ".vite"
+            | "coverage" | ".nyc_output"
+            // go
+            | ".gocache" | ".go-cache" | "gocache" | "go-build"
+            // rust
+            | ".cargo" | ".rustup"
+            // python
+            | ".venv" | "venv" | ".env_venv" | "__pycache__"
+            | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" | ".tox"
+            // jvm / scala
+            | ".gradle" | ".m2" | ".bloop" | ".metals" | ".bsp"
+            // infra / cloud
+            | ".terraform" | ".serverless" | ".firebase" | ".vagrant"
+            // ios / xcode
+            | "Pods" | "Carthage" | "DerivedData" | "xcuserdata"
+            // editor / OS / home / agent state
+            | ".idea" | ".vscode-test" | ".DS_Store"
+            | "Library" | ".Trash" | ".local" | ".config"
+            | ".claude" | ".codex" | ".cursor" | ".amp" | ".antigravity"
+            | ".docker" | ".orbstack" | ".colima" | ".lima"
+            | ".nvm" | ".pyenv" | ".rbenv" | ".asdf" | ".mise" | ".volta"
+            | ".zsh_sessions"
+            // cmake / clion
+            | "cmake-build-debug" | "cmake-build-release"
+        )
 }
 
 /// Each watched repo's latest change number, and for its last few changes the
@@ -112,11 +121,38 @@ fn generations() -> MutexGuard<'static, Generations> {
     G.get_or_init(Mutex::default).locked()
 }
 
+fn covering_watcher<'a>(
+    generations: &'a Generations,
+    repo_key: &str,
+) -> Option<(&'a RepoChanges, Option<String>)> {
+    if let Some(repo) = generations.repos.get(repo_key) {
+        return Some((repo, None));
+    }
+    let target = Path::new(repo_key);
+    let mut ancestor = target.parent();
+    while let Some(parent) = ancestor {
+        if let Some(parent_str) = parent.to_str() {
+            if let Some(repo) = generations.repos.get(parent_str) {
+                let rel = target.strip_prefix(parent).ok()?;
+                let mut parts = Vec::new();
+                for component in rel.components() {
+                    let name = component.as_os_str().to_str()?;
+                    if should_skip_dir(name) {
+                        return None;
+                    }
+                    parts.push(name);
+                }
+                return Some((repo, Some(parts.join("/"))));
+            }
+        }
+        ancestor = parent.parent();
+    }
+    None
+}
+
 pub fn scan_generation(repo_key: &str) -> Option<u64> {
-    generations()
-        .repos
-        .get(repo_key)
-        .map(|repo| repo.generation)
+    let generations = generations();
+    covering_watcher(&generations, repo_key).map(|(repo, _)| repo.generation)
 }
 
 /// Every path the watcher saw move after change `since`, up to the latest;
@@ -124,21 +160,48 @@ pub fn scan_generation(repo_key: &str) -> Option<u64> {
 /// remembered.
 pub fn changed_paths_since(repo_key: &str, since: u64) -> Option<Vec<String>> {
     let generations = generations();
-    let repo = generations.repos.get(repo_key)?;
+    let (repo, prefix) = covering_watcher(&generations, repo_key)?;
     if since < repo.forgotten || since > repo.generation {
+        return None;
+    }
+    if since == repo.generation {
+        return Some(Vec::new());
+    }
+    let known = (repo.forgotten > 0 && since == repo.forgotten)
+        || repo.recent.iter().any(|(at, _)| *at == since);
+    if !known {
         return None;
     }
     let mut paths: Vec<String> = Vec::new();
     for (_, changed) in repo.recent.iter().filter(|(at, _)| *at > since) {
-        paths.extend(changed.as_ref()?.iter().cloned());
+        let changed = changed.as_ref()?;
+        match &prefix {
+            None => paths.extend(changed.iter().cloned()),
+            Some(prefix) => {
+                for path in changed.iter() {
+                    if path == prefix
+                        || prefix
+                            .strip_prefix(path.as_str())
+                            .is_some_and(|rest| rest.starts_with('/'))
+                    {
+                        return None;
+                    }
+                    if let Some(rest) = path
+                        .strip_prefix(prefix.as_str())
+                        .and_then(|rest| rest.strip_prefix('/'))
+                    {
+                        paths.push(rest.to_owned());
+                    }
+                }
+            }
+        }
     }
     paths.sort_unstable();
     paths.dedup();
     Some(paths)
 }
 
-fn bump(repo_key: &str, paths: Option<&[String]>) {
-    let mut generations = generations();
+fn bump_locked(generations: &mut Generations, repo_key: &str, paths: Option<&[String]>) {
     generations.last += 1;
     let generation = generations.last;
     let repo = generations.repos.entry(repo_key.to_string()).or_default();
@@ -151,11 +214,40 @@ fn bump(repo_key: &str, paths: Option<&[String]>) {
     repo.recent.push_back((generation, paths.map(Arc::from)));
 }
 
+fn bump(repo_key: &str, paths: Option<&[String]>) {
+    let mut generations = generations();
+    bump_locked(&mut generations, repo_key, paths);
+}
+
 /// A change the core made itself, counted now so the next read sees it
 /// rather than waiting for the watcher to report it.
 pub fn note_own_change(repo_key: &str, paths: Option<&[String]>) {
-    if scan_generation(repo_key).is_some() {
-        bump(repo_key, paths);
+    let mut generations = generations();
+    let target = Path::new(repo_key);
+    let affected: Vec<(String, Option<Vec<String>>)> = generations
+        .repos
+        .keys()
+        .filter_map(|watched| {
+            let rel = target.strip_prefix(Path::new(watched)).ok()?;
+            let mapped = if rel.as_os_str().is_empty() {
+                paths.map(|p| p.to_vec())
+            } else {
+                let mut parts = Vec::new();
+                for component in rel.components() {
+                    let name = component.as_os_str().to_str()?;
+                    if should_skip_dir(name) {
+                        return None;
+                    }
+                    parts.push(name);
+                }
+                let prefix = parts.join("/");
+                paths.map(|p| p.iter().map(|item| format!("{prefix}/{item}")).collect())
+            };
+            Some((watched.clone(), mapped))
+        })
+        .collect();
+    for (key, mapped) in affected {
+        bump_locked(&mut generations, &key, mapped.as_deref());
     }
 }
 
@@ -169,6 +261,9 @@ pub type Changed = Arc<dyn Fn(&[String], Option<Vec<String>>) + Send + Sync>;
 pub struct Watches(Mutex<HashMap<String, Watched>>);
 
 struct Watched {
+    #[cfg(target_os = "macos")]
+    _watcher: fsevent::MacWatcher,
+    #[cfg(not(target_os = "macos"))]
     _watcher: RecommendedWatcher,
     projects: Arc<Mutex<Vec<String>>>,
     live: Arc<AtomicBool>,
@@ -235,28 +330,37 @@ enum WatchMessage {
     Rescan,
 }
 
-fn start(key: &str, projects: Vec<String>, changed: Changed) -> notify::Result<Watched> {
+fn start(key: &str, projects: Vec<String>, changed: Changed) -> Result<Watched, String> {
     let (tx, rx) = tokio::sync::mpsc::channel::<WatchMessage>(EVENT_CHANNEL_CAPACITY);
     let rescan_requested = Arc::new(AtomicBool::new(false));
     let root = PathBuf::from(key);
-    let callback_root = root.clone();
-    let callback_rescan = rescan_requested.clone();
-    let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
-        let message = match res {
-            Ok(event) => changes_for_event(&callback_root, event),
-            Err(_) => Some(WatchMessage::Rescan),
-        };
-        let Some(message) = message else { return };
-        if matches!(
-            tx.try_send(message),
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_))
-        ) {
-            // A dropped path makes the whole batch untrustworthy; the queued
-            // wakeup turns this into one complete rescan.
-            callback_rescan.store(true, Ordering::Release);
-        }
-    })?;
-    watcher.watch(&root, RecursiveMode::Recursive)?;
+    #[cfg(target_os = "macos")]
+    let watcher = fsevent::MacWatcher::start(root.clone(), tx, rescan_requested.clone())?;
+    #[cfg(not(target_os = "macos"))]
+    let watcher = {
+        let callback_root = root.clone();
+        let callback_rescan = rescan_requested.clone();
+        let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
+            let message = match res {
+                Ok(event) => changes_for_event(&callback_root, event),
+                Err(_) => Some(WatchMessage::Rescan),
+            };
+            let Some(message) = message else { return };
+            if matches!(
+                tx.try_send(message),
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_))
+            ) {
+                // A dropped path makes the whole batch untrustworthy; the queued
+                // wakeup turns this into one complete rescan.
+                callback_rescan.store(true, Ordering::Release);
+            }
+        })
+        .map_err(|error| error.to_string())?;
+        watcher
+            .watch(&root, RecursiveMode::Recursive)
+            .map_err(|error| error.to_string())?;
+        watcher
+    };
     let projects = Arc::new(Mutex::new(projects));
     let live = Arc::new(AtomicBool::new(true));
     tokio::spawn(debounce(
@@ -350,18 +454,15 @@ fn moved_paths(repo: &Path, changes: &[PathBuf], rescan: bool) -> Option<Vec<Str
     }
     let mut paths = Vec::with_capacity(changes.len());
     for path in changes {
-        if path.ends_with(".git/config") {
-            paths.push(GIT_CONFIG.to_owned());
-            continue;
-        }
-        if is_git_signal(path) {
-            paths.push(GIT_STATE.to_owned());
-            continue;
-        }
-        let relative = path.strip_prefix(repo).ok()?.to_str()?;
-        if relative.is_empty() {
+        let relative = path.strip_prefix(repo).ok()?;
+        if relative.as_os_str().is_empty() {
             return None;
         }
+        if let Some(signal) = git_signal_entry(relative) {
+            paths.push(signal);
+            continue;
+        }
+        let relative = relative.to_str()?;
         paths.push(relative.replace('\\', "/"));
     }
     paths.sort_unstable();
@@ -369,42 +470,56 @@ fn moved_paths(repo: &Path, changes: &[PathBuf], rescan: bool) -> Option<Vec<Str
     Some(paths)
 }
 
-fn is_git_signal(path: &Path) -> bool {
-    let mut after_git = false;
-    for component in path.components() {
-        // A name that is not UTF-8 cannot be one of the names below.
+fn is_git_signal_name(name: &str) -> bool {
+    matches!(
+        name,
+        "HEAD"
+            | "config"
+            | "index"
+            | "packed-refs"
+            | "MERGE_HEAD"
+            | "REBASE_HEAD"
+            | "CHERRY_PICK_HEAD"
+            | "BISECT_LOG"
+            | "refs"
+            | "logs"
+            | "rebase-merge"
+            | "rebase-apply"
+    )
+}
+
+fn git_signal_entry(relative: &Path) -> Option<String> {
+    let mut prefix = Vec::new();
+    let mut components = relative.components();
+    while let Some(component) = components.next() {
         let name = component.as_os_str().to_str().unwrap_or_default();
-        if !after_git {
-            if name == ".git" {
-                after_git = true;
-            }
+        if name != ".git" {
+            prefix.push(name);
             continue;
         }
-        return matches!(
-            name,
-            "HEAD"
-                | "config"
-                | "index"
-                | "packed-refs"
-                | "MERGE_HEAD"
-                | "REBASE_HEAD"
-                | "CHERRY_PICK_HEAD"
-                | "BISECT_LOG"
-                | "refs"
-                | "logs"
-                | "rebase-merge"
-                | "rebase-apply"
-        );
+        let next = components.next()?.as_os_str().to_str().unwrap_or_default();
+        if next == "config" && components.next().is_none() {
+            return Some(if prefix.is_empty() {
+                GIT_CONFIG.to_owned()
+            } else {
+                format!("{}/{GIT_CONFIG}", prefix.join("/"))
+            });
+        }
+        if is_git_signal_name(next) {
+            return Some(if prefix.is_empty() {
+                GIT_STATE.to_owned()
+            } else {
+                format!("{}/{GIT_STATE}", prefix.join("/"))
+            });
+        }
+        return None;
     }
-    false
+    None
 }
 
 /// Build output, dependencies and the rest of `.git` would fire thousands of
 /// events for every `cargo test` or `npm run build` nobody wants to hear of.
 fn should_ignore(repo: &Path, path: &Path) -> bool {
-    if is_git_signal(path) {
-        return false;
-    }
     let Ok(relative) = path.strip_prefix(repo) else {
         // Outside the root: the batch cannot say what moved, so it rescans.
         return false;
@@ -417,13 +532,23 @@ fn should_ignore(repo: &Path, path: &Path) -> bool {
         }
         // The denied folder itself still counts: a file named `target` may
         // just have been replaced by one, and the file palette must drop it.
-        if components.peek().is_some() && should_skip_dir(name) {
-            return true;
+        if components.peek().is_some() {
+            if name == ".git" {
+                let next = components
+                    .next()
+                    .and_then(|component| component.as_os_str().to_str())
+                    .unwrap_or_default();
+                return !is_git_signal_name(next);
+            }
+            if should_skip_dir(name) {
+                return true;
+            }
         }
     }
     false
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn changes_for_event(repo: &Path, event: Event) -> Option<WatchMessage> {
     if event.need_rescan() || event.paths.len() > MAX_BATCH_CHANGES {
         return Some(WatchMessage::Rescan);
@@ -443,6 +568,427 @@ fn changes_for_event(repo: &Path, event: Event) -> Option<WatchMessage> {
         .filter(|path| !should_ignore(repo, path))
         .collect();
     (!changes.is_empty()).then_some(WatchMessage::Changes(changes))
+}
+
+#[cfg(target_os = "macos")]
+mod fsevent {
+    use std::collections::VecDeque;
+    use std::ffi::{CStr, CString, OsStr};
+    use std::os::raw::{c_char, c_long, c_uchar, c_uint, c_void};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+    use std::ptr;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use super::{should_ignore, should_skip_dir, WatchMessage, MAX_BATCH_CHANGES};
+
+    type CFRef = *mut c_void;
+    type CFIndex = c_long;
+    type CFTimeInterval = f64;
+    type Boolean = c_uchar;
+    type FSEventStreamRef = *mut c_void;
+    type FSEventStreamEventId = u64;
+    type FSEventStreamCreateFlags = c_uint;
+    type FSEventStreamEventFlags = c_uint;
+    type DispatchQueue = *mut c_void;
+
+    type FSEventStreamCallback = extern "C" fn(
+        FSEventStreamRef,
+        *mut c_void,
+        libc::size_t,
+        *mut c_void,
+        *const FSEventStreamEventFlags,
+        *const FSEventStreamEventId,
+    );
+
+    #[repr(C)]
+    struct FSEventStreamContext {
+        version: CFIndex,
+        info: *mut c_void,
+        retain: Option<extern "C" fn(*const c_void) -> *const c_void>,
+        release: Option<extern "C" fn(*const c_void)>,
+        copy_description: Option<extern "C" fn(*const c_void) -> CFRef>,
+    }
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_FS_EVENT_STREAM_EVENT_ID_SINCE_NOW: FSEventStreamEventId = u64::MAX;
+    const K_FS_EVENT_STREAM_CREATE_FLAG_NO_DEFER: FSEventStreamCreateFlags = 0x0000_0002;
+    const K_FS_EVENT_STREAM_CREATE_FLAG_FILE_EVENTS: FSEventStreamCreateFlags = 0x0000_0010;
+    const K_FS_EVENT_STREAM_EVENT_FLAG_MUST_SCAN_SUB_DIRS: FSEventStreamEventFlags = 0x0000_0001;
+    const K_FS_EVENT_STREAM_EVENT_FLAG_HISTORY_DONE: FSEventStreamEventFlags = 0x0000_0010;
+    const K_FS_EVENT_STREAM_EVENT_FLAG_ROOT_CHANGED: FSEventStreamEventFlags = 0x0000_0020;
+    const K_FS_EVENT_STREAM_EVENT_FLAG_MOUNT: FSEventStreamEventFlags = 0x0000_0040;
+    const K_FS_EVENT_STREAM_EVENT_FLAG_UNMOUNT: FSEventStreamEventFlags = 0x0000_0080;
+    const RESCAN_FLAGS: FSEventStreamEventFlags = K_FS_EVENT_STREAM_EVENT_FLAG_MUST_SCAN_SUB_DIRS
+        | K_FS_EVENT_STREAM_EVENT_FLAG_ROOT_CHANGED
+        | K_FS_EVENT_STREAM_EVENT_FLAG_MOUNT
+        | K_FS_EVENT_STREAM_EVENT_FLAG_UNMOUNT;
+
+    // macOS caps FSEventStreamSetExclusionPaths at 8 paths per stream.
+    const MAX_EXCLUSION_PATHS: usize = 8;
+    const STREAM_LATENCY_SECS: CFTimeInterval = 0.05;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        static kCFTypeArrayCallBacks: c_void;
+        fn CFRelease(cf: CFRef);
+        fn CFStringCreateWithBytes(
+            alloc: CFRef,
+            bytes: *const u8,
+            num_bytes: CFIndex,
+            encoding: u32,
+            is_external_representation: Boolean,
+        ) -> CFRef;
+        fn CFArrayCreate(
+            alloc: CFRef,
+            values: *const CFRef,
+            num_values: CFIndex,
+            call_backs: *const c_void,
+        ) -> CFRef;
+    }
+
+    #[link(name = "CoreServices", kind = "framework")]
+    extern "C" {
+        fn FSEventStreamCreate(
+            allocator: CFRef,
+            callback: FSEventStreamCallback,
+            context: *const FSEventStreamContext,
+            paths_to_watch: CFRef,
+            since_when: FSEventStreamEventId,
+            latency: CFTimeInterval,
+            flags: FSEventStreamCreateFlags,
+        ) -> FSEventStreamRef;
+        fn FSEventStreamSetExclusionPaths(
+            stream_ref: FSEventStreamRef,
+            paths_to_exclude: CFRef,
+        ) -> Boolean;
+        fn FSEventStreamSetDispatchQueue(stream_ref: FSEventStreamRef, q: DispatchQueue);
+        fn FSEventStreamStart(stream_ref: FSEventStreamRef) -> Boolean;
+        fn FSEventStreamStop(stream_ref: FSEventStreamRef);
+        fn FSEventStreamInvalidate(stream_ref: FSEventStreamRef);
+        fn FSEventStreamRelease(stream_ref: FSEventStreamRef);
+    }
+
+    extern "C" {
+        fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> DispatchQueue;
+        fn dispatch_sync_f(
+            queue: DispatchQueue,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
+    }
+
+    struct SharedQueue(DispatchQueue);
+    // SAFETY: GCD serial dispatch queues are thread-safe and live for the process's lifetime.
+    unsafe impl Send for SharedQueue {}
+    // SAFETY: GCD serial dispatch queues are thread-safe and live for the process's lifetime.
+    unsafe impl Sync for SharedQueue {}
+
+    fn shared_queue() -> Result<DispatchQueue, String> {
+        static QUEUE: std::sync::OnceLock<Result<SharedQueue, String>> = std::sync::OnceLock::new();
+        QUEUE
+            .get_or_init(|| {
+                let label = CString::new("com.nodelike.sikemux.git-watch")
+                    .map_err(|error| error.to_string())?;
+                // SAFETY: label is a valid NUL-terminated C string; null attr creates a serial queue.
+                let queue = unsafe { dispatch_queue_create(label.as_ptr(), ptr::null()) };
+                if queue.is_null() {
+                    Err("could not create FSEvents dispatch queue".into())
+                } else {
+                    Ok(SharedQueue(queue))
+                }
+            })
+            .as_ref()
+            .map(|queue| queue.0)
+            .map_err(Clone::clone)
+    }
+
+    struct StreamContext {
+        root: PathBuf,
+        tx: tokio::sync::mpsc::Sender<WatchMessage>,
+        rescan: Arc<AtomicBool>,
+    }
+
+    pub struct MacWatcher {
+        stream: FSEventStreamRef,
+        queue: DispatchQueue,
+    }
+
+    // SAFETY: stream and queue pointers are owned exclusively by MacWatcher and only touched on Drop.
+    unsafe impl Send for MacWatcher {}
+    // SAFETY: MacWatcher exposes no shared interior mutation; only Drop touches its handles.
+    unsafe impl Sync for MacWatcher {}
+
+    impl MacWatcher {
+        pub fn start(
+            root: PathBuf,
+            tx: tokio::sync::mpsc::Sender<WatchMessage>,
+            rescan: Arc<AtomicBool>,
+        ) -> Result<Self, String> {
+            let queue = shared_queue()?;
+            let watch_paths = cf_path_array(std::slice::from_ref(&root))
+                .ok_or_else(|| "could not encode watched path for FSEvents".to_owned())?;
+            let context_ptr = Box::into_raw(Box::new(StreamContext {
+                root: root.clone(),
+                tx,
+                rescan,
+            }));
+            let stream_context = FSEventStreamContext {
+                version: 0,
+                info: context_ptr.cast(),
+                retain: None,
+                release: Some(release_context),
+                copy_description: None,
+            };
+            let flags =
+                K_FS_EVENT_STREAM_CREATE_FLAG_FILE_EVENTS | K_FS_EVENT_STREAM_CREATE_FLAG_NO_DEFER;
+            // SAFETY: watch_paths is a valid CFArray of CFStrings and release_context frees context_ptr on release.
+            let stream = unsafe {
+                FSEventStreamCreate(
+                    ptr::null_mut(),
+                    callback,
+                    &stream_context,
+                    watch_paths,
+                    K_FS_EVENT_STREAM_EVENT_ID_SINCE_NOW,
+                    STREAM_LATENCY_SECS,
+                    flags,
+                )
+            };
+            // SAFETY: FSEventStreamCreate copied watch_paths; release our reference.
+            unsafe { CFRelease(watch_paths) };
+            if stream.is_null() {
+                // SAFETY: stream creation failed so CoreServices will not invoke release_context.
+                unsafe {
+                    drop(Box::from_raw(context_ptr));
+                }
+                return Err("could not create FSEvents stream".into());
+            }
+            let excluded = exclusion_paths(&root);
+            if let Some(cf_excluded) = cf_path_array(&excluded) {
+                // SAFETY: stream and cf_excluded are valid non-null CoreFoundation handles.
+                unsafe {
+                    FSEventStreamSetExclusionPaths(stream, cf_excluded);
+                    CFRelease(cf_excluded);
+                }
+            }
+            // SAFETY: stream and queue are valid; on start failure the stream is torn down immediately.
+            unsafe {
+                FSEventStreamSetDispatchQueue(stream, queue);
+                if FSEventStreamStart(stream) == 0 {
+                    FSEventStreamInvalidate(stream);
+                    FSEventStreamRelease(stream);
+                    return Err("could not start FSEvents stream".into());
+                }
+            }
+            Ok(Self { stream, queue })
+        }
+    }
+
+    impl Drop for MacWatcher {
+        fn drop(&mut self) {
+            // SAFETY: stop and invalidate detach callbacks, dispatch_sync_f drains any in-flight callback, then the stream is released.
+            unsafe {
+                FSEventStreamStop(self.stream);
+                FSEventStreamInvalidate(self.stream);
+                dispatch_sync_f(self.queue, ptr::null_mut(), noop);
+                FSEventStreamRelease(self.stream);
+            }
+        }
+    }
+
+    extern "C" fn noop(_: *mut c_void) {}
+
+    extern "C" fn release_context(info: *const c_void) {
+        if !info.is_null() {
+            // SAFETY: info came from Box::into_raw in MacWatcher::start and is released once by CoreServices.
+            unsafe {
+                drop(Box::from_raw(info as *mut StreamContext));
+            }
+        }
+    }
+
+    extern "C" fn callback(
+        _stream_ref: FSEventStreamRef,
+        info: *mut c_void,
+        num_events: libc::size_t,
+        event_paths: *mut c_void,
+        event_flags: *const FSEventStreamEventFlags,
+        _event_ids: *const FSEventStreamEventId,
+    ) {
+        if info.is_null() || event_paths.is_null() || event_flags.is_null() {
+            return;
+        }
+        // SAFETY: info points to our live StreamContext for the duration of the stream.
+        let ctx = unsafe { &*(info as *const StreamContext) };
+        let paths = event_paths as *const *const c_char;
+        let mut changes = Vec::new();
+        for index in 0..num_events {
+            // SAFETY: FSEvents guarantees event_flags and event_paths each hold num_events valid entries.
+            let (flag, raw) = unsafe { (*event_flags.add(index), *paths.add(index)) };
+            if flag & K_FS_EVENT_STREAM_EVENT_FLAG_HISTORY_DONE != 0 {
+                continue;
+            }
+            if flag & RESCAN_FLAGS != 0 {
+                send(ctx, WatchMessage::Rescan);
+                return;
+            }
+            if raw.is_null() {
+                continue;
+            }
+            // SAFETY: each non-null FSEvents path entry is a NUL-terminated C string valid for this callback.
+            let bytes = unsafe { CStr::from_ptr(raw) }.to_bytes();
+            let path = PathBuf::from(OsStr::from_bytes(bytes));
+            if !should_ignore(&ctx.root, &path) {
+                changes.push(path);
+                if changes.len() > MAX_BATCH_CHANGES {
+                    send(ctx, WatchMessage::Rescan);
+                    return;
+                }
+            }
+        }
+        if !changes.is_empty() {
+            send(ctx, WatchMessage::Changes(changes));
+        }
+    }
+
+    fn send(ctx: &StreamContext, message: WatchMessage) {
+        if matches!(
+            ctx.tx.try_send(message),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_))
+        ) {
+            ctx.rescan.store(true, Ordering::Release);
+        }
+    }
+
+    fn cf_path_array(paths: &[PathBuf]) -> Option<CFRef> {
+        let mut cf_strings = Vec::with_capacity(paths.len());
+        for path in paths {
+            let bytes = path.as_os_str().as_bytes();
+            // SAFETY: bytes is a valid slice of UTF-8 path bytes for the duration of the call.
+            let cf = unsafe {
+                CFStringCreateWithBytes(
+                    ptr::null_mut(),
+                    bytes.as_ptr(),
+                    bytes.len() as CFIndex,
+                    K_CF_STRING_ENCODING_UTF8,
+                    0,
+                )
+            };
+            if cf.is_null() {
+                for created in cf_strings {
+                    // SAFETY: each element in cf_strings is a non-null CFString we created.
+                    unsafe { CFRelease(created) };
+                }
+                return None;
+            }
+            cf_strings.push(cf);
+        }
+        // SAFETY: cf_strings holds valid CFStringRefs and kCFTypeArrayCallBacks retains them in the new array.
+        let array = unsafe {
+            CFArrayCreate(
+                ptr::null_mut(),
+                cf_strings.as_ptr(),
+                cf_strings.len() as CFIndex,
+                &raw const kCFTypeArrayCallBacks,
+            )
+        };
+        for created in cf_strings {
+            // SAFETY: CFArrayCreate retained the strings (or failed); release our temporary references.
+            unsafe { CFRelease(created) };
+        }
+        (!array.is_null()).then_some(array)
+    }
+
+    pub(super) fn exclusion_paths(root: &Path) -> Vec<PathBuf> {
+        let mut excluded = Vec::with_capacity(MAX_EXCLUSION_PATHS);
+        if root.join("Library").is_dir() {
+            const HOME_EXCLUDED: [&str; 6] = [
+                "Library", ".claude", ".cache", ".local", ".config", ".codex",
+            ];
+            for name in HOME_EXCLUDED {
+                let candidate = root.join(name);
+                if candidate.is_dir() {
+                    excluded.push(candidate);
+                    if excluded.len() >= MAX_EXCLUSION_PATHS {
+                        return excluded;
+                    }
+                }
+            }
+            if let Ok(entries) = std::fs::read_dir(root) {
+                let mut gemini: Vec<PathBuf> = entries
+                    .flatten()
+                    .filter(|entry| {
+                        entry.file_type().is_ok_and(|kind| kind.is_dir())
+                            && entry
+                                .file_name()
+                                .to_str()
+                                .is_some_and(|name| name.starts_with(".gemini"))
+                    })
+                    .map(|entry| entry.path())
+                    .collect();
+                gemini.sort();
+                for path in gemini {
+                    if excluded.len() >= MAX_EXCLUSION_PATHS {
+                        return excluded;
+                    }
+                    excluded.push(path);
+                }
+            }
+            for name in [".Trash", ".cargo"] {
+                if excluded.len() >= MAX_EXCLUSION_PATHS {
+                    return excluded;
+                }
+                let candidate = root.join(name);
+                if candidate.is_dir() {
+                    excluded.push(candidate);
+                }
+            }
+        }
+        for name in ["target", "node_modules", ".build", ".git/worktrees"] {
+            if excluded.len() >= MAX_EXCLUSION_PATHS {
+                return excluded;
+            }
+            let candidate = root.join(name);
+            if !excluded.contains(&candidate) {
+                excluded.push(candidate);
+            }
+        }
+        const NESTED_EXCLUDED: [&str; 5] =
+            ["node_modules", ".build", "target", "DerivedData", ".gradle"];
+        let mut queue = VecDeque::from([(root.to_path_buf(), 0usize)]);
+        while let Some((dir, depth)) = queue.pop_front() {
+            if excluded.len() >= MAX_EXCLUSION_PATHS || depth > 2 {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut children: Vec<PathBuf> = entries
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .map(|entry| entry.path())
+                .collect();
+            children.sort();
+            for child in children {
+                let Some(name) = child.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                if depth > 0 && NESTED_EXCLUDED.contains(&name) {
+                    if !excluded.contains(&child) {
+                        excluded.push(child);
+                        if excluded.len() >= MAX_EXCLUSION_PATHS {
+                            break;
+                        }
+                    }
+                } else if depth < 2 && !should_skip_dir(name) && !name.starts_with('.') {
+                    queue.push_back((child, depth + 1));
+                }
+            }
+        }
+        excluded.truncate(MAX_EXCLUSION_PATHS);
+        excluded
+    }
 }
 
 #[cfg(test)]

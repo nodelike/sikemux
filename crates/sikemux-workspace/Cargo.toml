@@ -18,22 +18,18 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
-regex = "1"
 ignore = "0.4"
 uuid = { version = "1", features = ["v4", "v7"] }
-grep-regex = "0.1"
 reqwest = { version = "0.13", default-features = false, features = ["form", "gzip", "json", "query", "rustls-no-provider", "stream"] }
 notify = "8"
-tempfile = "3"
 sikemux-fold = { path = "../sikemux-fold" }
-rayon = "1"
 hex = "0.4"
-base64 = "0.22"
+base64.workspace = true
 url = "2"
 sha2 = "0.11"
-grep-searcher = "0.1"
-grep-matcher = "0.1"
-globset = "0.4"
+
+[dev-dependencies]
+tempfile = "3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 workspace-hack = { version = "0.1", path = "../workspace-hack" }

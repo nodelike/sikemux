@@ -27,6 +27,7 @@ struct View {
 struct State {
     unread: HashSet<String>,
     active_at: HashMap<String, u64>,
+    rested_at: HashMap<String, u64>,
     started_at: HashMap<String, u64>,
     views: HashMap<ClientId, View>,
     /// When each agent was last on some client's screen.
@@ -107,6 +108,13 @@ impl Seen {
             .insert(agent_id.to_owned(), epoch_ms());
     }
 
+    pub fn turn_ended(&self, agent_id: &str) {
+        self.state
+            .locked()
+            .rested_at
+            .insert(agent_id.to_owned(), epoch_ms());
+    }
+
     /// The agent finished a turn or is waiting on the person.
     pub fn wants_a_look(&self, agent_id: &str) {
         let mut state = self.state.locked();
@@ -178,6 +186,10 @@ impl Seen {
         self.state.locked().active_at.get(agent_id).copied()
     }
 
+    pub fn rested_at(&self, agent_id: &str) -> Option<u64> {
+        self.state.locked().rested_at.get(agent_id).copied()
+    }
+
     /// The agent was named with `@` or sent a message by another agent.
     pub fn called(&self, agent_id: &str) {
         self.state
@@ -192,10 +204,10 @@ impl Seen {
 
     /// The person wrote to the agent themselves.
     pub fn person_wrote(&self, agent_id: &str) {
-        self.state
-            .locked()
-            .person_at
-            .insert(agent_id.to_owned(), epoch_ms());
+        let mut state = self.state.locked();
+        let now = epoch_ms();
+        state.person_at.insert(agent_id.to_owned(), now);
+        state.active_at.insert(agent_id.to_owned(), now);
     }
 
     pub fn person_at(&self, agent_id: &str) -> Option<u64> {
@@ -203,10 +215,10 @@ impl Seen {
     }
 
     pub fn used_tool(&self, agent_id: &str) {
-        self.state
-            .locked()
-            .tool_at
-            .insert(agent_id.to_owned(), epoch_ms());
+        let mut state = self.state.locked();
+        let now = epoch_ms();
+        state.tool_at.insert(agent_id.to_owned(), now);
+        state.active_at.insert(agent_id.to_owned(), now);
     }
 
     pub fn tool_at(&self, agent_id: &str) -> Option<u64> {
@@ -237,8 +249,8 @@ pub fn on_screen(
     focused: bool,
     draws_terminals: bool,
 ) {
+    core.seen().show(client, agent_ids.iter().cloned(), focused);
     (core.workspace_above().agents_shown)(core, &agent_ids, focused, draws_terminals);
-    core.seen().show(client, agent_ids, focused);
     core.changed(super::changed::What::View);
 }
 
@@ -277,6 +289,14 @@ mod tests {
         long_ago(&seen);
         seen.wants_a_look("a");
         assert!(seen.active_at("a").is_some_and(|at| at > 1));
+        long_ago(&seen);
+        seen.used_tool("a");
+        assert!(seen.active_at("a").is_some_and(|at| at > 1));
+        assert!(seen.tool_at("a").is_some_and(|at| at > 1));
+        long_ago(&seen);
+        seen.person_wrote("a");
+        assert!(seen.active_at("a").is_some_and(|at| at > 1));
+        assert!(seen.person_at("a").is_some_and(|at| at > 1));
         assert_eq!(seen.active_at("b"), None);
     }
 

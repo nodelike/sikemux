@@ -11,12 +11,14 @@ struct ViewBox {
 struct GradientStop {
     let offset: CGFloat
     let hex: String
+    var opacity: Double = 1
 }
 
 enum IconPaint {
     case current
     case hex(String)
     case gradient([GradientStop], start: (CGFloat, CGFloat), end: (CGFloat, CGFloat))
+    case radial([GradientStop], center: (CGFloat, CGFloat), radius: CGFloat)
 }
 
 enum IconStyle {
@@ -82,9 +84,19 @@ struct IconView: View {
         case .gradient(let stops, let start, let end):
             path.fill(
                 LinearGradient(
-                    stops: stops.map { Gradient.Stop(color: Color(hex: $0.hex), location: $0.offset) },
+                    stops: stops.map { Gradient.Stop(color: Color(hex: $0.hex).opacity($0.opacity), location: $0.offset) },
                     startPoint: UnitPoint(x: start.0, y: start.1),
                     endPoint: UnitPoint(x: end.0, y: end.1)
+                ),
+                style: style
+            )
+        case .radial(let stops, let center, let radius):
+            path.fill(
+                RadialGradient(
+                    stops: stops.map { Gradient.Stop(color: Color(hex: $0.hex).opacity($0.opacity), location: $0.offset) },
+                    center: UnitPoint(x: center.0, y: center.1),
+                    startRadius: 0,
+                    endRadius: radius * size
                 ),
                 style: style
             )

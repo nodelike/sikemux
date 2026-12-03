@@ -7,6 +7,7 @@ pub mod cli_client;
 pub mod headless;
 pub mod plugins;
 mod problems;
+pub mod remote_mcp;
 mod style;
 pub mod update;
 

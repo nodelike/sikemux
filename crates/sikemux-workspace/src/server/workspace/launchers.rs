@@ -2,6 +2,7 @@
 //! behind it, and the launch a chat gets from them.
 
 use super::*;
+use crate::agent_accounts::{by_hand, BUILT_IN};
 use crate::server::changed::ChangedCore;
 use crate::server::changed::What;
 use crate::server::workspace_state::WorkspaceParts;
@@ -56,19 +57,27 @@ pub fn launcher_of(agent: &WorkspaceAgent) -> String {
 }
 
 /// The launcher, of those offered as (id, agent kind), that starts agents of `kind`: the one on the
-/// account the person chose for them, else the first of that kind.
+/// account the person chose for them, else the first of that kind, or the only one of a kind
+/// whose account the person alone picks.
 pub fn launcher_for<'a>(
     offered: impl Iterator<Item = (&'a str, &'a str)> + Clone,
     accounts: Option<&Book>,
     kind: &str,
 ) -> Option<String> {
     let chosen = accounts
-        .and_then(|book| book.selected.get(kind))
-        .map(|account| LauncherId::on(kind, account).to_string());
+        .and_then(|book| match by_hand(kind) {
+            true => Some(book.chosen(kind)),
+            false => book.selected.get(kind).cloned(),
+        })
+        .map(|account| LauncherId::on(kind, &account).to_string());
     let mut of_kind = offered.filter(|(_, provider)| *provider == kind);
     chosen
         .filter(|id| of_kind.clone().any(|(offered, _)| offered == id))
-        .or_else(|| of_kind.next().map(|(id, _)| id.to_owned()))
+        .or_else(|| {
+            of_kind
+                .find(|(id, _)| !by_hand(kind) || *id == kind)
+                .map(|(id, _)| id.to_owned())
+        })
 }
 
 /// The launcher that found `chat`. A chat that left the recent ones keeps no launcher, so
@@ -88,9 +97,10 @@ pub fn chat_launcher<'a>(published: &'a Published, chat: &Recent) -> Option<&'a 
         })
         .or_else(|| {
             chat.launcher.is_empty().then(|| {
-                published
-                    .every_launcher()
-                    .find(|launcher| launcher.agent.provider == chat.provider)
+                published.every_launcher().find(|launcher| {
+                    launcher.agent.provider == chat.provider
+                        && (!by_hand(&chat.provider) || launcher.id == chat.provider)
+                })
             })?
         })
 }
@@ -146,9 +156,7 @@ pub struct ChatChoice {
 
 /// A launcher as devices see it, with the models and effort its last session offered.
 pub fn launcher_info(saved: &Saved, launcher: &Launcher) -> LauncherInfo {
-    let config_options = saved
-        .launcher_options
-        .get(&launcher.id)
+    let config_options = offered(&saved.launcher_options, &launcher.id)
         .cloned()
         .unwrap_or(Value::Null);
     let (model, effort) = pickers::pickers(&config_options);
@@ -169,6 +177,25 @@ pub fn launcher_info(saved: &Saved, launcher: &Launcher) -> LauncherInfo {
             .cloned()
             .unwrap_or_default(),
     }
+}
+
+/// What `launcher`'s agent offered last, or while it has said nothing on its account, what it
+/// offered on another.
+fn offered<'a>(kept: &'a BTreeMap<String, Value>, launcher: &str) -> Option<&'a Value> {
+    let kind = LauncherId::parse(launcher).kind;
+    let of_a_profile = format!("{kind}:");
+    let others = kept
+        .iter()
+        .filter(|(id, _)| id.starts_with(&of_a_profile))
+        .map(|(_, options)| options);
+    (kept.get(launcher).into_iter())
+        .chain(kept.get(kind))
+        .chain(others)
+        .find(|options| !says_nothing(options))
+}
+
+fn says_nothing(options: &Value) -> bool {
+    options.as_array().is_none_or(Vec::is_empty)
 }
 
 /// How many models a kind of agent's recent list keeps.
@@ -291,7 +318,7 @@ impl Workspaces {
             .map(|book| book.profiles.as_slice())
             .unwrap_or_default();
         let mut offered = Vec::new();
-        for def in AGENTS.iter() {
+        for def in crate::agent_catalog::all() {
             let permission_mode = match saved.permission_mode.unwrap_or(PermissionMode::Bypass) {
                 PermissionMode::Bypass if def.bypass => PermissionMode::Bypass,
                 PermissionMode::Auto if def.auto => PermissionMode::Auto,
@@ -437,7 +464,7 @@ impl Workspaces {
     /// its agent had accounts asks for, means the account the person chose. One
     /// the last look did not find is still returned, since starting it looks for
     /// its program again and says why it failed; one whose profile is gone falls
-    /// back to its agent's own.
+    /// back to its agent's own, unless the person alone picks that agent's accounts.
     pub fn launcher(&self, id: &str) -> CoreResult<Launcher> {
         let provider = LauncherId::parse(id).kind;
         let wanted = {
@@ -464,25 +491,51 @@ impl Workspaces {
             .iter()
             .find_map(|want| offered.iter().find(|launcher| &launcher.id == want))
             .or_else(|| {
-                offered
-                    .iter()
-                    .find(|launcher| launcher.agent.provider == provider)
+                offered.iter().find(|launcher| {
+                    launcher.agent.provider == provider
+                        && (!by_hand(provider)
+                            || launcher.id == provider
+                                && wanted.iter().all(|want| {
+                                    (LauncherId::parse(want).account)
+                                        .is_none_or(|account| account.starts_with(BUILT_IN))
+                                }))
+                })
             })
             .cloned()
-            .ok_or_else(|| CoreError::from(format!("Sikemux has no agent called {provider}")))
+            .ok_or_else(|| {
+                let known = by_hand(provider)
+                    .then(|| crate::agent_catalog::agent(provider))
+                    .flatten();
+                CoreError::from(match known {
+                    Some(agent) => format!(
+                        "That {} account is not on this computer any more. Pick another for this chat.",
+                        agent.label
+                    ),
+                    None => format!("Sikemux has no agent called {provider}"),
+                })
+            })
     }
 
     /// Keeps the models and effort levels a launcher's session offered, so a chat of it that
-    /// has not started, or a device choosing before one starts, offers the same.
-    pub fn note_config_options(&self, launcher: &str, options: &Value) {
+    /// has not started, or a device choosing before one starts, offers the same. A model or
+    /// effort the session was `told` to run is not what one told nothing runs, so it is not
+    /// kept as the current choice.
+    pub fn note_config_options(&self, launcher: &str, options: &Value, told: &ModelPick) {
         if !options.is_array() {
             return;
         }
         let mut options = options.clone();
         let kind = LauncherId::parse(launcher).kind;
         let published = self.published.locked();
-        if let Some(before) = published.saved.launcher_options.get(launcher) {
+        let before = offered(&published.saved.launcher_options, launcher);
+        if let Some(before) = before {
             pickers::carry_efforts(&mut options, before);
+        }
+        if told.model.is_some() {
+            pickers::unpick(&mut options, |row| row["id"] == "model", before);
+        }
+        if told.effort.is_some() {
+            pickers::unpick(&mut options, sikemux_fold::pickers::is_effort, before);
         }
         if let Some(pick) = published.saved.model_picks.get(kind) {
             pick.mark(&mut options);
@@ -579,34 +632,36 @@ impl Workspaces {
         self.offers_asking.locked().remove(launcher);
     }
 
+    /// Forgets that the last ask of `launcher`'s agent failed, as it is asked again; one signed
+    /// out stays so until the ask says otherwise. Whether there was one to forget.
+    pub fn forget_failed_read(&self, launcher: &str) -> bool {
+        let mut reads = self.offers_read.locked();
+        let failed = reads
+            .get(launcher)
+            .and_then(|read| read.unread.as_ref())
+            .is_some_and(|unread| unread["kind"] != "signIn");
+        if failed {
+            reads.remove(launcher);
+        }
+        failed
+    }
+
     /// How the last ask of `launcher`'s agent since the core started went.
     pub fn last_offer_read(&self, launcher: &str) -> Option<OfferRead> {
         self.offers_read.locked().get(launcher).cloned()
     }
 
-    /// The `configOptions` the launcher's last session offered, once one has.
+    /// The `configOptions` the launcher's agent offered last, or while none are kept for its
+    /// account, another account's.
     pub fn launcher_options(&self, launcher: &str) -> Option<Value> {
-        self.published
-            .locked()
-            .saved
-            .launcher_options
-            .get(launcher)
-            .cloned()
+        offered(&self.published.locked().saved.launcher_options, launcher).cloned()
     }
 
-    /// What `agent`'s launchers offered last: its own default launcher's, else another's.
-    pub fn agent_options(&self, agent: &str) -> Option<Value> {
+    /// Whether what the launcher's agent offers is kept for its own account.
+    pub fn keeps_options(&self, launcher: &str) -> bool {
         let published = self.published.locked();
-        let options = &published.saved.launcher_options;
-        let of_a_profile = format!("{agent}:");
-        options
-            .get(agent)
-            .or_else(|| {
-                options
-                    .iter()
-                    .find_map(|(id, kept)| id.starts_with(&of_a_profile).then_some(kept))
-            })
-            .cloned()
+        (published.saved.launcher_options.get(launcher))
+            .is_some_and(|options| !says_nothing(options))
     }
 
     pub fn accounts(&self) -> Option<Book> {

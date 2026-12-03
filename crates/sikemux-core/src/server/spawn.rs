@@ -6,6 +6,7 @@
 
 pub(crate) use super::chat::Ending;
 use crate::server::activity::ActivityCore;
+use crate::server::agent_now::AgentNowCore;
 use crate::server::changed::ChangedCore;
 use crate::server::changed::What;
 use crate::server::chat_state::ChatParts;
@@ -19,13 +20,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use sikemux_fold::REPORT_OPENING;
 use sikemux_process::sync::Locked;
 use sikemux_view::workspace::WorkspaceAgent;
 
 use crate::acp::failure::{out_of_usage, PAUSED_FOR_AGENTS};
 use crate::cli::protocol::HarnessRequest;
 use crate::launch::PermissionMode;
-use sikemux_wire::protocol::Event;
+use sikemux_wire::protocol::{ChatLaunch, Event};
 
 use super::caller::text_param;
 use super::chat;
@@ -100,6 +102,13 @@ fn own_checkout(params: &Value) -> Result<bool, String> {
         Some(Value::String(checkout)) if checkout == "shared" => Ok(false),
         Some(_) => Err("checkout must be own or shared".into()),
     }
+}
+
+/// Default thinking effort for a newly spawned worker when the caller left `effort` out.
+/// Chats the person opens and explicit effort or model-level choices stay as they are.
+fn default_worker_effort(provider: &str, model: Option<&str>) -> Option<String> {
+    let neon = model.is_none_or(|model| model == "gemini-4-neon");
+    (provider == "antigravity" && neon).then(|| "medium".to_owned())
 }
 
 /// The reasoning effort asked for, when `provider`'s CLI takes it.
@@ -294,6 +303,7 @@ pub(crate) struct ForHost {
     pub provider: String,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub title: Option<String>,
     pub reports: bool,
     pub cwd: PathBuf,
     pub prompt: String,
@@ -325,6 +335,8 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
     )?;
     if let Some(effort) = plan.effort.clone() {
         launch.effort = Some(effort);
+    } else if plan.resume.is_none() && launch.effort.is_none() {
+        launch.effort = default_worker_effort(&plan.provider, launch.model.as_deref());
     }
     if let Some(saved) = &plan.resume {
         saved::same_account(&plan.provider, &launch, saved)?;
@@ -346,7 +358,7 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
             parent: Some(&plan.lead_id),
             provider: &plan.provider,
             reports: plan.reports,
-            task: None,
+            task: plan.title.as_deref(),
         },
         open(core),
     );
@@ -356,6 +368,9 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
         core.names().forget(&plan.agent_id);
         error.to_string()
     })?;
+    if let Some(title) = plan.title {
+        super::workspace::retitle(core, &plan.agent_id, Some(title), false);
+    }
     core.changed(What::Event(&Event::ChatBegun { chat: chat.info() }));
     core.changed(What::View);
     let answer = json!({
@@ -430,9 +445,10 @@ fn start(
         let agent_id = (core.names()).returning_id(Some(&saved.cli), &saved.session_id, open(core));
         core.workspaces().closed_agent(&agent_id)
     });
-    let branch = (was.as_ref()).and_then(|was| Some(was.worktree.as_ref()?.branch.as_str()));
+    let resumed_branch =
+        (was.as_ref()).and_then(|was| Some(was.worktree.as_ref()?.branch.as_str()));
     let resumed = resume
-        .map(|saved| worktree::agent::resumed_in(&saved.project, branch))
+        .map(|saved| worktree::agent::resumed_in(&saved.project, resumed_branch))
         .transpose()?;
     let cwd = resumed
         .as_ref()
@@ -488,12 +504,17 @@ fn start(
         (launch, launcher) =
             (core.workspaces()).worker_launch(&lead, &provider, &cwd, None, Paid::By(None))?;
     }
+    if resume.is_none() && launch.model_provider.is_none() {
+        place_worker(core, &provider, &cwd, &mut launch, &mut launcher);
+    }
     if let Some(was) = &was {
         launch.effort = was.effort.clone();
-        launch.permission_mode = was.permission_mode;
+        launch.permission_mode = was.permission_mode.min(launch.permission_mode);
     }
     if let Some(effort) = effort_param(params, &provider)? {
         launch.effort = Some(effort);
+    } else if resume.is_none() && launch.effort.is_none() {
+        launch.effort = default_worker_effort(&provider, launch.model.as_deref());
     }
     if let Some(saved) = resume {
         saved::same_account(&provider, &launch, saved)?;
@@ -545,6 +566,9 @@ fn start(
         core.names().forget(&agent_id);
         error.to_string()
     })?;
+    if let Some(tree) = &checkout.0 {
+        worktree::agent::warm_up(tree);
+    }
     let own_tree = (checkout.0.as_ref()).or_else(|| resumed.as_ref()?.worktree.as_ref());
     if let Some(checkout) = own_tree {
         let mut checkout = checkout.clone();
@@ -582,6 +606,72 @@ fn start(
     }))
 }
 
+/// Moves a new worker off the account it took from its lead when smart accounts would place it
+/// elsewhere, or when that account is unpaid, signed out, kept from the project or full.
+fn place_worker(
+    core: &Core,
+    provider: &str,
+    cwd: &Path,
+    launch: &mut ChatLaunch,
+    launcher: &mut Option<String>,
+) {
+    let book = core.workspaces().accounts().unwrap_or_default();
+    let smart = book.smart_for(provider);
+    if !smart && crate::agent_accounts::by_hand(provider) {
+        return;
+    }
+    let accounts = (book.clone().with_built_ins().profiles.iter())
+        .filter(|profile| profile.provider == provider)
+        .count();
+    if accounts < 2 {
+        return;
+    }
+    let model = launching::model_of(core, &book, provider, launch.model.clone());
+    let placing = super::agent_accounts::Placing {
+        model: model.clone(),
+        person: false,
+        cwd: Some(cwd.to_path_buf()),
+    };
+    let folder = crate::launch::named_account(provider, &launch.env);
+    let current = (book.account_in(provider, folder).map(|profile| profile.id))
+        .or_else(|| launch.account.as_ref().map(|account| account.id.clone()))
+        .unwrap_or_else(|| book.chosen(provider));
+    let placed = smart
+        .then(|| super::agent_accounts::placement(&book, provider, &placing, |_| true))
+        .flatten();
+    let Some(placed) = placed.or_else(|| {
+        let stuck = !book.can_keep(provider, &current, cwd)
+            || super::agent_accounts::is_full(&book, provider, &current, model.as_deref());
+        stuck
+            .then(|| super::agent_accounts::with_quota(&book, provider, &placing))
+            .flatten()
+    }) else {
+        return;
+    };
+    let id = LauncherId::on(provider, &placed.id).to_string();
+    if placed.id == current && launcher.as_deref() == Some(id.as_str()) {
+        return;
+    }
+    let Ok(picked) = core.workspaces().launcher(&id) else {
+        return;
+    };
+    if picked.id != id || picked.refusal().is_some() {
+        return;
+    }
+    let Ok(program) = super::workspace::still_there(&picked) else {
+        return;
+    };
+    let Ok(mut rebuilt) =
+        core.workspaces()
+            .chat_launch(&picked, program, cwd, None, launch.model.clone())
+    else {
+        return;
+    };
+    rebuilt.permission_mode = launch.permission_mode;
+    *launch = rebuilt;
+    *launcher = Some(id);
+}
+
 pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
     let prompt = match request.params.get("prompt") {
         Some(Value::String(prompt)) if !prompt.trim().is_empty() && prompt.len() <= MAX_PROMPT_BYTES => {
@@ -595,8 +685,58 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
         }
         _ => return Err("prompt must be the new agent's task, as nonempty text".into()),
     };
+    let mut placed_local: Option<(String, super::hosts::place::PendingGuard)> = None;
     if let Some(host) = text_param(&request.params, "host", 200)? {
-        return elsewhere::spawn(core, request, host, prompt).await;
+        if text_param(&request.params, "resume", MAX_SESSION_ID_CHARS)?.is_some() {
+            return elsewhere::spawn(core, request, host, prompt).await;
+        }
+        let lead_id = request
+            .agent_id
+            .clone()
+            .ok_or("agent_spawn needs the calling agent's id")?;
+        let (cli, cwd) = {
+            let (core, request) = (core.clone(), request.clone());
+            let cli_param = text_param(&request.params, "cli", 64)?.map(|cli| cli.to_lowercase());
+            blocking(move || {
+                let (lead, cwd) = lead_of(&core, &lead_id, &request.project)?;
+                let cli = cli_param
+                    .or_else(|| lead.cli().map(str::to_owned))
+                    .ok_or("cli must name the agent to start, such as claude or codex")?;
+                Ok((cli, cwd))
+            })
+            .await
+            .map_err(|error| error.to_string())?
+        };
+        let title = text_param(&request.params, "title", MAX_TITLE_CHARS * 4)?;
+        let resolved = {
+            let (core, host, prompt) = (core.clone(), host.to_owned(), prompt.clone());
+            let title = title.map(str::to_owned);
+            blocking(move || {
+                super::hosts::place::resolve(&core, &host, &cli, &cwd, &prompt, title.as_deref())
+                    .map_err(Into::into)
+            })
+            .await
+            .map_err(|error| error.to_string())?
+        };
+        match resolved {
+            super::hosts::place::Target::ExplicitRemote { link, _guard } => {
+                return elsewhere::spawn_on(core, request, link, prompt, None).await;
+            }
+            super::hosts::place::Target::PlacedRemote {
+                link,
+                placed_because,
+                _guard,
+            } => {
+                return elsewhere::spawn_on(core, request, link, prompt, Some(placed_because))
+                    .await;
+            }
+            super::hosts::place::Target::PlacedLocal {
+                placed_because,
+                _guard,
+            } => {
+                placed_local = Some((placed_because, _guard));
+            }
+        }
     }
     let resume = text_param(&request.params, "resume", MAX_SESSION_ID_CHARS)?.map(str::to_owned);
     match request.params.get("mode") {
@@ -639,7 +779,7 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
             return reopen_own_lead(core, request, saved, returning, prompt).await;
         }
     }
-    let hired = match (&saved, &request.agent_id) {
+    let (hired, freshen_provider) = match (&saved, &request.agent_id) {
         (None, Some(lead)) => {
             let provider = text_param(&request.params, "cli", 64)?
                 .map(|cli| cli.trim().to_lowercase())
@@ -650,7 +790,7 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
                 })
                 .unwrap_or_default();
             let reports = reports_back(&request.params)?;
-            match elsewhere::hire_elsewhere(core, lead, &provider, reports).await? {
+            let hired = match elsewhere::hire_elsewhere(core, lead, &provider, reports).await? {
                 Some(hired) => Some(hired),
                 None => Some(hire_here(
                     core,
@@ -659,10 +799,17 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
                     reports,
                     &task_title(&request.params)?,
                 )?),
-            }
+            };
+            (hired, Some(provider))
         }
-        _ => None,
+        _ => (None, None),
     };
+    if let Some(provider) = freshen_provider.filter(|provider| !provider.is_empty()) {
+        let book = core.workspaces().accounts().unwrap_or_default();
+        if book.smart_for(&provider) {
+            super::agent_accounts::freshen(core.clone(), book, provider).await;
+        }
+    }
     if let Some(lead) = &request.agent_id {
         rename_in(core, lead);
     }
@@ -676,6 +823,16 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
         .map_err(|error| {
             if let Some(hired) = &hired {
                 elsewhere::never_started(core, hired);
+            }
+            if error
+                .to_string()
+                .ends_with(sikemux_agents::agent_accounts::status::NEEDS_SIGN_IN)
+            {
+                let core = core.clone();
+                tokio::spawn(async move {
+                    super::agent_accounts::check_launchers(&core).await;
+                    super::workspace::refresh_launchers(core).await;
+                });
             }
             error.to_string()
         })?
@@ -695,19 +852,17 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
         (Opened::AlreadyOpen(..), None) => unreachable!("only a resumed session is already open"),
     };
     let reports = started.reports;
+    let shown = super::names::at_name(&started.name);
     let starting = match &saved {
-        Some(saved) => format!(
-            "{} is reopening \"{}\" in its own tab",
-            started.name, saved.title
-        ),
-        None => format!("{} is starting in its own tab", started.name),
+        Some(saved) => format!("{shown} is reopening \"{}\" in its own tab", saved.title),
+        None => format!("{shown} is starting in its own tab"),
     };
     let unproved = started.checkout.is_some() && {
         let project = core.workspaces().project_of(Path::new(&request.project));
         !super::setup_check::proved(core, &project)
     };
     let answer = json!({
-        "name": started.name,
+        "name": shown,
         "agentId": started.agent_id,
         "cli": started.provider,
         "model": started.model,
@@ -720,10 +875,21 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
             if unproved { UNPROVED_SETUP } else { "" },
         ),
     });
-    let answer = match (&saved, &request.agent_id) {
-        (None, Some(lead)) => with_overlap(core, lead, &prompt, answer).await,
+    let mut answer = match (&saved, &request.agent_id) {
+        (None, Some(lead)) => {
+            let answer = with_overlap(core, lead, &started.agent_id, &prompt, answer).await;
+            with_team(core, lead, &started.agent_id, answer)
+        }
         _ => answer,
     };
+    if let Some((placed_because, _guard)) = placed_local {
+        if let Some(fields) = answer.as_object_mut() {
+            fields.insert("host".into(), "this".into());
+            fields.insert("placedBecause".into(), placed_because.into());
+        }
+    }
+    let task_id = request.params.get("task").and_then(Value::as_u64);
+    super::rooms::follow_defaults(core, &request.project, &started.agent_id, task_id);
     let core = core.clone();
     tokio::spawn(async move { hand_task(&core, started, prompt).await });
     Ok(woken_by_answers(answer, reports))
@@ -775,7 +941,9 @@ async fn send_to_open(
     name: Option<&str>,
     prompt: String,
 ) -> Result<Value, String> {
-    let name = name.unwrap_or(agent_id);
+    let shown = name
+        .map(super::names::at_name)
+        .unwrap_or_else(|| agent_id.to_owned());
     let stopped = {
         let (core, agent_id) = (core.clone(), agent_id.to_owned());
         blocking(move || {
@@ -791,7 +959,7 @@ async fn send_to_open(
             .await
             .map_err(|error| {
                 format!(
-                    "{name} has \"{}\" open but did not start again: {error}",
+                    "{shown} has \"{}\" open but did not start again: {error}",
                     saved.title
                 )
             })?;
@@ -807,12 +975,12 @@ async fn send_to_open(
         false => format!("already has \"{title}\" open, so"),
     };
     Ok(json!({
-        "name": name,
+        "name": shown,
         "agentId": agent_id,
         "cli": saved.cli,
         "alreadyOpen": true,
         "sent": sent,
-        "note": format!("{name} {opened} your prompt went to it as a message, as agent_send sends one."),
+        "note": format!("{shown} {opened} your prompt went to it as a message, as agent_send sends one."),
     }))
 }
 
@@ -831,11 +999,12 @@ async fn reopen_own_lead(
         .map_err(|error| format!("reopening \"{title}\" failed: {error}"))?;
     let agent_id = taken.agent_id;
     let name = core.names().name_or_id(&agent_id);
+    let shown = super::names::at_name_now(core, &agent_id);
     let mut message = request.clone();
     message.params = json!({ "to": agent_id, "text": prompt });
     let sent = messages::send(core, &message).await?;
     Ok(json!({
-        "name": name,
+        "name": shown,
         "agentId": agent_id,
         "cli": saved.cli,
         "resumed": saved.session_id,
@@ -846,15 +1015,139 @@ async fn reopen_own_lead(
 }
 
 /// Adds to the answer the other agents already changing files the brief names.
-async fn with_overlap(core: &Arc<Core>, lead: &str, prompt: &str, mut answer: Value) -> Value {
-    let (owner, lead, prompt) = (core.clone(), lead.to_owned(), prompt.to_owned());
-    if let Ok(Some(overlap)) = blocking(move || Ok(overlap::of_brief(&owner, &lead, &prompt))).await
-    {
+async fn with_overlap(
+    core: &Arc<Core>,
+    lead: &str,
+    started: &str,
+    prompt: &str,
+    mut answer: Value,
+) -> Value {
+    let (owner, lead, started, prompt) = (
+        core.clone(),
+        lead.to_owned(),
+        started.to_owned(),
+        prompt.to_owned(),
+    );
+    let found = blocking(move || Ok(overlap::of_brief(&owner, &lead, &started, &prompt))).await;
+    if let Ok(Some(overlap)) = found {
         if let Some(object) = answer.as_object_mut() {
             object.insert("overlap".to_owned(), overlap);
         }
     }
     answer
+}
+
+const MAX_TEAM_IDLE_WARM: usize = 5;
+const TEAM_WARM_TITLE_CHARS: usize = 40;
+
+/// Adds a compact in-memory team snapshot when other workers are active or idle
+/// workers hold warm checkouts that could be reused.
+fn with_team(core: &Core, lead: &str, started: &str, mut answer: Value) -> Value {
+    let Some(team) = team_fact(core, lead, started) else {
+        return answer;
+    };
+    if let Some(object) = answer.as_object_mut() {
+        object.insert("team".to_owned(), team);
+    }
+    answer
+}
+
+fn team_fact(core: &Core, lead: &str, started: &str) -> Option<Value> {
+    let agents = core.workspaces().agents();
+    let project = agents
+        .iter()
+        .find(|agent| agent.id == lead)
+        .map(|agent| agent.project.as_str())?;
+    let mut active = 1usize;
+    let mut idle_warm: Vec<(u64, String)> = Vec::new();
+    for agent in &agents {
+        if agent.project != project || agent.id == lead || agent.id == started {
+            continue;
+        }
+        let unstarted = core
+            .chats()
+            .get(&agent.id)
+            .is_some_and(|chat| chat.unstarted());
+        let now = core.agent_now(&agent.id);
+        let busy = (!unstarted && now.working_or_starting())
+            || now.in_background()
+            || core.harness().mailbox.has_waiting(&agent.id);
+        if busy {
+            if agent.lead.as_deref() == Some(lead) {
+                active += 1;
+            }
+            continue;
+        }
+        let Some(worktree) = agent
+            .worktree
+            .as_ref()
+            .filter(|worktree| !worktree.branch.is_empty())
+        else {
+            continue;
+        };
+        if core.inbox().stopped_by(&agent.id).is_some()
+            || core.harness().questions.has_open(&agent.id)
+            || !(now.resting() || agent.asleep)
+        {
+            continue;
+        }
+        let name = core.names().name_or_id(&agent.id);
+        let label = format_warm_worker(
+            &name,
+            &agent.provider,
+            agent.titled.then_some(agent.title.as_str()),
+            &worktree.branch,
+        );
+        idle_warm.push((agent.created_at, label));
+    }
+    for foreign in core.hosts().team.all() {
+        if foreign.agent_id == started || foreign.parent.as_deref() != Some(lead) {
+            continue;
+        }
+        if matches!(
+            foreign.status,
+            sikemux_wire::protocol::AgentStatus::Working
+                | sikemux_wire::protocol::AgentStatus::Starting
+        ) {
+            active += 1;
+        }
+    }
+    if active <= 1 && idle_warm.is_empty() {
+        return None;
+    }
+    idle_warm.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let total_warm = idle_warm.len();
+    let shown: Vec<String> = idle_warm
+        .into_iter()
+        .take(MAX_TEAM_IDLE_WARM)
+        .map(|(_, label)| label)
+        .collect();
+    let mut fact = serde_json::Map::new();
+    fact.insert("active".to_owned(), active.into());
+    if !shown.is_empty() {
+        fact.insert("idleWarmCheckouts".to_owned(), shown.into());
+        if total_warm > MAX_TEAM_IDLE_WARM {
+            fact.insert(
+                "moreIdleWarmCheckouts".to_owned(),
+                (total_warm - MAX_TEAM_IDLE_WARM).into(),
+            );
+        }
+    }
+    Some(Value::Object(fact))
+}
+
+fn format_warm_worker(name: &str, cli: &str, title: Option<&str>, branch: &str) -> String {
+    let shown = super::names::at_name(name);
+    let title = title
+        .map(crate::text::one_line)
+        .filter(|title| !title.is_empty() && !title.eq_ignore_ascii_case(cli));
+    match title {
+        Some(title) => format!(
+            "{shown} ({branch}): \"{}\"",
+            crate::text::clipped(&title, TEAM_WARM_TITLE_CHARS).replace('"', "'")
+        ),
+        None => format!("{shown} ({branch})"),
+    }
 }
 
 /// A lead that started a teammate reporting back hears from it without asking.
@@ -1027,7 +1320,10 @@ async fn open_terminal(core: &Arc<Core>, opening: &Opening) -> Result<(), String
             lead: Some(lead.id),
             profile_id: on_launcher.or(lead.profile_id.filter(|_| same)),
             model: opening.model.clone(),
-            effort: opening.effort.clone().or(lead.effort.filter(|_| same)),
+            effort: opening
+                .effort
+                .clone()
+                .or(lead.effort.filter(|_| same && opening.model == lead.model)),
             worktree: lead.worktree,
             ..new_agent(
                 opening.agent_id.clone(),
@@ -1064,7 +1360,10 @@ async fn spawn_terminal(
     core.harness().spawning.opening().remove(&opening.agent_id);
     if let Err(error) = opened {
         core.names().forget(&opening.agent_id);
-        return Err(format!("{} did not start: {error}", opening.name));
+        return Err(format!(
+            "{} did not start: {error}",
+            super::names::at_name(&opening.name)
+        ));
     }
     let task = messages::task(
         core,
@@ -1092,22 +1391,22 @@ async fn spawn_terminal(
                 agent_id,
                 Some(name.clone()),
                 lead_id,
-                format!("{name} has not shown its prompt in its terminal yet, so it has not got your prompt. It may be waiting on the person, such as to trust the folder; it gets your prompt once it is ready."),
+                format!("{} has not shown its prompt in its terminal yet, so it has not got your prompt. It may be waiting on the person, such as to trust the folder; it gets your prompt once it is ready.", super::names::at_name(&name)),
             )
             .await;
         }
     });
     let reports = opening.reports;
+    let shown = super::names::at_name(&opening.name);
     let answer = json!({
-        "name": opening.name,
+        "name": shown,
         "agentId": opening.agent_id,
         "cli": opening.provider,
         "model": opening.model,
         "mode": "terminal",
         "reportsBack": opening.reports,
         "note": format!(
-            "{} is starting in a terminal tab and gets your prompt once its prompt box shows.{}",
-            opening.name,
+            "{shown} is starting in a terminal tab and gets your prompt once its prompt box shows.{}",
             if opening.reports { REPORTS } else { "" },
         ),
     });
@@ -1115,24 +1414,30 @@ async fn spawn_terminal(
 }
 
 /// What a lead is told of a worker it starts that reports to it.
-const REPORTS: &str = " When its turn fails, stops or asks something, or its land is sent back, you hear at once. A turn that finished calmly with its work landed, or a land that went in, comes as one line with your next turn, and wakes you only once no other worker of yours is at work. A turn that ends on something set to wake it sends nothing.";
+const REPORTS: &str = " When its turn fails, stops or asks something, or its land is sent back, you hear at once. A turn that finished calmly with its work landed, or a land that went in, comes as one line with your next turn, and wakes you at once when it is on work the person asked for, else only once no other worker of yours is at work. A turn that ends on something set to wake it sends nothing.";
 
-/// Sends a worker's lead how its turn ended, unless it finished on something set to wake it and
-/// asks nothing: its row says what it waits on, and the lead hears once a land of its goes in.
-/// A turn that finished saying nothing is not sent either.
+/// Sends a worker's lead how its turn ended, unless it finished on something set to wake it, or
+/// with a background command or subagent of its running, and asks nothing: its row says what it
+/// waits on, and the lead hears once a land of its goes in. A turn that finished saying nothing
+/// is not sent either.
 pub(super) fn report_to_lead(core: &Arc<Core>, agent_id: &str, ending: Ending) {
     let Some(lead) = core.names().reports_to(agent_id) else {
         return;
     };
+    let stopped_by =
+        (core.inbox().stopped_by(agent_id)).filter(|_| matches!(ending, Ending::Stopped { .. }));
     let chat_answer = core
         .chats()
         .get(agent_id)
         .map(|chat| chat.feed.last_answer().map(TerminalAnswer::Said));
     let wrote_nothing = matches!((&ending, &chat_answer), (Ending::Finished, Some(None)));
-    let sent_back = super::questions::sent_back_unwoken(core, agent_id);
+    let comes_back = super::questions::sent_back_unwoken(core, agent_id)
+        || core.agent_now(agent_id).in_background();
     let unwoken = super::questions::waits_unwoken(core, agent_id);
+    core.harness().mailbox.report_begins(agent_id);
     let (core, worker) = (core.clone(), agent_id.to_owned());
     tokio::spawn(async move {
+        let _over = ReportOver(core.clone(), worker.clone());
         let answer = match chat_answer {
             Some(answer) => answer,
             None => {
@@ -1157,15 +1462,28 @@ pub(super) fn report_to_lead(core: &Arc<Core>, agent_id: &str, ending: Ending) {
                 turn.answer
             }
         };
-        if wrote_nothing || quiet(&core, &worker, &ending, answer.as_ref(), sent_back) {
+        let own_stop = stopped_by.as_ref() == Some(&lead);
+        if wrote_nothing || own_stop || quiet(&core, &worker, &ending, answer.as_ref(), comes_back)
+        {
             elsewhere::send_commits(&core, &worker).await;
             return;
         }
-        let settled = {
-            let (core, worker) = (core.clone(), worker.clone());
-            blocking(move || Ok(work_settled(&core, &worker))).await
+        let (settled, siblings_busy) = {
+            let (core, worker, lead) = (core.clone(), worker.clone(), lead.clone());
+            blocking(move || {
+                let settled = work_settled(&core, &worker);
+                let busy = settled == Settled::ReadOnly
+                    && !super::now::asks::person_waits_on(&core, &worker)
+                    && messages::siblings_busy(&core, &worker, &lead);
+                Ok((settled, busy))
+            })
+            .await
+            .unwrap_or((Settled::Unsettled, false))
         };
-        let calm = is_calm(&ending, answer.as_ref(), settled.unwrap_or(false), unwoken);
+        let has_open_ask =
+            core.harness().questions.has_open(&worker) || core.agent_vault().has_open_for(&worker);
+        let calm =
+            !has_open_ask && is_calm(&ending, answer.as_ref(), settled, siblings_busy, unwoken);
         if let Some(line) = calm
             .then(|| calm_line(&core, &worker, answer.as_ref()))
             .flatten()
@@ -1174,7 +1492,8 @@ pub(super) fn report_to_lead(core: &Arc<Core>, agent_id: &str, ending: Ending) {
             messages::report_calm(&core, worker, lead, line).await;
             return;
         }
-        let mut text = report(&core, &worker, ending, answer);
+        let stopped_by = stopped_by.map(|by| core.names().name_or_id(&by));
+        let mut text = report(&core, &worker, ending, stopped_by, answer);
         if unwoken {
             text.push_str("\n\nIt says it waits, but nothing is set to wake it, and Sikemux already sent it back once to set a wake. Wake it with what it needs, take over what it waits on, or close it.");
         }
@@ -1183,34 +1502,83 @@ pub(super) fn report_to_lead(core: &Arc<Core>, agent_id: &str, ending: Ending) {
     });
 }
 
+/// Lets the worker close once its report waits for its lead, or none was sent.
+struct ReportOver(Arc<Core>, String);
+
+impl Drop for ReportOver {
+    fn drop(&mut self) {
+        self.0.harness().mailbox.report_over(&self.1);
+        super::now::asks::turn_reported(&self.0, &self.1);
+        super::messages::recheck_calm_for_child(&self.0, &self.1);
+        super::finished::moved(&self.0);
+    }
+}
+
 /// What of a worker's report quotes its final answer, for a calm one.
 const CALM_QUOTE_CHARS: usize = 200;
 
-/// Whether the worker's work went in and its turn left nothing of its plan open.
-fn work_settled(core: &Arc<Core>, worker: &str) -> bool {
-    went_in(super::turn_state::work_now(core, worker))
-        && super::turn_state::left_open(core, worker).is_none()
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Settled {
+    Unsettled,
+    Landed,
+    ReadOnly,
 }
 
-/// A turn that changed nothing leaves only its answer, which may say a run failed or ask
-/// something in words no check reads, so only work that went in lets a report wait.
-fn went_in(work: Option<sikemux_view::turn::WorkAt>) -> bool {
+/// Whether the worker's work went in (or was clean read-only) and its turn left nothing of its plan open.
+fn work_settled(core: &Arc<Core>, worker: &str) -> Settled {
+    if super::turn_state::left_open(core, worker).is_some() {
+        return Settled::Unsettled;
+    }
+    went_in(super::turn_state::work_now(core, worker))
+}
+
+fn went_in(work: Option<sikemux_view::turn::WorkAt>) -> Settled {
     use sikemux_view::turn::WorkAt;
-    matches!(
-        work,
-        Some(WorkAt::Landed | WorkAt::Staged | WorkAt::Shipped)
-    )
+    match work {
+        Some(WorkAt::Landed | WorkAt::Staged | WorkAt::Shipped) => Settled::Landed,
+        Some(WorkAt::None) => Settled::ReadOnly,
+        _ => Settled::Unsettled,
+    }
+}
+
+fn reports_problem(said: &str) -> bool {
+    let lower = said.to_lowercase();
+    let padded = format!(" {} ", lower.replace([',', ';', ':', '.', '*', '\n'], " "));
+    [
+        " failed ",
+        " failure ",
+        " blocked ",
+        " blocker ",
+        " urgent ",
+        " cannot proceed ",
+        " can't proceed ",
+        " could not ",
+        " couldn't ",
+    ]
+    .iter()
+    .any(|word| padded.contains(word))
 }
 
 /// Whether a report can wait for its lead's next turn: the turn finished with its work
 /// `settled`, and its answer asks nothing and does not say it waits with nothing set to wake it,
-/// being `unwoken`. Any other report wakes the lead at once.
-fn is_calm(ending: &Ending, answer: Option<&TerminalAnswer>, settled: bool, unwoken: bool) -> bool {
+/// being `unwoken`. Clean read-only completions also qualify unless they report a failure/blocker.
+fn is_calm(
+    ending: &Ending,
+    answer: Option<&TerminalAnswer>,
+    settled: Settled,
+    siblings_busy: bool,
+    unwoken: bool,
+) -> bool {
     let Some(TerminalAnswer::Said(said)) = answer else {
         return false;
     };
+    let clean = match settled {
+        Settled::Unsettled => false,
+        Settled::Landed => true,
+        Settled::ReadOnly => siblings_busy && !reports_problem(said),
+    };
     matches!(ending, Ending::Finished)
-        && settled
+        && clean
         && !unwoken
         && !super::questions::asks_in(said)
         && !out_of_usage(said)
@@ -1243,7 +1611,7 @@ fn quiet(
     worker: &str,
     ending: &Ending,
     answer: Option<&TerminalAnswer>,
-    sent_back: bool,
+    comes_back: bool,
 ) -> bool {
     if !matches!(ending, Ending::Finished) {
         return false;
@@ -1255,7 +1623,7 @@ fn quiet(
         {
             false
         }
-        _ => sent_back || super::turn_state::set_a_wake(core, worker),
+        _ => comes_back || super::turn_state::set_a_wake(core, worker),
     }
 }
 
@@ -1274,7 +1642,13 @@ pub(crate) fn terminal_turn_ended(core: &Core, agent_id: &str, ending: Ending) {
     }
 }
 
-fn report(core: &Core, worker: &str, ending: Ending, answer: Option<TerminalAnswer>) -> String {
+fn report(
+    core: &Core,
+    worker: &str,
+    ending: Ending,
+    stopped_by: Option<String>,
+    answer: Option<TerminalAnswer>,
+) -> String {
     let at_limit = |answer: &Option<TerminalAnswer>| matches!(answer, Some(TerminalAnswer::Said(said)) if out_of_usage(said));
     let paused = match &ending {
         Ending::Failed(reason) => reason == PAUSED_FOR_AGENTS || at_limit(&answer),
@@ -1296,10 +1670,8 @@ fn report(core: &Core, worker: &str, ending: Ending, answer: Option<TerminalAnsw
     let (what, last) = match ending {
         _ if paused => (PAUSED_FOR_AGENTS.to_owned(), None),
         Ending::Finished => match answer {
-            Some(answer) => (
-                format!("Finished its turn. {}", wrote(answer, "Its final answer:")),
-                None,
-            ),
+            Some(answer @ TerminalAnswer::Said(_)) => (wrote(answer, REPORT_OPENING), None),
+            Some(screen) => (format!("Finished its turn. {}", wrote(screen, "")), None),
             None => (
                 "Finished its turn without writing an answer.".to_owned(),
                 None,
@@ -1307,6 +1679,13 @@ fn report(core: &Core, worker: &str, ending: Ending, answer: Option<TerminalAnsw
         },
         Ending::Stopped { by_person: true } => (
             "The person stopped it before it finished its turn.".to_owned(),
+            answer,
+        ),
+        Ending::Stopped { by_person: false } if stopped_by.is_some() => (
+            format!(
+                "@{} stopped it before it finished its turn.",
+                stopped_by.unwrap_or_default()
+            ),
             answer,
         ),
         Ending::Stopped { by_person: false } => (
@@ -1382,6 +1761,12 @@ mod tests {
     fn a_turn_that_changed_nothing_reaches_its_lead_at_once() {
         let answer = TerminalAnswer::Said(FAILED_APPLY.to_owned());
         let settled = went_in(Some(WorkAt::None));
-        assert!(!is_calm(&Ending::Finished, Some(&answer), settled, false));
+        assert!(!is_calm(
+            &Ending::Finished,
+            Some(&answer),
+            settled,
+            true,
+            false
+        ));
     }
 }

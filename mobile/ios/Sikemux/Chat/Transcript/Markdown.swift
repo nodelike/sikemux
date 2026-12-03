@@ -118,6 +118,9 @@ struct Inline {
     func string(_ element: MdElement) -> AttributedString {
         switch element {
         case .code(let code):
+            if code.v.hasPrefix("@"), let parts = crew?.split(code.v), parts.count == 1, parts[0].agent != nil {
+                return named(code.v)
+            }
             return chip(code.v)
         case .strong(let strong):
             var run = string(strong.c)
@@ -382,6 +385,7 @@ struct Prose: View {
             .font(style.font)
             .foregroundStyle(style.color)
             .lineSpacing(style.spacing)
+            .pillRenderer(palette: palette)
             .frame(maxWidth: .infinity, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
     }
@@ -778,6 +782,8 @@ enum FileGlyph: AttributedStringKey {
         let tint: Color?
         /// An agent's own mark, drawn in place of the icon.
         var agent: Crew.Named?
+        /// Cache key for a rounded image thumbnail drawn in place of the icon.
+        var thumbKey: String?
     }
 
     typealias Value = Glyph
@@ -802,19 +808,41 @@ enum FileGlyph: AttributedStringKey {
         return mark
     }
 
-    /// The words as one `Text`, with each glyph's place drawn as its icon.
+    /// A place for a rounded thumbnail image inside a run of words.
+    @MainActor static func thumbnail(key: String, image: UIImage, size: CGFloat) -> AttributedString {
+        if thumbnails.count > 128 { thumbnails.removeAll() }
+        thumbnails[key] = image
+        var mark = AttributedString("\u{FFFC}")
+        mark[FileGlyph.self] = Glyph(icon: "", size: size, tint: .clear, thumbKey: key)
+        return mark
+    }
+
+    /// The words as one `Text`, with each glyph's place drawn as its icon and each `PillSpan` tagged for rounded rendering.
     @MainActor static func text(_ words: AttributedString, ink: Color, scale: CGFloat) -> Text {
-        guard words.runs.contains(where: { $0[FileGlyph.self] != nil }) else { return Text(words) }
+        let hasSpecial = words.runs.contains { $0[FileGlyph.self] != nil || $0[PillSpan.self] != nil }
+        guard hasSpecial else { return Text(words) }
         var out = Text("")
         for run in words.runs {
+            let pillId = run[PillSpan.self]
             if let glyph = run[FileGlyph.self], let image = image(glyph, scale: scale) {
                 let drawn =
                     glyph.tint == nil
                     ? Text(Image(uiImage: image).renderingMode(.template)).foregroundStyle(ink)
                     : Text(Image(uiImage: image).renderingMode(.original))
-                out = Text("\(out)\(drawn.baselineOffset(-1.5))")
+                let shifted = drawn.baselineOffset(glyph.thumbKey != nil || glyph.agent != nil ? -2.5 : -1.5)
+                if #available(iOS 18.0, *), let pillId {
+                    out = Text("\(out)\(shifted.customAttribute(PillAttribute(id: pillId)))")
+                } else {
+                    out = Text("\(out)\(shifted)")
+                }
             } else {
-                out = Text("\(out)\(Text(AttributedString(words[run.range])))")
+                var segment = AttributedString(words[run.range])
+                if #available(iOS 18.0, *), let pillId {
+                    segment.backgroundColor = nil
+                    out = Text("\(out)\(Text(segment).customAttribute(PillAttribute(id: pillId)))")
+                } else {
+                    out = Text("\(out)\(Text(segment))")
+                }
             }
         }
         return out
@@ -826,12 +854,23 @@ enum FileGlyph: AttributedStringKey {
     }
 
     @MainActor private static var drawn: [Drawn: UIImage] = [:]
+    @MainActor private static var thumbnails: [String: UIImage] = [:]
 
     @MainActor private static func image(_ glyph: Glyph, scale: CGFloat) -> UIImage? {
         let key = Drawn(glyph: glyph, scale: scale)
         if let found = drawn[key] { return found }
         let renderer: ImageRenderer<AnyView>
-        if let agent = glyph.agent {
+        if let thumbKey = glyph.thumbKey, let thumb = thumbnails[thumbKey] {
+            renderer = ImageRenderer(
+                content: AnyView(
+                    Image(uiImage: thumb)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: glyph.size, height: glyph.size)
+                        .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+                )
+            )
+        } else if let agent = glyph.agent {
             renderer = ImageRenderer(
                 content: AnyView(NamedMark(agent: agent, accent: glyph.tint ?? .black, size: glyph.size)))
         } else {

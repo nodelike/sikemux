@@ -16,7 +16,7 @@ use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 
 use crate::agent_accounts::status::AgentStatus as AccountStatus;
-use crate::agent_accounts::usage;
+use crate::agent_accounts::{by_hand, usage};
 use crate::cli::protocol::{is_tool_agent_id, HarnessRequest};
 use crate::server::agent_accounts::{placement, Placing};
 use crate::server::workspace::LauncherId;
@@ -34,7 +34,7 @@ use super::code::{self, Checked, Code, Packed};
 use super::link::{Received, Refusal};
 use super::route::pin;
 use super::team::{Foreign, Role, Tree};
-use super::{call, find_to_move_work, name_of, post, Failed, Sending, Stands};
+use super::{call, find, name_of, post, Failed, Sending, Stands};
 
 /// Under the minute an agent's tool call may take.
 pub(super) const SPAWN_WAIT: Duration = Duration::from_secs(50);
@@ -56,14 +56,25 @@ pub(crate) async fn spawn(
     host: &str,
     prompt: String,
 ) -> Result<Value, String> {
+    if let Some(wanted) = text(&request.params, "resume") {
+        return super::reopen::reopen(core, request, Some(host), wanted, prompt).await;
+    }
+    let link = find(core, host)?;
+    spawn_on(core, request, link, prompt, None).await
+}
+
+pub(crate) async fn spawn_on(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+    link: StoredLink,
+    prompt: String,
+    placed_because: Option<String>,
+) -> Result<Value, String> {
     let lead_id = request
         .agent_id
         .clone()
         .ok_or("agent_spawn needs the calling agent's id")?;
     let params = &request.params;
-    if let Some(wanted) = text(params, "resume") {
-        return super::reopen::reopen(core, request, Some(host), wanted, prompt).await;
-    }
     if text(params, "mode") == Some("terminal") {
         return Err("an agent on another host runs as a chat; leave out mode".into());
     }
@@ -72,7 +83,6 @@ pub(crate) async fn spawn(
             "a worker on another host runs on that host's own sign-ins; leave out provider".into(),
         );
     }
-    let link = find_to_move_work(core, host)?;
     let model = text(params, "model").map(str::to_owned);
     let effort = text(params, "effort").map(str::to_owned);
     let reports = !matches!(params.get("report"), Some(Value::Bool(false)));
@@ -156,6 +166,7 @@ pub(crate) async fn spawn(
             },
             model,
             effort,
+            title: text(params, "title").map(str::to_owned),
             reports,
             prompt,
             branch: text(params, "branch").map(str::to_owned),
@@ -164,21 +175,25 @@ pub(crate) async fn spawn(
         },
     )
     .await?;
-    let shown = format!("{name} on {}", link.name);
+    let shown = format!("{} on {}", crate::server::names::at_name(&name), link.name);
     if pending {
-        return Ok(json!({
+        let mut out = json!({
             "name": shown,
             "agentId": agent_id,
             "host": link.name,
             "started": "not known yet",
             "note": format!("{} did not answer in time, so whether {shown} started is not known yet. Do not start it again: Sikemux asks {} until it knows, and tells you whether it started. It starts from {started_from}.", link.name, link.name),
-        }));
+        });
+        if let (Some(reason), Some(fields)) = (placed_because, out.as_object_mut()) {
+            fields.insert("placedBecause".into(), reason.into());
+        }
+        return Ok(out);
     }
     let branch = answer
         .get("branch")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    Ok(json!({
+    let mut out = json!({
         "name": shown,
         "agentId": agent_id,
         "host": link.name,
@@ -191,7 +206,11 @@ pub(crate) async fn spawn(
             if branch.is_empty() { String::new() } else { format!(" on its branch {branch}") },
             if reports { " and its final answer comes to you as a message, unless it ends on something set to wake it and asks nothing" } else { "" },
         ),
-    }))
+    });
+    if let (Some(reason), Some(fields)) = (placed_because, out.as_object_mut()) {
+        fields.insert("placedBecause".into(), reason.into());
+    }
+    Ok(out)
 }
 
 /// A worker this host named, to start on a linked host.
@@ -203,6 +222,7 @@ pub(crate) struct Handing {
     pub lead: LeadParams,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub title: Option<String>,
     pub reports: bool,
     pub prompt: String,
     pub branch: Option<String>,
@@ -232,6 +252,7 @@ pub(crate) async fn hand_over(
         lead,
         model,
         effort,
+        title,
         reports,
         prompt,
         branch,
@@ -239,6 +260,7 @@ pub(crate) async fn hand_over(
         wait,
     } = handing;
     let id = super::call_id();
+    let now = epoch_ms();
     core.hosts().team.add(Foreign {
         agent_id: agent_id.clone(),
         host: link.id.clone(),
@@ -249,7 +271,8 @@ pub(crate) async fn hand_over(
         role: Role::Worker,
         status: AgentStatus::Starting,
         said: None,
-        active_at: Some(epoch_ms()),
+        active_at: Some(now),
+        last_heard: Some(now),
         repo: Some(packed.repo.clone()),
         landed: None,
         landed_head: None,
@@ -264,6 +287,7 @@ pub(crate) async fn hand_over(
         cli: provider,
         model,
         effort,
+        title,
         reports,
         prompt,
         branch,
@@ -330,7 +354,11 @@ pub(crate) async fn hand_over(
         }
         Err(error) => {
             not_started(core, &agent_id);
-            return Err(format!("{given} did not start on {}: {error}", link.name));
+            return Err(format!(
+                "{} did not start on {}: {error}",
+                crate::server::names::at_name(&given),
+                link.name
+            ));
         }
     };
     Ok(Handed {
@@ -349,6 +377,7 @@ pub(super) fn started_as(core: &Core, agent_id: &str, given: &str, answer: &Valu
     core.hosts().team.update(agent_id, |worker| {
         worker.name = name.clone();
         worker.pending = None;
+        worker.last_heard = Some(epoch_ms());
     });
     super::changed(core);
     name
@@ -428,17 +457,23 @@ async fn settle_pending(core: &Arc<Core>, host: &str, agent_id: &str, first: Dur
         let told = match super::receipt(core, host, &id).await {
             Ok(Stands::Done(Ok(answer))) => {
                 let name = started_as(core, agent_id, &worker.name, &answer);
-                format!("{name} on {place} has started, and gets your prompt once it is ready.")
+                format!(
+                    "{} on {place} has started, and gets your prompt once it is ready.",
+                    crate::server::names::at_name(&name)
+                )
             }
             Ok(Stands::Done(Err(why))) => {
                 not_started(core, agent_id);
-                format!("{} did not start on {place}: {why}", worker.name)
+                format!(
+                    "{} did not start on {place}: {why}",
+                    crate::server::names::at_name(&worker.name)
+                )
             }
             Ok(Stands::Unknown) => {
                 not_started(core, agent_id);
                 format!(
                     "{} did not start on {place}: what started it never arrived there. Start it again if you still need it.",
-                    worker.name
+                    crate::server::names::at_name(&worker.name)
                 )
             }
             Err(Failed::Refused(_)) => {
@@ -482,6 +517,8 @@ pub(super) struct SpawnParams {
     model: Option<String>,
     #[serde(default)]
     effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
     reports: bool,
     prompt: String,
     #[serde(default)]
@@ -564,6 +601,12 @@ pub(super) async fn start_here(
         effort: (params.effort.as_deref()).and_then(|effort| {
             crate::agent_accounts::defaults::clean_effort(&params.cli.trim().to_lowercase(), effort)
         }),
+        title: params
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(|title| crate::text::clipped(title, 80)),
         reports: params.reports,
         cwd,
         prompt: params.prompt.clone(),
@@ -622,6 +665,16 @@ fn account_here(core: &Core, cli: &str) -> Result<Option<String>, String> {
             false => format!("{cli} does not start there"),
         });
     }
+    let book = core.workspaces().accounts().unwrap_or_default();
+    let chosen = LauncherId::on(cli, &book.chosen(cli)).to_string();
+    if by_hand(cli) && !book.smart {
+        return match startable.iter().any(|launcher| launcher.id == chosen) {
+            true => Ok(Some(chosen)),
+            false => Err(format!(
+                "the {cli} account the person chose there is signed out, and only they may start one on another"
+            )),
+        };
+    }
     let now = epoch_ms();
     let limit_ends = |config_path: Option<&str>| -> Option<Option<u64>> {
         let reading = usage::last_reading(cli, config_path)?;
@@ -645,12 +698,10 @@ fn account_here(core: &Core, cli: &str) -> Result<Option<String>, String> {
     let room: Vec<&str> = (room.iter())
         .map(|(launcher, _)| launcher.id.as_str())
         .collect();
-    let book = core.workspaces().accounts().unwrap_or_default();
     let placed = placement(&book, cli, &Placing::default(), |profile| {
         room.contains(&LauncherId::on(cli, &profile.id).to_string().as_str())
     })
     .map(|placed| LauncherId::on(cli, &placed.id).to_string());
-    let chosen = LauncherId::on(cli, &book.chosen(cli)).to_string();
     Ok(placed
         .or_else(|| room.contains(&chosen.as_str()).then_some(chosen))
         .or_else(|| room.first().map(|id| (*id).to_owned())))
@@ -688,6 +739,7 @@ pub(super) fn take_lead(core: &Core, host: &str, lead: &LeadParams, project: &st
             status: AgentStatus::Working,
             said: None,
             active_at: Some(epoch_ms()),
+            last_heard: Some(epoch_ms()),
             repo: None,
             landed: None,
             landed_head: None,

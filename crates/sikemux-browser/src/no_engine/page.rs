@@ -35,6 +35,25 @@ pub fn full_page_jpeg(
     match *page {}
 }
 
+pub fn snapshot_png(
+    page: &Page,
+    _full_page: bool,
+    _height: f64,
+    _most: f64,
+    _done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>,
+) {
+    match *page {}
+}
+
+pub fn export_pdf(
+    page: &Page,
+    _height: f64,
+    _most: f64,
+    _done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>,
+) {
+    match *page {}
+}
+
 pub fn history(page: &Page, _delta: i32) {
     match *page {}
 }

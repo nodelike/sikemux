@@ -73,57 +73,6 @@
     return `[${body.constructor ? body.constructor.name : typeof body}]`;
   };
 
-  // While an agent's script runs, a write it makes to a site stops here, so the
-  // person is asked first. A frame of that script has no address on the stack,
-  // unlike the page's own, so the page's requests in those moments go on.
-  const HELD = "Sikemux held this write for the person";
-  let watch = null;
-  const localHost = (host) =>
-    host === "localhost" ||
-    host === "[::1]" ||
-    host.endsWith(".local") ||
-    host.startsWith("127.");
-  const fromAgent = (ownFrames) =>
-    String(new Error().stack)
-      .split("\n")
-      .slice(ownFrames + 2)
-      .some((frame) => frame.endsWith("@"));
-  const held = (method, target, ownFrames = 1) => {
-    if (!watch) return false;
-    const verb = String(method || "GET").toUpperCase();
-    if (verb === "GET" || verb === "HEAD" || verb === "OPTIONS") return false;
-    if (!fromAgent(ownFrames)) return false;
-    let url;
-    try {
-      url = new URL(String(target), document.baseURI);
-    } catch {
-      return false;
-    }
-    if (
-      !/^https?:$/.test(url.protocol) ||
-      localHost(url.hostname) ||
-      watch.allowed.includes(url.origin)
-    )
-      return false;
-    if (!watch.write)
-      watch.write = { method: verb, origin: url.origin, path: url.pathname };
-    return true;
-  };
-  const formHeld = (form, submitter) => {
-    const method =
-      (submitter && submitter.getAttribute("formmethod")) ||
-      form.getAttribute("method") ||
-      "get";
-    if (method.toLowerCase() === "dialog") return false;
-    return held(
-      method,
-      (submitter && submitter.getAttribute("formaction")) ||
-        form.getAttribute("action") ||
-        location.href,
-      2,
-    );
-  };
-
   const nativeFetch = window.fetch;
   if (typeof nativeFetch === "function") {
     window.fetch = function (input, init) {
@@ -134,7 +83,6 @@
       const method =
         (init && init.method) || (request && request.method) || "GET";
       const address = (request && request.url) || input;
-      if (held(method, address)) return Promise.reject(new TypeError(HELD));
       const entry = begin("fetch", method, address);
       entry.requestBody = describeRequest(init && init.body);
       label(entry, (init && init.headers) || (request && request.headers));
@@ -144,9 +92,6 @@
           entry.status = response.status;
           entry.statusText = response.statusText || "";
           entry.contentType = response.headers.get("content-type") || "";
-          // Read a copy in the background: awaiting it here would hold
-          // up the page's own handler, and a binary stream would be
-          // buffered for nothing.
           if (TEXTUAL.test(entry.contentType)) {
             response
               .clone()
@@ -167,98 +112,68 @@
     };
   }
 
-  const open = XMLHttpRequest.prototype.open;
-  const send = XMLHttpRequest.prototype.send;
-  const setRequestHeader = XMLHttpRequest.prototype.setRequestHeader;
-  XMLHttpRequest.prototype.open = function (method, url) {
-    this.__sikemuxCall = { method, url, headers: {} };
-    return open.apply(this, arguments);
-  };
-  XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
-    if (this.__sikemuxCall) this.__sikemuxCall.headers[name] = value;
-    return setRequestHeader.apply(this, arguments);
-  };
-  XMLHttpRequest.prototype.send = function (body) {
-    const call = this.__sikemuxCall;
-    if (call && held(call.method, call.url)) throw new TypeError(HELD);
-    if (call) {
-      const entry = begin("xhr", call.method, call.url);
-      entry.requestBody = describeRequest(body);
-      label(entry, call.headers);
-      let ended = "the request did not complete";
-      this.addEventListener("error", () => {
-        ended = "network error";
-      });
-      this.addEventListener("abort", () => {
-        ended = "aborted";
-      });
-      this.addEventListener("timeout", () => {
-        ended = "timed out";
-      });
-      this.addEventListener("loadend", () => {
-        finish(entry);
-        entry.status = this.status;
-        entry.statusText = this.statusText || "";
-        try {
-          entry.contentType = this.getResponseHeader("content-type") || "";
-        } catch {
-          entry.contentType = "";
-        }
-        if (this.status === 0) entry.error = ended;
-        try {
-          if (this.responseType === "" || this.responseType === "text")
-            entry.body = clip(String(this.responseText));
-          else if (this.responseType === "json")
-            entry.body = clip(JSON.stringify(this.response));
-        } catch {
-          entry.body = null;
-        }
-      });
-    }
-    return send.apply(this, arguments);
-  };
-
-  if (typeof navigator.sendBeacon === "function") {
-    const sendBeacon = Navigator.prototype.sendBeacon;
-    Navigator.prototype.sendBeacon = function (url) {
-      if (held("POST", url)) throw new TypeError(HELD);
-      return sendBeacon.apply(this, arguments);
+  if (window.XMLHttpRequest && window.XMLHttpRequest.prototype) {
+    const open = window.XMLHttpRequest.prototype.open;
+    const send = window.XMLHttpRequest.prototype.send;
+    const setRequestHeader = window.XMLHttpRequest.prototype.setRequestHeader;
+    const abort = window.XMLHttpRequest.prototype.abort;
+    window.XMLHttpRequest.prototype.open = function (method, url) {
+      this.__sikemuxCall = { method, url, headers: {} };
+      return open.apply(this, arguments);
     };
-  }
-  const submit = HTMLFormElement.prototype.submit;
-  HTMLFormElement.prototype.submit = function () {
-    if (formHeld(this, null)) throw new TypeError(HELD);
-    return submit.apply(this, arguments);
-  };
-  const requestSubmit = HTMLFormElement.prototype.requestSubmit;
-  if (typeof requestSubmit === "function") {
-    HTMLFormElement.prototype.requestSubmit = function (submitter) {
-      if (formHeld(this, submitter || null)) throw new TypeError(HELD);
-      return requestSubmit.apply(this, arguments);
+    window.XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
+      if (this.__sikemuxCall) this.__sikemuxCall.headers[name] = value;
+      return setRequestHeader.apply(this, arguments);
     };
-  }
-  window.addEventListener(
-    "submit",
-    (event) => {
-      if (formHeld(event.target, event.submitter || null)) {
-        event.preventDefault();
-        event.stopImmediatePropagation();
+    window.XMLHttpRequest.prototype.abort = function () {
+      this.__sikemuxCall = null;
+      return abort.apply(this, arguments);
+    };
+    window.XMLHttpRequest.prototype.send = function (body) {
+      const call = this.__sikemuxCall;
+      if (call) {
+        const entry = begin("xhr", call.method, call.url);
+        entry.requestBody = describeRequest(body);
+        label(entry, call.headers);
+        let ended = "the request did not complete";
+        this.addEventListener("error", () => {
+          ended = "network error";
+        });
+        this.addEventListener("abort", () => {
+          ended = "aborted";
+        });
+        this.addEventListener("timeout", () => {
+          ended = "timed out";
+        });
+        this.addEventListener("loadend", () => {
+          finish(entry);
+          entry.status = this.status;
+          entry.statusText = this.statusText || "";
+          try {
+            entry.contentType = this.getResponseHeader("content-type") || "";
+          } catch {
+            entry.contentType = "";
+          }
+          if (this.status === 0) entry.error = ended;
+          try {
+            if (this.responseType === "" || this.responseType === "text")
+              entry.body = clip(String(this.responseText));
+            else if (this.responseType === "json")
+              entry.body = clip(JSON.stringify(this.response));
+          } catch {
+            entry.body = null;
+          }
+        });
       }
-    },
-    true,
-  );
+      return send.apply(this, arguments);
+    };
+  }
 
-  window.__sikemuxNet = {
-    entries: () => entries,
-    watch: (allowed) => {
-      watch = { allowed, write: null };
-    },
-    release: () => {
-      const write = watch && watch.write;
-      watch = null;
-      return write;
-    },
-  };
+  Object.defineProperty(window, "__sikemuxNet", {
+    value: Object.freeze({ entries: () => entries }),
+    writable: false,
+    configurable: false,
+  });
 })();
 
 (() => {

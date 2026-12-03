@@ -256,7 +256,11 @@ actor Simulators {
     private func forget(_ udid: String) {
         touch[udid] = nil
         known[udid] = nil
-        fingers.removeValue(forKey: udid)?.events.finish()
+        if let finger = fingers.removeValue(forKey: udid) {
+            finger.timeout?.cancel()
+            finger.put(.up, finger.lastPoint)
+            finger.events.finish()
+        }
         turned[udid] = nil
         portraitTouches.remove(udid)
         for key in tails.keys where key.hasPrefix(udid + " ") {
@@ -324,6 +328,8 @@ actor Simulators {
         return connecting
     }
 
+    static let fingerTimeout: TimeInterval = 10
+
     /// A live touch from the person: `down` starts a gesture, `move`s join it as they come, and `up`
     /// ends it and waits until the device has taken it all in.
     func touch(_ phase: String, at turnedPoint: CGPoint, on udid: String?) async throws {
@@ -332,12 +338,17 @@ actor Simulators {
         switch phase {
         case "down":
             await lift(simulator.udid, at: nil)
-            let finger = try await press(simulator, edge: try await edge(at: turnedPoint, on: simulator.udid))
+            let finger = try await press(simulator, at: point, edge: try await edge(at: turnedPoint, on: simulator.udid))
+            await lift(simulator.udid, at: nil)
             fingers[simulator.udid] = finger
             finger.put(.down, point)
+            armFingerTimeout(for: simulator.udid, id: finger.id)
         case "move":
-            guard let finger = fingers[simulator.udid] else { return try await touch("down", at: turnedPoint, on: udid) }
+            guard var finger = fingers[simulator.udid] else { return try await touch("down", at: turnedPoint, on: udid) }
+            finger.lastPoint = point
+            fingers[simulator.udid] = finger
             finger.put(.down, point)
+            armFingerTimeout(for: simulator.udid, id: finger.id)
         case "up":
             await lift(simulator.udid, at: point)
         default:
@@ -345,16 +356,39 @@ actor Simulators {
         }
     }
 
-    private func press(_ simulator: Simulator, edge: SimulatorHIDEdge) async throws -> Finger {
+    func liftAllFingers() async {
+        for udid in Array(fingers.keys) {
+            await lift(udid, at: nil)
+        }
+    }
+
+    private func press(_ simulator: Simulator, at point: CGPoint, edge: SimulatorHIDEdge) async throws -> Finger {
         let hid = try await connection(to: simulator).value
         let (events, feed) = AsyncStream<SimulatorHIDEvent>.makeStream()
         let gesture = Task { try await hid.send(events: events, logger: simulator.logger) }
-        return Finger(events: feed, gesture: gesture, edge: edge)
+        return Finger(id: UUID(), events: feed, gesture: gesture, edge: edge, lastPoint: point, timeout: nil)
+    }
+
+    private func armFingerTimeout(for udid: String, id: UUID) {
+        guard var finger = fingers[udid], finger.id == id else { return }
+        finger.timeout?.cancel()
+        finger.timeout = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(Self.fingerTimeout * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            await self?.liftIfMatching(udid, id: id)
+        }
+        fingers[udid] = finger
+    }
+
+    private func liftIfMatching(_ udid: String, id: UUID) async {
+        guard fingers[udid]?.id == id else { return }
+        await lift(udid, at: nil)
     }
 
     private func lift(_ udid: String, at point: CGPoint?) async {
         guard let finger = fingers.removeValue(forKey: udid) else { return }
-        if let point { finger.put(.up, point) }
+        finger.timeout?.cancel()
+        finger.put(.up, point ?? finger.lastPoint)
         finger.events.finish()
         if (try? await finger.gesture.value) == nil, touch[udid] != nil { touch[udid] = nil }
     }
@@ -481,6 +515,10 @@ actor Simulators {
         try await booted(udid).application.install(atPath: path).bundle.identifier
     }
 
+    func uninstall(_ bundleId: String, on udid: String?) async throws {
+        try await booted(udid).application.uninstall(bundleID: bundleId)
+    }
+
     func launch(_ bundleId: String, arguments: [String], environment: [String: String], on udid: String?) async throws -> Int {
         let configuration = ApplicationLaunchConfiguration(
             bundleID: bundleId, bundleName: nil, arguments: arguments, environment: environment,
@@ -492,8 +530,86 @@ actor Simulators {
         try await booted(udid).application.kill(bundleID: bundleId)
     }
 
-    func open(_ url: URL, on udid: String?) async throws {
-        try await booted(udid).lifecycle.open(url)
+    static let systemSchemes: Set<String> = [
+        "http", "https", "about", "data", "file", "blob",
+        "tel", "telprompt", "mailto", "sms", "mms",
+        "facetime", "facetime-audio", "maps", "geo",
+        "prefs", "app-prefs", "app-settings", "settings",
+        "itms-apps", "itms-appss", "itms-services",
+        "shortcuts", "calshow", "mobilenotes", "photos-redirect",
+        "shoebox", "wallet", "clock-alarm", "clock-timer",
+        "weather", "music", "podcasts", "books", "ibooks",
+        "news", "applenews", "stocks", "home", "findmy",
+        "x-web-search", "x-apple-reminderkit", "imessage",
+    ]
+
+    static func collectURLSchemes(from urlTypes: Any?, into schemes: inout Set<String>) {
+        guard let types = urlTypes as? [[String: Any]] else { return }
+        for type in types {
+            guard let list = type["CFBundleURLSchemes"] as? [String] else { continue }
+            for scheme in list where !scheme.isEmpty {
+                schemes.insert(scheme.lowercased())
+            }
+        }
+    }
+
+    static func unhandledSchemeMessage(for url: URL, installedSchemes: Set<String>?) -> String? {
+        guard let scheme = url.scheme?.lowercased(), !scheme.isEmpty,
+            !systemSchemes.contains(scheme),
+            let installedSchemes,
+            !installedSchemes.contains(scheme)
+        else { return nil }
+        return "no installed app handles scheme '\(scheme)://'; install the app first with sim install"
+    }
+
+    static func matchingBundleIDs(for url: URL, claimants: [String: [String]]?) -> [String]? {
+        guard let scheme = url.scheme?.lowercased(), !scheme.isEmpty,
+            !systemSchemes.contains(scheme),
+            let claimants
+        else { return nil }
+        return claimants[scheme] ?? []
+    }
+
+    private static func installedURLSchemeClaimants(for simulator: Simulator) -> [String: [String]]? {
+        guard let installed = try? simulator.device.installedApps(), !installed.isEmpty else { return nil }
+        var byScheme: [String: Set<String>] = [:]
+        for (key, entry) in installed {
+            guard let info = entry as? [String: Any] else { continue }
+            let bundleId = (info["CFBundleIdentifier"] as? String) ?? (key as? String) ?? ""
+            var schemes = Set<String>()
+            collectURLSchemes(from: info["CFBundleURLTypes"], into: &schemes)
+            if let path = info["Path"] as? String {
+                let plistURL = URL(fileURLWithPath: path).appendingPathComponent("Info.plist")
+                if let plist = NSDictionary(contentsOf: plistURL) as? [String: Any] {
+                    collectURLSchemes(from: plist["CFBundleURLTypes"], into: &schemes)
+                }
+            }
+            for scheme in schemes {
+                if !bundleId.isEmpty {
+                    byScheme[scheme, default: []].insert(bundleId)
+                } else if byScheme[scheme] == nil {
+                    byScheme[scheme] = []
+                }
+            }
+        }
+        return byScheme.mapValues { $0.sorted() }
+    }
+
+    func open(_ url: URL, on udid: String?) async throws -> [String: Any] {
+        let simulator = try await booted(udid)
+        var duplicateReply: [String: Any] = [:]
+        if let scheme = url.scheme?.lowercased(), !scheme.isEmpty, !Self.systemSchemes.contains(scheme),
+            let claimants = Self.installedURLSchemeClaimants(for: simulator)
+        {
+            if let message = Self.unhandledSchemeMessage(for: url, installedSchemes: Set(claimants.keys)) {
+                throw Failure(reason: "unhandledScheme", message: message)
+            }
+            if let matching = claimants[scheme], matching.count > 1 {
+                duplicateReply = ["scheme": scheme, "matchingBundleIds": matching]
+            }
+        }
+        try await simulator.lifecycle.open(url)
+        return duplicateReply
     }
 
     private func set() throws -> SimulatorSet {
@@ -546,9 +662,12 @@ actor Simulators {
 }
 
 private struct Finger {
+    let id: UUID
     let events: AsyncStream<SimulatorHIDEvent>.Continuation
     let gesture: Task<Void, Error>
     let edge: SimulatorHIDEdge
+    var lastPoint: CGPoint
+    var timeout: Task<Void, Never>?
 
     func put(_ direction: SimulatorHIDDirection, _ point: CGPoint) {
         events.yield(.touch(direction: direction, x: point.x, y: point.y, edge: edge))

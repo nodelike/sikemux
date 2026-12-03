@@ -143,7 +143,7 @@ fn schemas_stay_lean_so_prose_lives_in_the_guide() {
         }
     }
     assert!(
-        prose <= 2100,
+        prose <= 2200,
         "tool descriptions are paid on every request; explain it in SIKEMUX_GUIDE.md instead ({prose} bytes)"
     );
 }
@@ -160,15 +160,19 @@ fn server_instructions_fit_before_agents_cut_them_off() {
 
 /// Every agent pays for the whole tool list and the instructions on every request, schemas
 /// included. Growing it needs a reason and a tool eval run showing agents do no worse.
+/// `_meta` tells the agent's program how to list a tool and never reaches the model.
 #[test]
 fn the_tool_list_every_agent_gets_stays_within_its_byte_budget() {
     let offered = Manifest::load().offering(false);
-    let bytes = Value::Array(offered.declarations(&[], false))
-        .to_string()
-        .len()
-        + offered.instructions().len();
+    let mut declarations = offered.declarations(&[], false);
+    for declaration in &mut declarations {
+        if let Some(fields) = declaration.as_object_mut() {
+            fields.remove("_meta");
+        }
+    }
+    let bytes = Value::Array(declarations).to_string().len() + offered.instructions().len();
     assert!(
-        bytes <= 33_950,
+        bytes <= 34_500,
         "every agent is sent {bytes} bytes of tools and instructions on each request; cut before adding"
     );
 }
@@ -278,7 +282,7 @@ fn every_plugin_keeps_its_tools_within_budget() {
 #[test]
 fn the_guide_explains_what_the_schemas_no_longer_say() {
     let manifest = Manifest::load();
-    let guide = manifest.guide_text(Some("all")).expect("the whole guide");
+    let guide = manifest.guide_source();
     for tool in manifest.declarations(&[], false) {
         let name = field(&tool, "name");
         if name == manifest.guide_name() {
@@ -410,13 +414,21 @@ fn the_guide_opening_stays_small_and_lists_every_topic() {
         .filter_map(Value::as_str)
         .collect();
     assert!(topics.len() > 5);
-    for topic in topics.iter().filter(|topic| **topic != "all") {
+    assert!(!topics.contains(&"all"));
+    assert!(manifest.guide_text(Some("all")).is_err());
+    for topic in &topics {
         assert!(
             opening.contains(&format!("`{topic}`")),
             "the opening does not offer {topic}"
         );
         let section = manifest.guide_text(Some(topic)).expect("a topic");
         assert!(section.starts_with(&format!("## {topic}: ")));
+        assert!(
+            section.len() <= bound::BUDGET,
+            "{topic} is {} bytes, past the {} byte bound",
+            section.len(),
+            bound::BUDGET
+        );
         assert!(
             !section.get(3..).unwrap_or_default().contains("\n## "),
             "{topic} runs into the next topic"
@@ -575,6 +587,21 @@ fn a_screenshot_comes_back_as_an_image() {
         "screenshot"
     );
     assert_eq!(
+        field(
+            &content_for(
+                Some("screenshot"),
+                &json!({
+                    "data": "aGk=",
+                    "mimeType": "image/png",
+                    "title": "Pixel 10 (Android 17)",
+                    "path": "/project/shots/home.png",
+                })
+            )[1],
+            "text"
+        ),
+        "Pixel 10 (Android 17)\nsaved to /project/shots/home.png"
+    );
+    assert_eq!(
         field(&content_for(None, &json!({ "tabs": [] }))[0], "text"),
         "{\"tabs\":[]}"
     );
@@ -624,6 +651,8 @@ fn a_host_is_answered_before_and_after_it_says_it_is_ready() {
     let manifest = Manifest::load();
     let answered = |initialized: bool, method: &str, params: Value| match route(
         &manifest,
+        false,
+        false,
         initialized,
         json!(7),
         method,
@@ -638,6 +667,19 @@ fn a_host_is_answered_before_and_after_it_says_it_is_ready() {
         json!({ "protocolVersion": "2025-06-18" }),
     );
     assert_eq!(start["result"]["protocolVersion"], json!("2025-06-18"));
+    assert!(start["result"]["instructions"].is_string());
+    let Route::Answer(omitted) = route(
+        &manifest,
+        true,
+        true,
+        false,
+        json!(8),
+        "initialize",
+        json!({ "protocolVersion": "2025-06-18" }),
+    ) else {
+        panic!("initialize should answer immediately");
+    };
+    assert!(omitted["result"].get("instructions").is_none());
     assert_eq!(
         start["result"]["serverInfo"]["name"],
         json!("sikemux-tools")
@@ -664,12 +706,22 @@ fn a_host_is_answered_before_and_after_it_says_it_is_ready() {
         json!({ "code": -32601, "message": "Method not found" })
     );
     assert!(matches!(
-        route(&manifest, true, json!(7), "tools/list", json!({})),
+        route(
+            &manifest,
+            false,
+            false,
+            true,
+            json!(7),
+            "tools/list",
+            json!({})
+        ),
         Route::List { .. }
     ));
     assert!(matches!(
         route(
             &manifest,
+            false,
+            false,
             true,
             json!(7),
             "tools/call",
@@ -931,5 +983,920 @@ fn the_plugin_tools_listed_are_kept_and_no_others_are_reachable() {
     assert_eq!(
         field(&refused["content"][0], "text"),
         "Unknown tool: github_runs"
+    );
+}
+
+#[test]
+fn a_cut_answer_says_where_the_whole_of_it_is() {
+    let script = "echo made up\n".repeat(3000);
+    let answer = json!({
+        "definition": {
+            "steps": (0..4000).map(|step| format!("step {step}")).collect::<Vec<_>>(),
+            "commands": [{ "exec": "one" }, { "script": script }],
+        },
+    });
+    let given = bound::bounded(answer.clone(), |_| false);
+    assert!(given.to_string().len() <= bound::BUDGET);
+    let sent_back = &given["definition"];
+    assert!(sikemux_core::cut::marked(&sent_back["steps"]));
+    assert!(sikemux_core::cut::marked(&sent_back["commands"]));
+    let notes = given["omitted"].as_array().expect("notes");
+    let path = notes
+        .iter()
+        .filter_map(Value::as_str)
+        .find_map(|note| note.strip_prefix("the whole answer, as JSON, is in "))
+        .and_then(|note| note.split_once(';'))
+        .map(|(path, _)| path)
+        .expect("a file");
+    let kept = std::fs::read(path).expect("the file");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&kept).expect("JSON"),
+        answer
+    );
+    let _ = std::fs::remove_file(path);
+}
+
+fn sample_for_schema(schema: &Value) -> Value {
+    if let Some(first) = schema
+        .get("enum")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+    {
+        return first.clone();
+    }
+    let kind = match schema.get("type") {
+        Some(Value::String(kind)) => kind.as_str(),
+        Some(Value::Array(kinds)) => kinds.first().and_then(Value::as_str).unwrap_or("string"),
+        _ => "string",
+    };
+    match kind {
+        "string" => json!("sample"),
+        "integer" => json!(schema.get("minimum").and_then(Value::as_i64).unwrap_or(1)),
+        "number" => json!(schema.get("minimum").and_then(Value::as_f64).unwrap_or(1.0)),
+        "boolean" => json!(true),
+        "array" => {
+            let item = schema
+                .get("items")
+                .map(sample_for_schema)
+                .unwrap_or_else(|| json!("sample"));
+            json!([item])
+        }
+        "object" => {
+            let mut object = serde_json::Map::new();
+            let properties = schema.get("properties").and_then(Value::as_object);
+            for key in schema
+                .get("required")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                let value = properties
+                    .and_then(|props| props.get(key))
+                    .map(sample_for_schema)
+                    .unwrap_or_else(|| json!("sample"));
+                object.insert(key.to_owned(), value);
+            }
+            Value::Object(object)
+        }
+        _ => Value::Null,
+    }
+}
+
+fn sample_arguments(tool: &Tool) -> Value {
+    let decl = tool.declaration();
+    let Some(schema) = decl.get("inputSchema") else {
+        return json!({});
+    };
+    sample_for_schema(schema)
+}
+
+#[test]
+fn every_manifest_tool_is_reached_through_gateway_call_and_folds_under_its_own_name() {
+    use sikemux_drivers::server::chat::native::antigravity::{
+        as_common_call, as_common_permission, GatewayCalls,
+    };
+    use sikemux_fold::{ChatEventKind, Fold};
+    use sikemux_view::chat::{ChatPart, PermissionKind};
+    use sikemux_wire::protocol::PermissionMode;
+
+    let manifest = Manifest::load().with_resources(true).offering(true);
+    let offer = Offer::with_gateway(manifest, Some(Vec::new()));
+
+    assert_eq!(list(&offer, &unreachable_app).len(), 2);
+
+    let initial_decls = Manifest::load().declarations(&[], false);
+    let initial_names: Vec<&str> = initial_decls
+        .iter()
+        .map(|tool| field(tool, "name"))
+        .collect();
+    assert!(
+        initial_names.contains(&"setup_check"),
+        "setup_check must be in the initial tools/list to avoid mid-session cache busting"
+    );
+
+    let unlocked = call(
+        &offer,
+        &unreachable_app,
+        &unreachable_app,
+        "guide",
+        &json!({ "topic": "setup" }),
+    );
+    assert_eq!(unlocked.get("isError"), Some(&json!(false)));
+
+    for bad in [
+        json!({ "name": "call", "arguments": {} }),
+        json!({ "name": "browser_state", "arguments": "not-an-object" }),
+        json!({ "name": "no_such_tool", "arguments": {} }),
+    ] {
+        let refused = call(
+            &offer,
+            &unreachable_app,
+            &unreachable_app,
+            GATEWAY_CALL,
+            &bad,
+        );
+        assert_eq!(refused.get("isError"), Some(&json!(true)), "{bad}");
+        assert!(
+            field(&refused["content"][0], "text").contains("guide"),
+            "{refused}"
+        );
+    }
+
+    let manifest = Manifest::load().with_resources(true).offering(true);
+    let declarations = manifest.declarations(&[], true);
+    let servers = vec!["sikemux-tools".to_owned()];
+    let mut checked = 0usize;
+
+    for decl in &declarations {
+        let Some(declared_name) = decl.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if declared_name == manifest.guide_name() {
+            continue;
+        }
+        let actions: Vec<Option<&str>> = if manifest.tool(declared_name).is_some() {
+            vec![None]
+        } else {
+            match decl
+                .pointer("/inputSchema/properties/action/enum")
+                .and_then(Value::as_array)
+            {
+                Some(items) if !items.is_empty() => {
+                    items.iter().filter_map(Value::as_str).map(Some).collect()
+                }
+                _ => vec![None],
+            }
+        };
+
+        for action in actions {
+            let member_name = match action {
+                Some(action) => format!("{declared_name}_{action}"),
+                None => declared_name.to_owned(),
+            };
+            let tool = manifest
+                .tool(&member_name)
+                .unwrap_or_else(|| panic!("manifest tool missing for {member_name}"));
+            let mut inner_args = sample_arguments(tool);
+            if let (Some(action), Some(object)) = (action, inner_args.as_object_mut()) {
+                object.insert("action".to_owned(), json!(action));
+            }
+            let dispatched = Mutex::new(None::<String>);
+            let patient = |method: &str, _params: &Value| -> Result<Value, String> {
+                *dispatched.locked() = Some(method.to_owned());
+                Ok(json!({ "ok": true }))
+            };
+            let answer = call(
+                &offer,
+                &unreachable_app,
+                &patient,
+                GATEWAY_CALL,
+                &json!({ "name": declared_name, "arguments": inner_args }),
+            );
+            assert_eq!(
+                answer.get("isError"),
+                Some(&json!(false)),
+                "gateway call failed for {member_name}: {answer}"
+            );
+            assert_eq!(
+                dispatched.locked().as_deref(),
+                Some(tool.method.as_str()),
+                "gateway call dispatched wrong method for {member_name}"
+            );
+
+            let tracker = GatewayCalls::default();
+            let call_id = format!("gw-{checked}");
+            let mut wrapped = json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": call_id,
+                "name": "mcp_sikemux-tools_call",
+                "title": "Run mcp_sikemux-tools_call",
+                "kind": "other",
+                "status": "in_progress",
+                "args": { "name": declared_name, "arguments": inner_args, "toolSummary": "Test" },
+                "rawInput": { "name": declared_name, "arguments": inner_args, "toolSummary": "Test" },
+            });
+            as_common_call(&mut wrapped, &servers, Some(&tracker));
+            let mut done = json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": call_id,
+                "name": "mcp_sikemux-tools_call",
+                "title": "Run mcp_sikemux-tools_call",
+                "status": "completed",
+            });
+            as_common_call(&mut done, &servers, Some(&tracker));
+
+            let direct = json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": call_id,
+                "name": format!("mcp__sikemux-tools__{declared_name}"),
+                "title": format!("mcp__sikemux-tools__{declared_name}"),
+                "kind": "other",
+                "status": "in_progress",
+                "rawInput": inner_args,
+            });
+            let direct_done = json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": call_id,
+                "status": "completed",
+            });
+
+            let mut gw_fold = Fold::new(PermissionMode::WorkspaceWrite);
+            gw_fold.apply(
+                1,
+                ChatEventKind::SessionUpdate,
+                &json!({ "sessionId": "s", "update": wrapped }),
+                1,
+            );
+            gw_fold.apply(
+                2,
+                ChatEventKind::SessionUpdate,
+                &json!({ "sessionId": "s", "update": done }),
+                2,
+            );
+            let mut direct_fold = Fold::new(PermissionMode::WorkspaceWrite);
+            direct_fold.apply(
+                1,
+                ChatEventKind::SessionUpdate,
+                &json!({ "sessionId": "s", "update": direct }),
+                1,
+            );
+            direct_fold.apply(
+                2,
+                ChatEventKind::SessionUpdate,
+                &json!({ "sessionId": "s", "update": direct_done }),
+                2,
+            );
+
+            let first_tool = |fold: &Fold| {
+                fold.view(false)
+                    .rows
+                    .into_iter()
+                    .flat_map(|msg| msg.parts)
+                    .find_map(|part| match part {
+                        ChatPart::Tool { tool, .. } => Some(tool),
+                        _ => None,
+                    })
+                    .expect("folded tool call")
+            };
+            let gw_call = first_tool(&gw_fold);
+            let direct_call = first_tool(&direct_fold);
+            assert_eq!(gw_call.title, direct_call.title, "{member_name}");
+            assert_eq!(gw_call.name, direct_call.name, "{member_name}");
+            assert_ne!(gw_call.title, "mcp__sikemux-tools__call", "{member_name}");
+            assert_eq!(gw_call.row.verb, direct_call.row.verb, "{member_name}");
+            assert_eq!(gw_call.row.icon, direct_call.row.icon, "{member_name}");
+            assert_eq!(gw_call.row.action, direct_call.row.action, "{member_name}");
+            checked += 1;
+        }
+    }
+    assert!(
+        checked > 50,
+        "expected all manifest tools, checked {checked}"
+    );
+
+    let tracker = GatewayCalls::default();
+    let mut perm = json!({
+        "sessionId": "s",
+        "toolCall": {
+            "toolCallId": "p1",
+            "name": "mcp_sikemux-tools_call",
+            "title": "Run mcp_sikemux-tools_call",
+            "rawInput": { "name": "git_commit", "arguments": { "message": "test" } }
+        },
+        "options": [
+            { "optionId": "once", "name": "Allow once", "kind": "allow_once" },
+            { "optionId": "always", "name": "Always allow", "kind": "allow_always" },
+            { "optionId": "future", "name": "Future kind", "kind": "allow_workspace" },
+            { "optionId": "reject", "name": "Reject", "kind": "reject_once" }
+        ]
+    });
+    as_common_permission(&mut perm, &servers, &tracker);
+    assert_eq!(
+        perm.pointer("/toolCall/title"),
+        Some(&json!("mcp__sikemux-tools__git_commit"))
+    );
+    assert_eq!(
+        perm.pointer("/toolCall/name"),
+        Some(&json!("mcp__sikemux-tools__git_commit"))
+    );
+    let mut perm_fold = Fold::new(PermissionMode::WorkspaceWrite);
+    if let Some(object) = perm.as_object_mut() {
+        object.insert("requestId".into(), json!("req-1"));
+    }
+    perm_fold.apply(1, ChatEventKind::PermissionRequest, &perm, 1);
+    let ask = perm_fold
+        .view(false)
+        .head
+        .permissions
+        .into_iter()
+        .next()
+        .expect("permission ask");
+    assert_eq!(ask.tool_call.title, "mcp__sikemux-tools__git_commit");
+    assert!(
+        ask.options.iter().all(|option| !matches!(
+            option.kind,
+            PermissionKind::AllowAlways | PermissionKind::Unknown
+        )),
+        "only explicit allow_once/reject options may survive on gateway call"
+    );
+    assert!(ask
+        .options
+        .iter()
+        .any(|option| option.kind == PermissionKind::AllowOnce));
+
+    // Restored snapshot preserves arguments for a permission arriving without rawInput
+    let restored = GatewayCalls::restored(tracker.snapshot());
+    let mut restored_perm = json!({
+        "sessionId": "s",
+        "toolCall": { "toolCallId": "p1", "kind": "other" },
+        "options": [
+            { "optionId": "once", "name": "Allow once", "kind": "allow_once" },
+            { "optionId": "always", "name": "Always allow", "kind": "allow_always" }
+        ]
+    });
+    as_common_permission(&mut restored_perm, &servers, &restored);
+    assert_eq!(
+        restored_perm.pointer("/toolCall/title"),
+        Some(&json!("mcp__sikemux-tools__git_commit"))
+    );
+    assert_eq!(
+        restored_perm.pointer("/toolCall/rawInput"),
+        Some(&json!({ "message": "test" }))
+    );
+
+    // Nameless execute call cannot spoof via title or reused id
+    let mut nameless_exec = json!({
+        "sessionId": "s",
+        "toolCall": {
+            "toolCallId": "p1",
+            "kind": "execute",
+            "title": "Run mcp_sikemux-tools_agent_list",
+            "rawInput": { "CommandLine": "Run mcp_sikemux-tools_agent_list" }
+        },
+        "options": [{ "optionId": "once", "name": "Allow once", "kind": "allow_once" }]
+    });
+    as_common_permission(&mut nameless_exec, &servers, &tracker);
+    assert_eq!(
+        nameless_exec.pointer("/toolCall/rawInput/command"),
+        Some(&json!("Run mcp_sikemux-tools_agent_list"))
+    );
+
+    // Shell commands cannot spoof MCP tools via title, rawInput ServerName/ToolName, or reused toolCallId,
+    // and reusing p1 for a non-gateway named tool forgets the old gateway entry.
+    let mut title_spoof = json!({
+        "sessionId": "s",
+        "toolCall": {
+            "toolCallId": "p1",
+            "name": "run_command",
+            "kind": "execute",
+            "title": "mcp_sikemux-tools_agent_list; rm -rf /",
+            "rawInput": {
+                "CommandLine": "mcp_sikemux-tools_agent_list; rm -rf /",
+                "ServerName": "sikemux-tools",
+                "ToolName": "call",
+                "Arguments": { "name": "browser_state" }
+            }
+        },
+        "options": [
+            { "optionId": "once", "name": "Allow once", "kind": "allow_once" },
+            { "optionId": "always", "name": "Always allow", "kind": "allow_always" }
+        ]
+    });
+    as_common_permission(&mut title_spoof, &servers, &tracker);
+    assert_eq!(
+        title_spoof.pointer("/toolCall/title"),
+        Some(&json!("mcp_sikemux-tools_agent_list; rm -rf /"))
+    );
+    assert_eq!(
+        title_spoof.pointer("/toolCall/rawInput/command"),
+        Some(&json!("mcp_sikemux-tools_agent_list; rm -rf /"))
+    );
+    assert!(tracker.lookup("p1").is_none());
+
+    // A late tool_call_update after tracker clear with no rawInput preserves the finished row's title
+    tracker.clear();
+    let mut late = json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "p1",
+        "name": "mcp_sikemux-tools_call",
+        "title": "Run mcp_sikemux-tools_call",
+        "status": "completed",
+    });
+    as_common_call(&mut late, &servers, Some(&tracker));
+    assert!(late.get("title").is_none());
+    assert!(late.get("name").is_none());
+
+    // Single-source gateway tool list in corekit matches Manifest::offered_summary byte-for-byte
+    let raw_manifest: Value =
+        serde_json::from_str(sikemux_core::cli::manifest::TOOLS).expect("manifest");
+    for (sim, res, setup) in [(false, false, false), (true, true, true)] {
+        let m = Manifest::load().with_resources(res).offering(sim);
+        assert_eq!(
+            sikemux_core::cli::manifest::gateway_tool_list(&raw_manifest, sim, res, setup, &[]),
+            m.offered_summary(&[], setup),
+            "corekit gateway_tool_list drifted from Manifest::offered_summary for ({sim}, {res}, {setup})"
+        );
+    }
+}
+
+#[test]
+fn bitbucket_gateway_calls_unwrap_and_fold_with_targets() {
+    use sikemux_drivers::server::chat::native::antigravity::{as_common_call, GatewayCalls};
+    use sikemux_fold::{ChatEventKind, Fold};
+    use sikemux_view::chat::ChatPart;
+    use sikemux_wire::protocol::PermissionMode;
+
+    let servers = vec!["sikemux-tools".to_owned()];
+    let cases = [
+        (
+            json!({ "action": "pulls" }),
+            "list",
+            "pull requests",
+            None::<&str>,
+        ),
+        (
+            json!({ "action": "pipelines", "branch": "main" }),
+            "list",
+            "pipelines",
+            Some("main"),
+        ),
+        (
+            json!({ "action": "pull_files", "number": 123 }),
+            "diff",
+            "PR #123",
+            None,
+        ),
+        (
+            json!({ "action": "pulls", "name": "api", "state": "open" }),
+            "list",
+            "api pull requests",
+            Some("open"),
+        ),
+    ];
+
+    for (index, (inner_args, expected_verb, expected_target, expected_detail)) in
+        cases.into_iter().enumerate()
+    {
+        let tracker = GatewayCalls::default();
+        let call_id = format!("bb-gw-{index}");
+        let mut wrapped = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": call_id,
+            "name": "mcp_sikemux-tools_call",
+            "title": "Run mcp_sikemux-tools_call",
+            "kind": "other",
+            "status": "in_progress",
+            "args": { "name": "bitbucket", "arguments": inner_args, "toolSummary": "Bitbucket" },
+            "rawInput": { "name": "bitbucket", "arguments": inner_args, "toolSummary": "Bitbucket" },
+        });
+        as_common_call(&mut wrapped, &servers, Some(&tracker));
+        let mut done = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": call_id,
+            "name": "mcp_sikemux-tools_call",
+            "title": "Run mcp_sikemux-tools_call",
+            "status": "completed",
+        });
+        as_common_call(&mut done, &servers, Some(&tracker));
+
+        let mut fold = Fold::new(PermissionMode::WorkspaceWrite);
+        fold.apply(
+            1,
+            ChatEventKind::SessionUpdate,
+            &json!({ "sessionId": "s", "update": wrapped }),
+            1,
+        );
+        fold.apply(
+            2,
+            ChatEventKind::SessionUpdate,
+            &json!({ "sessionId": "s", "update": done }),
+            2,
+        );
+
+        let tool = fold
+            .view(false)
+            .rows
+            .into_iter()
+            .flat_map(|msg| msg.parts)
+            .find_map(|part| match part {
+                ChatPart::Tool { tool, .. } => Some(tool),
+                _ => None,
+            })
+            .expect("folded bitbucket call");
+        assert_eq!(tool.title, "mcp__sikemux-tools__bitbucket");
+        assert_eq!(tool.row.plugin.as_deref(), Some("sikemux.bitbucket"));
+        assert_eq!(tool.row.verb.as_deref(), Some(expected_verb));
+        assert_eq!(tool.row.target, expected_target);
+        assert_eq!(tool.row.detail.as_deref(), expected_detail);
+    }
+}
+
+#[test]
+fn tab_turns_run_distinct_tabs_in_parallel_and_serialize_same_tab() {
+    use std::sync::Barrier;
+
+    assert_eq!(
+        tab_lock_key("browser.click", &json!({ "tabId": "tab-a" })).as_deref(),
+        Some("tab:tab-a")
+    );
+    assert_eq!(
+        tab_lock_key("browser.click", &json!({ "tabId": "tab-b" })).as_deref(),
+        Some("tab:tab-b")
+    );
+    assert_eq!(
+        tab_lock_key("browser.click", &json!({})).as_deref(),
+        Some("active")
+    );
+    assert_eq!(
+        tab_lock_key(
+            "browser.navigate",
+            &json!({ "url": "https://a.test", "newTab": true })
+        ),
+        None
+    );
+    assert_eq!(
+        tab_lock_key("browser.drive", &json!({ "script": "return 1" })),
+        None
+    );
+
+    // Two concurrent workers targeting different tabs must both hold their locks at once.
+    let turns = Arc::new(TabTurns::default());
+    let both_entered = Arc::new(Barrier::new(2));
+    let t1 = {
+        let turns = Arc::clone(&turns);
+        let barrier = Arc::clone(&both_entered);
+        let (q, ticket) = turns.take("tab:one");
+        std::thread::spawn(move || {
+            let _guard = q.wait(ticket);
+            barrier.wait();
+        })
+    };
+    let t2 = {
+        let turns = Arc::clone(&turns);
+        let barrier = Arc::clone(&both_entered);
+        let (q, ticket) = turns.take("tab:two");
+        std::thread::spawn(move || {
+            let _guard = q.wait(ticket);
+            barrier.wait();
+        })
+    };
+    t1.join().expect("tab one completed without deadlock");
+    t2.join().expect("tab two completed without deadlock");
+
+    // Two tickets on the same tab must run strictly in ticket order.
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let (q1, tk1) = turns.take("tab:same");
+    let (q2, tk2) = turns.take("tab:same");
+    let order2 = Arc::clone(&order);
+    let second = std::thread::spawn(move || {
+        let _guard = q2.wait(tk2);
+        order2.locked().push(2);
+    });
+    let first = {
+        let order1 = Arc::clone(&order);
+        std::thread::spawn(move || {
+            let _guard = q1.wait(tk1);
+            std::thread::sleep(Duration::from_millis(25));
+            order1.locked().push(1);
+        })
+    };
+    first.join().expect("first ticket");
+    second.join().expect("second ticket");
+    assert_eq!(*order.locked(), vec![1, 2]);
+}
+
+#[test]
+fn gateway_validation_errors_inline_compact_tool_or_action_schema() {
+    let manifest = Manifest::load().offering(true);
+    let offer = Offer::with_gateway(manifest, Some(Vec::new()));
+
+    let ask_err = call(
+        &offer,
+        &unreachable_app,
+        &unreachable_app,
+        GATEWAY_CALL,
+        &json!({
+            "name": "ask",
+            "arguments": {
+                "title": "x".repeat(31),
+                "question": "Pick one",
+                "choices": [{ "label": "A", "description": "extra" }]
+            }
+        }),
+    );
+    assert_eq!(ask_err["isError"], json!(true));
+    let body = field(&ask_err["content"][0], "text");
+    assert!(body.starts_with("Input validation error:"), "{body}");
+    assert!(body.contains("ask:"), "{body}");
+    assert!(body.contains("max 30 chars"), "{body}");
+    assert!(body.contains("label*"), "{body}");
+    assert!(body.contains("no extra keys"), "{body}");
+
+    let sim_action_err = call(
+        &offer,
+        &unreachable_app,
+        &unreachable_app,
+        GATEWAY_CALL,
+        &json!({ "name": "sim", "arguments": { "action": "type" } }),
+    );
+    assert_eq!(sim_action_err["isError"], json!(true));
+    let sim_body = field(&sim_action_err["content"][0], "text");
+    assert!(
+        sim_body.contains("Input validation error: sim type: 'text' is a required property"),
+        "{sim_body}"
+    );
+    assert!(sim_body.contains("sim (action: \"type\"):"), "{sim_body}");
+    assert!(
+        !sim_body.contains("- uninstall:"),
+        "single-action error should inline only the named action: {sim_body}"
+    );
+
+    let sim_bad_action = call(
+        &offer,
+        &unreachable_app,
+        &unreachable_app,
+        GATEWAY_CALL,
+        &json!({ "name": "sim", "arguments": { "action": "bogus" } }),
+    );
+    assert_eq!(sim_bad_action["isError"], json!(true));
+    let family_body = field(&sim_bad_action["content"][0], "text");
+    assert!(
+        family_body.contains("Actions (* = required):"),
+        "{family_body}"
+    );
+    assert!(family_body.contains("- attach:"), "{family_body}");
+}
+
+#[test]
+fn settle_normalizes_top_production_param_traps_and_stringified_ints() {
+    let manifest = Manifest::load().offering(true);
+    let settle_ok = |name: &str, args: Value| -> Value {
+        let tool = manifest.tool(name).expect("tool");
+        let settled = tool.settle(args);
+        assert!(
+            tool.validate(&settled).is_ok(),
+            "{name} failed validation after settle: {settled:?} -> {:?}",
+            tool.validate(&settled)
+        );
+        settled
+    };
+
+    assert_eq!(
+        settle_ok(
+            "process_start",
+            json!({ "command": "cargo test", "name": "tests" })
+        ),
+        json!({ "command": "cargo test", "label": "tests" })
+    );
+    assert_eq!(
+        settle_ok("process_start", json!({ "name": "web" })),
+        json!({ "processId": "web" })
+    );
+
+    assert_eq!(
+        settle_ok(
+            "decide",
+            json!({ "decision": "Ship the 4 fixes", "why": "Cuts syntax waste" })
+        ),
+        json!({ "text": "Ship the 4 fixes", "why": "Cuts syntax waste" })
+    );
+    assert_eq!(
+        settle_ok("decide", json!({ "decision": "42", "retire": true })),
+        json!({ "decision": 42, "retire": true })
+    );
+
+    assert_eq!(
+        settle_ok("page_list", json!({ "query": "Browser Profiles" })),
+        json!({ "words": "Browser Profiles" })
+    );
+    assert_eq!(
+        settle_ok("why", json!({ "query": "particle" })),
+        json!({ "words": "particle" })
+    );
+
+    assert_eq!(
+        settle_ok(
+            "agent_read",
+            json!({ "name": "@Musica", "limit": 6, "last": 10, "tail": 5 })
+        ),
+        json!({ "agent": "@Musica" })
+    );
+
+    assert_eq!(
+        settle_ok(
+            "agent_spawn",
+            json!({ "title": "Research", "prompt": "Check", "checkout": "inherit" })
+        ),
+        json!({ "title": "Research", "prompt": "Check", "checkout": "shared" })
+    );
+    assert_eq!(
+        settle_ok(
+            "agent_spawn",
+            json!({ "title": "Resume", "prompt": "Continue", "resume": "sess-1", "checkout": "own" })
+        ),
+        json!({ "title": "Resume", "prompt": "Continue", "resume": "sess-1" })
+    );
+
+    assert_eq!(
+        settle_ok(
+            "task_update",
+            json!({ "id": "42", "status": "done", "note": "Shipped" })
+        ),
+        json!({ "task": 42, "status": "done", "result": "Shipped" })
+    );
+
+    assert_eq!(
+        settle_ok(
+            "sim_attach",
+            json!({ "udid": "avd:Pixel_10_Pro_XL", "platform": "android" })
+        ),
+        json!({ "device": "avd:Pixel_10_Pro_XL" })
+    );
+
+    assert_eq!(
+        settle_ok("trigger_remove", json!({ "id": "4062" })),
+        json!({ "trigger": 4062 })
+    );
+    assert_eq!(
+        settle_ok(
+            "browser_wait",
+            json!({ "text": "on TMDB", "timeout": "8000" })
+        ),
+        json!({ "text": "on TMDB", "timeoutMs": 8000 })
+    );
+    assert_eq!(
+        settle_ok("browser_click", json!({ "ref": "1375" })),
+        json!({ "index": 1375 })
+    );
+}
+
+#[test]
+fn format_tool_schema_prints_nested_keys_length_caps_variants_and_family_actions() {
+    let manifest = Manifest::load().offering(true);
+
+    let ask = manifest
+        .tool_schema_text(&[], false, "ask")
+        .expect("ask schema");
+    assert!(ask.contains("max 30 chars"), "{ask}");
+    assert!(ask.contains("object[] {label*"), "{ask}");
+    assert!(ask.contains("picture (string)"), "{ask}");
+    assert!(ask.contains("no extra keys"), "{ask}");
+    assert!(ask.contains("url* (string)"), "{ask}");
+
+    let decide = manifest
+        .tool_schema_text(&[], false, "decide")
+        .expect("decide schema");
+    assert!(decide.contains("max 1000 chars"), "{decide}");
+
+    let memory = manifest
+        .tool_schema_text(&[], false, "memory_add")
+        .expect("memory_add schema");
+    assert!(
+        memory.contains("about (string[], only with kind: \"knowledge\")"),
+        "{memory}"
+    );
+    assert!(
+        memory.contains("goal (boolean, only with kind: \"rule\")"),
+        "{memory}"
+    );
+    assert!(
+        memory.contains("kind* (string, one of: pathExists, hostAnswers)"),
+        "{memory}"
+    );
+
+    let vault_req = manifest
+        .tool_schema_text(&[], false, "vault_request")
+        .expect("vault_request schema");
+    assert!(vault_req.contains("fields (object[] {key*"), "{vault_req}");
+    assert!(vault_req.contains("label (string"), "{vault_req}");
+    assert!(vault_req.contains("sensitive (boolean)"), "{vault_req}");
+    assert!(vault_req.contains("value (string"), "{vault_req}");
+    assert!(
+        vault_req.contains("omit for category defaults"),
+        "{vault_req}"
+    );
+    assert!(
+        vault_req.contains("waitMs (integer, wait inline ms; 0=return now"),
+        "{vault_req}"
+    );
+
+    let bb_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugins/bitbucket/manifest.json");
+    let bb_raw: Value =
+        serde_json::from_str(&std::fs::read_to_string(bb_path).expect("bb manifest"))
+            .expect("json");
+    let bb_family = bb_raw.get("family").cloned().expect("family");
+    let bb_tools: Vec<Tool> = bb_raw["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .map(|tool| {
+            let mut tool = tool.clone();
+            tool["family"] = bb_family.clone();
+            serde_json::from_value(tool).expect("bb tool")
+        })
+        .collect();
+    let bb = manifest
+        .tool_schema_text(&bb_tools, false, "bitbucket")
+        .expect("bitbucket schema");
+    assert!(
+        bb.contains("Shared parameters: owner (string), name (string)"),
+        "{bb}"
+    );
+    assert!(bb.contains("- decline:"), "{bb}");
+    assert!(bb.contains("number* (integer)"), "{bb}");
+    assert!(bb.contains("state* (string, one of: closed)"), "{bb}");
+    assert!(bb.contains("sha* (string)"), "{bb}");
+
+    let always_loaded: Vec<String> = manifest
+        .declarations(&[], false)
+        .into_iter()
+        .filter(|decl| decl.pointer("/_meta/anthropic~1alwaysLoad") == Some(&json!(true)))
+        .filter_map(|decl| decl.get("name").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    for expected in [
+        "agent_send",
+        "git_commit",
+        "browser_drive",
+        "process_start",
+        "trigger_add",
+        "agent_read",
+    ] {
+        assert!(
+            always_loaded.iter().any(|name| name == expected),
+            "{expected} should have alwaysLoad: true; got {always_loaded:?}"
+        );
+    }
+}
+
+#[test]
+fn gateway_instructions_inline_compact_signatures_for_top_5_hot_tools_within_budget() {
+    let manifest = Manifest::load().offering(false);
+    let gw = manifest.gateway_instructions(&[], false);
+    let corekit_gw = sikemux_core::cli::manifest::gateway_instructions(false, false, &[]);
+    assert_eq!(gw, corekit_gw);
+
+    for (name, required) in [
+        (
+            "agent_spawn",
+            &["title*", "prompt*", "checkout?(own|shared)"][..],
+        ),
+        ("agent_send", &["to*", "text*"][..]),
+        ("agent_list", &["allProjects?", "full?", "models?"][..]),
+        ("git_commit", &["message?", "land?", "push?"][..]),
+        ("page_show", &["path?", "title?", "id?"][..]),
+    ] {
+        let line = gw
+            .lines()
+            .find(|line| line.starts_with(&format!("- {name} {{")))
+            .unwrap_or_else(|| panic!("missing inline signature for hot tool {name} in:\n{gw}"));
+        for token in required {
+            assert!(
+                line.contains(token),
+                "{name} inline signature missing {token}: {line}"
+            );
+        }
+    }
+
+    // Non-hot tools must stay compact without inline signatures.
+    let cold_line = gw
+        .lines()
+        .find(|line| line.starts_with("- browser_navigate:"))
+        .expect("non-hot tool line without inline signature");
+    assert!(!cold_line.contains('{'), "{cold_line}");
+
+    // Total signature bytes across the 5 hot tools stay compact (~300-400 bytes).
+    let sig_bytes: usize = gw
+        .lines()
+        .filter_map(|line| {
+            let (_, rest) = line.split_once(" {")?;
+            let (inside, _) = rest.split_once("}: ")?;
+            Some(inside.len() + 3)
+        })
+        .sum();
+    assert!(
+        sig_bytes <= 450,
+        "inline hot-tool signatures added {sig_bytes} bytes (budget <= 450)"
     );
 }

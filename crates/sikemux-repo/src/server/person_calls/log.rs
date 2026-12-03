@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sikemux_view::calls::{CallAnswer, CallAsker, CallClient, CallOutcome, PersonCall};
+use sikemux_view::calls::{CallAnswer, CallAsker, CallOutcome, PersonCall};
 
 use super::{Also, Source};
 
@@ -40,9 +40,6 @@ pub enum Entry {
         source: Option<Source>,
         at: u64,
     },
-    /// A client drew it.
-    #[serde(rename_all = "camelCase")]
-    Shown { id: String, by: CallClient, at: u64 },
     #[serde(rename_all = "camelCase")]
     Answered { id: String, answer: CallAnswer },
     /// It waits on the person again, as when an answer could not reach its asker.
@@ -57,6 +54,14 @@ pub enum Entry {
     /// Its asker changed what it asks while it was open.
     #[serde(rename_all = "camelCase")]
     Edited { id: String, call: Box<PersonCall> },
+    /// The person snoozed it until `until`, or unsnoozed it with none.
+    #[serde(rename_all = "camelCase")]
+    Snoozed {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<u64>,
+        at: u64,
+    },
     /// What came of it; with no answer, it closes.
     #[serde(rename_all = "camelCase")]
     Came { id: String, outcome: CallOutcome },
@@ -67,16 +72,17 @@ impl Entry {
         match self {
             Entry::Raised { call, .. } | Entry::Edited { call, .. } => &call.id,
             Entry::Joined { id, .. }
-            | Entry::Shown { id, .. }
             | Entry::Answered { id, .. }
             | Entry::Reopened { id, .. }
             | Entry::Left { id, .. }
             | Entry::Started { id, .. }
+            | Entry::Snoozed { id, .. }
             | Entry::Came { id, .. } => id,
         }
     }
 }
 
+#[derive(Clone)]
 pub struct CallLog {
     folder: Option<PathBuf>,
 }
@@ -87,6 +93,10 @@ impl CallLog {
         Self {
             folder: data_dir.map(|dir| dir.join(FOLDER)),
         }
+    }
+
+    pub fn has_folder(&self) -> bool {
+        self.folder.is_some()
     }
 
     fn files(&self, project: &str) -> Option<(PathBuf, PathBuf)> {
@@ -127,12 +137,10 @@ impl CallLog {
             }
             lines.extend(line);
             if let Some(folder) = current.parent() {
-                std::fs::create_dir_all(folder)?;
+                sikemux_process::files::private_folder(folder)?;
             }
-            let mut options = std::fs::OpenOptions::new();
+            let mut options = sikemux_process::files::private_options();
             options.create(true).append(true);
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
             let mut file = options.open(&current)?;
             file.write_all(&lines)?;
             if sure {

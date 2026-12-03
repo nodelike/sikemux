@@ -74,7 +74,7 @@ impl CoreProcess {
             .join("project");
         std::fs::create_dir(&project).expect("project");
         let child = Self::spawn(program, dir.path(), &socket, &endpoint, build);
-        let core = Self {
+        let mut core = Self {
             child,
             dir,
             socket,
@@ -107,7 +107,9 @@ impl CoreProcess {
             .arg(UPDATE_PATIENCE.as_millis().to_string())
             .env(BUILD_ID_OVERRIDE_ENV, build)
             .env(sikemux_process::vars::AGENT_SEARCH, "path")
+            .env("HOME", dir.join("home"))
             .env("SHELL", "/bin/sh")
+            .env("PATH", "/usr/bin:/bin")
             .env("PS1", "$ ")
             .env_remove("ENV")
             .env_remove("SIKEMUX_SHELL")
@@ -118,10 +120,20 @@ impl CoreProcess {
             .expect("start the core")
     }
 
-    fn until_answering(&self) {
+    fn until_answering(&mut self) {
         let deadline = Instant::now() + WAIT;
-        while probe(&self.socket, Duration::from_secs(1)).is_err() || !self.endpoint.exists() {
-            assert!(Instant::now() < deadline, "the core never answered");
+        loop {
+            let answer = probe(&self.socket, Duration::from_secs(1));
+            if answer.is_ok() && self.endpoint.exists() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the core never answered: {answer:?}, tools ready: {}, ended: {:?}\n{}",
+                self.endpoint.exists(),
+                self.child.try_wait(),
+                self.log()
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -859,10 +871,11 @@ fn agent_launch(core: &CoreProcess, provider: &str, agent_id: &str) -> ChatLaunc
     }
 }
 
-/// The stand-in agents `pid` started that are still its children.
+/// The stand-in agents `pid` started that are still its children, without those it only ran to
+/// name their version.
 fn children(pid: u32) -> Vec<u32> {
     let listed = sikemux_process::user_environment::command("ps")
-        .args(["-A", "-o", "pid=,ppid=,comm="])
+        .args(["-A", "-o", "pid=,ppid=,command="])
         .output()
         .expect("ps");
     let mut pids: Vec<u32> = String::from_utf8_lossy(&listed.stdout)
@@ -872,7 +885,10 @@ fn children(pid: u32) -> Vec<u32> {
             let child = fields.next()?.parse().ok()?;
             let parent: u32 = fields.next()?.parse().ok()?;
             let command = fields.next()?;
-            (parent == pid && command.contains("sikemux-fake")).then_some(child)
+            let names_its_version = fields.next() == Some("--version");
+            let exiting = command.starts_with(['(', '[']);
+            (parent == pid && command.contains("sikemux-fake") && !names_its_version && !exiting)
+                .then_some(child)
         })
         .collect();
     pids.sort_unstable();

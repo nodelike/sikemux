@@ -6,19 +6,22 @@ use gpui_kit::App;
 use super::pages;
 use crate::icons::Icon;
 use crate::keymap;
+use crate::workbench::Workbench;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
     Account,
+    Vault,
     #[default]
     General,
+    Browser,
     Appearance,
     Keyboard,
     Agents,
     Skills,
     Models,
     Connectors,
-    ThisMac,
+    Developer,
     Usage,
     About,
 }
@@ -29,21 +32,62 @@ use Page::*;
 /// close it, outside any group.
 pub const GROUPS: [(&str, &[Page]); 3] = [
     (n!("App"), &[General, Appearance, Keyboard]),
-    (n!("Agents"), &[Agents, Skills, Models]),
-    (n!("Reach"), &[Connectors, ThisMac]),
+    (n!("Agents"), &[Agents, Models, Skills]),
+    (n!("Access"), &[Connectors, Browser, Vault, Developer]),
 ];
 
-/// The pages below the groups, at the foot of the list.
+/// The pages below the groups, at the foot of the list, right under Account.
 pub const FOOT: [Page; 2] = [Usage, About];
 
-/// Pages only the Mac has: the notch, dictation and the iOS Simulator. Other systems
-/// neither show them nor find them.
-const MAC_ONLY: &[Page] = &[ThisMac];
+/// A view a row of a page opens in the page's place, with a way back to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sub {
+    Notch,
+    Picture,
+    Archived,
+    AddModels,
+}
 
-/// Rows only the Mac has, on pages every system has: its window effects.
+impl Sub {
+    /// The page it opens from, and what its header calls it.
+    fn info(self) -> (Page, &'static str) {
+        match self {
+            Sub::Notch => (General, n!("Notch island")),
+            Sub::Picture => (Appearance, n!("Backdrop picture")),
+            Sub::Archived => (Agents, n!("Archived chats")),
+            Sub::AddModels => (Models, n!("Add models")),
+        }
+    }
+
+    pub fn page(self) -> Page {
+        self.info().0
+    }
+
+    pub fn name(self) -> &'static str {
+        self.info().1
+    }
+
+    /// Whether this system has the view.
+    pub fn here(self) -> bool {
+        cfg!(target_os = "macos") || self != Sub::Notch
+    }
+}
+
+/// Sections only the Mac has, on pages every system has: dictation, the notch and the
+/// simulators. Other systems neither show them nor find them.
+const MAC_ONLY_SECTIONS: &[(Page, &str)] = &[
+    (Developer, "Phones and simulators"),
+    (Developer, "iPhone and iPad"),
+    (Developer, "Android"),
+];
+
+/// Rows only the Mac has, on pages every system has.
 const MAC_ONLY_ROWS: &[(Page, &str)] = &[
-    (Appearance, "Window see-through"),
-    (Appearance, "Blur behind"),
+    (Appearance, "See-through window"),
+    (Appearance, "Blur behind the window"),
+    (General, "Hold right ⌥ to dictate"),
+    (General, "Notch island"),
+    (General, "Play a sound"),
 ];
 
 impl Page {
@@ -52,57 +96,67 @@ impl Page {
         match self {
             Account => (
                 n!("Account"),
-                n!("Your Sikemux account, which links your phone and hosts"),
+                n!("Who you are here, and the hosts you've linked."),
                 Icon::User,
+            ),
+            Vault => (
+                n!("Vault"),
+                n!("What agents can fill in for you, without reading it."),
+                Icon::Lock,
             ),
             General => (
                 n!("General"),
-                n!("Projects, startup, notifications and your other hosts"),
+                n!("How Sikemux behaves on this host."),
                 Icon::Settings,
+            ),
+            Browser => (
+                n!("Browser"),
+                n!("Each profile keeps its own sign-ins and cookies."),
+                Icon::Globe,
             ),
             Appearance => (
                 n!("Appearance"),
-                n!("Theme, text, and what shows behind each pane"),
+                n!("Make Sikemux look and read the way you like."),
                 Icon::Contrast,
             ),
             Keyboard => (
                 n!("Keyboard"),
-                n!("Every shortcut, and your own commands"),
+                n!("Click a shortcut, then press the new keys."),
                 Icon::Keyboard,
             ),
             Agents => (
                 n!("Agents"),
-                n!("Every agent you can run, where it's installed, who it's signed in as, and how its chats run"),
+                n!("What agents may do, and the ones you run."),
                 Icon::Agent,
             ),
             Skills => (
                 n!("Skills"),
-                n!("What every agent Sikemux starts can use"),
+                n!("Instructions your agents pick up when a job calls."),
                 Icon::Book,
             ),
             Models => (
                 n!("Models"),
-                n!("The plans, providers and local models agents run on"),
+                n!("Your own keys, plans and local models for any agent."),
                 Icon::Cube,
             ),
             Connectors => (
                 n!("Connectors"),
-                n!("The services, apps and panels your agents reach"),
+                n!("Services your agents can work in, using your sign-in"),
                 Icon::Plug,
             ),
-            ThisMac => (
-                n!("This Mac"),
-                n!("The notch, dictation and simulators"),
-                Icon::Laptop,
+            Developer => (
+                n!("Developer"),
+                n!("Reach Sikemux from a terminal, other apps and simulators."),
+                Icon::Terminal,
             ),
             Usage => (
                 n!("Usage"),
-                n!("What your agents did, and what it cost"),
+                n!("What your agents did, counted on this host."),
                 Icon::Activity,
             ),
             About => (
                 n!("About"),
-                n!("Version, updates and privacy"),
+                n!("This build, and how it stays up to date."),
                 Icon::InfoCircle,
             ),
         }
@@ -120,11 +174,6 @@ impl Page {
         self.info().2
     }
 
-    /// Whether this system has the page.
-    pub fn here(self) -> bool {
-        cfg!(target_os = "macos") || !MAC_ONLY.contains(&self)
-    }
-
     /// Every page on this system, in the order the list shows them.
     pub fn all() -> impl Iterator<Item = Page> {
         GROUPS
@@ -132,7 +181,6 @@ impl Page {
             .flat_map(|(_, pages)| pages.iter().copied())
             .chain(std::iter::once(Account))
             .chain(FOOT)
-            .filter(|page| page.here())
     }
 
     /// The page called `name`, as the list on the left shows it.
@@ -157,6 +205,8 @@ impl Page {
 #[derive(Clone, Copy, Debug)]
 pub struct Entry {
     pub page: Page,
+    /// The view of the page it is in, when it is not on the page itself.
+    pub sub: Option<Sub>,
     pub section: &'static str,
     pub label: &'static str,
     pub keywords: &'static str,
@@ -167,6 +217,7 @@ pub struct Entry {
 pub(super) const fn section(page: Page, title: &'static str, keywords: &'static str) -> Entry {
     Entry {
         page,
+        sub: None,
         section: title,
         label: title,
         keywords,
@@ -182,6 +233,7 @@ pub(super) const fn row(
 ) -> Entry {
     Entry {
         page,
+        sub: None,
         section,
         label,
         keywords,
@@ -189,13 +241,23 @@ pub(super) const fn row(
     }
 }
 
+/// `entry`, in the view `sub` of its page.
+pub(super) const fn within(sub: Sub, entry: Entry) -> Entry {
+    Entry {
+        sub: Some(sub),
+        ..entry
+    }
+}
+
 /// Every place a search can find, each page's kept with the page, in the order they rank.
 fn entries() -> impl Iterator<Item = &'static Entry> {
     [
         pages::account::ENTRIES,
+        pages::vault::ENTRIES,
         pages::general::ENTRIES,
+        pages::browser_profiles::ENTRIES,
         pages::keybindings::ENTRIES,
-        pages::agents::sessions::NOTIFICATIONS,
+        pages::general::NOTIFICATIONS,
         pages::appearance::ENTRIES,
         pages::agents::setup::ENTRIES,
         pages::agents::sessions::ENTRIES,
@@ -206,7 +268,6 @@ fn entries() -> impl Iterator<Item = &'static Entry> {
         pages::agents::providers::MODELS,
         pages::agents::device::ENTRIES,
         pages::connectors::ENTRIES,
-        pages::mods::ENTRIES,
         pages::actions::ENTRIES,
         pages::cli::ENTRIES,
         pages::outside::ENTRIES,
@@ -217,25 +278,52 @@ fn entries() -> impl Iterator<Item = &'static Entry> {
     .flatten()
 }
 
-/// Whether `entry` is on this system.
-fn here(entry: &Entry) -> bool {
-    entry.page.here()
-        && (cfg!(target_os = "macos") || !MAC_ONLY_ROWS.contains(&(entry.page, entry.label)))
+/// Whether `entry` is on this system, and its page draws it for this account and host now.
+fn here(entry: &Entry, signed_in: bool, bench: &Workbench, cx: &App) -> bool {
+    let mac_only = entry.sub.is_some_and(|sub| !sub.here())
+        || MAC_ONLY_SECTIONS.contains(&(entry.page, entry.section))
+        || MAC_ONLY_ROWS.contains(&(entry.page, entry.label));
+    (signed_in || (entry.page, entry.section) != (Account, "Orgs"))
+        && (cfg!(target_os = "macos") || !mac_only)
+        && drawn_now(entry, bench, cx)
+}
+
+/// Whether the page draws `entry` now, for the rows only some hosts or settings show.
+fn drawn_now(entry: &Entry, bench: &Workbench, cx: &App) -> bool {
+    match (entry.page, entry.section, entry.label) {
+        (Appearance, _, "Follow Omarchy background") => pages::appearance::on_omarchy(bench),
+        (General, _, "Step aside for Sikemux Dev") => {
+            pages::agents::device::dev_island_runs(bench, cx)
+        }
+        (Developer, "iPhone and iPad" | "Android", _)
+        | (Developer, _, "Show the device's frame") => bench.preferences().ios_simulator,
+        _ => true,
+    }
+}
+
+/// Whether a section of `page` is drawn on this system.
+pub fn section_here(page: Page, section: &str) -> bool {
+    cfg!(target_os = "macos") || !MAC_ONLY_SECTIONS.contains(&(page, section))
 }
 
 /// The places whose words hold every word of `query`, those whose label
 /// starts with it first, then those whose label holds it. Every command is a
 /// place too, found by its name, what it does or its keys.
-pub fn search(query: &str, cx: &App) -> Vec<Entry> {
+pub fn search(query: &str, bench: &Workbench, cx: &App) -> Vec<Entry> {
     let query = query.trim().to_lowercase();
     let words: Vec<&str> = query.split_whitespace().collect();
     if words.is_empty() {
         return Vec::new();
     }
+    let signed_in = bench
+        .this_view()
+        .and_then(|view| view.account.as_deref())
+        .is_some();
     let shortcuts = keymap::shortcuts().iter().map(|shortcut| {
         let keys = keymap::hint_named(shortcut.id, cx).unwrap_or_default();
         let entry = Entry {
             page: Keyboard,
+            sub: None,
             section: "Shortcuts",
             label: shortcut.label,
             keywords: shortcut.detail,
@@ -244,7 +332,7 @@ pub fn search(query: &str, cx: &App) -> Vec<Entry> {
         (entry, format!("shortcut {keys}"))
     });
     let mut found: Vec<(usize, usize, Entry)> = entries()
-        .filter(|entry| here(entry))
+        .filter(|entry| here(entry, signed_in, bench, cx))
         .map(|entry| (*entry, String::new()))
         .chain(shortcuts)
         .enumerate()

@@ -1,11 +1,85 @@
-//! Page dialogs as window sheets, and the answers agents give them.
+//! Page dialogs held in Rust without OS modal popups, answered by the agent or inline tab UI.
 
 use super::*;
 
 pub(super) struct TabUiDelegateIvars {
     tab_id: String,
     dialogs: RefCell<Burst>,
+    prints: RefCell<Burst>,
     events: Arc<dyn TabEvents>,
+}
+
+/// WebKit aborts the process if a JS dialog completion handler is dropped unanswered, so
+/// `Drop` always resolves it with Cancel if the tab closes or another dialog replaces it.
+struct PendingDialog {
+    answer: Option<Box<dyn FnOnce(bool, String)>>,
+    events: Arc<dyn TabEvents>,
+    default_text: Option<String>,
+}
+
+impl PendingDialog {
+    fn resolve(mut self, accept: bool, text: Option<&str>) {
+        if let Some(answer) = self.answer.take() {
+            let reply = match (accept, text, self.default_text.take()) {
+                (true, Some(text), _) => text.to_owned(),
+                (true, None, Some(default)) => default,
+                _ => String::new(),
+            };
+            self.events.dialog(None);
+            answer(accept, reply);
+        }
+    }
+}
+
+impl Drop for PendingDialog {
+    fn drop(&mut self) {
+        if let Some(answer) = self.answer.take() {
+            self.events.dialog(None);
+            answer(false, String::new());
+        }
+    }
+}
+
+enum AuthReply<'a> {
+    Use(&'a str, &'a str),
+    Cancel,
+    Abort,
+}
+
+type AuthAnswer = Box<dyn FnOnce(AuthReply<'_>)>;
+
+/// WebKit throws an Objective-C exception if an auth completion handler is dropped unanswered, so
+/// `Drop` always cancels it when a tab closes mid-challenge.
+struct PendingAuth {
+    challenge: AuthChallenge,
+    proposed_username: Option<String>,
+    answer: Option<AuthAnswer>,
+    events: Arc<dyn TabEvents>,
+}
+
+impl PendingAuth {
+    fn page_dialog(&self) -> PageDialog {
+        self.challenge.page_dialog(self.proposed_username.clone())
+    }
+
+    fn resolve(mut self, reply: AuthReply<'_>) {
+        if let Some(answer) = self.answer.take() {
+            answer(reply);
+        }
+    }
+}
+
+impl Drop for PendingAuth {
+    fn drop(&mut self) {
+        if let Some(answer) = self.answer.take() {
+            answer(AuthReply::Abort);
+        }
+    }
+}
+
+thread_local! {
+    static OPEN_DIALOGS: RefCell<HashMap<String, PendingDialog>> = RefCell::new(HashMap::new());
+    static OPEN_AUTH: RefCell<HashMap<String, VecDeque<PendingAuth>>> = RefCell::new(HashMap::new());
 }
 
 define_class!(
@@ -25,18 +99,16 @@ define_class!(
         #[unsafe(method(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))]
         unsafe fn alert(
             &self,
-            webview: &WKWebView,
+            _webview: &WKWebView,
             message: &NSString,
-            frame: &WKFrameInfo,
+            _frame: &WKFrameInfo,
             handler: &block2::DynBlock<dyn Fn()>,
         ) {
             let done = handler.copy();
-            present_sheet(
+            hold_dialog(
                 self.ivars(),
-                webview,
-                frame,
                 &message.to_string(),
-                Sheet::Alert,
+                DialogKind::Alert,
                 move |_, _| {
                     done.call(());
                 },
@@ -46,18 +118,16 @@ define_class!(
         #[unsafe(method(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:))]
         unsafe fn confirm(
             &self,
-            webview: &WKWebView,
+            _webview: &WKWebView,
             message: &NSString,
-            frame: &WKFrameInfo,
+            _frame: &WKFrameInfo,
             handler: &block2::DynBlock<dyn Fn(Bool)>,
         ) {
             let done = handler.copy();
-            present_sheet(
+            hold_dialog(
                 self.ivars(),
-                webview,
-                frame,
                 &message.to_string(),
-                Sheet::Confirm,
+                DialogKind::Confirm,
                 move |accepted, _| {
                     done.call((Bool::new(accepted),));
                 },
@@ -67,22 +137,20 @@ define_class!(
         #[unsafe(method(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:))]
         unsafe fn prompt(
             &self,
-            webview: &WKWebView,
+            _webview: &WKWebView,
             prompt: &NSString,
             default_text: Option<&NSString>,
-            frame: &WKFrameInfo,
+            _frame: &WKFrameInfo,
             handler: &block2::DynBlock<dyn Fn(*mut NSString)>,
         ) {
             let done = handler.copy();
             let default = default_text
                 .map(|text| text.to_string())
                 .unwrap_or_default();
-            present_sheet(
+            hold_dialog(
                 self.ivars(),
-                webview,
-                frame,
                 &prompt.to_string(),
-                Sheet::Prompt(default),
+                DialogKind::Prompt(default),
                 move |accepted, text| {
                     if accepted {
                         let answer = NSString::from_str(&text);
@@ -111,7 +179,7 @@ define_class!(
             &self,
             webview: &WKWebView,
             parameters: &WKOpenPanelParameters,
-            frame: &WKFrameInfo,
+            _frame: &WKFrameInfo,
             handler: &block2::DynBlock<
                 dyn Fn(*const objc2_foundation::NSArray<objc2_foundation::NSURL>),
             >,
@@ -179,6 +247,28 @@ define_class!(
             self.ivars().events.closed();
         }
     }
+
+    impl TabUiDelegate {
+        // SAFETY: matches WebKit's private `WKUIDelegatePrivate` print callback, invoked on the
+        // main thread when web content calls `window.print()`.
+        #[unsafe(method(_webView:printFrame:pdfFirstPageSize:completionHandler:))]
+        unsafe fn print_frame_with_completion(
+            &self,
+            webview: &WKWebView,
+            _frame: *mut AnyObject,
+            _pdf_first_page_size: NSSize,
+            handler: &block2::DynBlock<dyn Fn()>,
+        ) {
+            self.handle_print(webview);
+            handler.call(());
+        }
+
+        // SAFETY: legacy fallback selector from `WKUIDelegatePrivate` for `window.print()`.
+        #[unsafe(method(_webView:printFrame:))]
+        unsafe fn print_frame(&self, webview: &WKWebView, _frame: *mut AnyObject) {
+            self.handle_print(webview);
+        }
+    }
 );
 
 impl TabUiDelegate {
@@ -190,153 +280,260 @@ impl TabUiDelegate {
         let delegate = mtm.alloc::<TabUiDelegate>().set_ivars(TabUiDelegateIvars {
             tab_id,
             dialogs: RefCell::new(Burst::new(crate::DIALOG_LIMIT, crate::DIALOG_WINDOW)),
+            prints: RefCell::new(Burst::new(crate::DIALOG_LIMIT, crate::DIALOG_WINDOW)),
             events,
         });
         // SAFETY: `delegate` is freshly allocated with its ivars set, and NSObject's `init`
         // takes nothing and returns that same object.
         unsafe { msg_send![super(delegate), init] }
     }
+
+    fn handle_print(&self, webview: &WKWebView) {
+        if !print::can_print(webview, true) {
+            return;
+        }
+        if !self.ivars().prints.borrow_mut().admit(Instant::now()) {
+            return;
+        }
+        print::print_webview(webview);
+    }
 }
 
-pub(super) enum Sheet {
+enum DialogKind {
     Alert,
     Confirm,
     Prompt(String),
 }
 
-/// A page dialog as a sheet on the app window, the way Safari shows them. The
-/// page waits on `answer`, so every path must call it exactly once. The agent
-/// answers through `answer_dialog`, which ends the same sheet.
-pub(super) fn present_sheet(
+fn hold_dialog(
     tab: &TabUiDelegateIvars,
-    webview: &WKWebView,
-    frame: &WKFrameInfo,
     message: &str,
-    sheet: Sheet,
-    answer: impl Fn(bool, String) + 'static,
+    kind: DialogKind,
+    answer: impl FnOnce(bool, String) + 'static,
 ) {
-    let answer = AnswerOnce::new(answer);
-    let (Some(window), Some(mtm)) = (webview.window(), MainThreadMarker::new()) else {
-        answer.give(false, String::new());
-        return;
-    };
     if !tab.dialogs.borrow_mut().admit(Instant::now()) {
-        answer.give(false, String::new());
+        answer(false, String::new());
         return;
     }
-    // SAFETY: main thread, and WebKit keeps `frame` alive while its dialog callback runs.
-    let host = unsafe { frame.securityOrigin().host().to_string() };
-    let alert = NSAlert::new(mtm);
-    let title = if host.is_empty() {
-        "This page says".to_owned()
-    } else {
-        format!("{host} says")
-    };
-    alert.setMessageText(&NSString::from_str(&title));
-    alert.setInformativeText(&NSString::from_str(message));
-    alert.addButtonWithTitle(&NSString::from_str("OK"));
-    if !matches!(sheet, Sheet::Alert) {
-        alert.addButtonWithTitle(&NSString::from_str("Cancel"));
-    }
-    let field = match &sheet {
-        Sheet::Prompt(default) => {
-            let field = NSTextField::initWithFrame(
-                mtm.alloc::<NSTextField>(),
-                NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(280.0, 24.0)),
-            );
-            field.setStringValue(&NSString::from_str(default));
-            alert.setAccessoryView(Some(&field));
-            let _ = window.makeFirstResponder(Some(&field));
-            Some(field)
-        }
+    let default_text = match &kind {
+        DialogKind::Prompt(default) => Some(default.clone()),
         _ => None,
     };
     let described = PageDialog {
-        kind: match &sheet {
-            Sheet::Alert => "alert",
-            Sheet::Confirm => "confirm",
-            Sheet::Prompt(_) => "prompt",
+        kind: match &kind {
+            DialogKind::Alert => "alert",
+            DialogKind::Confirm => "confirm",
+            DialogKind::Prompt(_) => "prompt",
         },
         message: message.to_owned(),
-        default_text: match &sheet {
-            Sheet::Prompt(default) => Some(default.clone()),
-            _ => None,
-        },
+        default_text: default_text.clone(),
+        auth: None,
     };
-    OPEN_DIALOGS.with(|open| {
-        open.borrow_mut().insert(
-            tab.tab_id.clone(),
-            OpenDialog {
-                alert: alert.clone(),
-                field: field.clone(),
-            },
-        );
-    });
+    let pending = PendingDialog {
+        answer: Some(Box::new(answer)),
+        events: tab.events.clone(),
+        default_text,
+    };
+    let previous = OPEN_DIALOGS.with(|open| open.borrow_mut().insert(tab.tab_id.clone(), pending));
+    drop(previous);
     tab.events.dialog(Some(described));
-    let (tab_id, closed) = (tab.tab_id.clone(), tab.events.clone());
-    let block = RcBlock::new(move |response: NSModalResponse| {
-        OPEN_DIALOGS.with(|open| open.borrow_mut().remove(&tab_id));
-        closed.dialog(None);
-        let accepted = response == NSAlertFirstButtonReturn;
-        let text = field
-            .as_ref()
-            .map(|field| field.stringValue().to_string())
-            .unwrap_or_default();
-        answer.give(accepted, text);
-    });
-    alert.beginSheetModalForWindow_completionHandler(&window, Some(&block));
 }
 
-/// WebKit throws when a dialog's answer is dropped unanswered, which aborts the
-/// app, so a sheet AppKit discards without running its block answers Cancel.
-pub(super) struct AnswerOnce<F: Fn(bool, String)> {
-    answer: F,
-    given: Cell<bool>,
-}
-
-impl<F: Fn(bool, String)> AnswerOnce<F> {
-    fn new(answer: F) -> Self {
-        Self {
-            answer,
-            given: Cell::new(false),
+/// WebKit wraps `NSURLAuthenticationChallenge` in `WKNSURLAuthenticationChallenge` (`WKObject`,
+/// an `NSProxy` subclass) which forwards selectors via `forwardingTargetForSelector:`. In debug
+/// builds `objc2` checks `class_getInstanceMethod` before sending, so unwrap the proxy target first.
+fn unwrap_auth_challenge(
+    challenge: &NSURLAuthenticationChallenge,
+) -> &NSURLAuthenticationChallenge {
+    let obj: &AnyObject = challenge;
+    if obj.class().instance_method(sel!(protectionSpace)).is_none()
+        && obj
+            .class()
+            .instance_method(sel!(forwardingTargetForSelector:))
+            .is_some()
+    {
+        // SAFETY: `WKObject` implements `forwardingTargetForSelector:` returning the live
+        // underlying `NSURLAuthenticationChallenge` for the duration of the callback.
+        let target: *const NSURLAuthenticationChallenge =
+            unsafe { msg_send![obj, forwardingTargetForSelector: sel!(protectionSpace)] };
+        // SAFETY: `target` is either null or points to the live Obj-C object returned above.
+        if let Some(real) = unsafe { target.as_ref() } {
+            return real;
         }
     }
-
-    fn give(&self, accepted: bool, text: String) {
-        if !self.given.replace(true) {
-            (self.answer)(accepted, text);
-        }
-    }
+    challenge
 }
 
-impl<F: Fn(bool, String)> Drop for AnswerOnce<F> {
-    fn drop(&mut self) {
-        self.give(false, String::new());
-    }
-}
-
-/// Ends the tab's open dialog as if the person pressed OK or Cancel, typing
-/// `text` into a prompt first.
-pub fn answer_dialog(tab_id: &str, accept: bool, text: Option<&str>) -> Result<(), String> {
-    let (alert, field) = OPEN_DIALOGS
-        .with(|open| {
-            open.borrow()
-                .get(tab_id)
-                .map(|dialog| (dialog.alert.clone(), dialog.field.clone()))
-        })
-        .ok_or("this tab has no open dialog")?;
-    if let (Some(field), Some(text)) = (field, text) {
-        field.setStringValue(&NSString::from_str(text));
-    }
-    let sheet = alert.window();
-    let parent = sheet.sheetParent().ok_or("the dialog is not showing")?;
-    parent.endSheet_returnCode(
-        &sheet,
-        if accept {
-            NSAlertFirstButtonReturn
+pub(super) fn handle_auth_challenge(
+    tab_id: &str,
+    events: &Arc<dyn TabEvents>,
+    challenge: &NSURLAuthenticationChallenge,
+    handler: &block2::DynBlock<dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential)>,
+) {
+    let challenge = unwrap_auth_challenge(challenge);
+    let space = challenge.protectionSpace();
+    let method = space.authenticationMethod();
+    // SAFETY: Apple's Foundation authentication method constants are immutable static NSStrings.
+    let scheme = unsafe {
+        if *method == *NSURLAuthenticationMethodHTTPBasic {
+            "basic"
+        } else if *method == *NSURLAuthenticationMethodHTTPDigest {
+            "digest"
         } else {
-            NSAlertSecondButtonReturn
-        },
-    );
+            handler.call((
+                NSURLSessionAuthChallengeDisposition::PerformDefaultHandling,
+                std::ptr::null_mut(),
+            ));
+            return;
+        }
+    };
+    if !events.accepts_auth_challenges() {
+        handler.call((
+            NSURLSessionAuthChallengeDisposition::PerformDefaultHandling,
+            std::ptr::null_mut(),
+        ));
+        return;
+    }
+
+    let host = space.host().to_string();
+    let port = u16::try_from(space.port()).ok().filter(|&p| p > 0);
+    let realm = space
+        .realm()
+        .map(|r| r.to_string())
+        .filter(|r| !r.is_empty());
+    let is_proxy = space.isProxy();
+    let previous_failures = u32::try_from(challenge.previousFailureCount()).unwrap_or(0);
+    let proposed_username = challenge
+        .proposedCredential()
+        .and_then(|cred| cred.user())
+        .map(|user| user.to_string())
+        .filter(|user| !user.is_empty());
+
+    let described = AuthChallenge {
+        scheme,
+        host,
+        port,
+        realm,
+        is_proxy,
+        previous_failures,
+    };
+    let done = handler.copy();
+    let pending = PendingAuth {
+        challenge: described,
+        proposed_username,
+        answer: Some(Box::new(move |reply| match reply {
+            AuthReply::Use(username, password) => {
+                let cred = NSURLCredential::credentialWithUser_password_persistence(
+                    &NSString::from_str(username),
+                    &NSString::from_str(password),
+                    NSURLCredentialPersistence::ForSession,
+                );
+                done.call((
+                    NSURLSessionAuthChallengeDisposition::UseCredential,
+                    Retained::as_ptr(&cred) as *mut NSURLCredential,
+                ));
+            }
+            AuthReply::Cancel => {
+                done.call((
+                    NSURLSessionAuthChallengeDisposition::PerformDefaultHandling,
+                    std::ptr::null_mut(),
+                ));
+            }
+            AuthReply::Abort => {
+                done.call((
+                    NSURLSessionAuthChallengeDisposition::CancelAuthenticationChallenge,
+                    std::ptr::null_mut(),
+                ));
+            }
+        })),
+        events: events.clone(),
+    };
+    let shown = pending.page_dialog();
+    let has_js_dialog = OPEN_DIALOGS.with(|open| open.borrow().contains_key(tab_id));
+    let became_front = OPEN_AUTH.with(|open| {
+        let mut open = open.borrow_mut();
+        let queue = open.entry(tab_id.to_owned()).or_default();
+        let was_empty = queue.is_empty();
+        queue.push_back(pending);
+        was_empty
+    });
+    if became_front && !has_js_dialog {
+        events.dialog(Some(shown));
+    }
+}
+
+/// Resolves the tab's pending dialog with `accept` and optional prompt `text`.
+pub fn answer_dialog(tab_id: &str, accept: bool, text: Option<&str>) -> Result<(), String> {
+    let pending = OPEN_DIALOGS
+        .with(|open| open.borrow_mut().remove(tab_id))
+        .ok_or("this tab has no open dialog")?;
+    let next_auth = OPEN_AUTH.with(|open| {
+        open.borrow()
+            .get(tab_id)
+            .and_then(|queue| queue.front())
+            .map(|auth| (auth.events.clone(), auth.page_dialog()))
+    });
+    pending.resolve(accept, text);
+    if let Some((events, dialog)) = next_auth {
+        events.dialog(Some(dialog));
+    }
     Ok(())
+}
+
+/// Resolves the tab's pending HTTP Basic/Digest auth challenge (and any queued challenges for
+/// the same protection space) with `Some((username, password))` or cancels with `None`.
+pub fn answer_auth(tab_id: &str, credentials: Option<(&str, &str)>) -> Result<(), String> {
+    let (batch, next_dialog, events) = OPEN_AUTH.with(|open| {
+        let mut open = open.borrow_mut();
+        let Some(queue) = open.get_mut(tab_id) else {
+            return Err("this tab has no open HTTP auth challenge".to_owned());
+        };
+        let Some(first) = queue.pop_front() else {
+            open.remove(tab_id);
+            return Err("this tab has no open HTTP auth challenge".to_owned());
+        };
+        let key = first.challenge.space_key();
+        let events = first.events.clone();
+        let mut batch = vec![first];
+        let mut remaining = VecDeque::new();
+        while let Some(item) = queue.pop_front() {
+            if item.challenge.space_key() == key {
+                batch.push(item);
+            } else {
+                remaining.push_back(item);
+            }
+        }
+        let next = remaining.front().map(PendingAuth::page_dialog);
+        if remaining.is_empty() {
+            open.remove(tab_id);
+        } else {
+            *queue = remaining;
+        }
+        Ok((batch, next, events))
+    })?;
+    let has_js_dialog = OPEN_DIALOGS.with(|open| open.borrow().contains_key(tab_id));
+    if !has_js_dialog {
+        events.dialog(next_dialog);
+    }
+    for item in batch {
+        match credentials {
+            Some((username, password)) => item.resolve(AuthReply::Use(username, password)),
+            None => item.resolve(AuthReply::Cancel),
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn forget(tab_id: &str) {
+    let pending_dialog = OPEN_DIALOGS.with(|open| open.borrow_mut().remove(tab_id));
+    let pending_auth = OPEN_AUTH.with(|open| open.borrow_mut().remove(tab_id));
+    if let Some(dialog) = pending_dialog {
+        dialog.resolve(false, None);
+    }
+    if let Some(queue) = pending_auth {
+        if let Some(first) = queue.front() {
+            first.events.dialog(None);
+        }
+        drop(queue);
+    }
 }

@@ -29,24 +29,20 @@ pub fn feature_name(feature: protocol::PlanFeature) -> String {
         .unwrap_or_default()
 }
 
-/// Whether the account's plan allows `feature`. Everything is allowed until the account says
-/// otherwise: signed out, not asked yet, or while billing is not live.
-pub fn allows(
-    account: Option<&sikemux_view::device::AccountInfo>,
-    feature: protocol::PlanFeature,
-) -> bool {
-    let name = feature_name(feature);
-    account
-        .and_then(|account| account.features.as_ref())
-        .is_none_or(|features| features.contains(&name))
-}
-
 /// The orgs the signed-in account holds a seat in, each with its own role there and whether the
 /// org's Team plan is paid. None while signed out or before the account has said.
 pub fn orgs(
     account: Option<&sikemux_view::device::AccountInfo>,
 ) -> &[sikemux_view::device::AccountOrg] {
     account.map_or(&[], |account| &account.orgs)
+}
+
+/// The orgs this host shows its person: all but those of an account whose Team preview stays shut
+/// on the releases this host follows.
+pub fn shown_orgs(
+    account: Option<&sikemux_view::device::AccountInfo>,
+) -> impl Iterator<Item = &sikemux_view::device::AccountOrg> {
+    orgs(account).iter().filter(|org| !org.hidden)
 }
 
 /// Where the web app is. A shared chat's link opens there, and it hands the

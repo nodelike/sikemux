@@ -3,7 +3,7 @@
 //! way through its own CLI, and some cannot answer at all, so `Unknown` is an
 //! honest answer rather than a failure. Sikemux never reads a credential.
 
-use sikemux_process::command::Stdio;
+use sikemux_process::command::{AsyncCommand, Stdio};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,10 +14,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sikemux_process::sync::Locked;
 
+use super::antigravity;
 use super::folders::{claude_config_file, link_shared, sessions_root};
 use super::usage::codex_app_server;
 use super::{cli, key};
-use crate::agent_catalog::{self, AgentKind, AGENTS};
+use crate::agent_catalog::{self, AgentKind};
 use crate::launch::{discovery, AgentSpec};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -36,6 +37,9 @@ pub enum AgentStatus {
     Unknown,
 }
 
+/// How a refusal for a signed-out agent ends.
+pub const NEEDS_SIGN_IN: &str = " and needs signing in first";
+
 impl AgentStatus {
     /// What a device is told: `ready`, `signedOut` and so on.
     pub fn state(&self) -> &'static str {
@@ -52,9 +56,7 @@ impl AgentStatus {
     pub fn refusal(&self, label: &str) -> Option<String> {
         match self {
             Self::Missing => Some(format!("{label} is not installed on this host")),
-            Self::SignedOut => Some(format!(
-                "{label} is signed out on this host and needs signing in first"
-            )),
+            Self::SignedOut => Some(format!("{label} is signed out on this host{NEEDS_SIGN_IN}")),
             Self::Broken { .. } => Some(format!("{label} does not start on this host")),
             Self::Ready { .. } | Self::Unknown => None,
         }
@@ -78,7 +80,7 @@ pub struct AccountStatus {
 }
 
 /// Long enough for a CLI that starts slowly; a check that takes longer answers `Unknown`.
-const CHECK_TIMEOUT: Duration = Duration::from_secs(12);
+const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_KEPT: usize = 64;
 
 /// What one look at an account found: whether it is signed in and, for
@@ -180,7 +182,7 @@ pub async fn ask(
 ) -> Checked {
     let _turn = discovery::probe_turn().await;
     if agent_catalog::agent(provider).is_some_and(|agent| agent.accounts) {
-        let account = account(provider, program, config_path).await;
+        let account = account(provider, program, config_path, providers).await;
         return Checked {
             status: sign_in_of(&account),
             account: Some(account),
@@ -207,7 +209,7 @@ fn sign_in_of(account: &Result<AccountStatus, String>) -> AgentStatus {
 
 /// Where `spec`'s program is, and why each program tried before it failed.
 pub async fn locate(spec: &AgentSpec) -> (Option<PathBuf>, Vec<String>) {
-    let Some(def) = AGENTS.iter().find(|def| def.kind == spec.provider) else {
+    let Some(def) = agent_catalog::agent(&spec.provider) else {
         return (None, Vec::new());
     };
     let candidates = discovery::candidates(def, spec.executable_path.as_deref());
@@ -299,20 +301,39 @@ async fn exit_code_and_output(
     config_path: Option<&str>,
     args: &[&str],
 ) -> Option<(Option<i32>, String)> {
-    let mut command = cli(provider, program, config_path, BTreeMap::new());
+    answered(cli(provider, program, config_path, BTreeMap::new()), args).await
+}
+
+async fn answered(mut command: AsyncCommand, args: &[&str]) -> Option<(Option<i32>, String)> {
     command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     let output = tokio::time::timeout(CHECK_TIMEOUT, command.output())
         .await
         .ok()?
         .ok()?;
-    Some((
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-    ))
+    let mut said = String::from_utf8_lossy(&output.stdout).into_owned();
+    said.push_str(&String::from_utf8_lossy(&output.stderr));
+    Some((output.status.code(), said))
+}
+
+/// Whether what a CLI printed says it has no sign-in, as opposed to failing for another reason
+/// such as having no network.
+fn says_signed_out(said: &str) -> bool {
+    let said = said.to_lowercase();
+    [
+        "sign in",
+        "sign-in",
+        "signed in",
+        "log in",
+        "login",
+        "logged in",
+        "authenticat",
+    ]
+    .iter()
+    .any(|phrase| said.contains(phrase))
 }
 
 /// Asks the agent's own CLI whether it is signed in, with the profile's environment so it answers
@@ -338,7 +359,7 @@ pub async fn account_sign_in(
     program: &Path,
     config_path: Option<&str>,
 ) -> AgentStatus {
-    sign_in_of(&account(provider, program, config_path).await)
+    sign_in_of(&account(provider, program, config_path, BTreeMap::new()).await)
 }
 
 pub(crate) async fn pi_sign_in(program: &Path, config_path: Option<&str>) -> AgentStatus {
@@ -348,24 +369,48 @@ pub(crate) async fn pi_sign_in(program: &Path, config_path: Option<&str>) -> Age
     }
 }
 
-/// `agy models` answers only when agy is signed in with Google; a Gemini key Sikemux
-/// passes in `providers` stands in for it otherwise.
+/// `agy models` answers only when agy is signed in with Google, and a failure that does not
+/// say so, such as no network, is `Unknown`; a Gemini key Sikemux
+/// passes in `providers` stands in for it otherwise. An added account answers only by its own
+/// sign-in.
 pub(crate) async fn antigravity_sign_in(
     program: &Path,
+    config_path: Option<&str>,
     providers: BTreeMap<String, String>,
 ) -> AgentStatus {
+    let account = match antigravity::added(config_path) {
+        Ok(account) => account,
+        Err(reason) => return AgentStatus::Broken { reason },
+    };
+    let mut command = cli("antigravity", program, config_path, BTreeMap::new());
+    if let Some(account) = account {
+        if !account.signed_in() {
+            return AgentStatus::SignedOut;
+        }
+        let Ok(question) = account.question(&mut command) else {
+            return AgentStatus::Unknown;
+        };
+        return match answered(command, &["models"]).await {
+            Some(_) if !question.on_file_store() => AgentStatus::Unknown,
+            Some((Some(0), _)) => AgentStatus::Ready {
+                account: Some("subscription".into()),
+            },
+            Some((_, said)) if says_signed_out(&said) => AgentStatus::SignedOut,
+            Some(_) | None => AgentStatus::Unknown,
+        };
+    }
     let keyed = providers
         .get("GEMINI_API_KEY")
         .is_some_and(|key| !key.trim().is_empty());
-    match exit_code_and_output("antigravity", program, None, &["models"]).await {
+    match answered(command, &["models"]).await {
         Some((Some(0), _)) => AgentStatus::Ready {
             account: Some("subscription".into()),
         },
         Some(_) if keyed => AgentStatus::Ready {
             account: Some("apiKey".into()),
         },
-        Some(_) => AgentStatus::SignedOut,
-        None => AgentStatus::Unknown,
+        Some((_, said)) if says_signed_out(&said) => AgentStatus::SignedOut,
+        Some(_) | None => AgentStatus::Unknown,
     }
 }
 
@@ -491,14 +536,28 @@ async fn account(
     provider: &str,
     program: &Path,
     config_path: Option<&str>,
+    providers: BTreeMap<String, String>,
 ) -> Result<AccountStatus, String> {
     link_shared(provider, config_path);
-    let Some(read) =
-        AgentKind::from_name(provider).and_then(|kind| kind.ops().account(program, config_path))
-    else {
-        return Err(super::NO_ACCOUNTS.into());
+    let kind = AgentKind::from_name(provider).ok_or(super::NO_ACCOUNTS)?;
+    let mut status = match kind.ops().account(program, config_path) {
+        Some(read) => read.await?,
+        None => match check_sign_in(provider, program, config_path, providers).await {
+            AgentStatus::Ready { account } => AccountStatus {
+                signed_in: true,
+                method: account,
+                ..AccountStatus::default()
+            },
+            AgentStatus::SignedOut => AccountStatus::default(),
+            AgentStatus::Broken { reason } => return Err(reason),
+            _ => {
+                return Err(format!(
+                    "{} did not say who is signed in",
+                    kind.entry().label
+                ))
+            }
+        },
     };
-    let mut status = read.await?;
     status.sessions =
         sessions_root(provider, config_path).map(|path| path.to_string_lossy().into_owned());
     Ok(status)

@@ -2,7 +2,7 @@
 
 use super::offers::{choose_before_start, choose_while_asleep, keep_model_choice};
 use super::*;
-use crate::agent_accounts::Takers;
+use crate::agent_accounts::{by_hand, chat_account, Takers};
 use crate::server::chat_state::ChatParts;
 use crate::server::workspace_state::WorkspaceParts;
 
@@ -46,6 +46,7 @@ pub async fn unshelve(core: &Arc<Core>, agent_id: &str, session: Option<&str>) {
         tokio::task::spawn_blocking(move || reading.chats().unshelve(&agent, session.as_deref()))
             .await;
     if let Ok(Some(feed)) = taken {
+        core.chats().know_agents(core, agent_id, &feed);
         (core.chat_above().kept_feed_taken_up)(core, agent_id, &feed);
     }
 }
@@ -69,7 +70,15 @@ pub async fn attach(
                     turned: false,
                     draft: core.drafts().chat_draft(agent_id),
                 };
-                feed.attach(client, request_id, standing, since);
+                let client = client.clone();
+                if tokio::task::spawn_blocking(move || {
+                    feed.attach(&client, request_id, standing, since);
+                })
+                .await
+                .is_err()
+                {
+                    missing();
+                }
                 return;
             }
             let in_terminal = core
@@ -90,26 +99,34 @@ pub async fn attach(
             }
         }
     };
-    // A chat is taken up with its saved history once that is read, and its start follows as
-    // changes. Only one whose history comes with its agent, such as one resumed after an
-    // update, waits until it is ready; one that never gets there is gone.
+    // A chat is taken up as it stands, with its saved history once that is read, and its start
+    // follows as changes. Only one whose history comes with its agent, such as one resumed
+    // after an update, waits until it is ready; one that never gets there is gone.
     chat.until_saved_read().await;
-    if !chat.unstarted() && !chat.feed.holds_said() {
+    let in_place = chat.unstarted() || chat.history_in_place() || chat.feed.holds_said();
+    if !in_place {
         let ready = tokio::time::timeout(START_TIMEOUT, chat.until_ready()).await;
         if !matches!(ready, Ok(Ok(_))) {
             missing();
             return;
         }
     }
-    chat.feed.attach(
-        client,
-        request_id,
-        Standing {
-            turned: chat.turn.locked().turned,
-            draft: core.drafts().chat_draft(agent_id),
-        },
-        since,
-    );
+    let standing = Standing {
+        turned: chat.turn.locked().turned,
+        draft: core.drafts().chat_draft(agent_id),
+    };
+    let feed = chat.feed.clone();
+    let client_conn = client.clone();
+    if tokio::task::spawn_blocking(move || {
+        feed.attach(&client_conn, request_id, standing, since);
+    })
+    .await
+    .is_err()
+    {
+        missing();
+        return;
+    }
+    chat.suggest_if_watched();
 }
 
 pub fn history(
@@ -365,13 +382,26 @@ pub async fn letter(
 /// with no chat running starts on it next time.
 pub async fn move_chat(core: &Arc<Core>, agent_id: &str, account: ChatAccount) -> CoreResult<()> {
     validate_account(&account)?;
-    let before = core.workspaces().agent_or_gone(agent_id)?.profile_id;
+    let agent = core.workspaces().agent_or_gone(agent_id)?;
+    let account = match by_hand(&agent.provider) {
+        true => {
+            let book = core.workspaces().accounts().unwrap_or_default();
+            (book.with_built_ins().profile(&account.id))
+                .filter(|profile| profile.provider == agent.provider)
+                .map(chat_account)
+                .ok_or("That account is not on this computer any more")?
+        }
+        false => account,
+    };
+    let before = agent.profile_id;
     let to = account.id.clone();
     core.workspaces()
         .edit_agent(agent_id, |agent| agent.profile_id = Some(to))?;
     if core.chats().get(agent_id).is_none() {
         if before.as_deref() != Some(account.id.as_str()) {
+            core.workspaces().note_moved(agent_id, true);
             tell_sleeping(core, agent_id, before.as_deref(), &account).await;
+            super::reset::resume_now(core, agent_id);
         }
         return Ok(());
     }
@@ -439,8 +469,21 @@ async fn send_switch(core: &Core, agent_id: &str, account: ChatAccount) -> CoreR
 pub fn accounts(core: &Core, agent_id: &str) -> CoreResult<Takers> {
     let agent = core.workspaces().agent_or_gone(agent_id)?;
     let book = core.workspaces().accounts().unwrap_or_default();
+    let current = agent
+        .profile_id
+        .clone()
+        .or_else(|| {
+            core.chats()
+                .get(agent_id)
+                .and_then(|chat| chat.current_launch().account.map(|account| account.id))
+        })
+        .or_else(|| {
+            crate::agent_catalog::agent(&agent.provider)
+                .filter(|entry| entry.accounts)
+                .map(|_| book.chosen(&agent.provider))
+        });
     if agent.pty_id.is_some() || agent.terminal {
-        let takers = book.takers(&agent.provider, agent.profile_id.as_deref(), true);
+        let takers = book.takers(&agent.provider, current.as_deref(), true);
         return Ok(Takers {
             others: Vec::new(),
             none_because: Some("A chat in its own terminal stays on its account".into()),
@@ -451,7 +494,7 @@ pub fn accounts(core: &Core, agent_id: &str) -> CoreResult<Takers> {
         .chats()
         .get(agent_id)
         .is_none_or(|chat| !chat.unstarted());
-    Ok(book.takers(&agent.provider, agent.profile_id.as_deref(), started))
+    Ok(book.takers(&agent.provider, current.as_deref(), started))
 }
 
 pub async fn move_to_account(core: &Arc<Core>, agent_id: &str, account_id: &str) -> CoreResult<()> {
@@ -468,13 +511,22 @@ pub async fn move_to_account(core: &Arc<Core>, agent_id: &str, account_id: &str)
     move_chat(core, agent_id, account).await
 }
 
-/// Stops the running turn. The messages waiting behind it go back to the
-/// person rather than out.
+/// Stops the running turn, or the wait for a usage limit to reset. The messages waiting behind
+/// it go back to the person rather than out.
 pub fn cancel(core: &Core, agent_id: &str) -> CoreResult<()> {
-    let chat = core.chats().running(agent_id)?;
+    let waited = super::reset::stop(core, agent_id);
+    let chat = match core.chats().running(agent_id) {
+        Err(_) if waited => return Ok(()),
+        chat => chat?,
+    };
     chat.feed.clear_queue();
-    super::cap::stop_summarising(&chat);
     chat.stop_asked();
+    stop_turn(&chat)
+}
+
+/// Stops the chat's running turn, whoever asked.
+pub fn stop_turn(chat: &Chat) -> CoreResult<()> {
+    super::cap::stop_summarising(chat);
     chat.let_waiting_message_go();
     chat.send(ChatCommand::Cancel)
 }
@@ -537,6 +589,7 @@ pub async fn set_permission_mode(
     let (reply, answer) = oneshot::channel();
     chat.send(ChatCommand::SetPermissionMode { mode, reply })?;
     chat.feed.set_changing_mode(true);
+    let _ = tokio::time::timeout(START_TIMEOUT, chat.until_ready()).await;
     let answered = tokio::time::timeout(REPLY_TIMEOUT, answer).await;
     chat.feed.set_changing_mode(false);
     answered

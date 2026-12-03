@@ -29,9 +29,6 @@ pub struct AgentDatabase {
     pub address: String,
     /// Whether the agent may run statements that change data here.
     pub writable: bool,
-    /// Whether it is production, where each statement an agent may change data with waits
-    /// for the person to allow it.
-    pub production: bool,
 }
 
 #[derive(Deserialize, Debug)]
@@ -46,7 +43,7 @@ pub struct DatabaseRef {
     pub database: String,
 }
 
-/// A switch on a saved database: whether agents may change its data, or whether it is production.
+/// A switch on a saved database: whether agents may change its data.
 #[derive(Deserialize, Debug)]
 pub struct WritesRequest {
     pub database: String,
@@ -121,15 +118,7 @@ fn describe_profile(profile: &Profile) -> AgentDatabase {
         engine,
         address: address(&profile.target),
         writable: profile.agent_writes && !profile.read_only,
-        production: profile.production,
     }
-}
-
-/// Whether a statement an agent runs on the database `database` names may change production
-/// data: the database is production, and agents may change its data.
-pub fn writes_production(data_dir: &Path, database: DatabaseRef) -> DatabaseResult<bool> {
-    let saved = describe_profile(profiles::load(data_dir)?.find(&database.database)?);
-    Ok(saved.production && saved.writable)
 }
 
 pub fn databases(data_dir: &Path) -> DatabaseResult<Vec<AgentDatabase>> {
@@ -198,9 +187,11 @@ pub async fn query(
     );
     let note = cut.then(|| {
         format!(
-            "Cut to fit: values longer than {} characters end in …, and rows past {} KB were left out. \
+            "Cut to fit: values longer than {} characters end in {}, and rows past {} KB were left out. \
+             Read a long value whole in pieces with substr before writing it back. \
              Select fewer columns, add a where, or aggregate rather than asking for more rows.",
             values::AGENT_CELL_CHARACTERS,
+            sikemux_plugin_api::cut::MARK,
             values::AGENT_REPLY_BYTES / 1024
         )
     });

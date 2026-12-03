@@ -6,8 +6,13 @@ import type { Kysely, Selectable, Transaction } from "kysely";
 import type { ClerkBackend, Person } from "../account/clerk.ts";
 import { audit } from "../audit.ts";
 import { holdStanding, type AuthEnv } from "../auth.ts";
-import { checkSeatPauses } from "../billing/seat-pause.ts";
-import { seatLimit, seatsHeld } from "../billing/seats.ts";
+import {
+  seatLimit,
+  seatLimitsByOrg,
+  seatsHeld,
+  seatsHeldByOrg,
+} from "../billing/seats.ts";
+import { freeOrgsById, isFree } from "../billing/team.ts";
 import type { Tables } from "../db.ts";
 import { appendEvents } from "../events/log.ts";
 import { conflict, forbidden, notFound } from "../http.ts";
@@ -35,17 +40,59 @@ export async function orgBody(
   org: Selectable<Tables["orgs"]>,
   role: OrgRole,
 ): Promise<Org> {
-  const [held, limit] = await Promise.all([
+  const [held, limit, preview, logo] = await Promise.all([
     seatsHeld(db, org.id),
     seatLimit(db, org.id),
+    isFree(db, org.id),
+    db
+      .selectFrom("org_logos")
+      .select("id")
+      .where("org_id", "=", org.id)
+      .executeTakeFirst(),
   ]);
   return {
     id: org.id,
     name: org.name,
     role,
     seats: { held, limit },
+    ...(preview ? { preview: true } : {}),
+    ...(logo ? { logo: logo.id } : {}),
     createdAt: org.created_at.toISOString(),
   };
+}
+
+export async function orgBodies(
+  db: Kysely<Tables>,
+  rows: readonly (Selectable<Tables["orgs"]> & { role: OrgRole })[],
+): Promise<Org[]> {
+  if (!rows.length) return [];
+  const ids = rows.map((row) => row.id);
+  const [heldMap, limitMap, freeSet, logos] = await Promise.all([
+    seatsHeldByOrg(db, ids),
+    seatLimitsByOrg(db, ids),
+    freeOrgsById(db, ids),
+    db
+      .selectFrom("org_logos")
+      .select(["org_id", "id"])
+      .where("org_id", "in", ids)
+      .execute(),
+  ]);
+  const logoMap = new Map(logos.map((row) => [row.org_id, row.id]));
+  return rows.map((org) => {
+    const logo = logoMap.get(org.id);
+    return {
+      id: org.id,
+      name: org.name,
+      role: org.role,
+      seats: {
+        held: heldMap.get(org.id) ?? 0,
+        limit: limitMap.get(org.id) ?? 0,
+      },
+      ...(freeSet.has(org.id) ? { preview: true } : {}),
+      ...(logo ? { logo } : {}),
+      createdAt: org.created_at.toISOString(),
+    };
+  });
 }
 
 /**
@@ -74,6 +121,15 @@ export async function membership(
     : undefined;
   if (!org || !role) throw notFound(NOT_IN_ORG);
   return { org, role };
+}
+
+export async function membersOf(db: Kysely<Tables>, orgId: string) {
+  const rows = await db
+    .selectFrom("org_users")
+    .select("user_id")
+    .where("org_id", "=", orgId)
+    .execute();
+  return rows.map((row) => row.user_id);
 }
 
 export function requireRole(role: OrgRole, allowed: readonly OrgRole[]) {
@@ -114,15 +170,11 @@ export async function orgsChanged(trx: Transaction<Tables>, userIds: string[]) {
   );
 }
 
-/**
- * A seat that starts or ends changes its holder's plan and orgs, so their apps are told, and
- * whether their own Pro is paused.
- */
+/** A seat that starts or ends changes its holder's plan and orgs, so their apps are told. */
 export async function seatsChanged(
   trx: Transaction<Tables>,
   userIds: string[],
 ) {
-  await checkSeatPauses(trx, userIds);
   await appendEvents(
     trx,
     userIds.flatMap((userId) => [

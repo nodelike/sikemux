@@ -1,5 +1,5 @@
-//! A page an agent showed with `page_show`, as a card in its reply for the tab it opened on the
-//! agent's desk. The core keeps the page and a picture of the tab; a click brings the tab forward.
+//! A page an agent showed with `page_show`, as a card in its reply. The core keeps the page and a
+//! picture of it; a click opens it on its agent's desk.
 
 use crate::ui::Clicks;
 use std::collections::HashMap;
@@ -9,9 +9,9 @@ use std::sync::Arc;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, img, px, AnyElement, App, FontWeight, Global, Image, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, SharedString, Styled, StyledImage, Window,
+    MouseButton, ObjectFit, ParentElement, SharedString, Styled, StyledImage, Window,
 };
-use sikemux_view::chat::{PageRef, WorkerPage};
+use sikemux_view::chat::PageRef;
 
 use super::Looks;
 use crate::icons::Icon;
@@ -58,9 +58,10 @@ fn shown<'a>(page: &PageRef, looks: &Looks, window: &mut Window, cx: &'a mut App
     cx.global::<Pages>().shown.get(&page.id).unwrap_or(NOT_YET)
 }
 
-/// Pages shown in tabs on the desk, one row each in a shared frame: the top of the page, its
-/// title, and Open, which brings its tab forward, as a click anywhere on the row does.
+/// Pages the agent showed, one row each in a shared frame: the top of the page, its title, and
+/// Open, which opens it on the agent's desk, as a click anywhere on the row does.
 pub(super) fn tabs(
+    first: &str,
     pages: &[&PageRef],
     looks: &Looks,
     window: &mut Window,
@@ -76,36 +77,25 @@ pub(super) fn tabs(
                 Some(failed) => t!("Could not show it: {failed}", failed = failed).into(),
                 None => t!("In a tab on the desk").into(),
             };
-            let open = opens_tab(&page.id, &looks.agent, &looks.bench);
-            tab_row(page, picture, place, at > 0, open, cx)
+            let open = opens_page(&page.id, looks);
+            let open_pinned = opens_page_pinned(&page.id, looks);
+            tab_row_with_pin(page, picture, place, at > 0, open, Some(open_pinned), cx)
         })
         .collect();
-    tab_frame(rows, cx)
+    tab_frame(frame_id(first, looks), rows, cx)
 }
 
-/// A page one of the agent's workers showed, as the row a page in a tab gets, named as the
-/// worker's; Open shows it on this chat's desk, so reading it never takes the person away.
-pub(super) fn worker_page(
-    page: &WorkerPage,
-    looks: &Looks,
-    window: &mut Window,
-    cx: &mut App,
-) -> AnyElement {
-    let page_ref = PageRef {
-        id: page.id.clone(),
-        title: page.title.clone(),
-    };
-    let picture = shown(&page_ref, looks, window, cx).picture.clone();
-    let place = t!("@{name}'s page", name = page.name).into();
-    let open = opens_tab(&page.id, &looks.agent, &looks.bench);
-    let row = tab_row(&page_ref, picture, place, false, open, cx);
-    tab_frame(vec![row], cx)
+/// The frame of the pages a chat's part `first` starts.
+fn frame_id(first: &str, looks: &Looks) -> SharedString {
+    format!("pages-{}-{first}", looks.agent).into()
 }
 
-/// The shared frame page rows sit in.
-pub(crate) fn tab_frame(rows: Vec<AnyElement>, cx: &App) -> AnyElement {
+/// The shared frame page rows sit in. Two frames drawn at once need an `id` each: rows of one
+/// page in both would share a press, and only one of them would hear a click.
+pub(crate) fn tab_frame(id: SharedString, rows: Vec<AnyElement>, cx: &App) -> AnyElement {
     let t = Tokens::get(cx);
     div()
+        .id(id)
         .w_full()
         .flex()
         .flex_col()
@@ -118,6 +108,9 @@ pub(crate) fn tab_frame(rows: Vec<AnyElement>, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// What a click on a page's row does.
+pub(crate) type Opens = Rc<dyn Fn(&mut Window, &mut App)>;
+
 /// A page's row: the top of the page, its title over `place`, and Open, which runs `open`, as a
 /// click anywhere on the row does.
 pub(crate) fn tab_row(
@@ -125,7 +118,19 @@ pub(crate) fn tab_row(
     picture: Option<Arc<Image>>,
     place: SharedString,
     below_another: bool,
-    open: Rc<dyn Fn(&mut App)>,
+    open: Opens,
+    cx: &App,
+) -> AnyElement {
+    tab_row_with_pin(page, picture, place, below_another, open, None, cx)
+}
+
+pub(crate) fn tab_row_with_pin(
+    page: &PageRef,
+    picture: Option<Arc<Image>>,
+    place: SharedString,
+    below_another: bool,
+    open: Opens,
+    open_pinned: Option<Opens>,
     cx: &App,
 ) -> AnyElement {
     let t = Tokens::get(cx);
@@ -147,7 +152,7 @@ pub(crate) fn tab_row(
                 .rounded(px(6.))
                 .object_fit(ObjectFit::Cover)
                 .into_any_element(),
-            None => ui::icon(Icon::Tabs, 16.)
+            None => ui::icon(Icon::Presentation, 16.)
                 .text_color(t.text_tertiary)
                 .into_any_element(),
         });
@@ -165,8 +170,22 @@ pub(crate) fn tab_row(
         })
         .hover(|row| row.bg(t.surface_hover))
         .clicks({
-            let open = open.clone();
-            move |_, _, cx| open(cx)
+            let (open, open_pinned) = (open.clone(), open_pinned.clone());
+            move |event: &gpui_kit::ClickEvent, window, cx| {
+                let pin = event.modifiers().platform || event.modifiers().control;
+                if pin {
+                    if let Some(pinned) = &open_pinned {
+                        return pinned(window, cx);
+                    }
+                }
+                open(window, cx)
+            }
+        })
+        .when_some(open_pinned.clone(), |row, pinned| {
+            row.on_mouse_down(MouseButton::Middle, move |_, window, cx| {
+                cx.stop_propagation();
+                pinned(window, cx);
+            })
         })
         .children(ui::spot(|| format!("page-card-{}", page.id)))
         .child(thumb)
@@ -191,25 +210,42 @@ pub(crate) fn tab_row(
                 t!("Open"),
                 ui::Variant::Outline,
             )
-            .icon(Icon::Tabs)
+            .icon(Icon::Presentation)
             .sized(24., 10., 11.5)
-            .on_click(move |_, _, cx| {
+            .on_click(move |event, window, cx| {
                 cx.stop_propagation();
-                open(cx)
+                let pin = event.modifiers().platform || event.modifiers().control;
+                if pin {
+                    if let Some(pinned) = &open_pinned {
+                        return pinned(window, cx);
+                    }
+                }
+                open(window, cx)
             }),
         )
         .into_any_element()
 }
 
-/// Shows page `id` in its tab on `agent`'s desk.
-pub(crate) fn opens_tab(
-    id: &str,
-    agent: &str,
-    bench: &gpui_kit::WeakEntity<crate::workbench::Workbench>,
-) -> Rc<dyn Fn(&mut App)> {
-    let (id, agent, bench) = (id.to_owned(), agent.to_owned(), bench.clone());
-    Rc::new(move |cx| {
-        let _ = bench.update(cx, |bench, cx| bench.open_page_in_tab(&agent, &id, cx));
+/// Opens page `id` on the desk of the chat that `looks` draws.
+pub(super) fn opens_page(id: &str, looks: &Looks) -> Opens {
+    let id = id.to_owned();
+    let (bench, agent) = (looks.bench.clone(), looks.agent.clone());
+    Rc::new(move |_, cx| {
+        let _ = bench.update(cx, |bench, cx| {
+            let at = bench.chat_target(&agent);
+            bench.open_page(&id, Some(&agent), at, cx)
+        });
+    })
+}
+
+fn opens_page_pinned(id: &str, looks: &Looks) -> Opens {
+    let id = id.to_owned();
+    let (bench, agent) = (looks.bench.clone(), looks.agent.clone());
+    Rc::new(move |_, cx| {
+        let _ = bench.update(cx, |bench, cx| {
+            let at = bench.chat_target(&agent);
+            bench.open_page_pinned(&id, Some(&agent), at, cx)
+        });
     })
 }
 
@@ -246,9 +282,7 @@ fn fetch(page: &PageRef, looks: &Looks, window: &mut Window, cx: &mut App) {
     else {
         return;
     };
-    let answer = target.request_typed::<call::ReadPage>(PageParams {
-        id: page.id.clone(),
-    });
+    let answer = target.request_typed::<call::ReadPage>(PageParams::new(&page.id).without_html());
     let (id, reader) = (page.id.clone(), looks.reader.clone());
     window
         .spawn(cx, async move |cx| {
@@ -276,18 +310,53 @@ mod tests {
     use gpui::{point, Modifiers, Render, TestAppContext};
     use std::cell::Cell;
 
+    const PAGE: &str = "caa94d955d1b41af97d9ce4ccf0daba9";
+
+    fn card(opened: &Rc<Cell<u32>>, cx: &App) -> AnyElement {
+        let page = PageRef {
+            id: PAGE.into(),
+            title: "Mockup".into(),
+        };
+        let opened = opened.clone();
+        let open: Opens = Rc::new(move |_, _| opened.set(opened.get() + 1));
+        tab_row(&page, None, "In a tab".into(), false, open, cx)
+    }
+
     struct Card(Rc<Cell<u32>>);
 
     impl Render for Card {
         fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
-            let page = PageRef {
-                id: "caa94d955d1b41af97d9ce4ccf0daba9".into(),
-                title: "Mockup".into(),
-            };
-            let opened = self.0.clone();
-            let open: Rc<dyn Fn(&mut App)> = Rc::new(move |_| opened.set(opened.get() + 1));
-            let row = tab_row(&page, None, "In a tab".into(), false, open, cx);
-            div().w(px(600.)).child(row)
+            div().w(px(600.)).child(card(&self.0, cx))
+        }
+    }
+
+    struct Frames(Rc<Cell<u32>>);
+
+    impl Render for Frames {
+        fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+            let frame = |id: &'static str| tab_frame(id.into(), vec![card(&self.0, cx)], cx);
+            div()
+                .w(px(600.))
+                .child(frame("above"))
+                .child(frame("below"))
+        }
+    }
+
+    #[gpui::test]
+    fn two_cards_of_one_page_both_open_it(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(cx);
+        });
+        let opened = Rc::new(Cell::new(0));
+        let frames = Frames(opened.clone());
+        let (_, cx) = cx.add_window_view(|_, _| frames);
+        for (clicked, y) in [0.5, 1.5].into_iter().enumerate() {
+            for (pressed, x) in [300., 566.].into_iter().enumerate() {
+                cx.simulate_click(point(px(x), px(ROW_HEIGHT * y)), Modifiers::none());
+                let clicks = u32::try_from(2 * clicked + pressed + 1).unwrap_or(0);
+                assert_eq!(opened.get(), clicks, "the card {clicked} down, at {x}");
+            }
         }
     }
 

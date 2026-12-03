@@ -7,6 +7,7 @@ import {
   macSignInRoutes,
   type MacSignInExchange,
 } from "./devices/mac-sign-in.ts";
+import { followedRoutes } from "./account/followed.ts";
 import { profileRoutes } from "./account/profile.ts";
 import {
   reviewSignInRoutes,
@@ -40,6 +41,8 @@ import { clientAddress, limit, type RateLimiter } from "./limits.ts";
 import type { Logger } from "./log.ts";
 import { networkRoutes } from "./network/routes.ts";
 import { membershipRoutes } from "./orgs/host.ts";
+import { orgLogoRoutes } from "./orgs/logo.ts";
+import type { InviteMailer } from "./orgs/mail.ts";
 import { invitePreviewRoutes, orgRoutes } from "./orgs/routes.ts";
 import { orgVaultRoutes } from "./orgvault/routes.ts";
 import { shareRoutes } from "./orgs/shares.ts";
@@ -48,9 +51,15 @@ import type { PushSettings } from "./push/settings.ts";
 import { relayAccessRoutes, type RelayAccess } from "./relay/access.ts";
 import type { StashFiles } from "./stash/files.ts";
 import { stashRoutes } from "./stash/routes.ts";
+import type { R2Client } from "./storage/r2.ts";
+import { updateAssetRoutes } from "./updates/assets.ts";
 import { updateRoutes } from "./updates/routes.ts";
 import { vaultRoutes } from "./vault/routes.ts";
 import { modRoutes } from "./mods/routes.ts";
+import type { Previews } from "./pages/preview/previews.ts";
+import { previewRoutes } from "./pages/preview/routes.ts";
+import { pageRoutes } from "./pages/routes.ts";
+import type { PageViewBatcher } from "./pages/store.ts";
 import { clerkWebhookRoutes } from "./webhooks/clerk.ts";
 
 export interface Services {
@@ -87,12 +96,20 @@ export interface Services {
   relayAccessToken: string | null;
   /** Where stashed files are kept, or null when the stash is not set up. */
   stash: StashFiles | null;
+  /** Cloudflare R2 client for serving Expo OTA assets and large blobs, or null. */
+  r2: R2Client | null;
+  /** Where a share link's preview comes from, or null when the API does not run from a release. */
+  previews: Previews | null;
+  /** Batches shared-page view increments when wired by the server. */
+  pageViews?: PageViewBatcher;
   /** The hosts connected for their webhooks, which hear at once of a request for them. */
   hookHosts: HookHosts;
   /** Which devices are connected to /v1/live now. */
   presence: Presence;
   /** The TXT records at a DNS name, each one's strings joined; throws when the lookup fails. */
   txtRecords: (name: string) => Promise<string[]>;
+  /** Sends org invite emails via Resend; null when RESEND_API_KEY is unset. */
+  inviteMail: InviteMailer | null;
   billing: {
     /** Null when BILLING_PROVIDER is not set, and buying or changing anything answers unavailable. */
     provider: BillingProvider | null;
@@ -119,7 +136,8 @@ export function createApp(services: Services) {
   // has its own limit instead of the address's.
   app.route("/v1/hooks", hookReceiveRoutes(services));
   app.route("/v1/billing/provider", billingProviderRoutes(services));
-  app.use(limit<Env>(limiter, "address", 600, clientAddress));
+  app.use(limit<Env>(limiter, "address", 1800, clientAddress));
+  app.route("/internal/shared-pages", previewRoutes(services));
   app.use(
     cors({
       origin: appOrigin,
@@ -128,10 +146,12 @@ export function createApp(services: Services) {
       allowHeaders: [
         "authorization",
         "content-type",
+        "if-none-match",
         "sentry-trace",
         "baggage",
+        "x-page-proof",
       ],
-      exposeHeaders: ["x-request-id"],
+      exposeHeaders: ["etag", "x-request-id"],
       maxAge: 600,
     }),
   );
@@ -140,8 +160,12 @@ export function createApp(services: Services) {
   // A vault rotation carries every entry sealed again, so the vault limits its own bodies too.
   app.route("/v1/vault", vaultRoutes(services));
   app.route("/v1/orgs/:orgId/vault", orgVaultRoutes(services));
+  // A logo is a picture, so its route limits its own body too.
+  app.route("/v1/orgs/:orgId/logo", orgLogoRoutes(services));
   // A push carries many sealed documents and a mod's files are uploaded, so mods limit their own bodies too.
   app.route("/v1/mods", modRoutes(services));
+  // A shared page is uploaded whole, so pages limit their own bodies too.
+  app.route("/v1/pages", pageRoutes(services));
   app.use(limitBody());
 
   app.route("/v1/health", healthRoutes(database));
@@ -152,6 +176,7 @@ export function createApp(services: Services) {
   app.route("/v1/review-sign-in", reviewSignInRoutes(services));
   app.route("/v1/account/profile", profileRoutes(services));
   app.route("/v1/account/allowance", allowanceRoutes(services));
+  app.route("/v1/account/followed-releases", followedRoutes(services));
   app.route("/v1/account/orgs", membershipRoutes(services));
   const { shares, tickets } = shareRoutes(services);
   app.route("/v1/account/shares", shares);
@@ -170,11 +195,13 @@ export function createApp(services: Services) {
       services.clerk,
       services.addressProofKey,
       services.review,
+      services.stash,
     ),
   );
   app.route("/v1/hooks", hookRoutes(services));
   app.route("/v1/billing", billingRoutes(services));
   app.route("/updates", updateRoutes(database, limiter));
+  app.route("/updates", updateAssetRoutes(services.r2, limiter));
 
   app.notFound((c) =>
     errorResponse(
@@ -185,7 +212,9 @@ export function createApp(services: Services) {
     ),
   );
   app.onError((error, c) => {
-    if (error instanceof ApiFailure)
+    if (error instanceof ApiFailure) {
+      if (error.retryAfterSeconds !== undefined)
+        c.header("retry-after", String(error.retryAfterSeconds));
       return errorResponse(
         c,
         error.status,
@@ -193,6 +222,7 @@ export function createApp(services: Services) {
         error.message,
         error.extras,
       );
+    }
     c.get("log").error({ err: error }, "a request failed");
     return errorResponse(c, 500, "internal", "Something failed on the server.");
   });

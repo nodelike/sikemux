@@ -6,9 +6,10 @@ use crate::server::workspace::{launcher_of, ModelPick, OfferRead};
 use crate::server::workspace_state::WorkspaceParts;
 use sikemux_view::workspace::ConfigPicker;
 
+use super::native::ReadsOptions;
 use super::*;
 
-/// The options a chat that waits for the person offers: those its launcher's last session
+/// The options a chat that waits for the person offers: those its launcher's agent last
 /// offered, on the model it will start with and that model's efforts, but not its speed,
 /// which only a running session takes. The model it starts with is always among them, as one
 /// a provider serves is not among its agent's own.
@@ -71,17 +72,101 @@ pub fn offer_model(core: &Core, launch: &ChatLaunch, options: &mut Value, model:
     }
 }
 
-/// Tells a chat that waits for the person what it offers to pick: what the launcher offered
-/// last, while its agent's CLI is asked again with no session, so the models of a CLI updated
-/// or signed in since then show before a session starts.
-pub fn offer_options(core: &Arc<Core>, chat: &Arc<Chat>) {
-    let Some(launcher) = chat.origin.launcher.clone() else {
-        return;
-    };
+/// Tells a chat whose session has not started what it offers to pick: what the launcher
+/// offered last.
+pub fn show_options(core: &Core, chat: &Chat) {
     if let Some(options) = waiting_options(core, chat) {
         tell_options(chat, options);
     }
-    ask_offers(core, launcher, chat.current_launch());
+}
+
+/// What a session that just started says when it does not run the model or effort its chat
+/// showed until then, `shown`. What it runs is kept in place of what was remembered.
+pub fn settle_choices(core: &Core, chat: &Chat, shown: &Value, setup: &Value) -> Option<Value> {
+    let mut launch = chat.current_launch();
+    if launch.model_provider.is_some() {
+        return None;
+    }
+    let (shown_model, shown_effort) = pickers::pickers(shown);
+    let (model, effort) = pickers::pickers(&setup["configOptions"]);
+    let model = swapped(shown_model, model);
+    let effort = swapped(shown_effort, effort).filter(|_| launch.effort.is_some());
+    let said = model.as_ref().or(effort.as_ref())?;
+    let agent = crate::agent_catalog::agent(&launch.provider)
+        .map_or(launch.provider.as_str(), |agent| agent.label);
+    let why = match said.offered {
+        true => format!("It started on it rather than {}.", said.shown),
+        false => format!("{agent} does not offer {} here.", said.shown),
+    };
+    let said = notice(
+        "warning",
+        &format!("This chat runs {}", said.runs),
+        Some(&why),
+    );
+    let kept = core.workspaces().model_pick(&launch.provider);
+    let mut pick = ModelPick::default();
+    if let Some(Swapped { from, to, .. }) = model {
+        if kept.as_ref().and_then(|kept| kept.model.as_ref()) == Some(&from) {
+            pick.model = Some(to.clone());
+        }
+        launch.model = Some(to);
+    }
+    if let Some(Swapped { from, to, .. }) = effort {
+        if kept.and_then(|kept| kept.effort).as_ref() == Some(&from) {
+            pick.effort = Some(to.clone());
+        }
+        launch.effort = Some(to);
+    }
+    let kept = core.workspaces().edit_agent(chat.agent_id(), |agent| {
+        agent.model.clone_from(&launch.model);
+        agent.effort.clone_from(&launch.effort);
+    });
+    let kept = kept.and_then(|_| core.workspaces().keep_model_pick(&launch.provider, pick));
+    if let Err(error) = kept {
+        eprintln!("sikemux core: the model a chat runs was not kept: {error}");
+    }
+    chat.set_current(launch);
+    Some(said)
+}
+
+struct Swapped {
+    from: String,
+    to: String,
+    shown: String,
+    runs: String,
+    offered: bool,
+}
+
+fn swapped(shown: Option<ConfigPicker>, runs: Option<ConfigPicker>) -> Option<Swapped> {
+    let (shown, runs) = (shown?, runs?);
+    let label = |picker: &ConfigPicker| {
+        (picker.choices.iter())
+            .find(|choice| choice.value == picker.current)
+            .map_or(&picker.current, |choice| &choice.label)
+            .clone()
+    };
+    let (was, is) = (label(&shown), label(&runs));
+    let same = shown.current == runs.current || was == is;
+    if same || shown.current.is_empty() || runs.current.is_empty() {
+        return None;
+    }
+    Some(Swapped {
+        offered: (runs.choices.iter()).any(|choice| choice.value == shown.current),
+        from: shown.current,
+        to: runs.current,
+        shown: was,
+        runs: is,
+    })
+}
+
+/// Tells a chat that waits for the person what it offers to pick, while its agent's CLI is
+/// asked again with no session, so the models of a CLI updated or signed in since then show
+/// before a session starts.
+pub fn offer_options(core: &Arc<Core>, chat: &Arc<Chat>) {
+    show_options(core, chat);
+    if let Some(launcher) = chat.origin.launcher.clone() {
+        ask_offers(core, launcher, chat.current_launch());
+    }
 }
 
 /// Asks a waiting chat's agent again what it offers, when the last ask failed or its program
@@ -103,17 +188,34 @@ pub fn read_models(core: &Arc<Core>, agent_id: &str) {
     }
 }
 
-fn ask_offers(core: &Arc<Core>, launcher: String, launch: ChatLaunch) {
-    if !native::reads_options(&launch.provider) || !core.workspaces().start_offer_read(&launcher) {
+/// Asks `launch`'s agent what it offers, for the chats of `launcher` that wait and those to
+/// come. One asked once already in a session opened for it is not asked again.
+pub fn ask_offers(core: &Arc<Core>, launcher: String, launch: ChatLaunch) {
+    let reads = native::reads_options(&launch.provider);
+    let asks_in_session = reads == ReadsOptions::Unkept;
+    let asks = match reads {
+        ReadsOptions::Always => true,
+        ReadsOptions::Unkept => !core.workspaces().keeps_options(&launcher),
+        ReadsOptions::Never => false,
+    };
+    if !asks || !core.workspaces().start_offer_read(&launcher) {
         return;
     }
     let core = core.clone();
     tokio::spawn(async move {
+        if core.workspaces().forget_failed_read(&launcher) {
+            tell_waiting(&core, &launcher);
+        }
         let asked = asked_of(&launch);
-        let read = native::read_options(&launch).await;
+        let read = match asks_in_session && signed_out(&launch) {
+            true => Err("it is not signed in".to_owned()),
+            false => native::read_options(&launch).await,
+        };
         let unread = unread(&launch, read.as_ref().err());
         match &read {
-            Ok(options) => core.workspaces().note_config_options(&launcher, options),
+            Ok(options) => {
+                (core.workspaces()).note_config_options(&launcher, options, &ModelPick::default())
+            }
             Err(error) => eprintln!("sikemux core: {launcher} offered nothing to pick: {error}"),
         }
         core.workspaces().offer_read(
@@ -123,14 +225,21 @@ fn ask_offers(core: &Arc<Core>, launcher: String, launch: ChatLaunch) {
                 unread,
             },
         );
-        let waiting = core.chats().all().into_iter().filter(|chat| {
-            chat.unstarted() && chat.origin.launcher.as_deref() == Some(launcher.as_str())
-        });
-        for chat in waiting {
-            let options = waiting_options(&core, &chat).unwrap_or(Value::Array(Vec::new()));
-            tell_options(&chat, options);
-        }
+        tell_waiting(&core, &launcher);
     });
+}
+
+/// Tells the chats of `launcher` that wait what they offer to pick.
+fn tell_waiting(core: &Core, launcher: &str) {
+    let waiting = core
+        .chats()
+        .all()
+        .into_iter()
+        .filter(|chat| chat.unstarted() && chat.origin.launcher.as_deref() == Some(launcher));
+    for chat in waiting {
+        let options = waiting_options(core, &chat).unwrap_or(Value::Array(Vec::new()));
+        tell_options(&chat, options);
+    }
 }
 
 /// The environment `launch`'s agent runs in, its account's included.
@@ -153,12 +262,14 @@ fn asked_of(launch: &ChatLaunch) -> String {
     format!("{} {changed:?} {signed_in:?}", program.display())
 }
 
+fn signed_out(launch: &ChatLaunch) -> bool {
+    sign_in::signed_in(&launch.provider, &account_env(launch)) == Some(sign_in::SignIn::SignedOut)
+}
+
 /// Why `launch`'s agent cannot say what it offers, or cannot run what it says, as a failure:
 /// signed out, or the ask's `error`.
 fn unread(launch: &ChatLaunch, error: Option<&String>) -> Option<Value> {
-    let signed_out = sign_in::signed_in(&launch.provider, &account_env(launch))
-        == Some(sign_in::SignIn::SignedOut);
-    let kind = match (signed_out, error) {
+    let kind = match (signed_out(launch), error) {
         (true, _) => "signIn",
         (false, Some(_)) => "other",
         (false, None) => return None,
@@ -238,8 +349,10 @@ pub fn choose_while_asleep(
     ) else {
         return Err(NOT_RUNNING.into());
     };
+    let its_own = core.chats().rests_as(agent_id, &agent.provider);
     let mut options = feed
         .config_options()
+        .filter(|_| its_own)
         .or_else(|| core.workspaces().launcher_options(&launcher_of(&agent)))
         .unwrap_or(Value::Null);
     let row = (options.as_array_mut().into_iter().flatten())
@@ -298,6 +411,6 @@ pub struct AgentModelsParams {
 
 /// The model choice `agent` last offered, from any launcher of it.
 pub fn models_of(core: &Core, agent: &str) -> Option<ConfigPicker> {
-    let options = core.workspaces().agent_options(agent)?;
+    let options = core.workspaces().launcher_options(agent)?;
     pickers::pickers(&options).0
 }

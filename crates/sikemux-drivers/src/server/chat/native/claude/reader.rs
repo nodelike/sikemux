@@ -23,6 +23,7 @@ use super::super::super::states::{self, Held, Subagent, Task as TaskState};
 use super::super::super::Respond;
 use super::super::json::{self, text};
 use super::super::pending::{Answered, Purpose};
+use super::super::predict;
 use super::super::process::Reads;
 use super::super::session::{Sink, TurnEnd};
 use super::apps::{self, Apps, Shows};
@@ -65,11 +66,19 @@ pub struct Turn {
     pub failure: Option<Failure>,
 }
 
+const MAX_SENT: usize = 256;
+const MAX_COMPLETED_TOOLS: usize = 256;
+const MAX_COMPLETED_TASKS: usize = 128;
+const MAX_COMPLETED_SUBAGENTS: usize = 128;
+const MAX_FOREGROUND: usize = 64;
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct Shared {
     pub turn: Option<Turn>,
     /// Every message this side wrote, whose echoes are not shown again.
     pub sent: HashSet<String>,
+    #[serde(default)]
+    pub sent_order: VecDeque<String>,
     /// Claude Code's permission mode for the chat, which an approved plan
     /// goes back to.
     pub mode: String,
@@ -90,13 +99,43 @@ pub struct Shared {
     /// says nothing of the model's own.
     #[serde(default)]
     pub long_picked: bool,
+    /// How many turns ended, which tells a late suggestion from the last turn's.
+    #[serde(default)]
+    pub turns_ended: u64,
+    /// The account's plan is used up, so each call to the model is billed to its usage credits.
+    #[serde(default)]
+    pub on_credits: bool,
+}
+
+impl Shared {
+    pub fn note_sent(&mut self, uuid: String) {
+        if self.sent.insert(uuid.clone()) {
+            self.sent_order.push_back(uuid);
+        }
+        let mut checked = 0;
+        let limit = self.sent_order.len();
+        while self.sent_order.len() > MAX_SENT && checked < limit {
+            checked += 1;
+            let Some(oldest) = self.sent_order.pop_front() else {
+                break;
+            };
+            let pinned = self.turn.as_ref().is_some_and(|turn| {
+                turn.messages.contains(&oldest) || turn.waiting.contains(&oldest)
+            });
+            if pinned {
+                self.sent_order.push_back(oldest);
+                continue;
+            }
+            self.sent.remove(&oldest);
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
 struct Tool {
     name: String,
     input: Value,
-    session: String,
+    parent: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -127,9 +166,6 @@ pub struct Reader {
     /// MCP apps whose pages are being read, and what Claude said since, which waits for them.
     reading_apps: usize,
     held_back: VecDeque<Message>,
-    /// The last turn to end was the person's and it finished, so what Claude predicts they
-    /// send next is shown.
-    suggests: bool,
 }
 
 /// What the reader knows of the session, as plain data, for a core that
@@ -155,6 +191,12 @@ pub(crate) struct ReaderState {
     /// starting. It reports their end like background work's, but their tool
     /// result already says it. One moved to the background is shown then.
     foreground: HashMap<String, Value>,
+    #[serde(default)]
+    completed_tools: VecDeque<String>,
+    #[serde(default)]
+    completed_tasks: VecDeque<String>,
+    #[serde(default)]
+    completed_subagents: VecDeque<String>,
     compaction: Option<String>,
     /// The chat was told the running compaction ended, with no size, so a boundary without
     /// one does not tell it again.
@@ -484,6 +526,9 @@ impl Reader {
                 held: HashMap::new(),
                 tasks: HashMap::new(),
                 foreground: HashMap::new(),
+                completed_tools: VecDeque::new(),
+                completed_tasks: VecDeque::new(),
+                completed_subagents: VecDeque::new(),
                 compaction: None,
                 told_no_size: false,
                 offline_retries: false,
@@ -521,7 +566,6 @@ impl Reader {
             apps,
             reading_apps: 0,
             held_back: VecDeque::new(),
-            suggests: false,
         }
     }
 
@@ -582,6 +626,30 @@ impl Reader {
         }
     }
 
+    /// Links a subagent's original `parent_tool_use_id` to its session when Claude Code
+    /// resumed it under a different call (such as `SendMessage` after a restart).
+    fn link_child(&mut self, parent: Option<&str>, agent_id: Option<&str>) {
+        let (Some(parent), Some(session)) = (parent, agent_id) else {
+            return;
+        };
+        if self.data.children.contains_key(parent) {
+            return;
+        }
+        let Some(child) = self.data.subagents.get(session) else {
+            return;
+        };
+        let ended = child.ended;
+        self.data
+            .children
+            .insert(parent.to_owned(), session.to_owned());
+        let held = self.data.held.remove(parent).unwrap_or_default();
+        if !ended {
+            for update in held {
+                self.sink.update(session, update);
+            }
+        }
+    }
+
     /// The session a tool call spawned by `parent` belongs to.
     fn session_of(&self, parent: Option<&str>) -> String {
         parent
@@ -613,8 +681,9 @@ impl Reader {
             Message::ControlCancelRequest { request_id } => self.asking.take_back(&request_id),
             Message::StreamEvent {
                 parent_tool_use_id,
+                agent_id,
                 event,
-            } => self.stream_event(parent_tool_use_id, event),
+            } => self.stream_event(parent_tool_use_id, agent_id, event),
             Message::Assistant(message) => self.assistant(&message),
             Message::User(message) => self.user(&message),
             Message::Result(result) => self.result(&result),
@@ -640,20 +709,18 @@ impl Reader {
                     self.sink.letter_unread(letter);
                 }
             }
-            Message::RateLimitEvent { rate_limit_info } => self
-                .sink
-                .plan_limits(crate::agent_accounts::usage::claude_live(&rate_limit_info)),
+            Message::RateLimitEvent { rate_limit_info } => {
+                self.shared.locked().on_credits = rate_limit_info
+                    .get("isUsingOverage")
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                self.sink
+                    .plan_limits(crate::agent_accounts::usage::claude_live(&rate_limit_info));
+            }
             Message::ConversationReset => {
+                self.shared.locked().turns_ended += 1;
                 self.data.task_plan.clear();
                 self.send(None, self.data.task_plan.plan());
-            }
-            Message::PromptSuggestion { suggestion } => {
-                if std::mem::take(&mut self.suggests) && !self.turn_running() {
-                    self.sink.update(
-                        &self.data.session_id,
-                        sikemux_fold::update::prompt_suggestion(&suggestion),
-                    );
-                }
             }
             Message::Other => {}
         }
@@ -684,10 +751,6 @@ impl Reader {
                     Some(cap::TOOL_HOOK) if self.shared.locked().hushed => {
                         tool_refused(HANDOFF_NO_TOOLS)
                     }
-                    Some(cap::SHIP_HOOK) => {
-                        let input = request.get("input").unwrap_or(&Value::Null);
-                        return self.check_ships(request_id, input);
-                    }
                     _ => json!({ "continue": true }),
                 };
                 self.control.respond(&request_id, answer)
@@ -698,38 +761,18 @@ impl Reader {
         }
     }
 
-    /// Answers the hook before the shell command of `event` once the chat has said whether
-    /// what it sends off this machine may go.
-    fn check_ships(&self, request_id: String, event: &Value) {
-        let Some((command, cwd)) = crate::git_guard::shim::hooked_command(event) else {
-            return self
-                .control
-                .respond(&request_id, json!({ "continue": true }));
-        };
-        let held = self.sink.ship_held(command.to_owned(), cwd);
-        let control = self.control.clone();
-        tokio::spawn(async move {
-            let answer = match held.await {
-                Some(said) => tool_refused(&said),
-                None => json!({ "continue": true }),
-            };
-            control.respond(&request_id, answer);
-        });
-    }
-
     fn can_use_tool(&mut self, request_id: String, request: Value) {
         let tool_id = text(&request, "tool_use_id")
             .unwrap_or(&request_id)
             .to_owned();
         let name = text(&request, "tool_name").unwrap_or("Tool").to_owned();
         let input = request.get("input").cloned().unwrap_or_else(|| json!({}));
-        let parent = self
+        let tool_parent = self
             .data
             .tools
             .get(&tool_id)
-            .map(|tool| tool.session.clone())
-            .filter(|session| *session != self.data.session_id);
-        let session = parent.unwrap_or_else(|| self.data.session_id.clone());
+            .and_then(|tool| tool.parent.clone());
+        let session = self.session_of(tool_parent.as_deref());
         if name == "AskUserQuestion" && permission::is_claude_code_question(&tool_id) {
             let asked = permission::claude_code_question(&session, &tool_id, &input);
             let reply = Asked {
@@ -755,10 +798,10 @@ impl Reader {
             self.data.tools.entry(tool_id.clone()).or_insert(Tool {
                 name: name.clone(),
                 input: input.clone(),
-                session: session.clone(),
+                parent: tool_parent.clone(),
             });
-            self.sink.update(
-                &session,
+            self.send(
+                tool_parent.as_deref(),
                 tools::tool_call(&tool_id, &name, &input, &self.data.cwd),
             );
         }
@@ -787,20 +830,30 @@ impl Reader {
     }
 
     fn purpose_answered(&self, purpose: &Purpose, result: Answered) {
-        if *purpose == Purpose::Title {
-            let title = result
-                .ok()
-                .and_then(|named| feed::title(text(&named, "title")?));
-            if let Some(title) = title {
-                self.sink.update(
-                    &self.data.session_id,
-                    sikemux_fold::update::session_title(&title),
-                );
-            }
+        let Ok(answer) = result else { return };
+        let update = match purpose {
+            Purpose::Title => text(&answer, "title")
+                .and_then(feed::title)
+                .map(|title| sikemux_fold::update::session_title(&title)),
+            Purpose::Suggestion(after) => (*after == self.shared.locked().turns_ended
+                && !self.turn_running())
+            .then(|| text(&answer, "response").and_then(predict::message))
+            .flatten()
+            .map(sikemux_fold::update::prompt_suggestion),
+            _ => None,
+        };
+        if let Some(update) = update {
+            self.sink.update(&self.data.session_id, update);
         }
     }
 
-    fn stream_event(&mut self, parent: Option<String>, event: StreamEvent) {
+    fn stream_event(
+        &mut self,
+        parent: Option<String>,
+        agent_id: Option<String>,
+        event: StreamEvent,
+    ) {
+        self.link_child(parent.as_deref(), agent_id.as_deref());
         match event {
             StreamEvent::MessageStart { message } => {
                 self.data.stream_message_id = message.id;
@@ -881,7 +934,6 @@ impl Reader {
         };
         let name = text(block, "name").unwrap_or("Tool").to_owned();
         let input = block.get("input").cloned().unwrap_or_else(|| json!({}));
-        let session = self.session_of(parent);
         self.data.others_called |= tools::is_subagent_tool(&name);
         let known = self.data.tools.contains_key(&id);
         if !streaming || !known {
@@ -890,7 +942,7 @@ impl Reader {
                 Tool {
                     name: name.clone(),
                     input: input.clone(),
-                    session,
+                    parent: parent.map(str::to_owned),
                 },
             );
         }
@@ -916,6 +968,7 @@ impl Reader {
 
     fn assistant(&mut self, message: &Value) {
         let parent = text(message, "parent_tool_use_id").map(str::to_owned);
+        self.link_child(parent.as_deref(), text(message, "agent_id"));
         if parent.is_none() {
             if let Some(failure) = failure_of(message) {
                 let mut shared = self.shared.locked();
@@ -1023,6 +1076,7 @@ impl Reader {
             }
         }
         let parent = text(message, "parent_tool_use_id").map(str::to_owned);
+        self.link_child(parent.as_deref(), text(message, "agent_id"));
         let content = message.pointer("/message/content");
         let blocks = match content {
             Some(Value::String(said)) => {
@@ -1059,8 +1113,9 @@ impl Reader {
             let Some(tool) = self.data.tools.get(&id) else {
                 continue;
             };
-            let (name, input, session) =
-                (tool.name.clone(), tool.input.clone(), tool.session.clone());
+            let (name, input, tool_parent) =
+                (tool.name.clone(), tool.input.clone(), tool.parent.clone());
+            let owner = parent.as_deref().or(tool_parent.as_deref());
             if tools::is_plan_tool(&name) {
                 if parent.is_none() {
                     if let Some(plan) = self
@@ -1071,6 +1126,7 @@ impl Reader {
                         self.send(None, plan);
                     }
                 }
+                self.data.tools.remove(&id);
                 continue;
             }
             if tools::is_subagent_tool(&name) {
@@ -1088,7 +1144,7 @@ impl Reader {
                             }
                         }
                     }
-                    self.sink.update(&session, update);
+                    self.send(owner, update);
                 }
                 continue;
             }
@@ -1098,6 +1154,7 @@ impl Reader {
                 Shows::MaybeApp { server, tool }
                     if update.get("status").and_then(Value::as_str) == Some("completed") =>
                 {
+                    let session = self.session_of(owner);
                     let call_result = apps::call_result(structured, result);
                     self.show_app(
                         id.clone(),
@@ -1109,13 +1166,98 @@ impl Reader {
                         call_result,
                     );
                 }
-                _ => self.sink.update(&session, update),
+                _ => self.send(owner, update),
             }
             // Only the call's name and session are read once it has its result, and its input
             // can hold whole files, such as a Write's.
             if let Some(tool) = self.data.tools.get_mut(&id) {
                 tool.input = Value::Null;
             }
+            for payload in self.data.foreground.values_mut() {
+                if text(payload, "tool_use_id") == Some(id.as_str()) {
+                    *payload = Value::Null;
+                }
+            }
+            self.note_completed_tool(id);
+        }
+    }
+
+    fn note_completed_tool(&mut self, id: String) {
+        self.data.completed_tools.push_back(id);
+        let mut checked = 0;
+        let limit = self.data.completed_tools.len();
+        while self.data.completed_tools.len() > MAX_COMPLETED_TOOLS && checked < limit {
+            checked += 1;
+            let Some(oldest) = self.data.completed_tools.pop_front() else {
+                break;
+            };
+            let pinned = self.data.children.contains_key(&oldest)
+                || self
+                    .data
+                    .foreground
+                    .values()
+                    .any(|payload| text(payload, "tool_use_id") == Some(oldest.as_str()));
+            if pinned {
+                self.data.completed_tools.push_back(oldest);
+                continue;
+            }
+            self.data.tools.remove(&oldest);
+            self.data.shown.remove(&oldest);
+        }
+    }
+
+    fn note_completed_task(&mut self, task_id: String) {
+        self.data.completed_tasks.push_back(task_id);
+        while self.data.completed_tasks.len() > MAX_COMPLETED_TASKS {
+            let Some(oldest) = self.data.completed_tasks.pop_front() else {
+                break;
+            };
+            if self.data.tasks.get(&oldest).is_some_and(|task| task.ended) {
+                self.data.tasks.remove(&oldest);
+            }
+        }
+    }
+
+    fn note_completed_subagent(&mut self, session_id: String) {
+        self.data.completed_subagents.push_back(session_id);
+        let mut checked = 0;
+        let limit = self.data.completed_subagents.len();
+        while self.data.completed_subagents.len() > MAX_COMPLETED_SUBAGENTS && checked < limit {
+            checked += 1;
+            let Some(oldest) = self.data.completed_subagents.pop_front() else {
+                break;
+            };
+            let Some(child) = self.data.subagents.get(&oldest) else {
+                continue;
+            };
+            if !child.ended {
+                continue;
+            }
+            self.data.subagents.remove(&oldest);
+            let spawners: Vec<String> = self
+                .data
+                .children
+                .iter()
+                .filter(|(_, session)| *session == &oldest)
+                .map(|(spawner, _)| spawner.clone())
+                .collect();
+            for spawner in spawners {
+                self.data.children.remove(&spawner);
+                self.data.tools.remove(&spawner);
+                self.data.shown.remove(&spawner);
+            }
+        }
+    }
+
+    fn prune_foreground(&mut self) {
+        if self.turn_running() {
+            return;
+        }
+        for payload in self.data.foreground.values_mut() {
+            *payload = Value::Null;
+        }
+        if self.data.foreground.len() > MAX_FOREGROUND {
+            self.data.foreground.retain(|_, payload| !payload.is_null());
         }
     }
 
@@ -1178,7 +1320,6 @@ impl Reader {
     }
 
     fn result(&mut self, result: &TurnResult) {
-        self.suggests = false;
         if let Some(usage) = result.model_usage.as_ref() {
             self.learn_windows(usage);
             if let Some(size) = self.window_of(usage) {
@@ -1219,6 +1360,7 @@ impl Reader {
                 None
             }
         };
+        self.shared.locked().turns_ended += 1;
         let Some(mut turn) = ended else {
             if !self.turn_running() {
                 self.sink.work_ended(StopReason::EndTurn);
@@ -1265,7 +1407,7 @@ impl Reader {
             TurnEnd::Completed(turn_answer(stop_reason(result)))
         };
         self.data.offline_retries = false;
-        self.suggests = !turn.cancelled && matches!(end, TurnEnd::Completed(_));
+        self.prune_foreground();
         self.sink.end_turn(turn.number, end);
     }
 
@@ -1435,6 +1577,11 @@ impl Reader {
                     self.backgrounded(&task_id);
                 }
                 if let Some(status) = &patch.status {
+                    if TaskState::from_status(status).is_some_and(TaskState::ended) {
+                        if let Some(payload) = self.data.foreground.get_mut(&task_id) {
+                            *payload = Value::Null;
+                        }
+                    }
                     self.task_ended(&task_id, status, None, patch.output_file.as_deref());
                 }
             }
@@ -1451,7 +1598,7 @@ impl Reader {
                     && !self.data.subagents.contains_key(&task_id)
                 {
                     // A resumed session reports every task its last process left behind as stopped.
-                    if self.data.foreground.contains_key(&task_id)
+                    if self.data.foreground.remove(&task_id).is_some()
                         || states::outcome(&status) == Some(states::Outcome::Stopped)
                     {
                         return;
@@ -1516,13 +1663,13 @@ impl Reader {
                 let reason = decision_reason
                     .or(message)
                     .unwrap_or_else(|| "not allowed".to_owned());
-                let session = self
+                let parent = self
                     .data
                     .tools
                     .get(&tool_use_id)
-                    .map_or_else(|| self.data.session_id.clone(), |tool| tool.session.clone());
-                self.sink.update(
-                    &session,
+                    .and_then(|tool| tool.parent.clone());
+                self.send(
+                    parent.as_deref(),
                     json!({
                         "sessionUpdate": UpdateKind::ToolCallUpdate,
                         "toolCallId": tool_use_id,
@@ -1595,9 +1742,13 @@ impl Reader {
                     .ended_already(&mut turn)
                     .unwrap_or_else(|| TurnEnd::Completed(turn_answer(StopReason::EndTurn)));
                 self.data.offline_retries = false;
+                self.prune_foreground();
                 self.sink.end_turn(turn.number, end);
             }
-            None => self.sink.work_ended(StopReason::EndTurn),
+            None => {
+                self.prune_foreground();
+                self.sink.work_ended(StopReason::EndTurn);
+            }
         }
     }
 
@@ -1732,15 +1883,12 @@ impl Reader {
     /// The subagent whose tool call started a background task, since the task
     /// is listed with the chat's own and would otherwise look like the chat's.
     fn owner_of(&self, tool_id: Option<&str>) -> Option<String> {
-        let session = &self.data.tools.get(tool_id?)?.session;
-        (session != &self.data.session_id)
-            .then(|| {
-                self.data
-                    .subagents
-                    .get(session)
-                    .map(|child| child.name.clone())
-            })
-            .flatten()
+        let parent = self.data.tools.get(tool_id?)?.parent.as_deref()?;
+        let session = self.data.children.get(parent)?;
+        self.data
+            .subagents
+            .get(session)
+            .map(|child| child.name.clone())
     }
 
     fn spawn_child(&mut self, task_id: &str, spawner: &str, message: &Value) {
@@ -1756,7 +1904,7 @@ impl Reader {
         }
         let (input, parent_session) = self.data.tools.get(spawner).map_or_else(
             || (Value::Null, self.data.session_id.clone()),
-            |tool| (tool.input.clone(), tool.session.clone()),
+            |tool| (tool.input.clone(), self.session_of(tool.parent.as_deref())),
         );
         let name = states::first_text(&[
             text(&input, "name"),
@@ -1923,6 +2071,7 @@ impl Reader {
             if let Some(name) = woke {
                 self.task_notice(task_id, &name, status);
             }
+            self.note_completed_subagent(task_id.to_owned());
             return;
         }
         let Some(state) = TaskState::from_status(status).filter(|state| state.ended()) else {
@@ -1935,6 +2084,7 @@ impl Reader {
             return;
         }
         task.ended = true;
+        task.agents = None;
         let mut update = state.update(task_id);
         if let Some(fields) = update.as_object_mut() {
             if let Some(summary) = summary {
@@ -1945,6 +2095,7 @@ impl Reader {
             }
         }
         self.sink.update(&self.data.session_id, update);
+        self.note_completed_task(task_id.to_owned());
     }
 
     /// Background work Claude Code reports ending, which wakes the agent; the
@@ -1971,6 +2122,7 @@ impl Reader {
                 let parent = child.parent.clone();
                 self.sink
                     .update(&parent, Subagent::Cancelled.update(task_id));
+                self.note_completed_subagent(task_id.to_owned());
             }
             return;
         }
@@ -1978,6 +2130,7 @@ impl Reader {
             return;
         };
         task.ended = true;
+        task.agents = None;
         let name = task.name.clone();
         self.sink
             .update(&self.data.session_id, TaskState::Stopped.update(task_id));
@@ -1985,6 +2138,7 @@ impl Reader {
             &self.data.session_id,
             notice("info", "Task stopped by user", Some(&format!("{name}."))),
         );
+        self.note_completed_task(task_id.to_owned());
     }
 
     /// Work the turn was waiting on that Claude Code moved to the background,
@@ -1997,8 +2151,8 @@ impl Reader {
         if let Some(mut started) = self.data.foreground.remove(task_id) {
             if let Some(fields) = started.as_object_mut() {
                 fields.insert("is_backgrounded".to_owned(), json!(true));
+                self.task_started(&started);
             }
-            self.task_started(&started);
         }
     }
 }
@@ -2044,6 +2198,7 @@ impl Reads for Reader {
     fn closed(&mut self) {
         self.control.close();
         self.asking.close();
+        self.sink.compaction_over();
     }
 }
 
@@ -2196,5 +2351,262 @@ mod tests {
         assert_eq!(names, ["review", "mcp:github:issue"]);
         assert_eq!(update["availableCommands"][0]["input"]["hint"], "[pr]");
         assert!(update["availableCommands"][1]["input"].is_null());
+    }
+
+    struct CaptureSink {
+        updates: Mutex<Vec<(String, Value)>>,
+    }
+
+    impl CaptureSink {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                updates: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn take(&self) -> Vec<(String, Value)> {
+            std::mem::take(&mut *self.updates.locked())
+        }
+    }
+
+    impl super::super::super::session::Told for CaptureSink {
+        fn update(&self, session_id: &str, update: Value) {
+            self.updates.locked().push((session_id.to_owned(), update));
+        }
+        fn keep_app(
+            &self,
+            _id: &str,
+            _record: &crate::server::mcp_apps::Record,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn reloading(&self) -> bool {
+            false
+        }
+        fn hush(&self) {}
+        fn loaded(&self) {}
+        fn reach(&self, _session: &str) -> Option<feed::Reach> {
+            None
+        }
+        fn leave_room(&self) {}
+        fn tell_earlier(&self, _earlier: feed::Earlier) {}
+        fn reached(&self, _session: &str, _reach: feed::Reach) {}
+        fn rotates(&self) -> bool {
+            false
+        }
+        fn compaction_over(&self) {}
+        fn keep_list(&self) -> String {
+            String::new()
+        }
+        fn after_compaction(&self) -> Option<String> {
+            None
+        }
+        fn called(&self, _context: u64) {}
+        fn compacted(&self, _context: u64) {}
+        fn session_used(&self, _calls: Vec<ModelCall>, _compactions: Vec<Compaction>) {}
+    }
+
+    impl super::super::super::session::SinkPort for CaptureSink {
+        fn has_answered(&self) -> bool {
+            false
+        }
+        fn account_moved(&self) -> bool {
+            false
+        }
+        fn running(&self) -> bool {
+            true
+        }
+        fn cli_version(&self, _version: &str) {}
+        fn plan_limits(&self, _live: Vec<crate::agent_accounts::usage::UsageWindow>) {}
+        fn work_started(&self) {}
+        fn work_ended(&self, _stop_reason: StopReason) {}
+        fn end_turn(&self, _turn: u64, _end: TurnEnd) {}
+        fn letter_unread(&self, _text: String) {}
+        fn question(&self, _input: &Value) -> String {
+            String::new()
+        }
+        fn ask_dialog(
+            &self,
+            _dialog: String,
+            _header: &str,
+            _text: &str,
+            _choices: Vec<sikemux_view::questions::QuestionChoice>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn withdraw_dialogs(&self, _only: Option<&str>) {}
+        fn withdraw_permission(&self, _tool_call_id: &str) {}
+        fn prompted(&self, _text: &str, _paths: &[String], _person: bool) {}
+        fn error_text(&self, _message: String) {}
+        fn needs_sign_in(&self) {}
+        fn broke(&self, _reason: String) {}
+        fn approves(&self) -> bool {
+            false
+        }
+        fn hold(&self, _request: Value, _kept: Value, _respond: Respond) {}
+        fn telling(&self) -> &super::super::super::session::Telling {
+            self
+        }
+    }
+
+    fn test_reader() -> (Reader, Arc<CaptureSink>) {
+        let capture = CaptureSink::new();
+        let (writer, _input) = super::super::process::Writer::test_pipe();
+        let reader = Reader::new(
+            Sink::new(capture.clone()),
+            Control::new(writer),
+            PathBuf::from("/repo"),
+            "root-session".to_owned(),
+            Arc::new(Mutex::new(Shared::default())),
+            Apps::default(),
+        );
+        (reader, capture)
+    }
+
+    fn parse_message(value: Value) -> Message {
+        serde_json::from_value(value).expect("valid Claude stream-json message")
+    }
+
+    #[test]
+    fn resumed_subagent_after_restart_routes_updates_and_tool_results_to_subagent() {
+        let (mut reader, capture) = test_reader();
+
+        // Parent calls SendMessage to resume a subagent spawned before a restart.
+        reader.handle(parse_message(json!({
+            "type": "assistant",
+            "parent_tool_use_id": null,
+            "message": {
+                "id": "msg_parent",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_send",
+                    "name": "SendMessage",
+                    "input": { "to": "sub-a", "message": "Round 3 redesign" }
+                }]
+            }
+        })));
+        reader.handle(parse_message(json!({
+            "type": "system",
+            "subtype": "task_started",
+            "task_id": "sub-a",
+            "task_type": "local_agent",
+            "tool_use_id": "toolu_send",
+            "description": "Polish Option A mockup",
+            "prompt": "Round 3 redesign",
+            "is_backgrounded": true
+        })));
+        capture.take();
+
+        // The resumed subagent emits messages carrying its original Agent tool_use_id
+        // alongside agent_id = "sub-a".
+        reader.handle(parse_message(json!({
+            "type": "assistant",
+            "parent_tool_use_id": "toolu_orig_agent",
+            "agent_id": "sub-a",
+            "message": {
+                "id": "msg_sub",
+                "model": "claude-opus-5-5",
+                "content": [
+                    { "type": "thinking", "thinking": "Reading brief" },
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_sub_read",
+                        "name": "Read",
+                        "input": { "file_path": "/repo/REDESIGN.md" }
+                    }
+                ]
+            }
+        })));
+        reader.handle(parse_message(json!({
+            "type": "user",
+            "parent_tool_use_id": "toolu_orig_agent",
+            "agent_id": "sub-a",
+            "message": {
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_sub_read",
+                    "content": "brief body"
+                }]
+            }
+        })));
+
+        let updates = capture.take();
+        assert!(
+            !updates
+                .iter()
+                .any(|(session, update)| session == "root-session"
+                    && update["toolCallId"] == "toolu_sub_read"),
+            "subagent tool updates must never leak to the parent session: {updates:#?}"
+        );
+        let sub_updates: Vec<&str> = updates
+            .iter()
+            .filter(|(session, _)| session == "sub-a")
+            .filter_map(|(_, update)| update["sessionUpdate"].as_str())
+            .collect();
+        assert_eq!(
+            sub_updates,
+            ["agent_thought_chunk", "tool_call", "tool_call_update"]
+        );
+        let completed = updates
+            .iter()
+            .find(|(session, update)| {
+                session == "sub-a" && update["sessionUpdate"] == "tool_call_update"
+            })
+            .map(|(_, update)| update)
+            .expect("subagent completion update");
+        assert_eq!(completed["toolCallId"], "toolu_sub_read");
+        assert_eq!(completed["status"], "completed");
+    }
+
+    #[test]
+    fn subagent_tool_result_before_task_started_is_held_not_leaked_to_parent() {
+        let (mut reader, capture) = test_reader();
+
+        reader.handle(parse_message(json!({
+            "type": "assistant",
+            "parent_tool_use_id": "toolu_spawner",
+            "message": {
+                "id": "msg_sub",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_early",
+                    "name": "Read",
+                    "input": { "file_path": "/repo/a.rs" }
+                }]
+            }
+        })));
+        reader.handle(parse_message(json!({
+            "type": "user",
+            "parent_tool_use_id": "toolu_spawner",
+            "message": {
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_early",
+                    "content": "fn main() {}"
+                }]
+            }
+        })));
+
+        assert!(
+            capture.take().is_empty(),
+            "held subagent tool call and result must not emit to the parent session"
+        );
+
+        reader.handle(parse_message(json!({
+            "type": "system",
+            "subtype": "task_started",
+            "task_id": "sub-early",
+            "task_type": "local_agent",
+            "tool_use_id": "toolu_spawner",
+            "description": "Early subagent"
+        })));
+
+        let flushed = capture.take();
+        let sub_updates: Vec<&str> = flushed
+            .iter()
+            .filter(|(session, _)| session == "sub-early")
+            .filter_map(|(_, update)| update["sessionUpdate"].as_str())
+            .collect();
+        assert_eq!(sub_updates, ["tool_call", "tool_call_update"]);
     }
 }

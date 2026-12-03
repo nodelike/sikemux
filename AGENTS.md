@@ -14,6 +14,8 @@ You are the owner and long-term maintainer of this codebase, and its design is u
   `checkout: "own"` gets one from the core: work there, and land your commits with
   `git_commit` and `land: true`.
 - Commit day-to-day changes directly to `main`.
+- A throwaway branch pushed for a CI run is yours to delete from origin once you have read
+  the run: `git push origin --delete <branch>`. The core clears only a landed checkout's own branch.
 - Make small, atomic commits as work progresses.
 - Keep a commit's subject under 72 characters. Put the detail in the body, after a blank line.
 - Other agents are always working in the same tree at the same time. Stage only the
@@ -37,7 +39,7 @@ You are the owner and long-term maintainer of this codebase, and its design is u
   mocks of everything it calls.
 - Keep the checks that hold things we decided: the stale-output checks in `pnpm check`
   (`grammars:check`, `file-icons:check`, `release:check`), the server protocol check in
-  `server/`'s `pnpm check`, contract tests such as `mobile/app/test/updatePaths.test.ts`,
+  `server/`'s `pnpm check`, contract tests such as `mobile/test/releaseContracts.node-test.mjs`,
   and the end-to-end runs. Do not weaken or delete them to get a change through.
 - When a change breaks an existing test, decide whether the behaviour it pins was meant
   to change. Update the test only if so; otherwise fix the code.
@@ -77,10 +79,9 @@ You are the owner and long-term maintainer of this codebase, and its design is u
   when a phone screen changed.
 - `node scripts/shots.mjs mac <commit> <scene>…` draws the Mac window at the commit, from the
   `snap` steps of `film/scenes/<scene>.film`, on a throwaway core and the stand-in Claude. `phone`
-  does the same for the Android app's showcase scenes (`mobile/showcase/capture.mjs`). `iphone`
-  builds the native app in its showcase mode (`-SikemuxShowcase`, Debug builds only, from
-  4819b46d8 on) on the same data, and prints the `sim` calls that take each picture; `--compare`
-  then writes the page.
+  builds the native Android app in showcase mode (`mobile/android/`) and prints the `sim` calls
+  that take each picture; `iphone` does the same for the native iPhone app (`-SikemuxShowcase`,
+  Debug builds only, from 4819b46d8 on) on the same showcase data; `--compare` then writes the page.
 - Nothing is built at the parent. The "before" of each picture is the last one taken under the
   same scene name, so keep a scene's name when the change is to how it looks.
 - Keep the data what a real core folded (the showcase's `recorded` chats, a scene's replies played
@@ -133,6 +134,9 @@ local Git repo, ignored by this one: file references and contacts there and comm
 - A change that adds, removes or renames something users see carries one `Docs:` line in its
   commit body saying what changed for them. Leave the pages alone: a daily docs pass, a board
   card at 18:00, writes them from those lines, so the docs trail main by up to a day.
+- What only people on nightly can see yet, such as Team and anything of an org's, carries a
+  `Nightly:` line instead, so nightly's notes list it and stable's notes, the docs and the site
+  stay silent.
 - The pages under `reference/` are generated: run `pnpm docs:reference` after changing
   a default shortcut, the CLI's help or `tools/tools.json`. CI fails while they are
   out of date.

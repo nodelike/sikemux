@@ -46,16 +46,14 @@ pub fn of(kind: PaneKind) -> Kind {
     match kind {
         PaneKind::Agent => kind_of(Icon::Agent, t!("Agent"), Never, true),
         PaneKind::Terminal => kind_of(Icon::Terminal, t!("Terminal"), Always, true),
-        PaneKind::Files => kind_of(Icon::Editor, t!("Files"), WhenSaved, false),
-        PaneKind::Git => kind_of(Icon::Git, "Git", Always, true),
-        PaneKind::Search => kind_of(Icon::Search, t!("Search"), Always, true),
-        PaneKind::Board => kind_of(Icon::Window, t!("Closed"), Never, true),
+        PaneKind::Files => kind_of(Icon::File, t!("Files"), WhenSaved, false),
+        PaneKind::Git => kind_of(Icon::Git, t!("Changes"), Always, true),
         PaneKind::Desk => kind_of(Icon::PanelRight, t!("Desk"), Never, false),
-        PaneKind::ProjectSettings => kind_of(Icon::Book, t!("Playbook"), Never, true),
+        PaneKind::ProjectSettings => kind_of(Icon::Home, t!("Home"), Never, true),
         PaneKind::InstallSikemux => kind_of(Icon::Server, "Sikemux", Never, true),
         PaneKind::Stash => kind_of(Icon::Stack, t!("Stash"), Never, true),
         PaneKind::Hosts => kind_of(Icon::Gauge, t!("Devices"), Never, true),
-        PaneKind::Mod => kind_of(Icon::Dashboard, t!("Mod"), Always, false),
+        PaneKind::Room => kind_of(Icon::Message, t!("Room"), Always, true),
         PaneKind::Unknown => kind_of(Icon::Window, t!("Needs a newer Sikemux"), Never, true),
     }
 }
@@ -67,7 +65,7 @@ pub struct Surface {
     pub command: CommandId,
 }
 
-pub const SURFACES: [Surface; 5] = [
+pub const SURFACES: [Surface; 4] = [
     Surface {
         kind: PaneKind::Files,
         label: n!("Files"),
@@ -85,35 +83,36 @@ pub const SURFACES: [Surface; 5] = [
     },
     Surface {
         kind: PaneKind::Git,
-        label: n!("Git"),
+        label: n!("Changes"),
         command: actions::FocusGit::ID,
-    },
-    Surface {
-        kind: PaneKind::Search,
-        label: n!("Search"),
-        command: actions::FocusSearch::ID,
     },
 ];
 
 /// The tab rail's pages in the order they sit, left to right.
-pub const PAGES: [TabRailPage; 3] = [
+pub const PAGES: [TabRailPage; 5] = [
     TabRailPage::Agents,
     TabRailPage::Terminals,
     TabRailPage::Files,
+    TabRailPage::Pages,
+    TabRailPage::Mods,
 ];
 
-/// The kind whose views a tab rail page lists.
-pub fn listed_on(page: TabRailPage) -> PaneKind {
-    match page {
+/// The kind whose views a tab rail page lists; none for the artifacts and the mods,
+/// which open on the desk.
+pub fn listed_on(page: TabRailPage) -> Option<PaneKind> {
+    Some(match page {
         TabRailPage::Agents => PaneKind::Agent,
         TabRailPage::Terminals => PaneKind::Terminal,
         TabRailPage::Files => PaneKind::Files,
-    }
+        TabRailPage::Pages | TabRailPage::Mods => return None,
+    })
 }
 
 /// The tab rail's page that lists views of `kind`.
 pub fn page_of(kind: PaneKind) -> Option<TabRailPage> {
-    PAGES.into_iter().find(|page| listed_on(*page) == kind)
+    PAGES
+        .into_iter()
+        .find(|page| listed_on(*page) == Some(kind))
 }
 
 /// The colour of its icon on a tab: a terminal's is lit, as it runs something.
@@ -135,9 +134,8 @@ pub fn make(
 ) {
     match kind {
         PaneKind::Git => bench.git_pane(window, cx),
-        PaneKind::Search => bench.search_pane(cx),
+        PaneKind::Room => bench.ensure_front_room(window, cx),
         PaneKind::Agent
-        | PaneKind::Board
         | PaneKind::Terminal
         | PaneKind::Files
         | PaneKind::Desk
@@ -145,7 +143,6 @@ pub fn make(
         | PaneKind::InstallSikemux
         | PaneKind::Stash
         | PaneKind::Hosts
-        | PaneKind::Mod
         | PaneKind::Unknown => {}
     }
 }
@@ -174,21 +171,13 @@ pub fn draw(
             .child(crate::editor::pane(bench, &cx.entity(), target, window, cx))
             .into_any_element(),
         PaneKind::Git => crate::git::pane(bench, window, cx),
-        PaneKind::Search => match &bench.search {
-            Some(pane) => ui::pane(cx).child(pane.clone()).into_any_element(),
-            None => ui::pane(cx).into_any_element(),
-        },
-        PaneKind::Board => ui::pane(cx).into_any_element(),
-        PaneKind::Mod => match bench.mod_panes.get(id) {
-            Some(pane) => ui::pane(cx).child(pane.clone()).into_any_element(),
-            None => ui::pane(cx).into_any_element(),
-        },
         PaneKind::Agent => crate::home::agent_view(bench, tab, id, target, cx),
         PaneKind::Desk => crate::desk::pane(bench, target, window, cx),
         PaneKind::ProjectSettings => crate::playbook::pane(bench, target, window, cx),
         PaneKind::InstallSikemux => crate::hosts::install_pane::pane(bench, target, cx),
         PaneKind::Stash => crate::stash::pane(bench, cx),
         PaneKind::Hosts => crate::hosts::page::pane(bench, target, window, cx),
+        PaneKind::Room => crate::rooms::pane(bench, target, window, cx),
         PaneKind::Unknown => ui::pane(cx)
             .child(
                 div()
@@ -227,15 +216,13 @@ pub fn focus(kind: PaneKind, bench: &Workbench, target: &str, window: &mut Windo
             Some(page) => page.focus(window, cx),
             None => bench.keys.focus.focus(window, cx),
         },
+        PaneKind::Room => crate::rooms::focus(bench, target, window, cx),
         PaneKind::Files
         | PaneKind::Git
-        | PaneKind::Search
-        | PaneKind::Board
         | PaneKind::ProjectSettings
         | PaneKind::InstallSikemux
         | PaneKind::Stash
         | PaneKind::Hosts
-        | PaneKind::Mod
         | PaneKind::Unknown => bench.keys.focus.focus(window, cx),
     }
 }

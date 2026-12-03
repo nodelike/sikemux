@@ -21,9 +21,17 @@ pub struct ProjectInfo {
     /// When it was added to this host, in Unix milliseconds.
     #[serde(default)]
     pub added_at: u64,
-    /// The space it is shown in, by id; none shows it in every space.
+    /// The space it is in, by id: as the core keeps it, the one the person put it in; as
+    /// clients see it, its parent's where it has none of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space: Option<String>,
+    /// The project above it, by id, whose space it takes while it has none of its own. The
+    /// core fills it in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_parent: Option<String>,
+    /// Its space is its parent's. The core fills it in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub space_followed: bool,
     /// What the person picked by hand for it on each code host, by the
     /// host's plugin id, over what its remote and the host's accounts say.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -86,6 +94,10 @@ pub struct ProjectInfo {
     /// The org its board is shared with. The core fills it in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared: Option<crate::teammates::SharedOrg>,
+    /// The project's resolved browser profile (Playbook pin -> Space default -> Global default).
+    /// The core fills it in; clients only read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_profile: Option<crate::browser_profiles::ResolvedBrowserProfile>,
 }
 
 /// A clone the core is making of a project's repository, as git last said.
@@ -270,6 +282,9 @@ pub struct ProjectGit {
     pub behind: u32,
     /// Something in it changed since its last commit.
     pub dirty: bool,
+    /// Number of changed files in the working tree.
+    #[serde(default)]
+    pub files: u32,
     /// The open pull request the branch is the head of, as its code host
     /// last said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -300,6 +315,9 @@ pub struct SpaceInfo {
     /// Empty when the person removed it.
     #[serde(default)]
     pub icon: String,
+    /// Optional default browser profile id for projects in this space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_profile: Option<String>,
 }
 
 /// A saved chat kept at the top of the list, open or closed.

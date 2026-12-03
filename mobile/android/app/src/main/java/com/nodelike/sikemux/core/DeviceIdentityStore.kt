@@ -1,0 +1,302 @@
+package com.nodelike.sikemux.core
+
+import android.os.Build
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import uniffi.sikemux_mobile.Device
+import uniffi.sikemux_mobile.DeviceIdentity
+import uniffi.sikemux_mobile.DeviceInterface
+import uniffi.sikemux_mobile.MobileException
+import uniffi.sikemux_mobile.RelaySetting
+import uniffi.sikemux_mobile.newDeviceKey
+import java.util.concurrent.atomic.AtomicBoolean
+
+class IdentityDamagedException :
+    Exception("This phone's key is damaged; reinstall the app to connect again.")
+
+class DeviceIdentityStore(
+    private val vault: KeyValueVault,
+    private val relayDirectory: RelayDirectory,
+    private val scope: CoroutineScope,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val defaultDeviceName: () -> String = ::resolveAndroidDeviceName,
+    private val createDevice: suspend (DeviceIdentity, List<RelaySetting>) -> DeviceInterface = { id, relays ->
+        Device.create(identity = id, relays = relays)
+    },
+    private val generateKeyBytes: () -> ByteArray = {
+        ensureNativeCoreLoaded()
+        newDeviceKey()
+    },
+) {
+    private val mutex = Mutex()
+    private var cachedIdentity: DeviceIdentity? = null
+    private var online: Deferred<DeviceInterface>? = null
+    private var ready: DeviceInterface? = null
+    private var closing: Job? = null
+    private var refreshing: Job? = null
+    private var generation: Long = 0L
+    private var joiningCount: Int = 0
+
+    fun warmUpNativeCore() {
+        scope.launch(ioDispatcher) {
+            ensureNativeCoreLoaded()
+        }
+    }
+
+    suspend fun deviceName(): String =
+        withContext(ioDispatcher) {
+            vault.read(DEVICE_NAME_KEY)?.takeIf { it.isNotBlank() } ?: defaultDeviceName()
+        }
+
+    suspend fun setDeviceName(name: String) =
+        withContext(ioDispatcher) {
+            val trimmed = name.trim()
+            if (trimmed.isEmpty()) {
+                vault.delete(DEVICE_NAME_KEY)
+            } else {
+                vault.write(DEVICE_NAME_KEY, trimmed)
+            }
+        }
+
+    suspend fun deviceIdentity(): DeviceIdentity =
+        mutex.withLock {
+            cachedIdentity?.let { return it }
+            val keyBytes = withContext(ioDispatcher) { loadOrCreateKeyBytes() }
+            ensureNativeCoreLoaded()
+            val created = DeviceIdentity(key = keyBytes)
+            cachedIdentity = created
+            created
+        }
+
+    suspend fun keyHex(): String = withContext(ioDispatcher) { loadOrCreateKeyBytes().toLowerHex() }
+
+    suspend fun device(): DeviceInterface {
+        val existing =
+            mutex.withLock {
+                val active = online
+                val refreshJob = refreshing
+                if (active != null) active to refreshJob else null
+            }
+        if (existing != null) {
+            existing.second?.join()
+            return existing.first.await()
+        }
+        return bringDeviceOnline()
+    }
+
+    suspend fun <T> whileJoining(work: suspend (DeviceInterface) -> T): T {
+        mutex.withLock { joiningCount += 1 }
+        return try {
+            work(device())
+        } finally {
+            mutex.withLock { joiningCount = (joiningCount - 1).coerceAtLeast(0) }
+        }
+    }
+
+    fun goOffline(): Job? =
+        scope.launch(ioDispatcher) {
+            val (going, priorClose) =
+                mutex.withLock {
+                    if (joiningCount > 0) return@launch
+                    generation += 1
+                    val current = online
+                    online = null
+                    ready = null
+                    current to closing
+                }
+            if (going == null) return@launch
+            val closeJob =
+                scope.launch(ioDispatcher) {
+                    priorClose?.join()
+                    withTimeoutOrNull(CLOSE_WAIT_MS) {
+                        val active = runCatching { going.await() }.getOrNull() ?: return@withTimeoutOrNull
+                        active.goOffline()
+                    }
+                }
+            mutex.withLock { closing = closeJob }
+            closeJob.join()
+        }
+
+    fun notifyNetworkChange() {
+        relayDirectory.askAgain()
+        scope.launch(ioDispatcher) {
+            val active = mutex.withLock { ready } ?: return@launch
+            runCatching { active.networkChanged() }
+        }
+    }
+
+    fun refreshDevice(): Job {
+        relayDirectory.askAgain()
+        return scope.launch(ioDispatcher) {
+            val active =
+                mutex.withLock {
+                    if (joiningCount > 0) return@launch
+                    ready
+                }
+            if (active == null) {
+                goOffline()?.join()
+                return@launch
+            }
+            val prior = mutex.withLock { refreshing }
+            val next =
+                scope.launch(ioDispatcher) {
+                    prior?.join()
+                    val relays = relayDirectory.relaySettings()
+                    withTimeoutOrNull(REFRESH_WAIT_MS) { active.refresh(relays) }
+                }
+            mutex.withLock { refreshing = next }
+            next.join()
+        }
+    }
+
+    suspend fun rotateKey() {
+        withContext(ioDispatcher) { vault.delete(DEVICE_KEY_ITEM) }
+        mutex.withLock { cachedIdentity = null }
+        goOffline()?.join()
+    }
+
+    private suspend fun bringDeviceOnline(): DeviceInterface {
+        val identity = deviceIdentity()
+        val completed = AtomicBoolean(false)
+        val (coming, gen) =
+            mutex.withLock {
+                online?.let { return it.await() }
+                val currentGen = generation
+                val previousClose = closing
+                val deferred =
+                    scope.async(ioDispatcher) {
+                        try {
+                            bindOnlineDevice(identity, currentGen, previousClose)
+                        } finally {
+                            completed.set(true)
+                        }
+                    }
+                online = deferred
+                deferred to currentGen
+            }
+
+        scheduleOnlineTimeout(coming, completed)
+
+        return try {
+            val created = coming.await()
+            mutex.withLock {
+                if (online === coming && generation == gen) {
+                    ready = created
+                }
+            }
+            created
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            mutex.withLock {
+                if (online === coming) {
+                    online = null
+                    ready = null
+                }
+            }
+            throw error
+        }
+    }
+
+    private suspend fun bindOnlineDevice(
+        identity: DeviceIdentity,
+        expectedGen: Long,
+        previousClose: Job?,
+    ): DeviceInterface {
+        previousClose?.join()
+        if (relayDirectory.updateRequired.value != null) {
+            throw MobileException.Outdated(macIsOlder = false)
+        }
+        val staleBefore = expectedGen != mutex.withLock { generation }
+        val relays = if (staleBefore) emptyList() else relayDirectory.relaySettings()
+        val created = if (staleBefore) null else createDevice(identity, relays)
+        val staleAfter = expectedGen != mutex.withLock { generation }
+        if (created == null || staleAfter) {
+            if (created != null) {
+                scope.launch(ioDispatcher) { runCatching { created.goOffline() } }
+            }
+            throw MobileException.Connection("The network changed.")
+        }
+        return created
+    }
+
+    private fun scheduleOnlineTimeout(
+        coming: Deferred<DeviceInterface>,
+        completed: AtomicBoolean,
+    ) {
+        scope.launch(ioDispatcher) {
+            delay(ONLINE_WAIT_MS)
+            if (completed.get()) return@launch
+            val timedOut =
+                mutex.withLock {
+                    if (online === coming && !completed.get()) {
+                        online = null
+                        ready = null
+                        true
+                    } else {
+                        false
+                    }
+                }
+            if (timedOut) {
+                val created = runCatching { coming.await() }.getOrNull()
+                if (created != null) {
+                    runCatching { created.goOffline() }
+                }
+            }
+        }
+    }
+
+    private fun loadOrCreateKeyBytes(): ByteArray {
+        val stored = vault.read(DEVICE_KEY_ITEM)
+        if (stored != null) {
+            if (stored.length != 64) throw IdentityDamagedException()
+            return stored.decodeHexOrNull() ?: throw IdentityDamagedException()
+        }
+        val generated = generateKeyBytes()
+        require(generated.size == 32) { "Expected 32-byte device key, got ${generated.size}" }
+        vault.write(DEVICE_KEY_ITEM, generated.toLowerHex())
+        return generated
+    }
+
+    companion object {
+        private const val DEVICE_KEY_ITEM = "sikemux.device-key"
+        private const val DEVICE_NAME_KEY = "sikemux.device-name"
+        private const val ONLINE_WAIT_MS = 12_000L
+        private const val CLOSE_WAIT_MS = 200L
+        private const val REFRESH_WAIT_MS = 3_000L
+
+        private val nativeLoaded = AtomicBoolean(false)
+
+        fun ensureNativeCoreLoaded() {
+            if (nativeLoaded.compareAndSet(false, true)) {
+                try {
+                    System.loadLibrary("sikemux_mobile")
+                } catch (error: UnsatisfiedLinkError) {
+                    nativeLoaded.set(false)
+                    throw error
+                }
+            }
+        }
+
+        private fun resolveAndroidDeviceName(): String {
+            val manufacturer = Build.MANUFACTURER?.trim().orEmpty()
+            val model = Build.MODEL?.trim().orEmpty()
+            return when {
+                model.isBlank() -> "Android"
+                manufacturer.isBlank() || model.startsWith(manufacturer, ignoreCase = true) -> model
+                else -> "${manufacturer.replaceFirstChar { it.uppercaseChar() }} $model"
+            }
+        }
+    }
+}

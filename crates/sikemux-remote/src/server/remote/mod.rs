@@ -5,7 +5,7 @@
 
 use serde_json::{json, Value};
 pub use sikemux_corekit::usage::remote_file as file_path;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -45,6 +45,7 @@ use window::confirmed;
 pub use window::{asks_in_window, secret_kept};
 
 pub mod account;
+pub mod admissions;
 pub mod held;
 mod links;
 pub mod listening;
@@ -54,6 +55,7 @@ pub mod push;
 mod window;
 
 pub use account::*;
+pub use admissions::*;
 pub use held::*;
 pub use listening::*;
 pub use pairing::*;
@@ -133,10 +135,27 @@ pub struct Stored {
     /// with approval off.
     #[serde(default)]
     pub removed_here: BTreeMap<String, DeviceAccess>,
+    /// Keys of hosts the person here let in that this host is not linked with yet.
+    #[serde(default)]
+    pub approved_hosts: BTreeSet<String>,
     /// Devices that see and drive this host but never sign for the person, by id. Unpairing
     /// one keeps it here, so its key never comes back as one that signs.
     #[serde(default)]
     pub hands_only: BTreeSet<String>,
+    /// Each device and host let in, here or on a linked host that said so. Leaving, signing
+    /// out and distrusting the file keep them.
+    #[serde(default)]
+    pub admissions: Vec<Admission>,
+    /// Keys the person was told of, or already had, oldest first.
+    #[serde(default)]
+    pub told: VecDeque<String>,
+    /// The devices and hosts the account listed when this host signed in, by key, until the
+    /// first of them comes and the person is told of them together.
+    #[serde(default)]
+    pub listed: BTreeMap<String, String>,
+    /// Why each key being added by this change is let in.
+    #[serde(skip)]
+    pub admitting: BTreeMap<String, AdmittedBy>,
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -262,6 +281,7 @@ fn trusted_in_file(file: &serde_json::Value) -> CoreResult<String> {
     trusted.insert("require_approval".into(), field("requireApproval"));
     trusted.insert("removed_here".into(), field("removedHere"));
     trusted.insert("hands_only".into(), field("handsOnly"));
+    trusted.insert("approved_hosts".into(), field("approvedHosts"));
     let canonical = without_defaults(Value::Object(trusted)).unwrap_or_default();
     Ok(sha256_hex(&serde_json::to_vec(&canonical)?))
 }
@@ -283,6 +303,8 @@ pub struct StoredLink {
     /// What this host calls it, which agents address it by.
     pub name: String,
     pub platform: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<sikemux_view::device::HostKind>,
     pub linked_at: u64,
     pub last_seen: Option<u64>,
     /// Where it was last reached directly, beside the relays.
@@ -343,6 +365,7 @@ impl Stored {
             require_approval: bool,
             removed_here: &'a BTreeMap<String, DeviceAccess>,
             hands_only: &'a BTreeSet<String>,
+            approved_hosts: &'a BTreeSet<String>,
         }
         let trusted = Trusted {
             owner: &self.owner,
@@ -359,6 +382,7 @@ impl Stored {
                 .links
                 .iter()
                 .map(|link| StoredLink {
+                    kind: None,
                     last_seen: None,
                     addresses: Vec::new(),
                     ..link.clone()
@@ -369,6 +393,7 @@ impl Stored {
             require_approval: self.require_approval,
             removed_here: &self.removed_here,
             hands_only: &self.hands_only,
+            approved_hosts: &self.approved_hosts,
         };
         let canonical = without_defaults(serde_json::to_value(&trusted)?).unwrap_or_default();
         Ok(sha256_hex(&serde_json::to_vec(&canonical)?))
@@ -380,6 +405,7 @@ impl Stored {
         self.devices.clear();
         self.joined_through.clear();
         self.hands_only.clear();
+        self.approved_hosts.clear();
         self.links.clear();
         self.shares.clear();
         self.notifications.clear();
@@ -389,9 +415,49 @@ impl Stored {
         self.account_event_id = 0;
     }
 
+    /// Whether the person here approved the key `id` for what it asks to be. A phone's key is
+    /// not an approved host, nor a host's an approved device.
+    fn approved(&self, id: &str, joining: Joining) -> bool {
+        match joining {
+            Joining::Device => self.devices.iter().any(|device| device.id == id),
+            Joining::Host => {
+                self.approved_hosts.contains(id) || self.links.iter().any(|link| link.id == id)
+            }
+        }
+    }
+
+    /// Whether the key `id` may join without the person here being asked.
+    fn admits(&self, id: &str, joining: Joining) -> bool {
+        self.approved(id, joining) || !(self.require_approval || self.removed_here.contains_key(id))
+    }
+
+    /// Notes that the person here let the host with this key in.
+    fn approve_host(&mut self, id: &str) {
+        self.declined_links.remove(id);
+        self.approved_hosts.insert(id.to_owned());
+    }
+
+    /// Keeps a host this one is now linked with, replacing what it knew of it.
+    fn link(&mut self, link: StoredLink, how: AdmittedBy) -> CoreResult<()> {
+        if !self.admits(&link.id, Joining::Host) {
+            return Err("the person here has not allowed that host".into());
+        }
+        let how = match self.approved_hosts.contains(&link.id) {
+            true => AdmittedBy::Person,
+            false => how,
+        };
+        self.admitting.insert(link.id.clone(), how);
+        self.forget(&link.id);
+        self.declined_links.remove(&link.id);
+        self.removed_here.remove(&link.id);
+        self.links.push(link);
+        Ok(())
+    }
+
     /// Drops a device and everything kept for it, answering with the device.
     fn forget(&mut self, id: &str) -> Option<DeviceInfo> {
         self.links.retain(|link| link.id != id);
+        self.approved_hosts.remove(id);
         self.notifications.remove(id);
         self.joined_through.remove(id);
         let index = self.devices.iter().position(|device| device.id == id)?;
@@ -435,16 +501,53 @@ pub struct LiveTask {
 pub struct Running {
     endpoint: Endpoint,
     accept: JoinHandle<()>,
+    lan_responder: Option<JoinHandle<()>>,
+}
+
+/// What a key joins this host as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Joining {
+    Device,
+    Host,
+}
+
+/// Who waits for the person here.
+#[derive(Clone, Debug)]
+pub enum Asking {
+    /// A phone or another app, and the host whose own app it is when it came through one.
+    Device { via: Option<String> },
+    /// A host that reached this one, from these addresses, to link with it.
+    Linking {
+        addresses: Vec<String>,
+        kind: Option<sikemux_view::device::HostKind>,
+    },
+    /// A host the account lists, which this host would link with and share the vault's key with.
+    Listed,
+}
+
+impl Asking {
+    fn joining(&self) -> Joining {
+        match self {
+            Self::Device { .. } => Joining::Device,
+            Self::Linking { .. } | Self::Listed => Joining::Host,
+        }
+    }
 }
 
 pub struct Pending {
     device: PendingDevice,
     account: String,
-    /// The host whose own app is asking, for an app that came through it.
-    via: Option<String>,
-    /// Where a host asking to link was reached; none for a phone.
-    host: Option<Vec<String>>,
+    asking: Asking,
     answer: oneshot::Sender<Option<DeviceAccess>>,
+}
+
+/// A request the person is being asked to answer.
+pub struct Asked {
+    /// It as they see it, which may be one they saw already.
+    pub request: PendingDevice,
+    new: bool,
+    joining: Joining,
+    answered: oneshot::Receiver<Option<DeviceAccess>>,
 }
 
 #[derive(Default)]
@@ -463,6 +566,8 @@ pub struct Inner {
     /// account lets it go.
     pub retired: Option<SecretKey>,
     pub stored: Stored,
+    /// Who was let in since the person and the linked hosts were last told.
+    pub news: Vec<News>,
     pub running: Option<Running>,
     pub connected: HashMap<String, usize>,
     pub pending: Vec<Pending>,
@@ -487,6 +592,8 @@ pub struct Inner {
     /// Each host on the account that failed to link lately: how many times
     /// in a row, and not before when it is asked again.
     pub relink_failures: HashMap<String, (u32, u64)>,
+    /// When the person was last asked about each host, by its key.
+    pub asked_about: HashMap<String, u64>,
     #[cfg(any(test, feature = "testing"))]
     pub join_keys: Option<TrustedKeys>,
     /// What a test's stand-in for the core's own window answers, so none opens.
@@ -657,7 +764,7 @@ impl Remote {
             pending: inner
                 .pending
                 .iter()
-                .filter(|pending| pending.host.is_none())
+                .filter(|pending| pending.asking.joining() == Joining::Device)
                 .map(|pending| pending.device.clone())
                 .collect(),
             owner: inner.stored.owner.clone(),
@@ -693,6 +800,7 @@ impl Remote {
                 via,
             },
             Some(account),
+            AdmittedBy::Ticket,
         )
     }
 
@@ -819,24 +927,55 @@ impl Remote {
             .map(|secret| secret.public().to_string())
     }
 
-    /// Waits for someone to answer `device`, which came with a ticket from
-    /// `account`: a phone, or a host asking to link, reached at `host`.
-    pub fn ask(
-        &self,
-        device: PendingDevice,
-        account: String,
-        host: Option<Vec<String>>,
-        via: Option<String>,
-    ) -> oneshot::Receiver<Option<DeviceAccess>> {
+    /// Waits for someone to answer `device`, which `account` signed in. The person sees one
+    /// request for each key: a phone asking again replaces its request, and a host takes over the
+    /// one already there for its key, whose earlier asker stops waiting.
+    pub fn ask(&self, device: PendingDevice, account: String, asking: Asking) -> Asked {
         let (answer, answered) = oneshot::channel();
-        self.inner.locked().pending.push(Pending {
-            device,
-            account,
-            via,
-            host,
-            answer,
+        let joining = asking.joining();
+        let mut inner = self.inner.locked();
+        if joining == Joining::Host {
+            let now = epoch_ms();
+            inner.asked_about.insert(device.device_id.clone(), now);
+        }
+        let known = inner.pending.iter_mut().find(|pending| {
+            pending.device.device_id == device.device_id
+                && pending.asking.joining() == Joining::Host
+                && joining == Joining::Host
+                && pending.device.expires_at > epoch_ms()
         });
-        answered
+        let (request, new) = match known {
+            Some(pending) => {
+                pending.account = account;
+                pending.asking = asking;
+                pending.answer = answer;
+                (pending.device.clone(), false)
+            }
+            None => {
+                inner
+                    .pending
+                    .retain(|pending| pending.device.device_id != device.device_id);
+                inner.pending.push(Pending {
+                    device: device.clone(),
+                    account,
+                    asking,
+                    answer,
+                });
+                (device, true)
+            }
+        };
+        Asked {
+            request,
+            new,
+            joining,
+            answered,
+        }
+    }
+
+    /// Whether the person is still being asked `id`.
+    pub fn is_pending(&self, id: &str) -> bool {
+        let inner = self.inner.locked();
+        inner.pending.iter().any(|pending| pending.device.id == id)
     }
 
     /// Adds an allowed device before telling it, so the answer the app gets
@@ -851,35 +990,40 @@ impl Remote {
                 .ok_or_else(|| CoreError::from("that device is no longer waiting"))?;
             inner.pending.remove(index)
         };
-        if let (Some(_), Some(addresses)) = (access, pending.host.clone()) {
-            let device = &pending.device;
-            let added = StoredLink {
-                id: device.device_id.clone(),
-                name: device.name.clone(),
-                platform: device.platform.clone(),
-                linked_at: epoch_ms(),
-                last_seen: Some(epoch_ms()),
-                addresses,
-            };
-            if let Err(error) = self.add_link(added) {
-                drop(pending.answer);
-                return Err(error);
-            }
-        } else if let Some(access) = access {
-            let device = &pending.device;
-            let added = DeviceInfo {
-                id: device.device_id.clone(),
-                name: device.name.clone(),
-                platform: device.platform.clone(),
-                access,
-                paired_at: epoch_ms(),
-                last_seen: None,
-                via: pending.via.clone(),
-            };
-            if let Err(error) = self.add_device(added, Some(pending.account.clone())) {
-                drop(pending.answer);
-                return Err(error);
-            }
+        let device = pending.device;
+        match (pending.asking, access) {
+            (Asking::Device { via }, Some(access)) => self.add_device(
+                DeviceInfo {
+                    id: device.device_id,
+                    name: device.name,
+                    platform: device.platform,
+                    access,
+                    paired_at: epoch_ms(),
+                    last_seen: None,
+                    via,
+                },
+                Some(pending.account),
+                AdmittedBy::Person,
+            )?,
+            (Asking::Device { .. }, None) => {}
+            (Asking::Linking { addresses, kind }, Some(_)) => self.change(|stored| {
+                stored.approve_host(&device.device_id);
+                let link = StoredLink {
+                    id: device.device_id,
+                    name: device.name,
+                    platform: device.platform,
+                    kind,
+                    linked_at: epoch_ms(),
+                    last_seen: Some(epoch_ms()),
+                    addresses,
+                };
+                stored.link(link, AdmittedBy::Person)
+            })?,
+            (Asking::Listed, Some(_)) => self.approve_host(&device.device_id)?,
+            (Asking::Linking { .. } | Asking::Listed, None) => self.change(|stored| {
+                stored.declined_links.insert(device.device_id);
+                Ok(())
+            })?,
         }
         let _ = pending.answer.send(access);
         Ok(())
@@ -898,7 +1042,8 @@ impl Remote {
             let waiting = {
                 let mut inner = self.inner.locked();
                 let index = inner.pending.iter().position(|pending| {
-                    pending.host.is_none() && pending.device.device_id == device.id
+                    pending.asking.joining() == Joining::Device
+                        && pending.device.device_id == device.id
                 });
                 index.map(|index| inner.pending.remove(index))
             };
@@ -911,9 +1056,13 @@ impl Remote {
                     access: device.access,
                     paired_at: epoch_ms(),
                     last_seen: None,
-                    via: waiting.as_ref().and_then(|waiting| waiting.via.clone()),
+                    via: waiting.as_ref().and_then(|waiting| match &waiting.asking {
+                        Asking::Device { via } => via.clone(),
+                        _ => None,
+                    }),
                 },
                 owner,
+                AdmittedBy::SignIn,
             )?;
             if let Some(waiting) = waiting {
                 let _ = waiting.answer.send(Some(device.access));
@@ -1003,15 +1152,6 @@ impl Remote {
         self.inner.locked().join_keys = Some(keys);
     }
 
-    /// Withdraws whatever `device_id` asked before, so a phone that tries
-    /// again waits on one request.
-    pub fn forget_device_requests(&self, device_id: &str) {
-        self.inner
-            .locked()
-            .pending
-            .retain(|pending| pending.device.device_id != device_id);
-    }
-
     pub fn forget_pending(&self, id: &str) {
         self.inner
             .locked()
@@ -1061,7 +1201,11 @@ impl Remote {
 
     pub fn change<T>(&self, edit: impl FnOnce(&mut Stored) -> CoreResult<T>) -> CoreResult<T> {
         let mut inner = self.inner.locked();
+        let already = inner.stored.record_admissions(epoch_ms());
+        inner.news.extend(already);
         let result = edit(&mut inner.stored)?;
+        let news = inner.stored.record_admissions(epoch_ms());
+        inner.news.extend(news);
         self.save(&mut inner)?;
         Ok(result)
     }

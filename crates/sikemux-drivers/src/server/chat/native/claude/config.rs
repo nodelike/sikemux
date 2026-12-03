@@ -14,10 +14,12 @@ use crate::launch::PermissionMode;
 
 pub const DEFAULT: &str = "default";
 pub(crate) const FAST: &str = "fast";
+pub(crate) const BASH_MAX_OUTPUT_CHARS: u64 = 10_000;
 
 /// The effort Claude Code runs each model at when none is set, which its model list does not
 /// say, by the model's full name.
 const OWN_EFFORTS: &[(&str, &str)] = &[
+    ("claude-fable-5-2", "medium"),
     ("claude-fable-5-1", "medium"),
     ("claude-fable-5", "medium"),
     ("claude-opus-5-5", "medium"),
@@ -59,6 +61,58 @@ pub(crate) fn cache_lifetimes(
         lifetimes.insert("subagentPromptCacheTtl".into(), json!("5m"));
     }
     lifetimes
+}
+
+pub(crate) fn bash_output_limit(settings: &Value, env: &BTreeMap<String, String>) -> Option<u64> {
+    let env_set = env.contains_key("BASH_MAX_OUTPUT_LENGTH")
+        || settings["env"].get("BASH_MAX_OUTPUT_LENGTH").is_some()
+        || sikemux_process::user_environment::var("BASH_MAX_OUTPUT_LENGTH").is_some();
+    if settings.get("bashOutputMaxChars").is_none() && !env_set {
+        Some(BASH_MAX_OUTPUT_CHARS)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn worker_disabled_plugins(account_root: Option<&Path>) -> Option<String> {
+    let settings_path = account_root
+        .map(|root| root.join("settings.json"))
+        .or_else(|| Some(sikemux_process::paths::home()?.join(".claude/settings.json")))?;
+    let enabled = read(&settings_path)?
+        .get("enabledPlugins")?
+        .as_object()?
+        .clone();
+    let disabled: Map<String, Value> = enabled
+        .into_iter()
+        .filter(|(name, on)| {
+            on.as_bool() == Some(true)
+                && !name
+                    .split_once('@')
+                    .map_or(name.as_str(), |(plugin, _)| plugin)
+                    .contains("lsp")
+        })
+        .map(|(name, _)| (name, json!(false)))
+        .collect();
+    (!disabled.is_empty()).then(|| json!({ "enabledPlugins": disabled }).to_string())
+}
+
+pub(crate) fn worker_skill_overrides(commands: &[Value]) -> Map<String, Value> {
+    let mut overrides = Map::new();
+    for command in commands {
+        let Some(name) = text(command, "name") else {
+            continue;
+        };
+        let description = text(command, "description").unwrap_or_default().trim_end();
+        // Turning off workflow-authoring causes Claude Code to inline ~17 KB into the Workflow tool schema.
+        if name.starts_with("sikemux:")
+            || description.ends_with("(project)")
+            || name == "workflow-authoring"
+        {
+            continue;
+        }
+        overrides.insert(name.to_owned(), json!("off"));
+    }
+    overrides
 }
 
 /// The environment a Claude terminal starts with to cache its prompt as a chat does, reading the
@@ -473,5 +527,20 @@ mod tests {
             Some("haiku")
         );
         assert_eq!(row_for_resolved(&models(), "gpt"), None);
+    }
+
+    #[test]
+    fn fable_5_2_uses_medium_as_its_own_default_effort() {
+        let models = vec![json!({
+            "value": "fable",
+            "resolvedModel": "claude-fable-5-2",
+            "displayName": "Fable 5.2",
+            "supportsEffort": true,
+            "supportedEffortLevels": ["low", "medium", "high", "max"]
+        })];
+        let options = options(&models, "fable", "default", false);
+        assert_eq!(options[1]["currentValue"], "medium");
+        assert_eq!(options[1]["options"][1]["value"], "medium");
+        assert_eq!(options[1]["options"][1]["isDefault"], true);
     }
 }

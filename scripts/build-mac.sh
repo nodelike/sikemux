@@ -62,6 +62,7 @@ mkdir -p "$APP_PATH/Contents/MacOS" "$APP_PATH/Contents/Resources" "$APP_PATH/Co
 ln -s "$CORE_LINK_TARGET" "$APP_PATH/Contents/MacOS/sikemux-host"
 /usr/bin/ditto "$ROOT/packaging/icons/build/Assets.car" "$APP_PATH/Contents/Resources/Assets.car"
 /usr/bin/ditto "$ROOT/packaging/icons/build/sikemux.icns" "$APP_PATH/Contents/Resources/icon.icns"
+/usr/bin/ditto "$ROOT/packaging/ThirdPartyNotices.txt" "$APP_PATH/Contents/Resources/ThirdPartyNotices.txt"
 /usr/libexec/PlistBuddy \
   -c "Add :CFBundleDevelopmentRegion string English" \
   -c "Add :CFBundleDisplayName string $APP_NAME" \
@@ -80,27 +81,29 @@ ln -s "$CORE_LINK_TARGET" "$APP_PATH/Contents/MacOS/sikemux-host"
 /usr/bin/codesign --force --options runtime --entitlements "$ROOT/packaging/Entitlements.plist" --sign - "$APP_PATH"
 
 
-# The DMG holds what every release's has: the app, a link to Applications, the
-# background and the volume's icon, packed with LZMA.
-DMG="$BUNDLE/dmg/${APP_NAME}_${APP_VERSION}_aarch64.dmg"
-LAYOUT="$(mktemp -d)"
-trap 'rm -rf "$LAYOUT"' EXIT
-mkdir "$LAYOUT/.background"
-/usr/bin/ditto "$APP_PATH" "$LAYOUT/$APP_NAME.app"
-ln -s /Applications "$LAYOUT/Applications"
-/usr/bin/ditto "$ROOT/packaging/dmg/background.tiff" "$LAYOUT/.background/background.tiff"
-/usr/bin/ditto "$ROOT/packaging/icons/build/sikemux.icns" "$LAYOUT/.VolumeIcon.icns"
-/usr/bin/hdiutil create -volname "$APP_NAME" -srcfolder "$LAYOUT" -fs HFS+ -format UDRW -ov -quiet "$LAYOUT.rw.dmg" ||
-  fail "could not lay out the DMG"
-VOLUME="$LAYOUT.volume"
-mkdir "$VOLUME"
-/usr/bin/hdiutil attach "$LAYOUT.rw.dmg" -readwrite -nobrowse -noautoopen -mountpoint "$VOLUME" -quiet || fail "could not mount the DMG"
-/usr/bin/SetFile -a C "$VOLUME" || fail "could not give the DMG its icon"
-/usr/bin/hdiutil detach "$VOLUME" -quiet || fail "could not unmount the DMG"
-/usr/bin/hdiutil convert "$LAYOUT.rw.dmg" -format ULMO -o "$DMG" -ov -quiet || fail "could not pack $DMG"
-rm -rf "$LAYOUT.rw.dmg" "$VOLUME"
-DMG_BYTES="$(stat -f%z "$DMG")"
-((DMG_BYTES <= DMG_BUDGET_BYTES)) || fail "$DMG is $DMG_BYTES bytes, over the $DMG_BUDGET_BYTES byte budget"
+# Release builds pack the ULMO DMG once in scripts/sign-mac.sh after signing; local builds pack it here.
+if [[ "${FROM_RELEASE:-0}" != "1" ]]; then
+  DMG="$BUNDLE/dmg/${APP_NAME}_${APP_VERSION}_aarch64.dmg"
+  LAYOUT="$(mktemp -d)"
+  trap 'rm -rf "$LAYOUT"' EXIT
+  mkdir "$LAYOUT/.background"
+  /usr/bin/ditto "$APP_PATH" "$LAYOUT/$APP_NAME.app"
+  ln -s /Applications "$LAYOUT/Applications"
+  /usr/bin/ditto "$ROOT/packaging/dmg/background.tiff" "$LAYOUT/.background/background.tiff"
+  /usr/bin/ditto "$ROOT/packaging/dmg/DS_Store" "$LAYOUT/.DS_Store"
+  /usr/bin/ditto "$ROOT/packaging/icons/build/sikemux.icns" "$LAYOUT/.VolumeIcon.icns"
+  /usr/bin/hdiutil create -volname "$APP_NAME" -srcfolder "$LAYOUT" -fs HFS+ -format UDRW -ov -quiet "$LAYOUT.rw.dmg" ||
+    fail "could not lay out the DMG"
+  VOLUME="$LAYOUT.volume"
+  mkdir "$VOLUME"
+  /usr/bin/hdiutil attach "$LAYOUT.rw.dmg" -readwrite -nobrowse -noautoopen -mountpoint "$VOLUME" -quiet || fail "could not mount the DMG"
+  /usr/bin/SetFile -a C "$VOLUME" || fail "could not give the DMG its icon"
+  /usr/bin/hdiutil detach "$VOLUME" -quiet || fail "could not unmount the DMG"
+  /usr/bin/hdiutil convert "$LAYOUT.rw.dmg" -format ULMO -o "$DMG" -ov -quiet || fail "could not pack $DMG"
+  rm -rf "$LAYOUT.rw.dmg" "$VOLUME"
+  DMG_BYTES="$(stat -f%z "$DMG")"
+  ((DMG_BYTES <= DMG_BUDGET_BYTES)) || fail "$DMG is $DMG_BYTES bytes, over the $DMG_BUDGET_BYTES byte budget"
+fi
 
 [[ -d "$APP_PATH" ]] || fail "missing app at $APP_PATH"
 [[ -f "$PLIST" ]] || fail "missing $PLIST"

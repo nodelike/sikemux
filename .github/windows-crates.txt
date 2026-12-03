@@ -13,6 +13,8 @@ sikemux-calls
 sikemux-chat
 sikemux-core
 sikemux-corekit
+sikemux-desktop
+sikemux-desktop-helper
 sikemux-drivers
 sikemux-fold
 sikemux-git

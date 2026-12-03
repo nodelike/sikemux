@@ -21,6 +21,8 @@ pub enum Message {
     },
     StreamEvent {
         parent_tool_use_id: Option<String>,
+        #[serde(default)]
+        agent_id: Option<String>,
         event: StreamEvent,
     },
     Assistant(Value),
@@ -35,10 +37,6 @@ pub enum Message {
     RateLimitEvent {
         #[serde(default)]
         rate_limit_info: Value,
-    },
-    /// What Claude predicts the person sends next, after a turn's result.
-    PromptSuggestion {
-        suggestion: String,
     },
     #[serde(other)]
     Other,

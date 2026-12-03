@@ -1,6 +1,13 @@
 import Foundation
 import Observation
 
+extension PersonCall {
+    /// Open and waiting on the person now, not snoozed out of the asks.
+    var waiting: Bool { state == .open && snoozedUntil == nil }
+    /// Open but snoozed out of the asks until a time.
+    var snoozed: Bool { state == .open && snoozedUntil != nil }
+}
+
 /// What the person has done on a call's card while it waits: the options chosen, the note or their own words, and
 /// whether what runs shows.
 @MainActor @Observable
@@ -8,6 +15,7 @@ final class CallDraft {
     /// The options chosen; until the person touches the rows, the asker's pick.
     var chosen: [String]?
     var typed = ""
+    var attachments: [Attachment] = []
     var runsOpen = false
     var sending = false
 
@@ -17,16 +25,30 @@ final class CallDraft {
 
     /// Chooses an option, or clears the one chosen.
     func choose(_ option: String, in call: PersonCall) {
-        chosen = chosen(in: call) == [option] ? [] : [option]
+        let now = chosen(in: call)
+        if call.multi == true {
+            chosen = now.contains(option) ? now.filter { $0 != option } : now + [option]
+        } else {
+            chosen = now == [option] ? [] : [option]
+        }
     }
 
     /// What answers the call as the card stands: the options chosen with the note, or the person's own words alone.
-    func answer(_ call: PersonCall) -> AnswerCallParams? {
+    func answer(_ call: PersonCall, paths: [String] = []) -> AnswerCallParams? {
         let words = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         let text = words.isEmpty ? nil : words
+        let attached = paths.isEmpty ? nil : paths
+        if call.kind == .look {
+            return AnswerCallParams(id: call.id, option: CallWords.seenId, note: text, paths: attached)
+        }
         let now = chosen(in: call)
-        guard let option = now.first else { return text.map { AnswerCallParams(id: call.id, words: $0) } }
-        return AnswerCallParams(id: call.id, option: option, note: text)
+        if now.isEmpty {
+            return text.map { AnswerCallParams(id: call.id, words: $0, paths: attached) }
+        }
+        if call.multi == true {
+            return AnswerCallParams(id: call.id, options: now, note: text, paths: attached)
+        }
+        return AnswerCallParams(id: call.id, option: now.first, note: text, paths: attached)
     }
 }
 
@@ -61,8 +83,15 @@ final class HostCalls {
     /// The calls waiting on the person, newest first, in `project` or in every project.
     func open(in project: ProjectInfo?) -> [PersonCall] {
         (view?.calls ?? [])
-            .filter { $0.state == .open && (project == nil || $0.project == project?.path) }
+            .filter { $0.waiting && (project == nil || $0.project == project?.path) }
             .sorted { $0.raisedAt > $1.raisedAt }
+    }
+
+    /// The calls snoozed out of the asks, soonest back first, in `project` or in every project.
+    func snoozed(in project: ProjectInfo?) -> [PersonCall] {
+        (view?.calls ?? [])
+            .filter { $0.snoozed && (project == nil || $0.project == project?.path) }
+            .sorted { ($0.snoozedUntil ?? 0, -$0.raisedAt) < ($1.snoozedUntil ?? 0, -$1.raisedAt) }
     }
 
     /// The calls answered or closed lately, newest first, in `project` or in every project.
@@ -72,13 +101,10 @@ final class HostCalls {
             .sorted { Self.settledAt($0) > Self.settledAt($1) }
     }
 
-    /// Every call agent `agentId` waits on the person for, as asker or joined to it, oldest first.
+    /// Every open call agent `agentId`'s chat lists, oldest first.
     func queue(for agentId: String) -> [PersonCall] {
         (view?.calls ?? [])
-            .filter { call in
-                call.state == .open
-                    && (call.asker.agentId == agentId || (call.joined ?? []).contains { $0.agentId == agentId })
-            }
+            .filter { $0.waiting && ($0.shownIn ?? []).contains(agentId) }
             .sorted { $0.raisedAt < $1.raisedAt }
     }
 
@@ -115,27 +141,115 @@ final class HostCalls {
         }
     }
 
-    /// Answers a call with what its card holds, once per tap: the card stays sending until the call leaves it. The
-    /// first answer anywhere wins.
+    /// Answers a call optimistically: marks it answered locally so the screen pops and badges update on tap,
+    /// rolling back with the error if the host refuses. The first answer anywhere wins.
     func answer(_ call: PersonCall, _ params: AnswerCallParams, report: @escaping (String) -> Void) {
         let draft = draft(call)
         guard !draft.sending, let connection = Hub.shared.live(core).connection else { return }
+        let files = call.secret == true ? [] : draft.attachments
+        let attachAgentId = uploadAgentId(for: call)
         draft.sending = true
         failed[call.id] = nil
         Task {
+            var finalParams = params
+            if !files.isEmpty {
+                let uploaded = await Uploads.send(
+                    to: connection,
+                    agentId: attachAgentId,
+                    attachments: files,
+                    onUpdate: { draft.attachments = $0 }
+                )
+                guard let paths = uploaded.paths else {
+                    draft.sending = false
+                    Haptics.failure()
+                    let message = uploaded.problem ?? String(localized: "Could not send every file to the host")
+                    answerFailed(call.id, message)
+                    report(message)
+                    return
+                }
+                if !paths.isEmpty { finalParams.paths = paths }
+            }
+            let overlay = Hub.shared.applyOverlay(core: core) { view in
+                var next = view
+                guard var calls = next.calls,
+                    let index = calls.firstIndex(where: { $0.id == call.id && $0.state == .open })
+                else { return view }
+                calls[index].state = .answered
+                next.calls = calls
+                if let projectIndex = next.workspace.projects.firstIndex(where: {
+                    $0.path == call.project && ($0.calls ?? 0) > 0
+                }) {
+                    next.workspace.projects[projectIndex].calls =
+                        (next.workspace.projects[projectIndex].calls ?? 1) - 1
+                }
+                return next
+            }
             do {
-                _ = try await connection.call(PhoneCall.AnswerCall.self, params)
+                _ = try await connection.call(PhoneCall.AnswerCall.self, finalParams)
+                overlay.settle()
                 Haptics.success()
+                draft.attachments = []
                 if call.secret == true {
                     draft.typed = ""
-                    drafts[call.id] = nil
                 }
+                drafts[call.id] = nil
             } catch {
+                overlay.rollback()
                 draft.sending = false
                 Haptics.failure()
-                report(problem(error))
+                let message = problem(error)
+                answerFailed(call.id, message)
+                report(message)
             }
         }
+    }
+
+    private func uploadAgentId(for call: PersonCall) -> String {
+        let openIds = Set((view?.chats ?? []).map(\.agentId))
+        return openIds.contains(call.asker.agentId) ? call.asker.agentId : CallWords.desk(call)
+    }
+
+    /// Snoozes `call` out of the asks until `until`, or brings it back now with none, with a note to take it back.
+    func snooze(_ call: PersonCall, until: Int?) {
+        guard let connection = Hub.shared.live(core).connection else {
+            Haptics.failure()
+            return
+        }
+        Haptics.tap()
+        let overlay = Hub.shared.applyOverlay(core: core) { Self.patch($0, call.id, until: until) }
+        if let until {
+            AwayNote.shown.offer(
+                AwayNote(text: String(localized: "Snoozed until \(AwaySheet.clock(Format.date(millis: until)))")) {
+                    [weak self] in self?.snooze(call, until: nil)
+                })
+        }
+        Task {
+            do {
+                _ = try await connection.call(PhoneCall.SnoozeCall.self, SnoozeCallParams(id: call.id, until: until))
+                overlay.settle()
+            } catch {
+                overlay.rollback()
+                AwayNote.shown.clear()
+                Haptics.failure()
+                print("sikemux: could not snooze the ask: \(error)")
+            }
+        }
+    }
+
+    private static func patch(_ view: DeviceView, _ id: String, until: Int?) -> DeviceView {
+        var next = view
+        guard var calls = next.calls, let index = calls.firstIndex(where: { $0.id == id && $0.state == .open })
+        else { return view }
+        let was = calls[index].waiting
+        calls[index].snoozedUntil = until
+        next.calls = calls
+        let step = was == calls[index].waiting ? 0 : (was ? -1 : 1)
+        let project = calls[index].project
+        if step != 0, let projectIndex = next.workspace.projects.firstIndex(where: { $0.path == project }) {
+            let count = next.workspace.projects[projectIndex].calls ?? 0
+            next.workspace.projects[projectIndex].calls = max(0, count + step)
+        }
+        return next
     }
 
     /// An answer from a notification did not go: its card says so, and why, until it is answered.

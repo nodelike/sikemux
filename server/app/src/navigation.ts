@@ -9,11 +9,9 @@ export const HOSTS = "/hosts";
 export const CONNECTORS = "/connectors";
 export const BILLING = "/billing";
 export const PRICING = "/pricing";
+/** Where a Mac sends someone to their org before it knows which. */
 export const TEAM = "/team";
-export const TEAMS = "/teams";
-export const DOMAINS = "/domains";
-export const AUDIT = "/audit-log";
-export const POLICY = "/policy";
+export const START = "/orgs/new";
 export const JOIN = "/orgs/join";
 export const PAY = "/pay";
 export const WORK_ADDRESS = "/work-address";
@@ -25,16 +23,52 @@ const PAGES = new Set([
   HOSTS,
   BILLING,
   TEAM,
-  TEAMS,
-  DOMAINS,
-  AUDIT,
-  POLICY,
+  START,
   PRICING,
   DELETE_ACCOUNT,
 ]);
 
+export const ORG_PAGES = {
+  people: "Members",
+  groups: "Groups",
+  domains: "Domains",
+  policy: "Rules",
+  billing: "Billing",
+  "audit-log": "Audit log",
+  details: "Settings",
+} as const;
+
+export type OrgPage = keyof typeof ORG_PAGES;
+
+export function orgPath(orgId: string, page: OrgPage = "people"): string {
+  return `/orgs/${orgId}/${page}`;
+}
+
+/** The org and the page of it a path names. */
+export function orgRoute(path: string): { id: string; page: OrgPage } | null {
+  const [, id, page] = /^\/orgs\/([^/]+)\/([^/]+)\/?$/.exec(path) ?? [];
+  return id && page && page in ORG_PAGES ? { id, page: page as OrgPage } : null;
+}
+
+export function foldRoute(path: string): string | null {
+  const [, id] = /^\/folds\/([^/]+)\/?$/.exec(path) ?? [];
+  return id ?? null;
+}
+
 export const RETURN_KEY = "sikemux.returnTo";
 export const SIGNED_UP_FOR_KEY = "sikemux.signedUpFor";
+const SIGN_IN_PROBLEM_KEY = "sikemux.signInProblem";
+
+export function noteSignInProblem(message: string) {
+  sessionStorage.setItem(SIGN_IN_PROBLEM_KEY, message);
+}
+
+export function takeSignInProblem(): string | undefined {
+  const message = sessionStorage.getItem(SIGN_IN_PROBLEM_KEY);
+  if (message === null) return undefined;
+  sessionStorage.removeItem(SIGN_IN_PROBLEM_KEY);
+  return message;
+}
 
 /** Clerk's own host, which the publishable key carries base64-encoded with a trailing `$`. */
 const CLERK_HOST = atob(config.clerkPublishableKey.split("_")[2] ?? "").replace(
@@ -73,11 +107,12 @@ export function rememberReturn() {
 
 /** Notes, before a sign-in, what the person came to the page for, so a new account can be asked whether it is their first. */
 export function noteSignUpReason(path = location.pathname) {
-  const hint: "share" | "invite" | null = isSharePath(path)
-    ? "share"
-    : path === JOIN && location.hash.length > 1
-      ? "invite"
-      : null;
+  const hint: "share" | "invite" | null =
+    isSharePath(path) || isPagePath(path)
+      ? "share"
+      : path === JOIN && location.hash.length > 1
+        ? "invite"
+        : null;
   if (hint) sessionStorage.setItem(SIGNED_UP_FOR_KEY, hint);
 }
 
@@ -86,17 +121,22 @@ export function isSharePath(path: string): boolean {
   return path.startsWith("/s/");
 }
 
+/** A shared page's page, which loads on its own too. */
+export function isPagePath(path: string): boolean {
+  return path.startsWith("/p/");
+}
+
 /** Where a sign-in that left the page should go back to, taken once, or null when none is under way. */
 export function takeReturn(): string | null {
   const saved = sessionStorage.getItem(RETURN_KEY);
   if (saved === null) return null;
   sessionStorage.removeItem(RETURN_KEY);
-  if (isSharePath(saved)) return saved;
+  if (isSharePath(saved) || isPagePath(saved)) return saved;
   const [path = "/", query = ""] = saved.split("?", 2);
   if (path === "/" && appReturn(`?${query}`)) return saved;
   if (path === CONSENT || path === HOST || saved.startsWith(`${JOIN}#`))
     return saved;
-  return PAGES.has(path) ? path : "/";
+  return PAGES.has(path) || orgRoute(path) ? path : "/";
 }
 
 export function usePath() {

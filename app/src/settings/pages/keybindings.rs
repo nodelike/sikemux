@@ -2,7 +2,7 @@
 
 use crate::ui::Clicks;
 use sikemux_view::prefs::PreferenceChange;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use gpui_kit::component::input::InputState;
@@ -16,27 +16,30 @@ use gpui_kit::{
 use crate::icons::Icon;
 use crate::keymap::{self, Keeps, Shortcut};
 use crate::settings::index::Page::Keyboard;
-use crate::settings::index::{section, Entry};
+use crate::settings::index::{row, section, Entry};
 use crate::settings::rows;
 use crate::settings::Settings;
-use crate::theme::{
-    self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_3, SPACE_4, TEXT_2XS, TEXT_3XS_H, TEXT_XS,
-};
+use crate::theme::{self, Tokens, SPACE_1H, SPACE_2, SPACE_3, TEXT_2XS, TEXT_XS};
 use crate::ui;
 use crate::workbench::Workbench;
 
 /// What a search finds on this page.
-pub(in crate::settings) const ENTRIES: &[Entry] = &[section(
-    Keyboard,
-    "Shortcuts",
-    "keybindings hotkeys keys keyboard remap",
-)];
+pub(in crate::settings) const ENTRIES: &[Entry] = &[
+    section(
+        Keyboard,
+        "Shortcuts",
+        "keybindings hotkeys keys keyboard remap shortcut workspace agents panes navigation browser terminal override",
+    ),
+    row(Keyboard, "Shortcuts", "Reset all", "reset all shortcuts restore defaults"),
+    section(Keyboard, "Changed", "changed shortcuts reset to default"),
+];
 
 /// The filter, the command whose keys are being recorded, and what the last change did.
 pub struct Fields {
     filter: Entity<InputState>,
     recording: Option<Recording>,
     message: Option<SharedString>,
+    open: HashSet<&'static str>,
     _typing: Subscription,
 }
 
@@ -57,8 +60,7 @@ pub(super) fn make(bench: &mut Workbench, window: &mut Window, cx: &mut Context<
             .map(|shortcut| shortcut.label)
     });
     let filter = cx.new(|cx| {
-        let mut input =
-            InputState::new(window, cx).placeholder(t!("Filter by name, description or key"));
+        let mut input = InputState::new(window, cx).placeholder(t!("Filter by name or key"));
         if let Some(label) = jump {
             input.set_value(label, window, cx);
         }
@@ -69,6 +71,7 @@ pub(super) fn make(bench: &mut Workbench, window: &mut Window, cx: &mut Context<
         filter,
         recording: None,
         message: None,
+        open: HashSet::new(),
         _typing: typing,
     };
     super::change_pages(bench, cx, |pages, _| pages.keybindings = Some(fields));
@@ -275,6 +278,144 @@ fn keycap(
         .into_any_element()
 }
 
+/// Puts `shortcut` back on its own keys.
+fn restore(bench: &mut Workbench, shortcut: &'static Shortcut, cx: &mut Context<Workbench>) {
+    change(bench, |overrides| {
+        overrides.remove(shortcut.id);
+    });
+    let restored = keys_label(shortcut.default_keys().first().copied());
+    say(
+        bench,
+        t!(
+            "{name} restored to {keys}.",
+            name = crate::i18n::tr(shortcut.label),
+            keys = restored
+        ),
+        cx,
+    );
+}
+
+fn restore_all(bench: &mut Workbench, changed: usize, cx: &mut Context<Workbench>) {
+    let body = match changed {
+        1 => t!("1 shortcut you changed goes back to its default.").to_owned(),
+        count => t!(
+            "{count} shortcuts you changed go back to their defaults.",
+            count = count
+        ),
+    };
+    bench.confirm(
+        t!("Reset every shortcut?"),
+        body,
+        t!("Reset all"),
+        true,
+        |bench, yes, _, cx| {
+            if yes {
+                change(bench, BTreeMap::clear);
+                change_fields(bench, cx, |fields, _| {
+                    fields.recording = None;
+                    fields.message = None;
+                });
+                bench.notify(crate::toast::success(t!("All shortcuts restored")), cx);
+            }
+        },
+        cx,
+    );
+}
+
+/// A shortcut's row: what it does, the keys it takes in a terminal, and its keycap.
+fn shortcut_row(
+    shortcut: &'static Shortcut,
+    overrides: &BTreeMap<String, Option<String>>,
+    recording: Option<&'static str>,
+    reset: bool,
+    this: &Entity<Workbench>,
+    t: &Tokens,
+    cx: &App,
+) -> AnyElement {
+    let keys = shortcut.keys(overrides);
+    let in_terminal = keys.get(1).map(|keys| {
+        div()
+            .text_size(crate::theme::ui_text(TEXT_2XS))
+            .text_color(t.text_tertiary)
+            .child(t!(
+                "{keys} in a terminal",
+                keys = keys_label(Some(keys.as_str()))
+            ))
+    });
+    let reset = reset.then(|| {
+        let this = this.clone();
+        let default = keys_label(shortcut.default_keys().first().copied());
+        ui::Button::new(
+            SharedString::from(format!("keycap-reset-{}", shortcut.id)),
+            t!("Reset to {keys}", keys = default),
+            ui::Variant::Ghost,
+        )
+        .sized(24., 8., 11.)
+        .on_click(move |_, _, cx| this.update(cx, |bench, cx| restore(bench, shortcut, cx)))
+    });
+    rows::row_with(
+        None,
+        crate::i18n::tr(shortcut.label),
+        Some(crate::i18n::tr(shortcut.detail).into()),
+        div()
+            .flex()
+            .items_center()
+            .gap(SPACE_1H)
+            .children(in_terminal)
+            .children(reset)
+            .child(keycap(
+                shortcut,
+                keys.first().map(String::as_str),
+                recording == Some(shortcut.id),
+                this,
+                t,
+            )),
+        cx,
+    )
+    .into_any_element()
+}
+
+/// A category of shortcuts, folded until it is clicked open or the filter finds some in it.
+fn group(
+    category: &'static str,
+    listed: Vec<AnyElement>,
+    open: bool,
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> AnyElement {
+    let count = listed.len();
+    let head = {
+        let this = this.clone();
+        rows::row_with(
+            None,
+            crate::i18n::tr(category),
+            Some(match count {
+                1 => t!("1 shortcut").into(),
+                count => t!("{count} shortcuts", count = count).into(),
+            }),
+            rows::chevron(format!("shortcut-fold-{category}"), open, cx),
+            cx,
+        )
+        .id(SharedString::from(format!("shortcut-group-{category}")))
+        .cursor_pointer()
+        .clicks(move |_, _, cx| {
+            this.update(cx, |bench, cx| {
+                change_fields(bench, cx, |fields, _| {
+                    if !fields.open.remove(category) {
+                        fields.open.insert(category);
+                    }
+                });
+            })
+        })
+    };
+    div()
+        .flex()
+        .flex_col()
+        .child(head)
+        .when(open, |group| group.children(listed))
+        .into_any_element()
+}
+
 pub fn render(
     bench: &Workbench,
     pages: &super::State,
@@ -289,9 +430,10 @@ pub fn render(
     let overrides = bench.preferences().keybinding_overrides.clone();
     let shortcuts = keymap::shortcuts();
     let query = fields.filter.read(cx).value().trim().to_lowercase();
+    let filtering = !query.is_empty();
     let recording = fields.recording.as_ref().map(|recording| recording.id);
     let matches = |shortcut: &Shortcut| {
-        query.is_empty()
+        !filtering
             || format!(
                 "{} {} {}",
                 crate::i18n::tr(shortcut.label),
@@ -302,189 +444,116 @@ pub fn render(
             .contains(&query)
     };
 
-    let groups = keymap::CATEGORIES.iter().filter_map(|category| {
-        let listed: Vec<&'static Shortcut> = shortcuts
-            .iter()
-            .filter(|shortcut| shortcut.category == *category && matches(shortcut))
-            .collect();
-        if listed.is_empty() {
-            return None;
-        }
-        let count = listed.len();
-        let listed = listed.into_iter().map(|shortcut| {
-            let keys = shortcut.keys(&overrides);
-            let in_terminal = keys.get(1).map(|keys| {
+    let filter = div()
+        .pb(SPACE_3)
+        .child(ui::Field::new(&fields.filter).icon(Icon::Search))
+        .into_any_element();
+    let message = fields.message.clone().map(|message| {
+        div()
+            .flex()
+            .items_center()
+            .gap(SPACE_2)
+            .pb(SPACE_3)
+            .text_size(crate::theme::ui_text(TEXT_XS))
+            .text_color(t.text_secondary)
+            .child(
                 div()
-                    .text_size(crate::theme::ui_text(TEXT_2XS))
-                    .text_color(t.text_tertiary)
-                    .child(t!(
-                        "{keys} in a terminal",
-                        keys = keys_label(Some(keys.as_str()))
-                    ))
-            });
-            let changed = overrides.contains_key(shortcut.id);
-            let reset = changed.then(|| {
-                let this = this.clone();
-                ui::IconButton::new(
-                    SharedString::from(format!("keycap-reset-{}", shortcut.id)),
-                    Icon::Refresh,
-                    t!("Reset {name}", name = crate::i18n::tr(shortcut.label)),
-                )
-                .small()
-                .on_click(move |_, _, cx| {
-                    this.update(cx, |bench, cx| {
-                        change(bench, |overrides| {
-                            overrides.remove(shortcut.id);
-                        });
-                        let restored = keys_label(shortcut.default_keys().first().copied());
-                        say(
-                            bench,
-                            t!(
-                                "{name} restored to {keys}.",
-                                name = crate::i18n::tr(shortcut.label),
-                                keys = restored
-                            ),
-                            cx,
-                        );
-                    })
-                })
-            });
-            rows::row_with(
+                    .flex_none()
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(if recording.is_some() {
+                        t.accent
+                    } else {
+                        t.text_disabled
+                    }),
+            )
+            .child(message)
+            .into_any_element()
+    });
+    let yours = super::actions::yours(bench, &query, lit, this, cx);
+
+    let changed: Vec<&'static Shortcut> = (shortcuts.iter())
+        .filter(|shortcut| overrides.contains_key(shortcut.id))
+        .collect();
+    let changed_section =
+        (!changed.is_empty() && !filtering).then(|| {
+            rows::section(
+                n!("Changed"),
+                Some(changed.len().to_string().into()),
                 None,
-                crate::i18n::tr(shortcut.label),
-                Some(crate::i18n::tr(shortcut.detail).into()),
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(SPACE_1)
-                    .children(in_terminal)
-                    .children(reset)
-                    .child(keycap(
-                        shortcut,
-                        keys.first().map(String::as_str),
-                        recording == Some(shortcut.id),
-                        this,
-                        &t,
-                    )),
+                lit("Changed"),
+                div().children(changed.iter().map(|shortcut| {
+                    shortcut_row(shortcut, &overrides, recording, true, this, &t, cx)
+                })),
                 cx,
             )
         });
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .flex()
-                        .items_baseline()
-                        .gap(SPACE_1H)
-                        .px(SPACE_4)
-                        .pt(SPACE_3)
-                        .pb(SPACE_1)
-                        .child(
-                            div()
-                                .text_size(crate::theme::ui_text(TEXT_2XS))
-                                .text_color(t.text_secondary)
-                                .child(crate::i18n::tr(category)),
-                        )
-                        .child(
-                            div()
-                                .text_size(crate::theme::ui_text(TEXT_3XS_H))
-                                .text_color(t.text_tertiary)
-                                .child(count.to_string()),
-                        ),
-                )
-                .children(listed),
+
+    let mut matched = 0;
+    let groups: Vec<AnyElement> = keymap::CATEGORIES
+        .iter()
+        .filter_map(|category| {
+            let listed: Vec<AnyElement> = (shortcuts.iter())
+                .filter(|shortcut| shortcut.category == *category && matches(shortcut))
+                .map(|shortcut| {
+                    let reset = overrides.contains_key(shortcut.id);
+                    shortcut_row(shortcut, &overrides, recording, reset, this, &t, cx)
+                })
+                .collect();
+            if listed.is_empty() {
+                return None;
+            }
+            matched += listed.len();
+            let open = filtering || fields.open.contains(category);
+            Some(group(category, listed, open, this, cx))
+        })
+        .collect();
+    let reset_all = (!changed.is_empty()).then(|| {
+        let this = this.clone();
+        let count = changed.len();
+        ui::Button::new("keycap-reset-all", t!("Reset all"), ui::Variant::Ghost)
+            .sized(24., 8., 11.)
+            .on_click(move |_, _, cx| this.update(cx, |bench, cx| restore_all(bench, count, cx)))
+            .into_any_element()
+    });
+    let shortcuts_section = (!groups.is_empty()).then(|| {
+        rows::section_with(
+            n!("Shortcuts"),
+            Some(
+                match filtering {
+                    true => matched,
+                    false => shortcuts.len(),
+                }
+                .to_string()
+                .into(),
+            ),
+            reset_all,
+            None,
+            lit("Shortcuts"),
+            div().children(groups),
+            cx,
         )
     });
-    let groups: Vec<_> = groups.collect();
-    let nothing = groups.is_empty() && !query.is_empty();
-
-    let changed = overrides.len();
-    let reset_all = {
-        let this = this.clone();
-        ui::Button::new("keycap-reset-all", t!("Reset all"), ui::Variant::Outline)
-            .icon(Icon::Refresh)
-            .disabled(changed == 0)
-            .on_click(move |_, _, cx| {
-                this.update(cx, |bench, cx| {
-                    change(bench, BTreeMap::clear);
-                    stop(
-                        bench,
-                        t!("All shortcuts restored to their defaults.").into(),
-                        cx,
-                    );
-                })
-            })
-    };
-    let toolbar = div()
-        .flex()
-        .items_center()
-        .gap(SPACE_2)
-        .p(SPACE_4)
-        .border_b(crate::theme::border())
-        .border_color(t.line_soft)
-        .child(
-            div()
-                .flex_1()
-                .child(ui::Field::new(&fields.filter).icon(Icon::Search)),
-        )
-        .child(reset_all);
-    let message = fields
-        .message
-        .clone()
-        .unwrap_or_else(|| t!("Select any keycap to record a replacement.").into());
-    let status = div()
-        .flex()
-        .items_center()
-        .gap(SPACE_2)
-        .px(SPACE_4)
-        .py(SPACE_2)
-        .border_b(crate::theme::border())
-        .border_color(t.line_soft)
-        .text_size(crate::theme::ui_text(TEXT_XS))
-        .text_color(t.text_secondary)
-        .child(
-            div()
-                .size(px(6.))
-                .rounded_full()
-                .bg(if recording.is_some() {
-                    t.accent
-                } else {
-                    t.text_disabled
-                }),
-        )
-        .child(message);
-    let system = match cfg!(target_os = "macos") {
-        true => t!("macOS may keep system-reserved combinations before Sikemux can receive them."),
-        false => {
-            t!("Your desktop may keep system-reserved combinations before Sikemux can receive them.")
-        }
-    };
-    let body = div()
-        .child(toolbar)
-        .child(status)
-        .children(groups)
-        .when(nothing, |body| {
-            body.child(rows::note(
-                t!("No commands match “{query}”.", query = query),
-                cx,
-            ))
-        })
-        .child(rows::note(system, cx));
-    vec![rows::section(
-        n!("Shortcuts"),
-        Some(
+    let nothing = (filtering && yours.is_none() && shortcuts_section.is_none()).then(|| {
+        rows::note(
             t!(
-                "{count} commands · {changed} changed",
-                count = shortcuts.len(),
-                changed = changed
-            )
-            .into(),
-        ),
-        Some(t!("Select a keycap, then press a new combination. Conflicts are blocked.").into()),
-        lit("Shortcuts"),
-        body,
-        cx,
-    )]
+                "No shortcut or command matches “{query}”.",
+                query = fields.filter.read(cx).value().trim()
+            ),
+            cx,
+        )
+    });
+    let system = match cfg!(target_os = "macos") {
+        true => t!("macOS keeps a few shortcuts for itself; those never reach Sikemux."),
+        false => t!("Your desktop keeps a few shortcuts for itself; those never reach Sikemux."),
+    };
+
+    std::iter::once(filter)
+        .chain(message)
+        .chain(yours)
+        .chain(changed_section)
+        .chain(shortcuts_section)
+        .chain(nothing)
+        .chain(std::iter::once(rows::note(system, cx)))
+        .collect()
 }

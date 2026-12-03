@@ -34,9 +34,9 @@ export const SOCKET_DEFAULTS = {
   silenceMs: 60_000,
   authGraceMs: 30_000,
   maxSockets: 20_000,
-  upgradesPerMinute: 60,
+  upgradesPerMinute: 300,
   failedHellosPerMinute: 10,
-  reconnectSpreadMs: 15_000,
+  reconnectSpreadMs: 75_000,
 } as const;
 
 /** Says bye to every connection, each told to wait a different time so they come back spread out. */

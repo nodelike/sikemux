@@ -5,6 +5,7 @@
 use sikemux_fold::update::{agent_text, notice, session_title, text_content, thought};
 use sikemux_fold::UpdateKind;
 use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -19,12 +20,10 @@ use super::super::turns::{Ended, Prompted, Started, Turns};
 use super::approvals::{self, Question};
 use super::items::{self, Items};
 use super::notifications::{self, EndedTurn, Notification};
+use super::running::Running;
 use super::subagents::{Route, Subagents};
 
-pub type Effect = rpc_driver::Effect<Predict>;
-
-/// Ask Codex what the person will send next, after the turn with this id finished.
-pub struct Predict(pub String);
+pub type Effect = rpc_driver::Effect<Infallible>;
 
 pub enum Reply {
     Ask(Question),
@@ -62,6 +61,8 @@ pub struct Session {
     #[serde(with = "super::super::json::pairs")]
     tool_calls: HashMap<(String, String), Vec<String>>,
     pub subagents: Subagents,
+    #[serde(default)]
+    pub(super) running: Running,
     pub token_usage: Option<Value>,
     /// The newest turn of the thread the chat has been told of.
     pub latest_turn: Option<String>,
@@ -175,6 +176,7 @@ impl Session {
             items: Items::default(),
             edits: HashMap::new(),
             tool_calls: HashMap::new(),
+            running: Running::default(),
             token_usage: None,
             latest_turn: None,
             starting_servers: HashSet::new(),
@@ -186,16 +188,12 @@ impl Session {
         let error = self.errors.remove(&ended.id);
         let outcome = states::outcome(&ended.status).unwrap_or(Outcome::Failed);
         let payload = self.payload();
-        let mut effects = self.end_prompted(turn, outcome, payload, || {
+        self.end_prompted(turn, outcome, payload, || {
             let error = error
                 .or_else(|| ended.error.clone().filter(|error| !error.is_null()))
                 .unwrap_or_else(|| json!({ "message": "Turn failed", "codexErrorInfo": null }));
             failure(&error)
-        });
-        if outcome == Outcome::Completed {
-            effects.push(Effect::Own(Predict(ended.id.clone())));
-        }
-        effects
+        })
     }
 
     fn turn_completed(&mut self, ended: &EndedTurn) -> Vec<Effect> {
@@ -222,6 +220,7 @@ impl Session {
         let mut out = Vec::new();
         let mut replay = Vec::new();
         let place = notifications::place(method, params);
+        self.running.notice(&self.thread_id, method, &place, params);
         let route = self
             .subagents
             .route(method, place.thread_id, params, &mut out, &mut replay);
@@ -313,8 +312,15 @@ impl Session {
                 self.token_usage = Some(usage.token_usage.clone());
                 Vec::new()
             }
-            Notification::ThreadNamed(_) => {
-                self.turns.titled = true;
+            Notification::ThreadNamed(named) => {
+                if named
+                    .thread_name
+                    .as_str()
+                    .and_then(crate::server::chat::feed::title)
+                    .is_some()
+                {
+                    self.turns.titled = true;
+                }
                 Vec::new()
             }
             Notification::McpServerStatus(server) => {
@@ -344,6 +350,7 @@ impl Session {
                     }),
                 )]
             }
+            Notification::Compacted => vec![Effect::Compacted(0)],
             _ => Vec::new(),
         }
     }
@@ -404,7 +411,13 @@ impl Session {
             Notification::TokenUsage(usage) => {
                 items::usage(&usage.token_usage).into_iter().collect()
             }
-            Notification::ThreadNamed(named) => vec![session_title(&named.thread_name)],
+            Notification::ThreadNamed(named) => named
+                .thread_name
+                .as_str()
+                .and_then(crate::server::chat::feed::title)
+                .map(|title| session_title(&title))
+                .into_iter()
+                .collect(),
             Notification::ModelRerouted(rerouted) => vec![thought(
                 &format!(
                     "Model rerouted from {} to {} ({}).\n\n",
@@ -490,7 +503,7 @@ impl Default for Session {
 }
 
 impl RpcSession for Session {
-    type Own = Predict;
+    type Own = Infallible;
     const NAME: &'static str = "Codex";
 
     fn id(&self) -> &str {

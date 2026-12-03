@@ -9,9 +9,8 @@ use std::collections::HashMap;
 
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::WindowExt;
-use gpui_kit::{App, Context, SharedString};
-use sikemux_agents::git::log::GitOverview;
-use sikemux_agents::git::status::ProjectRepo;
+use gpui_kit::{App, Context, SharedString, Styled};
+use sikemux_agents::git::status::{GitStatus, ProjectRepo};
 use sikemux_calls::activity_log::ActivitySummary;
 use sikemux_calls::call;
 use sikemux_calls::hosts::AliasParams as HostAliasParams;
@@ -25,7 +24,7 @@ use sikemux_calls::tasks::RunView;
 use sikemux_calls::tasks::TaskList;
 use sikemux_calls::tasks::TrustQuestion;
 use sikemux_plugin_api::codehost::PullList;
-use sikemux_view::device::DeviceView;
+use sikemux_view::device::{DeviceView, HostKind};
 use sikemux_view::host_stats::{AlertLevel, HostAlert, HostAlertKind};
 
 use crate::chat::Question;
@@ -71,7 +70,7 @@ impl HostChoice {
 
 /// Whose core a pane talks to: this host's, or another host's on the account. An SSH host
 /// without Sikemux has no core, so its strip is this host's.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
 pub enum Place {
     #[default]
     This,
@@ -87,17 +86,20 @@ pub struct Feed {
     pub trust: Vec<TrustQuestion>,
     pub drafts: Option<Drafts>,
     pub questions: Vec<Question>,
+    pub vault_requests: Vec<sikemux_calls::vault::VaultPendingRequest>,
+    pub vault_approvals: Vec<sikemux_calls::vault::VaultPendingApproval>,
+    pub skills: Vec<sikemux_agents::skills::Skill>,
     pub tasks: Option<TaskList>,
     pub task_list: Option<sikemux_view::task_list::ProjectTasks>,
     pub sharing: Option<sikemux_view::teammates::ProjectSharing>,
+    pub rooms: Vec<sikemux_view::rooms::RoomSummary>,
     pub runs: Vec<RunView>,
     pub ports: Vec<ProjectPort>,
     pub activity: Option<ActivitySummary>,
     pub mods: Option<ModList>,
     pub git_project_repo: Option<ProjectRepo>,
-    /// The repository's status, branches and log, or why they did not read.
-    pub git_overview: Option<Result<GitOverview, String>>,
-    pub git_draft: Option<Drafts>,
+    /// The repository's status, or why it did not read.
+    pub git_status: Option<Result<GitStatus, String>>,
     /// The worktree in front's pull requests.
     pub worktree_pulls: Option<PullList>,
     /// Whether it asks the person before a new device joins, once it has said.
@@ -137,13 +139,13 @@ impl Feed {
     /// Lets go of what the project in front held, as this core stops being in front.
     pub fn leave(&mut self) {
         self.tasks = None;
+        self.rooms.clear();
         self.runs.clear();
         self.ports.clear();
         self.activity = None;
         self.mods = None;
         self.git_project_repo = None;
-        self.git_overview = None;
-        self.git_draft = None;
+        self.git_status = None;
         self.worktree_pulls = None;
     }
 }
@@ -157,6 +159,8 @@ pub struct Feeds {
     front: Option<String>,
     /// Why this app reaches none of the account's other hosts, when it cannot.
     pub unavailable: Option<String>,
+    /// This app's own key on the network, empty until it is there.
+    pub app_key: String,
     /// An SSH host just set up, whose terminals follow it onto its linked host once it is one.
     following: Option<String>,
 }
@@ -218,6 +222,9 @@ impl Feeds {
             gone.trust.clear();
             gone.drafts = None;
             gone.questions.clear();
+            gone.vault_requests.clear();
+            gone.vault_approvals.clear();
+            gone.skills.clear();
         }
         if let Some(host) = &host {
             self.host_mut(host);
@@ -230,6 +237,22 @@ impl Feeds {
     pub fn questions(&self) -> impl Iterator<Item = &Question> {
         let front = self.front.as_ref().and_then(|front| self.hosts.get(front));
         (self.this.questions.iter()).chain(front.into_iter().flat_map(|feed| &feed.questions))
+    }
+
+    pub fn vault_requests(
+        &self,
+    ) -> impl Iterator<Item = &sikemux_calls::vault::VaultPendingRequest> {
+        let front = self.front.as_ref().and_then(|front| self.hosts.get(front));
+        (self.this.vault_requests.iter())
+            .chain(front.into_iter().flat_map(|feed| &feed.vault_requests))
+    }
+
+    pub fn vault_approvals(
+        &self,
+    ) -> impl Iterator<Item = &sikemux_calls::vault::VaultPendingApproval> {
+        let front = self.front.as_ref().and_then(|front| self.hosts.get(front));
+        (self.this.vault_approvals.iter())
+            .chain(front.into_iter().flat_map(|feed| &feed.vault_approvals))
     }
 
     /// The questions a chat answers outside a call: an assumption an agent went on that nobody
@@ -253,26 +276,84 @@ impl Feeds {
 pub struct HostOption {
     pub choice: HostChoice,
     pub label: SharedString,
+    pub kind: HostKind,
+}
+
+/// The icon for a host's shape: laptop or server.
+pub fn host_icon(kind: HostKind) -> Icon {
+    match kind {
+        HostKind::Laptop => Icon::Laptop,
+        HostKind::Server => Icon::Server,
+    }
+}
+
+/// A host's icon coloured for a linked Sikemux host or a plain SSH host.
+pub fn host_glyph(size: f32, kind: HostKind, linked: bool, cx: &App) -> gpui_kit::Svg {
+    let t = crate::theme::Tokens::get(cx);
+    crate::ui::icon(host_icon(kind), size).text_color(if linked { t.host } else { t.ssh })
 }
 
 impl Workbench {
+    pub fn this_host_kind(&self) -> HostKind {
+        if let Some(view) = self.this_view() {
+            return view.host_kind;
+        }
+        if let Some(stats) = &self.feeds.this.stats {
+            return stats.about.kind;
+        }
+        HostKind::default()
+    }
+
+    pub fn host_kind_by_key(&self, key: &str) -> HostKind {
+        if let Some(feed) = self.feeds.host(key) {
+            if let Some(view) = &feed.view {
+                return view.host_kind;
+            }
+            if let Some(stats) = &feed.stats {
+                return stats.about.kind;
+            }
+        }
+        self.reads
+            .hosts
+            .iter()
+            .find(|host| host.id.as_deref() == Some(key))
+            .map_or(HostKind::default(), |host| host.kind)
+    }
+
+    pub fn host_kind_at(&self, place: &Place) -> HostKind {
+        match place {
+            Place::This => self.this_host_kind(),
+            Place::Account(key) => self.host_kind_by_key(key),
+        }
+    }
+
+    pub fn host_kind(&self, choice: &HostChoice) -> HostKind {
+        match choice {
+            HostChoice::This => self.this_host_kind(),
+            HostChoice::Account(key) => self.host_kind_by_key(key),
+            HostChoice::Ssh(_) => HostKind::Server,
+        }
+    }
+
     /// This host, then the account's hosts in the order they were linked, then the SSH hosts
     /// no account host was installed on, as the core lists them.
     pub fn host_choices(&self) -> Vec<HostOption> {
         let listed = self.reads.hosts.iter().filter_map(|host| {
-            let choice = match (&host.id, &host.ssh) {
-                (Some(key), _) => HostChoice::Account(key.clone()),
-                (None, Some(alias)) => HostChoice::Ssh(alias.clone()),
+            let (choice, kind) = match (&host.id, &host.ssh) {
+                (Some(key), _) => (HostChoice::Account(key.clone()), self.host_kind_by_key(key)),
+                (None, Some(alias)) => (HostChoice::Ssh(alias.clone()), HostKind::Server),
                 (None, None) => return None,
             };
             Some(HostOption {
                 choice,
                 label: host.name.clone().into(),
+                kind,
             })
         });
         std::iter::once(HostOption {
             choice: HostChoice::This,
             label: t!("This host").into(),
+            kind: self.this_host_kind(),
         })
         .chain(listed)
         .collect()
@@ -685,7 +766,10 @@ impl Workbench {
             let _ = bench.update(cx, |bench, cx| {
                 let place = host.map_or(Place::This, Place::Account);
                 bench.feeds.at_mut(&place).approval = Some(read.require_approval);
-                cx.notify();
+                bench.parts.redraw_set(
+                    crate::workbench::PartSet::SIDE | crate::workbench::PartSet::STAGE,
+                    cx,
+                );
             });
         })
         .detach();
@@ -782,7 +866,7 @@ impl Workbench {
         let key = host.to_owned();
         self.confirm(
             t!("Remove {name} from your account?", name = name),
-            t!("Every device and host on your account stops reaching it at once. To add it again, sign it in again."),
+            t!("Every device and host on your account stops reaching it at once. Your account is signed out everywhere else too, phones included. To add it again, sign it in again."),
             t!("Remove"),
             true,
             move |bench, yes, _, _| {
@@ -836,47 +920,77 @@ impl Workbench {
         .detach();
     }
 
-    /// Says a device or host joined the account, with a way to take it off again (ADR 0018).
+    /// Says a device or host joined the account or a host on it, along with the others the core
+    /// tells of with it (ADR 0018).
     pub fn new_account_device(&mut self, key: String, name: String, cx: &mut Context<Self>) {
-        let name = if name.is_empty() {
-            t!("a device").to_owned()
-        } else {
-            name
-        };
+        let admissions = Target::here(&self.asks).request_typed::<call::Admissions>(NoParams {});
+        cx.spawn(async move |bench, cx| {
+            let told_with = (admissions.await.unwrap_or_default().into_iter())
+                .find(|one| one.key == key && one.told_by.is_none())
+                .map_or_else(Vec::new, |one| one.told_with);
+            let _ = bench.update(cx, |bench, cx| {
+                if told_with.is_empty() {
+                    return bench.say_joined(key, named(name), cx);
+                }
+                let names: Vec<String> =
+                    std::iter::once(name).chain(told_with).map(named).collect();
+                bench.say_all_joined(&names.join(", "), cx);
+            });
+        })
+        .detach();
+    }
+
+    fn say_all_joined(&mut self, names: &str, cx: &mut Context<Self>) {
+        let weak = cx.weak_entity();
+        let note = toast::info(t!(
+            "Devices on your account can now reach this host: {names}",
+            names = names
+        ))
+        .action(move |_, _, cx| {
+            let (note, weak) = (cx.entity(), weak.clone());
+            gpui_kit::component::button::Button::new("open-account-devices")
+                .label(t!("Open Devices"))
+                .on_click(move |_, window, cx| {
+                    let _ = weak.update(cx, |bench, _| bench.open_hosts(None));
+                    note.update(cx, |note, cx| note.dismiss(window, cx));
+                })
+        });
+        self.notify(note, cx);
+    }
+
+    /// Says one joined, with a way to take it off again.
+    fn say_joined(&mut self, key: String, name: String, cx: &mut Context<Self>) {
         let asks = self.asks.clone();
-        let note = toast::info(t!("New device on your account: {name}", name = name)).action(
-            move |_, _, cx| {
-                let (note, asks, key, name) =
-                    (cx.entity(), asks.clone(), key.clone(), name.clone());
-                gpui_kit::component::button::Button::new("remove-account-device")
-                    .label(t!("Remove"))
-                    .on_click(move |_, window, cx| {
-                        let removed = core::Target::here(&asks)
-                            .request_typed::<call::RemoveAccountDevice>(DeviceParams {
-                                key: key.clone(),
-                                name: None,
-                            });
-                        let name = name.clone();
-                        window
-                            .spawn(cx, async move |cx| {
-                                if let Err(error) = removed.await {
-                                    let _ = cx.update(|window, cx| {
-                                        window.push_notification(
-                                            toast::error(t!(
-                                                "Remove {name}: {error}",
-                                                name = name,
-                                                error = error
-                                            )),
-                                            cx,
-                                        )
-                                    });
-                                }
-                            })
-                            .detach();
-                        note.update(cx, |note, cx| note.dismiss(window, cx));
-                    })
-            },
-        );
+        let note = toast::info(t!("New device: {name}", name = name)).action(move |_, _, cx| {
+            let (note, asks, key, name) = (cx.entity(), asks.clone(), key.clone(), name.clone());
+            gpui_kit::component::button::Button::new("remove-account-device")
+                .label(t!("Remove"))
+                .on_click(move |_, window, cx| {
+                    let removed = core::Target::here(&asks)
+                        .request_typed::<call::RemoveAccountDevice>(DeviceParams {
+                            key: key.clone(),
+                            name: None,
+                        });
+                    let name = name.clone();
+                    window
+                        .spawn(cx, async move |cx| {
+                            if let Err(error) = removed.await {
+                                let _ = cx.update(|window, cx| {
+                                    window.push_notification(
+                                        toast::error(t!(
+                                            "Remove {name}: {error}",
+                                            name = name,
+                                            error = error
+                                        )),
+                                        cx,
+                                    )
+                                });
+                            }
+                        })
+                        .detach();
+                    note.update(cx, |note, cx| note.dismiss(window, cx));
+                })
+        });
         self.notify(note, cx);
     }
 
@@ -907,7 +1021,7 @@ impl Workbench {
         Target::here(&self.asks).call_typed::<call::ChooseHost>(HostParams {
             host: choice.key().to_string(),
         });
-        cx.notify();
+        self.parts.redraw(&self.parts.side, cx);
     }
 }
 
@@ -1141,5 +1255,13 @@ pub fn updates_items(
             reason = reason
         ))),
         _ => popup,
+    }
+}
+
+fn named(device: String) -> String {
+    if device.is_empty() {
+        t!("a device").to_owned()
+    } else {
+        device
     }
 }

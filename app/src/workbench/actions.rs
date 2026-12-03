@@ -113,6 +113,10 @@ commands! {
     FocusAgents = "window.agents" opens Workbench::focus_agents;
     FocusHosts = "window.hosts" opens |bench, _, _| bench.open_hosts(None);
     FocusPlaybook = "window.playbook" opens |bench, _, _| bench.open_playbook();
+    /// The pages agents showed in the project in front, on the tab rail.
+    FocusPages = "window.pages" opens |bench, _, cx| bench.open_rail_on(sikemux_view::prefs::TabRailPage::Pages, cx);
+    /// The mods that show in the project in front, on the tab rail.
+    FocusMods = "window.mods" opens |bench, _, cx| bench.open_rail_on(sikemux_view::prefs::TabRailPage::Mods, cx);
     /// The project's tasks on the nearest agent's desk.
     FocusTasks = "window.tasks" opens |bench, _, cx| bench.front_tasks(cx);
     /// Moves the keys to the next of the window's areas: the rails and the view in front.
@@ -141,24 +145,21 @@ commands! {
     SwitchTheme = "theme.switch" acts |bench, window, cx| bench.toggle_theme_palette(window, cx);
     OpenFile = "palette.files" (OverModals) acts |bench, window, cx| {
         bench.toggle_finder(window, cx);
-        cx.notify();
+        bench.redraw(super::PartSet::FINDER | super::PartSet::SHELL, cx);
     };
     NewTerminal = "terminal.new" opens |bench, _, cx| bench.new_terminal(cx);
     Triage = "sikemux.triage" opens |bench, _, cx| bench.triage(cx);
-    /// Bigger text in the chat, editor or terminal that has the focus.
-    TextSizeIncrease = "text.sizeIncrease" (KeepsSettings) acts |bench, _, _| {
-        bench.resize_front_text(Some(true))
+    /// Bigger text in the chat, editor or terminal that has the focus, or zooms a desk page.
+    TextSizeIncrease = "text.sizeIncrease" (KeepsSettings) acts |bench, window, cx| {
+        bench.resize_front_text(Some(true), window, cx)
     };
-    TextSizeDecrease = "text.sizeDecrease" (KeepsSettings) acts |bench, _, _| {
-        bench.resize_front_text(Some(false))
+    TextSizeDecrease = "text.sizeDecrease" (KeepsSettings) acts |bench, window, cx| {
+        bench.resize_front_text(Some(false), window, cx)
     };
-    TextSizeReset = "text.sizeReset" (KeepsSettings) acts |bench, _, _| {
-        bench.resize_front_text(None)
+    TextSizeReset = "text.sizeReset" (KeepsSettings) acts |bench, window, cx| {
+        bench.resize_front_text(None, window, cx)
     };
     FocusGit = "window.git" opens |bench, _, cx| bench.open_git(cx);
-    /// Searches the project, with the text selected where the keyboard is.
-    FocusSearch = "search.global" (OverModals) opens Workbench::open_search;
-    FocusSearchWindow = "window.search" opens Workbench::open_search;
     ToggleSettings = "settings.toggle" (OverModals) acts |bench, window, cx| {
         crate::settings::toggle(bench, window, cx)
     };
@@ -270,15 +271,16 @@ pub(super) fn install(asks: mpsc::UnboundedSender<Ask>, cx: &mut App) {
     crate::screens::welcome::install(cx);
     crate::keymap::install(asks, cx);
     crate::chat::install(cx);
+    crate::calls::install(cx);
     crate::terminal::install(cx);
     crate::files::install(cx);
     crate::ui::keyed::install(cx);
     crate::command_popup::install(cx);
     crate::pairing::install(cx);
     crate::editor::install(cx);
-    crate::search::install(cx);
     crate::settings::install(cx);
     crate::pickers::project_switcher::install(cx);
     crate::pickers::host_picker::install(cx);
     crate::chat::model_picker::install(cx);
+    crate::git::pane::install(cx);
 }

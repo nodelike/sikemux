@@ -46,7 +46,7 @@ fn test_build() -> BuildIdentity {
 fn init_env() {
     static ENV: Once = Once::new();
     ENV.call_once(|| {
-        sikemux_process::user_environment::search_path_only_from_now();
+        sikemux_process::user_environment::stand_ins_only_from_now();
         std::env::set_var("SHELL", "/bin/sh");
         std::env::set_var("PS1", "$ ");
         std::env::remove_var("ENV");
@@ -118,6 +118,7 @@ fn shutdown_sync(socket: &Path) {
         protocol: PROTOCOL.into(),
         version: PROTOCOL_VERSION,
         newest: None,
+        compress: Vec::new(),
     };
     let shutdown = ClientMessage::Request {
         request_id: 1,
@@ -340,6 +341,7 @@ async fn handshake_succeeds_and_a_wrong_version_is_rejected() {
         protocol: PROTOCOL.into(),
         version: PROTOCOL_VERSION + 1,
         newest: None,
+        compress: Vec::new(),
     };
     stream
         .write_all(&encode_control(&hello).expect("hello"))

@@ -15,6 +15,7 @@ pub(super) use sync::{catch_up, heard};
 use crate::server::changed::ChangedCore;
 use crate::server::changed::What;
 use crate::server::parts::Parts;
+use crate::server::serving::ServeParts;
 pub use sikemux_calls::mods::{
     AllowParams, BadgeParams, ModAsk, ModBatchParams, ModChange, ModExample, ModInfo, ModList,
     ModPage, ModParams, OffParams, PinModParams,
@@ -24,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use notify::{RecursiveMode, Watcher};
+use notify::RecursiveMode;
 use serde::{Deserialize, Serialize};
 use sikemux_process::sync::Locked;
 
@@ -84,7 +85,15 @@ struct Manifest {
     #[serde(default)]
     connect: Vec<String>,
     #[serde(default)]
+    projects: Option<String>,
+    #[serde(default)]
     collections: BTreeMap<String, Collection>,
+}
+
+impl Manifest {
+    fn allows_all_projects(&self) -> bool {
+        self.projects.as_deref() == Some("all")
+    }
 }
 
 /// What the person decided about the mods, kept in the data folder rather than beside the mods,
@@ -250,6 +259,13 @@ fn parse_manifest(text: &str) -> Result<Manifest, String> {
     manifest.connect.truncate(MAX_DECLARED);
     manifest.connect.sort();
     manifest.connect.dedup();
+    if let Some(scope) = manifest.projects.as_deref() {
+        if !matches!(scope, "own" | "all") {
+            return Err(format!(
+                "its {MANIFEST}'s projects must be \"own\" or \"all\", not \"{scope}\""
+            ));
+        }
+    }
     if manifest.collections.len() > MAX_DECLARED {
         return Err(format!(
             "its {MANIFEST} names more than {MAX_DECLARED} collections"
@@ -494,7 +510,10 @@ pub(super) async fn page(core: &Arc<Core>, params: ModParams) -> CoreResult<ModP
         if let Some(problem) = &shown.problem {
             return Err(CoreError::from(format!("this mod cannot show: {problem}")));
         }
-        Ok((crate::pages::build(&folder.join(PAGE), None)?, shown))
+        Ok((
+            crate::pages::build(&folder.join(PAGE), None, Some(&[folder.as_path()]))?,
+            shown,
+        ))
     })
     .await?;
     let allowed = core.mods().allowed(&id, &shown.writes, &shown.connect);
@@ -552,8 +571,8 @@ pub(super) fn dismiss_change(core: &Core, params: ModBatchParams) -> CoreResult<
     Ok(())
 }
 
-/// The name of the mod `id`, when it can show, for an agent opening it.
-pub(super) async fn title(core: &Core, id: &str) -> Result<String, String> {
+/// Whether the mod `id` can show, for an agent opening it.
+pub(super) async fn check_shows(core: &Core, id: &str) -> Result<(), String> {
     let folder = shown_folder(core, id).map_err(|error| error.to_string())?;
     let id = id.to_owned();
     blocking(move || {
@@ -561,7 +580,7 @@ pub(super) async fn title(core: &Core, id: &str) -> Result<String, String> {
         Ok(match (folder.is_dir(), shown.problem) {
             (false, _) => Err(format!("there is no mod in {}", folder.display())),
             (true, Some(problem)) => Err(format!("this mod cannot show: {problem}")),
-            (true, None) => Ok(shown.name),
+            (true, None) => Ok(()),
         })
     })
     .await
@@ -676,70 +695,81 @@ fn touched(folder: &Path, paths: &[PathBuf]) -> BTreeSet<String> {
 
 /// Follows the mods folder while the core runs, including before it is made, and tells every
 /// client which mods changed, so a list reads again and an open mod shows its new page.
-pub(crate) fn watch(core: &Arc<Core>) {
-    let Some(folder) = core.mods().folder.clone() else {
-        return;
-    };
+pub(crate) fn watch(core: &Arc<Core>) -> Option<tokio::task::JoinHandle<()>> {
+    let folder = core.mods().folder.clone()?;
+    let hub = core.watch_hub().clone();
     let core = Arc::downgrade(core);
-    std::thread::Builder::new()
-        .name("sikemux-mods".into())
-        .spawn(move || {
-            let real = resolved(&folder);
-            let (changed, changes) = std::sync::mpsc::channel::<Vec<PathBuf>>();
-            let concerned = real.clone();
-            let Ok(mut watcher) =
-                notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                    if let Ok(event) = event {
-                        let paths: Vec<PathBuf> = event
-                            .paths
-                            .into_iter()
-                            .filter(|path| {
-                                path.starts_with(&concerned) || concerned.starts_with(path)
-                            })
-                            .collect();
-                        if !paths.is_empty() {
-                            let _ = changed.send(paths);
-                        }
-                    }
-                })
-            else {
+    Some(tokio::spawn(async move {
+        let Ok(real) = tokio::task::spawn_blocking({
+            let folder = folder.clone();
+            move || resolved(&folder)
+        })
+        .await
+        else {
+            return;
+        };
+        let (changed, mut changes) = tokio::sync::mpsc::unbounded_channel::<Vec<PathBuf>>();
+        let concerned = real.clone();
+        let watcher = Arc::new(hub.subscribe(move |event| {
+            let paths: Vec<PathBuf> = event
+                .paths
+                .iter()
+                .filter(|path| path.starts_with(&concerned) || concerned.starts_with(path))
+                .cloned()
+                .collect();
+            if !paths.is_empty() {
+                let _ = changed.send(paths);
+            }
+        }));
+        let mut watching: Option<(PathBuf, RecursiveMode)> = None;
+        let sync_watch = |watcher: &Arc<crate::server::watch_hub::WatchHandle>,
+                          folder: &Path,
+                          current: Option<(PathBuf, RecursiveMode)>| {
+            let watcher = Arc::clone(watcher);
+            let folder = folder.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                let target = watch_target(&folder);
+                if current.as_ref() == Some(&target) {
+                    return current;
+                }
+                let watched = watcher.set_paths([(target.0.clone(), target.1)]);
+                if watched.is_empty() {
+                    current
+                } else {
+                    Some(target)
+                }
+            })
+        };
+        if let Ok(next) = sync_watch(&watcher, &folder, watching.clone()).await {
+            watching = next;
+        }
+        while let Some(first) = changes.recv().await {
+            tokio::time::sleep(QUIET).await;
+            let mut paths = first;
+            while let Ok(more) = changes.try_recv() {
+                paths.extend(more);
+            }
+            if let Ok(next) = sync_watch(&watcher, &folder, watching.clone()).await {
+                watching = next;
+            }
+            let Some(core) = core.upgrade() else {
                 return;
             };
-            let mut watching = None;
-            let mut follow = |watcher: &mut notify::RecommendedWatcher| {
-                let target = watch_target(&folder);
-                if watching.as_ref() != Some(&target)
-                    && watcher.watch(&target, RecursiveMode::Recursive).is_ok()
-                {
-                    if let Some(old) = watching.replace(target) {
-                        let _ = watcher.unwatch(&old);
-                    }
-                }
-            };
-            follow(&mut watcher);
-            while let Ok(first) = changes.recv() {
-                std::thread::sleep(QUIET);
-                let mut paths = first;
-                while let Ok(more) = changes.try_recv() {
-                    paths.extend(more);
-                }
-                follow(&mut watcher);
-                let Some(core) = core.upgrade() else {
-                    return;
-                };
-                let ids: Vec<String> = touched(&real, &paths).into_iter().collect();
-                core.mods().sync.folders_changed(&ids);
-                core.changed(What::ReadIn(Topic::Mods, None, Some(ids)));
-            }
-        })
-        .ok();
+            let ids: Vec<String> = touched(&real, &paths).into_iter().collect();
+            core.mods().sync.folders_changed(&ids);
+            core.changed(What::ReadIn(Topic::Mods, None, Some(ids)));
+        }
+    }))
 }
 
 impl super::part::Part for Mods {
     fn start(&self, core: &Arc<Core>) -> Vec<tokio::task::JoinHandle<()>> {
-        watch(core);
         self.data.attach(core);
-        vec![tokio::spawn(sync::run(Arc::downgrade(core)))]
+        let mut tasks = vec![tokio::spawn(sync::run(Arc::downgrade(core)))];
+        if let Some(watcher) = watch(core) {
+            tasks.push(watcher);
+        }
+        tasks
     }
 
     fn flush(&self) {

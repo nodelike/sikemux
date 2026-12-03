@@ -25,6 +25,7 @@ import type {
   FoldPreview,
   FoldSecret,
   FoldStart,
+  FollowedReleases,
   Health,
   Hook,
   HookAdd,
@@ -83,7 +84,13 @@ import type {
   OrgVaultRemake,
   OrgVaultRotate,
   OrgVaultState,
+  OrgVaultVouches,
   PaddleCheckout,
+  PageAssetUrl,
+  PageShare,
+  PageShareState,
+  PageUploadSession,
+  PageUploadStartRequest,
   PeerTicket,
   PeerTicketRequest,
   PendingHost,
@@ -276,6 +283,9 @@ export function apiClient(send: Send) {
     getAccountProfile: () => send<AccountProfile>("GET", `/v1/account/profile`),
     /** The plan of the account a host is on, and what it may use. */
     getAccountAllowance: () => send<Allowance>("GET", `/v1/account/allowance`),
+    /** Say which releases this host follows, which decides whether previews open to the account. */
+    reportFollowedReleases: (body: FollowedReleases) =>
+      send<void>("PUT", `/v1/account/followed-releases`, body),
     /** The orgs the account a host is on is in, its role in each and whether each one's Team plan is paid. */
     getAccountOrgs: () => send<OrgMemberships>("GET", `/v1/account/orgs`),
     /** The projects teammates share with the account's orgs whose Team plan is paid, and who is in each. */
@@ -307,6 +317,9 @@ export function apiClient(send: Send) {
     /** Rename an org, as its owner or an admin. */
     renameOrg: (orgId: string, body: OrgRename) =>
       send<Org>("POST", `/v1/orgs/${encodeURIComponent(orgId)}/name`, body),
+    /** Remove an org's logo, as its owner or an admin. */
+    removeOrgLogo: (orgId: string) =>
+      send<Org>("DELETE", `/v1/orgs/${encodeURIComponent(orgId)}/logo`),
     /** Delete an org, as its owner. */
     deleteOrg: (orgId: string) =>
       send<void>("DELETE", `/v1/orgs/${encodeURIComponent(orgId)}`),
@@ -332,7 +345,7 @@ export function apiClient(send: Send) {
     /** Leave an org. */
     leaveOrg: (orgId: string) =>
       send<void>("POST", `/v1/orgs/${encodeURIComponent(orgId)}/leave`),
-    /** Make an invite link, as an owner or an admin. */
+    /** Create an org invite link or email invite, as an owner or an admin. */
     createOrgInvite: (orgId: string, body: OrgInviteCreate) =>
       send<OrgInviteCreated>(
         "POST",
@@ -344,6 +357,12 @@ export function apiClient(send: Send) {
       send<OrgInviteList>(
         "GET",
         `/v1/orgs/${encodeURIComponent(orgId)}/invites`,
+      ),
+    /** Resend an email invite with a fresh link, as an owner or an admin. */
+    resendOrgInvite: (orgId: string, inviteId: string) =>
+      send<OrgInviteCreated>(
+        "POST",
+        `/v1/orgs/${encodeURIComponent(orgId)}/invites/${encodeURIComponent(inviteId)}/resend`,
       ),
     /** Revoke an invite, as an owner or an admin. */
     revokeOrgInvite: (orgId: string, inviteId: string) =>
@@ -454,6 +473,31 @@ export function apiClient(send: Send) {
         `/v1/orgs/${encodeURIComponent(orgId)}/policy`,
         body,
       ),
+    /** Stop sharing a page; its sealed HTML is deleted at once. */
+    stopPage: (id: string) =>
+      send<PageShareState>("DELETE", `/v1/pages/${encodeURIComponent(id)}`),
+    /** Start a direct-to-R2 upload session for a shared page manifest and its chunked-AEAD assets.. */
+    startPageUpload: (id: string, body: PageUploadStartRequest) =>
+      send<PageUploadSession>(
+        "POST",
+        `/v1/pages/${encodeURIComponent(id)}/uploads`,
+        body,
+      ),
+    /** Verify all uploaded manifest and asset objects in R2 and atomically publish the revision.. */
+    commitPageUpload: (id: string, revision: string) =>
+      send<PageShare>(
+        "POST",
+        `/v1/pages/${encodeURIComponent(id)}/uploads/${encodeURIComponent(revision)}/commit`,
+      ),
+    /** How a page the account shared stands: its views, expiry and whether it was stopped. */
+    getPageState: (id: string) =>
+      send<PageShareState>("GET", `/v1/pages/${encodeURIComponent(id)}/state`),
+    /** Presigned R2 GET URL for a chunked-AEAD asset belonging to a shared page; does not count a view.. */
+    getPageAssetUrl: (id: string, assetId: string) =>
+      send<PageAssetUrl>(
+        "GET",
+        `/v1/pages/${encodeURIComponent(id)}/assets/${encodeURIComponent(assetId)}`,
+      ),
     /** Stash a link, text or file on your account. */
     addStash: (body: StashAdd) => send<StashItem>("POST", `/v1/stash`, body),
     /** Your stash, newest first. */
@@ -532,7 +576,14 @@ export function apiClient(send: Send) {
         `/v1/orgs/${encodeURIComponent(orgId)}/vault/keys`,
         body,
       ),
-    /** Replace the org's key, as an owner's or admin's host, sealing every entry again under the new one. */
+    /** Vouch for other members' hosts, as a host holding the org's key. */
+    putOrgVaultVouches: (orgId: string, body: OrgVaultVouches) =>
+      send<OrgVaultState>(
+        "PUT",
+        `/v1/orgs/${encodeURIComponent(orgId)}/vault/vouches`,
+        body,
+      ),
+    /** Replace the org's key, as an owner's or admin's host, sealing every entry again under the new one and dropping the projects' entries that do not open. */
     rotateOrgVault: (orgId: string, body: OrgVaultRotate) =>
       send<OrgVaultState>(
         "POST",
@@ -614,6 +665,12 @@ export function apiClient(send: Send) {
       send<Subscription>(
         "POST",
         `/v1/billing/subscriptions/${encodeURIComponent(subscriptionId)}/cancel`,
+      ),
+    /** End an org's test Team plan at once and give it the preview's free seats. */
+    moveOrgToPreview: (orgId: string) =>
+      send<Org>(
+        "POST",
+        `/v1/billing/orgs/${encodeURIComponent(orgId)}/preview`,
       ),
     /** Take back a cancellation before the period ends. */
     resumeSubscription: (subscriptionId: string) =>

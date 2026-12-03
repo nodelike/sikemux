@@ -1,7 +1,7 @@
 import SikemuxCore
 import SwiftUI
 
-/// Forgets a host and goes back to Devices.
+/// Forgets a host and returns to Home.
 @MainActor @Observable
 final class Forgetting {
     private(set) var busy = false
@@ -28,7 +28,7 @@ struct ForgetSheet: View {
     var body: some View {
         VStack(spacing: 12) {
             VStack(spacing: 12) {
-                PromptGlyph(icon: device.kind.icon, small: true)
+                PromptGlyph(icon: device.kind.icon, small: true, tint: palette.host)
                 Text(device.displayName)
                     .font(Theme.ui(17, .semibold))
                     .tracking(-0.35)
@@ -109,40 +109,51 @@ struct ProjectSheet<Tail: View>: View {
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(
                     query.isEmpty ? palette.border : palette.borderSelected, lineWidth: 1))
-            VStack(spacing: 0) {
-                if showAll {
-                    row(on: chosen == nil, divided: false, action: { choose(nil) }) {
-                        IconView(icon: Icons.folders, size: 16).foregroundStyle(palette.live)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("All projects").font(Theme.ui(15, .medium)).foregroundStyle(palette.ink)
-                            Text(all ?? "").metaStyle(palette)
+            SheetScrollBody {
+                VStack(spacing: 0) {
+                    if showAll || !found.isEmpty {
+                        VStack(spacing: 0) {
+                            if showAll {
+                                row(on: chosen == nil, divided: false, action: { choose(nil) }) {
+                                    IconView(icon: Icons.folders, size: 16).foregroundStyle(palette.live)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text("All projects").font(Theme.ui(15, .medium)).foregroundStyle(palette.ink)
+                                        Text(all ?? "").metaStyle(palette)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                            ForEach(Array(found.enumerated()), id: \.element.id) { index, project in
+                                row(
+                                    on: project.id == chosen, divided: showAll || index > 0,
+                                    action: { choose(project.id) }
+                                ) {
+                                    IconView(icon: Icons.folder, size: 16).foregroundStyle(palette.live)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(project.name).font(Theme.ui(15, .medium)).foregroundStyle(palette.ink)
+                                        Text(Self.home(project.path))
+                                            .font(Theme.mono(11.5))
+                                            .foregroundStyle(palette.tertiary)
+                                            .lineLimit(1)
+                                            .truncationMode(.head)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    tail(project)
+                                }
+                            }
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(palette.raised))
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(
+                                palette.border, lineWidth: 1))
                     }
-                }
-                ForEach(Array(found.enumerated()), id: \.element.id) { index, project in
-                    row(on: project.id == chosen, divided: showAll || index > 0, action: { choose(project.id) }) {
-                        IconView(icon: Icons.folder, size: 16).foregroundStyle(palette.live)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(project.name).font(Theme.ui(15, .medium)).foregroundStyle(palette.ink)
-                            Text(Self.home(project.path))
-                                .font(Theme.mono(11.5))
-                                .foregroundStyle(palette.tertiary)
-                                .lineLimit(1)
-                                .truncationMode(.head)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        tail(project)
+                    if found.isEmpty {
+                        Text("No open project matches.").metaStyle(palette).frame(maxWidth: .infinity).padding(.top, 24)
                     }
                 }
             }
-            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(palette.raised))
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(palette.border, lineWidth: 1))
             .padding(.top, 12)
-            if found.isEmpty {
-                Text("No open project matches.").metaStyle(palette).frame(maxWidth: .infinity).padding(.top, 24)
-            }
         }
         .onDisappear { query = "" }
     }
@@ -224,10 +235,11 @@ extension ProjectSheet where Tail == EmptyView {
     }
 }
 
-/// What was just snoozed or settled from this phone, with how to take it back.
+/// What was just acted on from this phone, with an optional undo action or failure tone.
 struct AwayNote {
     let text: String
-    let undo: () -> Void
+    var failed = false
+    var undo: (() -> Void)?
 
     @MainActor static let shown = Offer<AwayNote>()
 }
@@ -239,23 +251,28 @@ struct AwayNoteView: View {
     var body: some View {
         if let said = note.current {
             HStack(spacing: 8) {
-                Text(said.text).font(Theme.ui(13.5, .medium)).foregroundStyle(palette.ink)
-                Button {
-                    Haptics.tap()
-                    said.undo()
-                    note.clear()
-                } label: {
-                    Text("Undo")
-                        .font(Theme.ui(13.5, .semibold))
-                        .foregroundStyle(palette.ink)
-                        .padding(.horizontal, 10)
-                        .frame(height: 28)
-                        .contentShape(Rectangle())
+                Text(said.text)
+                    .font(Theme.ui(13.5, .medium))
+                    .foregroundStyle(said.failed ? palette.danger : palette.ink)
+                    .lineLimit(1)
+                if let undo = said.undo {
+                    Button {
+                        Haptics.tap()
+                        undo()
+                        note.clear()
+                    } label: {
+                        Text("Undo")
+                            .font(Theme.ui(13.5, .semibold))
+                            .foregroundStyle(palette.ink)
+                            .padding(.horizontal, 10)
+                            .frame(height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(RowPressStyle())
                 }
-                .buttonStyle(RowPressStyle())
             }
             .padding(.leading, 12)
-            .padding(.trailing, 4)
+            .padding(.trailing, said.undo == nil ? 12 : 4)
             .frame(height: 36)
             .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.raised))
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(palette.border, lineWidth: 1))
@@ -343,15 +360,27 @@ struct AwaySheet: View {
             Group {
                 if settled {
                     MenuItem(icon: Icons.rotate, label: "Restore") {
-                        act { try await Self.settle($0, [shown.agentId], false) }
+                        let ids = [shown.agentId]
+                        act(
+                            { try await Self.settle($0, ids, false) },
+                            optimistic: { Self.patchAgents($0, ids) { $0.settledAt = nil } })
                     }
                 } else {
                     MenuItem(icon: Icons.check, label: "Settle") {
                         let ids = [shown.agentId]
+                        let settledAt = Int(Date().timeIntervalSince1970 * 1000)
                         act(
                             { try await Self.settle($0, ids, true) },
+                            optimistic: { Self.patchAgents($0, ids) { $0.settledAt = settledAt } },
                             said: Said(text: String(localized: "Settled")) { connection in
-                                Task { await Self.undo { try await Self.settle(connection, ids, false) } }
+                                let undoOverlay = Hub.shared.applyOverlay(core: core) {
+                                    Self.patchAgents($0, ids) { $0.settledAt = nil }
+                                }
+                                Task {
+                                    await Self.undo(
+                                        { try await Self.settle(connection, ids, false) },
+                                        overlay: undoOverlay)
+                                }
                             })
                     }
                 }
@@ -371,17 +400,23 @@ struct AwaySheet: View {
 
     private func snooze(until: Int?, words: String? = nil) {
         let ids = [shown.agentId]
+        let optimisticUntil = until ?? (words != nil ? Int(Date().timeIntervalSince1970 * 1000) + 3_600_000 : nil)
         var said: Said?
         if until != nil || words != nil {
             let text =
                 until.map { String(localized: "Snoozed until \(Self.clock(Format.date(millis: $0)))") }
                 ?? String(localized: "Snoozed")
             said = Said(text: text) { connection in
+                let undoOverlay = Hub.shared.applyOverlay(core: core) {
+                    Self.patchAgents($0, ids) { $0.snoozedUntil = nil }
+                }
                 Task {
-                    await Self.undo {
-                        _ = try await connection.call(
-                            PhoneCall.SnoozeAgents.self, SnoozeParams(agentIds: ids, until: nil, typed: nil))
-                    }
+                    await Self.undo(
+                        {
+                            _ = try await connection.call(
+                                PhoneCall.SnoozeAgents.self, SnoozeParams(agentIds: ids, until: nil, typed: nil))
+                        },
+                        overlay: undoOverlay)
                 }
             }
         }
@@ -389,7 +424,9 @@ struct AwaySheet: View {
             {
                 _ = try await $0.call(
                     PhoneCall.SnoozeAgents.self, SnoozeParams(agentIds: ids, until: until, typed: words))
-            }, said: said)
+            },
+            optimistic: { Self.patchAgents($0, ids) { $0.snoozedUntil = optimisticUntil } },
+            said: said)
     }
 
     /// What the sheet says it did once it closes, and how to take that back.
@@ -398,31 +435,54 @@ struct AwaySheet: View {
         let undo: (Connection) -> Void
     }
 
-    private func act(_ work: @escaping (Connection) async throws -> Void, said: Said? = nil) {
+    private static func patchAgents(
+        _ view: DeviceView, _ ids: [String], update: (inout AgentShown) -> Void
+    ) -> DeviceView {
+        let idSet = Set(ids)
+        var next = view
+        var changed = false
+        for index in next.inbox.agents.indices where idSet.contains(next.inbox.agents[index].agentId) {
+            update(&next.inbox.agents[index])
+            changed = true
+        }
+        return changed ? next : view
+    }
+
+    private func act(
+        _ work: @escaping (Connection) async throws -> Void,
+        optimistic: @escaping (DeviceView) -> DeviceView,
+        said: Said? = nil
+    ) {
         guard let connection = Hub.shared.live(core).connection else {
             Haptics.failure()
             failed = String(localized: "Not connected to the host.")
             return
         }
         Haptics.tap()
+        let overlay = Hub.shared.applyOverlay(core: core, transform: optimistic)
+        if let said { AwayNote.shown.offer(AwayNote(text: said.text) { said.undo(connection) }) }
+        onClose()
+        onDone?()
         Task {
             do {
                 try await work(connection)
-                if let said { AwayNote.shown.offer(AwayNote(text: said.text) { said.undo(connection) }) }
-                onClose()
-                onDone?()
+                overlay.settle()
             } catch {
+                overlay.rollback()
+                AwayNote.shown.clear()
                 Haptics.failure()
-                failed = problem(error)
+                print("sikemux: away action failed: \(error)")
             }
         }
     }
 
     /// Takes back what the sheet did, from the note it leaves; a failure buzzes, as the note is gone by then.
-    private static func undo(_ work: () async throws -> Void) async {
+    private static func undo(_ work: () async throws -> Void, overlay: HostOverlayHandle) async {
         do {
             try await work()
+            overlay.settle()
         } catch {
+            overlay.rollback()
             Haptics.failure()
             print("sikemux: could not undo: \(error)")
         }

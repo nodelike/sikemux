@@ -30,6 +30,8 @@ pub enum Effect<Own> {
     End(u64, TurnEnd),
     WorkStarted,
     WorkEnded(StopReason),
+    /// The session was compacted down to this many context tokens (0 if unknown).
+    Compacted(u64),
     /// Ask the agent to stop the turn with this id.
     Interrupt(String),
     Own(Own),
@@ -152,6 +154,9 @@ pub trait RpcAgent:
     fn notification(driver: &Driver<Self>, method: &str, params: Value);
     fn request(driver: &Driver<Self>, id: Value, method: &str, params: &Value);
 
+    /// Ends what the agent leaves going when it interrupts turn `turn_id`.
+    fn end_left_running(_: &Driver<Self>, _turn_id: &str) {}
+
     /// The answer to a request sent with a `purpose` only this agent has.
     fn purpose_answered(driver: &Driver<Self>, purpose: Purpose, result: Answered);
 
@@ -203,6 +208,7 @@ impl<S: RpcAgent> Driver<S> {
                 Effect::End(turn, end) => self.sink.end_turn(turn, end),
                 Effect::WorkStarted => self.sink.work_started(),
                 Effect::WorkEnded(stop_reason) => self.sink.work_ended(stop_reason),
+                Effect::Compacted(context) => self.sink.compacted(context),
                 Effect::Interrupt(turn_id) => self.interrupt(turn_id),
                 Effect::Own(own) => S::carry_out(self, own),
             }
@@ -261,7 +267,9 @@ impl<S: RpcAgent> Driver<S> {
             turn,
             id,
             prompt.message_id.clone(),
-            crate::server::chat::feed::title(&prompt.text),
+            (!prompt.letter)
+                .then(|| crate::server::chat::feed::title(&prompt.text))
+                .flatten(),
         );
         match self.rpc.request(method, params).await {
             Ok(answer) => {
@@ -370,6 +378,7 @@ impl<S: RpcAgent> Reads for Driver<S> {
                 (Purpose::Interrupt(turn_id), Ok(_)) => {
                     let effects = self.session.locked().interrupted(&turn_id);
                     self.apply(effects);
+                    S::end_left_running(self, &turn_id);
                 }
                 (
                     Purpose::Steer {

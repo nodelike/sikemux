@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sikemux_plugin_api::vault::{Caller, Keeper, Refresh, SharedAccess, SignIn};
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
-use tokio::sync::Notify;
+use tokio::sync::{oneshot, Notify};
 
 use super::changed::{Topic, What};
 use super::Core;
@@ -24,6 +24,7 @@ pub mod org;
 mod seal;
 pub mod shown;
 mod sync;
+mod trust;
 
 pub use seal::{open_bound, open_bytes, random_key, seal_bound, seal_bytes, Key};
 
@@ -116,6 +117,8 @@ pub struct State {
     left_out: BTreeSet<String>,
     /// The key is due to be replaced but this host holds off, as it last read the vault.
     rotation_held: bool,
+    /// This host has opened or written an authenticated v2 key wrap for this vault.
+    authenticated_wraps: bool,
 }
 
 impl State {
@@ -177,9 +180,19 @@ pub struct Vault {
     /// A use was logged that the disk does not hold yet.
     used: Arc<Notify>,
     orgs: org::OrgVaults,
+    /// Who waits for the next round to end, each told why when it failed.
+    awaiting: Mutex<Vec<oneshot::Sender<Result<(), &'static str>>>>,
 }
 
 impl Vault {
+    /// Starts a round and waits for it to end.
+    async fn next_round(&self) -> Result<(), &'static str> {
+        let (ended, end) = oneshot::channel();
+        self.awaiting.locked().push(ended);
+        self.wake();
+        end.await.unwrap_or(Err("Sikemux is closing."))
+    }
+
     pub fn wake(&self) {
         self.wake.notify_one();
     }
@@ -335,4 +348,146 @@ pub fn waits(core: &Core) -> Vec<Wait> {
         what: "Save the vault's recovery key".into(),
         since: state.opened_at,
     }]
+}
+
+/// Handing out and replacing the vaults' keys by themselves, without the Keychain a whole round
+/// reads.
+#[cfg(any(test, feature = "testing"))]
+pub mod keys {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use sikemux_calls::vault::OrgLetInAnswer;
+    use sikemux_view::device::AccountOrg;
+
+    use super::trust::{self, Me};
+    use super::{org, seal, sync, Core, Key};
+    use crate::accounts::vault::Vault;
+    use crate::server::remote_state::RemoteParts;
+    use crate::server::{CoreError, CoreResult};
+
+    pub async fn hand_out(
+        core: &Arc<Core>,
+        account: &str,
+        vault: &Vault,
+        key: &Key,
+    ) -> CoreResult<()> {
+        let host = core
+            .remote()
+            .host_key()
+            .ok_or_else(|| CoreError::from("no host key"))?;
+        let secret = seal::host_secret(&host);
+        sync::add_keys(core, account, &secret, vault, key).await
+    }
+
+    pub async fn replace(
+        core: &Arc<Core>,
+        account: &str,
+        me: &str,
+        vault: &Vault,
+        key: &Key,
+    ) -> CoreResult<bool> {
+        let host = core
+            .remote()
+            .host_key()
+            .ok_or_else(|| CoreError::from("no host key"))?;
+        let secret = seal::host_secret(&host);
+        sync::rotate(core, account, me, &secret, vault, key, Default::default()).await
+    }
+
+    pub async fn read_org(core: &Core, org: &AccountOrg, host: &iroh::SecretKey) -> CoreResult<()> {
+        org::sync_org(core, org, &Me::of(host)).await
+    }
+
+    pub fn org_full(core: &Core, org: &str) -> Option<String> {
+        org::full(core, org)
+    }
+
+    pub async fn make_org(core: &Core, org: &str, host: &iroh::SecretKey) -> CoreResult<()> {
+        org::make_vault(core, org, &Me::of(host)).await
+    }
+
+    /// Reads the vaults of orgs this host holds that the account's list, `orgs`, leaves out.
+    pub async fn leave_unlisted(core: &Core, orgs: &[AccountOrg]) {
+        org::leave_unlisted(core, orgs).await;
+    }
+
+    pub async fn let_in_to_org(
+        core: &Core,
+        org: &AccountOrg,
+        host: &iroh::SecretKey,
+        code: &str,
+    ) -> CoreResult<OrgLetInAnswer> {
+        org::let_in_to(core, org, &Me::of(host), code).await
+    }
+
+    /// An org's entry that holds `body`, as a host puts it at `revision`.
+    pub fn org_entry(
+        key: &Key,
+        org: &str,
+        (id, kind): (&str, &str),
+        (generation, revision): (i64, i64),
+        body: &serde_json::Value,
+    ) -> CoreResult<String> {
+        let plain = serde_json::to_vec(body)?;
+        org::seal_entry(key, org, id, kind, generation, revision - 1, &plain)
+    }
+
+    /// Each entry of the org's vault this host opened: its revision and what it holds.
+    pub fn org_entries(core: &Core, org: &str) -> BTreeMap<String, (i64, serde_json::Value)> {
+        org::opened(core, org)
+    }
+
+    /// Whether this host writes to the org's vault as it last read it.
+    pub fn open_to_writes(core: &Core, org: &AccountOrg) -> bool {
+        org::open_to_writes(core, org).is_ok()
+    }
+
+    /// Why this host writes no project's entry to the org's vault, if it does not.
+    pub async fn put_project_refused(core: &Core, org: &str) -> Option<String> {
+        let at = org::At {
+            revision: 0,
+            made: None,
+        };
+        let body = serde_json::json!({});
+        org::put_project(core, org, org::PROJECT_MEMORY, "id", &at, &body, &[])
+            .await
+            .err()
+            .map(|error| error.to_string())
+    }
+
+    /// Has this host hold `key` as it kept it from before hosts were let in by their codes.
+    pub fn keep_from_before(core: &Core, org: &str, key: Key, generation: i64) {
+        org::keep_from_before(core, org, key, generation);
+    }
+
+    /// The org's key as `from` seals it for `to`.
+    pub fn org_wrap(
+        key: &Key,
+        from: &iroh::SecretKey,
+        to: &str,
+        org: &str,
+        generation: i64,
+    ) -> String {
+        let context = trust::wrap_context(org, generation, to);
+        sealed(key, from, to, &context)
+    }
+
+    /// The org's key as `from` sealed it for `to` before hosts were let in by their codes.
+    pub fn org_wrap_from_before(
+        key: &Key,
+        from: &iroh::SecretKey,
+        to: &str,
+        org: &str,
+        generation: i64,
+    ) -> String {
+        let context = trust::wrap_context(org, generation, to).replace("|v2|", "|v1|");
+        sealed(key, from, to, &context)
+    }
+
+    fn sealed(key: &Key, from: &iroh::SecretKey, to: &str, context: &str) -> String {
+        seal::host_public(to)
+            .and_then(|to| seal::wrap_from(key, &seal::host_secret(from), &to, context))
+            .unwrap_or_default()
+    }
 }

@@ -2,23 +2,30 @@ import SwiftUI
 
 typealias ToolPart = ChatPart.Tool
 
-/// Groups a message's parts: consecutive calls share one group, except a page or GIF the agent showed, which draws in
-/// the call's place and is part of its reply.
+/// Groups a message's parts: consecutive calls share one group, and so do consecutive pages the agent showed.
+/// A page, a GIF or a message in `apart` draws in its call's place and is part of the reply.
 enum PartGroup: Identifiable {
     case tools(String, [ToolPart])
+    case pages(String, [PageRef])
     case part(ChatPart)
 
     var id: String {
         switch self {
-        case .tools(let id, _): id
+        case .tools(let id, _), .pages(let id, _): id
         case .part(let part): part.id
         }
     }
 
-    static func of(_ parts: [ChatPart]) -> [PartGroup] {
+    static func of(_ parts: [ChatPart], apart: Set<String>) -> [PartGroup] {
         var groups: [PartGroup] = []
         for part in parts {
-            if case .tool(let tool) = part, tool.page == nil, tool.gif == nil {
+            if case .tool(let tool) = part, let page = tool.page {
+                if case .pages(let id, let pages) = groups.last {
+                    groups[groups.count - 1] = .pages(id, pages + [page])
+                } else {
+                    groups.append(.pages(tool.id, [page]))
+                }
+            } else if case .tool(let tool) = part, tool.gif == nil, tool.sent == nil || !apart.contains(tool.id) {
                 if case .tools(let id, var tools) = groups.last {
                     tools.append(tool)
                     groups[groups.count - 1] = .tools(id, tools)
@@ -209,13 +216,14 @@ private struct ToolRowView: View {
                 if opens { context.folds.set("\(group)/\(part.id)", !open) }
             } label: {
                 HStack(spacing: 8) {
-                    Rectangle().fill(palette.treeTick).frame(width: 10, height: 1).opacity(last && !open ? 0 : 1)
+                    Rectangle().fill(palette.treeTick).frame(width: 10, height: 1).opacity(last ? 0 : 1)
                     IconView(icon: icon, size: 12).foregroundStyle(color)
                     Text(ChatWords.toolKind(tool)).font(Theme.mono(11.5)).foregroundStyle(color).lineLimit(1)
                         .frame(minWidth: kindWidth, alignment: .leading)
                     if let agents = tool.row.agents, !agents.isEmpty {
                         AgentTargets(row: tool.row, agents: agents, running: running)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .clipped()
                     } else if running {
                         Shimmer(
                             text: tool.row.target + (tool.row.detail.map { " \($0)" } ?? ""), font: Theme.mono(11.5),
@@ -250,7 +258,7 @@ private struct ToolRowView: View {
                     }
                 }
                 .frame(minHeight: 22)
-                .background(alignment: .leading) { Spine(last: last && !open) }
+                .background(alignment: .leading) { Spine(last: last) }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -297,29 +305,44 @@ private struct ToolRowView: View {
     }
 }
 
-/// The agents a call reached, each as its pill, then what it said of them: for an agent it started, the task in full ink
-/// and the model it runs on.
-private struct AgentTargets: View {
-    @Environment(\.palette) private var palette
+/// The agents a call reached, each as its pill.
+struct AgentPills: View {
     @Environment(\.crew) private var crew
     @Environment(TranscriptContext.self) private var context
+    let row: ToolRow
+    let agents: [String]
+
+    var body: some View {
+        let names = row.target.components(separatedBy: ", ").map { name in name.drop(while: { $0 == "@" }) }
+        HStack(spacing: 4) {
+            ForEach(Array(agents.enumerated()), id: \.offset) { at, id in
+                let bare = at < names.count ? String(names[at]) : ""
+                AgentPill(
+                    agent: crew?.agent(id)
+                        ?? Crew.Named(
+                            id: id, written: "@\(bare)", chief: bare == "Chief",
+                            provider: context.provider, face: nil, project: nil),
+                    size: 11
+                )
+                .fixedSize()
+            }
+        }
+    }
+}
+
+/// The agents a call reached, then what it said of them: for an agent it started, the task in full ink and the model it
+/// runs on.
+private struct AgentTargets: View {
+    @Environment(\.palette) private var palette
     let row: ToolRow
     let agents: [String]
     let running: Bool
 
     var body: some View {
-        let names = row.target.components(separatedBy: ", ").map { name in name.drop(while: { $0 == "@" }) }
         let started = row.intent == .start
         let font = started ? Theme.ui(12.5) : Theme.mono(11.5)
         HStack(spacing: 4) {
-            ForEach(Array(agents.enumerated()), id: \.offset) { at, id in
-                AgentPill(
-                    agent: crew?.agent(id)
-                        ?? Crew.Named(
-                            id: id, written: "@\(at < names.count ? String(names[at]) : "")", chief: false,
-                            provider: context.provider, face: nil, project: nil),
-                    size: 11)
-            }
+            AgentPills(row: row, agents: agents)
             if let detail = row.detail {
                 Group {
                     if started && running {
@@ -341,7 +364,7 @@ private struct AgentTargets: View {
 
 /// `claude-opus-5-5` reads as Opus 5.5 and `gpt-5.6-sol` as GPT-5.6 Sol, as the Mac names them; anything else keeps its
 /// id.
-private func modelName(_ model: String) -> String {
+func modelName(_ model: String) -> String {
     let bare = String((model.split(separator: "/").last.map { String($0) } ?? model).split(separator: "[").first ?? "")
     let capital = { (word: Substring) -> String in word.prefix(1).uppercased() + word.dropFirst() }
     let digits = { (part: Substring) -> Bool in

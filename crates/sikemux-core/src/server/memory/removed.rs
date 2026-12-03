@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sikemux_process::sync::Locked;
 use sikemux_view::chat::KeptRule;
-use sikemux_view::memory::MemoryRule;
+use sikemux_view::memory::Store;
 use sikemux_wire::protocol::{ChatContext, FOR_AGENT_URI};
 
 use crate::server::chat::feed::Feed;
@@ -26,16 +26,33 @@ pub(super) struct Removed {
     text: String,
     /// The feed its line was last put on.
     feed: Option<String>,
+    #[serde(default, skip_serializing_if = "Store::is_project")]
+    store: Store,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    sensitive: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    knowledge: bool,
 }
 
 impl Removed {
-    pub(super) fn of(agent: &str, project: &str, rule: &MemoryRule) -> Self {
+    pub(super) fn of(
+        agent: &str,
+        project: &str,
+        id: u64,
+        text: String,
+        store: Store,
+        sensitive: bool,
+        knowledge: bool,
+    ) -> Self {
         Self {
             agent: agent.to_owned(),
             project: project.to_owned(),
-            id: rule.id,
-            text: rule.text.clone(),
+            id,
+            text,
             feed: None,
+            store,
+            sensitive,
+            knowledge,
         }
     }
 }
@@ -93,6 +110,9 @@ pub(crate) fn show_on(core: &Core, agent: &str, feed: &Arc<Feed>) {
                     undone: true,
                     org: None,
                     waiting: false,
+                    store: removed.store,
+                    sensitive: removed.sensitive,
+                    knowledge: removed.knowledge,
                 });
                 changed.push(key.clone());
             }
@@ -142,8 +162,9 @@ pub(crate) fn take_note(core: &Core, agent: &str) -> Option<ChatContext> {
     }
     let text = (gone.iter())
         .map(|removed| {
+            let kind = if removed.knowledge { "note" } else { "rule" };
             format!(
-                "The person removed rule #{}, which you kept from their words: \"{}\". Don't follow it.",
+                "The person removed {kind} #{}, which you kept from their words: \"{}\". Don't follow it.",
                 removed.id, removed.text
             )
         })

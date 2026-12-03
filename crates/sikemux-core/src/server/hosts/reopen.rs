@@ -23,7 +23,7 @@ use super::calls::{self as asks, params_of, HostAsk};
 use super::route::pin;
 use super::spawn::{self as remote, LeadParams, MAX_PROMPT_BYTES, SPAWN_WAIT};
 use super::team::Foreign;
-use super::{call, find_to_move_work, name_of, Failed};
+use super::{call, find, name_of, Failed};
 
 /// The closed worker of `lead` called `wanted`, by name or agent id, that ran on a linked host.
 pub(crate) fn closed_elsewhere(core: &Core, lead: &str, wanted: &str) -> Option<Foreign> {
@@ -45,7 +45,7 @@ pub(crate) async fn reopen(
         .clone()
         .ok_or("agent_spawn needs the calling agent's id")?;
     let wanted = wanted.trim().trim_start_matches('@');
-    let link = host.map(|host| find_to_move_work(core, host)).transpose()?;
+    let link = host.map(|host| find(core, host)).transpose()?;
     let closed = core
         .hosts()
         .team
@@ -56,7 +56,7 @@ pub(crate) async fn reopen(
         })?;
     let link = match link {
         Some(link) => link,
-        None => find_to_move_work(core, &closed.host)?,
+        None => find(core, &closed.host)?,
     };
     let reports = !matches!(request.params.get("report"), Some(Value::Bool(false)));
     let lead = {
@@ -82,11 +82,13 @@ pub(crate) async fn reopen(
         core.open_agents(),
     );
     let id = super::call_id();
+    let now = epoch_ms();
     core.hosts().team.add(Foreign {
         name: named.name.clone(),
         status: AgentStatus::Starting,
         said: None,
-        active_at: Some(epoch_ms()),
+        active_at: Some(now),
+        last_heard: Some(now),
         landed: None,
         pending: Some(id.clone()),
         ..closed.clone()
@@ -104,7 +106,7 @@ pub(crate) async fn reopen(
         reports,
         prompt,
     });
-    let shown = |name: &str| format!("{name} on {}", link.name);
+    let shown = |name: &str| format!("{} on {}", crate::server::names::at_name(name), link.name);
     match call(
         core,
         &link.id,
@@ -147,7 +149,8 @@ pub(crate) async fn reopen(
             remote::not_started(core, &closed.agent_id);
             Err(format!(
                 "{} did not reopen on {}: {error}",
-                closed.name, link.name
+                crate::server::names::at_name(&closed.name),
+                link.name
             ))
         }
     }
@@ -215,6 +218,7 @@ pub(super) async fn reopen_here(
         provider: ran.provider.clone(),
         model: None,
         effort: None,
+        title: None,
         reports: params.reports,
         cwd: resumed.cwd,
         prompt: params.prompt,

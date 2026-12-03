@@ -31,7 +31,6 @@ const ROOT_FIELDS: &[&str] = &[
     "reservoir",
     "roles",
     "planFirst",
-    "ship",
     "heavy",
     "ports",
     "env",
@@ -59,7 +58,6 @@ const HOOK_FIELDS: &[&str] = &["id", "label", "command"];
 const GENERATE_FIELDS: &[&str] = &["command", "outputs"];
 const MAX_OUTPUTS: usize = 50;
 const MAX_PLAN_FIRST: usize = 50;
-const MAX_SHIP: usize = 50;
 const HEAVY_FIELDS: &[&str] = &["command", "final", "light", "needs"];
 const MAX_HEAVY: usize = 50;
 const CHECK_FIELDS: &[&str] = &["ci"];
@@ -328,10 +326,6 @@ pub struct ProjectConfig {
     /// project has, such as migrations.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan_first: Option<PathGlobs>,
-    /// The project's own commands that leave this machine, such as
-    /// `make deploy`, which an agent runs only once the person allows it.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ship: Vec<String>,
     /// The project's heavy commands, which wait their turn on the host beside the built-in
     /// ones. An empty list turns the line off for the project.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -612,7 +606,6 @@ pub fn validate(value: &Value) -> Result<(ProjectConfig, Vec<ConfigError>), Vec<
         .and_then(|value| parse_command(Some(value), "$.reservoir", &mut errors));
     let roles = parse_roles(root.get("roles"), &mut errors);
     let plan_first = parse_plan_first(root.get("planFirst"), &mut errors);
-    let ship = parse_ship(root.get("ship"), &mut errors);
     let heavy = root
         .get("heavy")
         .map(|value| parse_heavy(value, &resources, &mut errors));
@@ -639,7 +632,6 @@ pub fn validate(value: &Value) -> Result<(ProjectConfig, Vec<ConfigError>), Vec<
         reservoir,
         roles,
         plan_first,
-        ship,
         heavy,
         ports,
         env,
@@ -1720,29 +1712,6 @@ fn parse_heavy(
                 light,
                 needs,
             })
-        })
-        .collect()
-}
-
-fn parse_ship(value: Option<&Value>, errors: &mut Vec<ConfigError>) -> Vec<String> {
-    let Some(value) = value else {
-        return Vec::new();
-    };
-    let listed = match value {
-        Value::Array(listed) if !listed.is_empty() && listed.len() <= MAX_SHIP => listed,
-        _ => {
-            errors.push(issue(
-                "$.ship",
-                ConfigErrorCode::InvalidValue,
-                format!("ship must list between 1 and {MAX_SHIP} commands."),
-            ));
-            return Vec::new();
-        }
-    };
-    (listed.iter().enumerate())
-        .filter_map(|(index, command)| {
-            let path = format!("$.ship[{index}]");
-            bounded_required(Some(command), &path, "Command", 512, errors)
         })
         .collect()
 }

@@ -244,6 +244,11 @@ pub fn radius_3() -> Pixels {
     radius(2)
 }
 
+/// The corner of what sits inside a pane's one pixel border.
+pub fn inside_pane_radius() -> Pixels {
+    (radius_3() - px(1.)).max(px(0.))
+}
+
 pub fn radius_4() -> Pixels {
     radius(3)
 }
@@ -428,11 +433,16 @@ fn black(alpha: f32) -> Hsla {
     }
 }
 
+/// Sikemux's own brand purple.
+pub fn sikemux_brand() -> Hsla {
+    hex(0xa277ff).into()
+}
+
 /// The agent's colour in the catalog, Sikemux's own, or a neutral one for a kind it does not list.
-pub fn brand(provider: &str) -> Hsla {
-    match sikemux_agents::agent_catalog::agent(provider) {
-        Some(agent) => color(agent.brand),
-        None if provider == "sikemux" => hex(0xa277ff).into(),
+pub fn brand(provider: &str, cx: &App) -> Hsla {
+    match crate::reads::Catalog::global(cx).kind(provider) {
+        Some(agent) => color(&agent.brand),
+        None if provider == "sikemux" => sikemux_brand(),
         None => hex(0x8b8898).into(),
     }
 }
@@ -475,6 +485,10 @@ pub fn text_scale(cx: &App) -> f32 {
     cx.try_global::<TextScale>().map_or(1., |scale| scale.0)
 }
 
+struct ActivePalette(Palette);
+
+impl Global for ActivePalette {}
+
 /// Draws with `palette` from the next frame, GPUI Kit's widgets too.
 pub fn apply(palette: &Palette, cx: &mut App) {
     wear_style(&palette.style);
@@ -484,7 +498,24 @@ pub fn apply(palette: &Palette, cx: &mut App) {
         cx,
     );
     crate::ui::grain::wear(&palette.backdrop, cx);
-    let tokens = Tokens::new(palette);
+    cx.set_global(ActivePalette(palette.clone()));
+    install_tokens(palette, cx);
+}
+
+/// Re-derives surface tokens when window transparency changes without reloading fonts or backdrops.
+pub fn refresh_see_through(cx: &mut App) {
+    let Some(palette) = cx
+        .try_global::<ActivePalette>()
+        .map(|active| active.0.clone())
+    else {
+        return;
+    };
+    install_tokens(&palette, cx);
+}
+
+fn install_tokens(palette: &Palette, cx: &mut App) {
+    let mut tokens = Tokens::new(palette);
+    crate::see_through::apply(&mut tokens, cx);
     let scale = text_scale(cx);
     let kit = KitTheme::global_mut(cx);
     kit.font_family = ui_font();
@@ -495,7 +526,7 @@ pub fn apply(palette: &Palette, cx: &mut App) {
     kit.radius_lg = radius_4();
     kit.background = tokens.surface;
     kit.foreground = tokens.text_primary;
-    kit.muted_foreground = tokens.text_tertiary;
+    kit.muted_foreground = tokens.text_disabled;
     kit.popover = tokens.surface_overlay;
     kit.overlay = gpui_kit::black().opacity(0.55);
     kit.popover_foreground = tokens.text_primary;
@@ -531,6 +562,7 @@ pub fn apply(palette: &Palette, cx: &mut App) {
     kit.highlight_theme = std::sync::Arc::new(highlight);
     kit.tokens = ThemeTokens::from(&kit.colors);
     cx.set_global(tokens);
+    crate::ui::grain::welcome_theme_changed(cx);
 }
 
 fn bytes(color: Rgba) -> [u8; 3] {

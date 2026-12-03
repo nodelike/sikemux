@@ -15,6 +15,8 @@ use crate::viewport::Viewport;
 #[serde(rename_all = "camelCase")]
 pub struct SavedStrip {
     agent_id: String,
+    /// The linked host the agent runs on; none for this one.
+    host: Option<String>,
     tabs: Vec<SavedTab>,
     active: Option<String>,
 }
@@ -34,6 +36,18 @@ struct SavedTab {
     /// The person's tab, which tidying up after the agent leaves open.
     #[serde(default)]
     yours: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile_store_uuid: Option<String>,
+    #[serde(default)]
+    profile_override: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile_override_by: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    artifact_group: Option<(String, String)>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -66,19 +80,23 @@ fn plain_tab_id(tab_id: &str) -> bool {
 }
 
 impl BrowserManager {
-    pub fn saved_strips(&self) -> Vec<SavedStrip> {
+    pub fn saved_strips(&self, host_of: impl Fn(&str) -> Option<String>) -> Vec<SavedStrip> {
         self.agents
             .locked()
             .iter()
-            .filter(|(_, agent)| !agent.strip.order.is_empty())
-            .map(|(agent_id, agent)| SavedStrip {
-                agent_id: agent_id.clone(),
-                tabs: agent
+            .filter_map(|(agent_id, agent)| {
+                let tabs: Vec<SavedTab> = agent
                     .strip
                     .order
                     .iter()
                     .filter_map(|id| {
                         let page = agent.strip.pages.get(id)?;
+                        let is_artifact = page.preview
+                            || page.artifact_group.is_some()
+                            || self.shows_page(&page.url);
+                        if is_artifact && !page.pinned {
+                            return None;
+                        }
                         Some(SavedTab {
                             id: id.clone(),
                             url: page.url.clone(),
@@ -92,16 +110,37 @@ impl BrowserManager {
                             all_widths: agent.all_widths.contains(id),
                             local_file: self.local_files.path_of(&page.url),
                             yours: agent.strip.yours(id),
+                            profile_id: page.profile_id.clone(),
+                            profile_store_uuid: page.profile_store.uuid().map(|u| u.to_string()),
+                            profile_override: page.profile_override,
+                            profile_override_by: page.profile_override_by.clone(),
+                            pinned: page.pinned,
+                            artifact_group: page.artifact_group.clone(),
                         })
                     })
-                    .collect(),
-                active: agent.strip.active.clone(),
+                    .collect();
+                if tabs.is_empty() {
+                    return None;
+                }
+                let active = agent
+                    .strip
+                    .active
+                    .clone()
+                    .filter(|active| tabs.iter().any(|tab| tab.id == *active))
+                    .or_else(|| tabs.last().map(|tab| tab.id.clone()));
+                Some(SavedStrip {
+                    agent_id: agent_id.clone(),
+                    host: host_of(agent_id),
+                    tabs,
+                    active,
+                })
             })
             .collect()
     }
 
-    /// Puts the saved strips back with every tab unloaded, and names the agents they went to.
-    pub fn reopen(&self, strips: Vec<SavedStrip>) -> Vec<String> {
+    /// Puts the saved strips back with every tab unloaded, and names the agents they went to
+    /// with the host each runs on.
+    pub fn reopen(&self, strips: Vec<SavedStrip>) -> Vec<(String, Option<String>)> {
         let mut reopened = Vec::new();
         let mut agents = self.agents.locked();
         for saved in strips {
@@ -113,11 +152,41 @@ impl BrowserManager {
                 if !plain_tab_id(&tab.id) || agent.strip.pages.contains_key(&tab.id) {
                     continue;
                 }
+                let is_saved_artifact = tab.artifact_group.is_some()
+                    || tab
+                        .local_file
+                        .as_deref()
+                        .is_some_and(|path| sikemux_base::pages::page_id_of(path).is_some());
+                if is_saved_artifact && !tab.pinned {
+                    continue;
+                }
                 let url = match &tab.local_file {
-                    Some(path) => match self.local_files.url_for(path) {
-                        Ok(url) => url,
-                        Err(_) => continue,
-                    },
+                    Some(path) => {
+                        let reopened =
+                            match sikemux_base::pages::page_id_of(path).zip(path.parent()) {
+                                Some((id, dir)) => {
+                                    let resolved = if path.is_file() {
+                                        path.clone()
+                                    } else {
+                                        sikemux_base::pages::page_file(dir, id)
+                                            .unwrap_or_else(|| path.clone())
+                                    };
+                                    let media = Some(sikemux_base::pages::media_folder(dir, id))
+                                        .filter(|media| media.is_dir());
+                                    let written_in = sikemux_base::pages::written_in(dir, id);
+                                    self.local_page_url(
+                                        &resolved,
+                                        media.as_deref(),
+                                        written_in.as_deref(),
+                                    )
+                                }
+                                None => self.local_files.url_for(path),
+                            };
+                        match reopened {
+                            Ok(url) => url,
+                            Err(_) => continue,
+                        }
+                    }
                     None => tab.url,
                 };
                 if let Some(number) = tab_number(&tab.id) {
@@ -126,19 +195,32 @@ impl BrowserManager {
                 if let Some(fixed) = tab.viewport.as_ref().and_then(SavedViewport::viewport) {
                     agent.viewports.insert(tab.id.clone(), fixed);
                 }
+                let profile_store = tab
+                    .profile_store_uuid
+                    .as_deref()
+                    .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
+                    .map(crate::ProfileStore::Named)
+                    .unwrap_or(crate::ProfileStore::Default);
                 agent.strip.insert(
                     tab.id.clone(),
                     TabPage {
                         title: tab.title,
                         url,
                         favicon: tab.favicon,
+                        profile_id: tab.profile_id,
+                        profile_store,
+                        profile_override: tab.profile_override,
+                        profile_override_by: tab.profile_override_by,
+                        preview: false,
+                        pinned: tab.pinned,
+                        artifact_group: tab.artifact_group,
                         ..TabPage::default()
                     },
                 );
                 if tab.all_widths {
                     agent.all_widths.insert(tab.id.clone());
                 }
-                if tab.yours {
+                if tab.yours || tab.pinned {
                     agent.strip.kept.insert(tab.id.clone());
                 }
                 agent.strip.unloaded.insert(tab.id);
@@ -149,7 +231,7 @@ impl BrowserManager {
             if let Some(active) = saved.active {
                 agent.strip.activate(&active);
             }
-            reopened.push(saved.agent_id.clone());
+            reopened.push((saved.agent_id.clone(), saved.host));
             agents.insert(saved.agent_id, agent);
         }
         reopened

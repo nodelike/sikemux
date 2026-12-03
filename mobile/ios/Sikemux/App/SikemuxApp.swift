@@ -104,7 +104,7 @@ struct RootView: View {
                     RestoreAccountScreen(deletesAt: deletesAt)
                 } else if hub.loaded {
                     NavigationStack(path: $router.path) {
-                        DevicesScreen()
+                        HomeScreen()
                             .navigationDestination(for: Route.self) { ScreenFor(route: $0) }
                     }
                 }
@@ -132,8 +132,10 @@ struct ScreenFor: View {
         case .chat(let core, let agent):
             HostScoped(core: core) { ChatScreen(core: core, agentId: agent) }
         case .call(let core, let call): HostScoped(core: core) { CallScreen(core: core, id: call) }
+        case .artifact(let core, let id, let title):
+            HostScoped(core: core) { ArtifactScreen(core: core, id: id, initialTitle: title) }
         case .newChat(let core, let project, let launcher):
-            HostScoped(core: core) { NewChatScreen(core: core, project: project, launcher: launcher) }
+            NewChatScreen(core: core, project: project, launcher: launcher)
         case .pairing(let core): HostScoped(core: core) { PairingScreen(core: core) }
         case .hostSignIn: HostSignInScreen()
         case .deleteAccount: DeleteAccountScreen()

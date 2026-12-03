@@ -18,18 +18,30 @@
       "name": "browser_navigate",
       "row": {"verb": "open", "kind": "fetch", "icon": "globe", "target": ["{url}", "{go}"]},
       "method": "browser.navigate",
-      "description": "Go to a URL, back, forward or reload; waits for the page.",
+      "description": "Go to a URL, back, forward or reload.",
       "properties": {
+        "tabId": {
+          "type": "string",
+          "maxLength": 128
+        },
         "url": {
           "type": "string",
           "maxLength": 8192
         },
         "newTab": {
-          "description": "Open in a new tab, or your tab already on that site",
+          "description": "Open new tab instead of reusing",
           "type": "boolean"
         },
+        "background": {
+          "description": "Keep active tab",
+          "type": "boolean"
+        },
+        "profile": {
+          "description": "Profile slug",
+          "type": "string",
+          "maxLength": 64
+        },
         "go": {
-          "description": "Instead of url",
           "enum": [
             "back",
             "forward",
@@ -37,11 +49,9 @@
           ]
         },
         "hard": {
-          "description": "With go reload: skip the cache",
           "type": "boolean"
         },
         "waitFor": {
-          "description": "Condition to wait for after the load",
           "type": "object",
           "additionalProperties": false,
           "properties": {
@@ -94,10 +104,13 @@
       "name": "browser_state",
       "row": {"verb": "look", "kind": "read", "icon": "eye", "target": ["{selector}", "the page"]},
       "method": "browser.state",
-      "description": "Read the tab: url, title, numbered elements, text, tabs, downloads.",
+      "description": "Read tab elements, text, tabs, downloads.",
       "properties": {
+        "tabId": {
+          "type": "string",
+          "maxLength": 128
+        },
         "fullText": {
-          "description": "Up to 40 KB of text",
           "type": "boolean"
         },
         "selector": {
@@ -105,19 +118,16 @@
           "maxLength": 512
         },
         "around": {
-          "description": "Read text around this phrase, not from the top",
           "type": "string",
           "minLength": 1,
           "maxLength": 500
         },
         "chars": {
-          "description": "With around: how much, default 2000",
           "type": "integer",
           "minimum": 1,
           "maximum": 40000
         },
         "tail": {
-          "description": "Read only the last this many characters",
           "type": "integer",
           "minimum": 1,
           "maximum": 40000
@@ -131,8 +141,11 @@
       "method": "browser.find",
       "description": "Find elements by visible text or accessible name.",
       "properties": {
+        "tabId": {
+          "type": "string",
+          "maxLength": 128
+        },
         "query": {
-          "description": "Visible text or accessible name",
           "type": "string",
           "minLength": 1,
           "maxLength": 500
@@ -151,15 +164,17 @@
       "name": "browser_click",
       "row": {"verb": "click", "kind": "edit", "icon": "click", "target": ["“{text}”", "{selector}", "element {index}", "{x}, {y}"], "detail": ["{role}"]},
       "method": "browser.click",
-      "description": "Click an element by number, text, selector or point.",
+      "description": "Click by number, text, selector or point.",
       "properties": {
+        "tabId": {
+          "type": "string",
+          "maxLength": 128
+        },
         "index": {
-          "description": "Element number from state or find",
           "type": "integer",
           "minimum": 0
         },
         "text": {
-          "description": "Visible text or name, headings too",
           "type": "string",
           "minLength": 1,
           "maxLength": 500
@@ -208,15 +223,18 @@
       "name": "browser_type",
       "row": {"verb": "type", "kind": "edit", "icon": "text", "target": ["into {field}", "into {selector}", "into element {index}", "into the focused field"]},
       "method": "browser.type",
-      "description": "Type into a field, replacing it or at the caret.",
+      "description": "Type into a field or pick a <select> option.",
       "properties": {
+        "tabId": {
+          "type": "string",
+          "maxLength": 128
+        },
         "index": {
-          "description": "Field number; omit to type at the caret",
           "type": "integer",
           "minimum": 0
         },
         "field": {
-          "description": "Instead of index: the field's label, placeholder or name",
+          "description": "Field label, placeholder or name",
           "type": "string",
           "minLength": 1,
           "maxLength": 500
@@ -231,7 +249,6 @@
           "maxLength": 20000
         },
         "replace": {
-          "description": "Select the focused field's text first",
           "type": "boolean"
         },
         "submit": {
@@ -255,6 +272,10 @@
       "method": "browser.press",
       "description": "Press a key or chord, such as Meta+a.",
       "properties": {
+        "tabId": {
+          "type": "string",
+          "maxLength": 128
+        },
         "key": {
           "type": "string",
           "minLength": 1,
@@ -273,116 +294,33 @@
       ]
     },
     {
-      "name": "browser_act",
-      "row": {"verb": "act", "kind": "edit", "icon": "steps", "target": ["{steps}-step sequence"]},
-      "method": "browser.act",
-      "description": "Batch navigate, click, type, wait, read.",
+      "name": "browser_drive",
+      "alwaysLoad": true,
+      "row": {"verb": "drive", "kind": "edit", "icon": "steps", "target": ["{script}"]},
+      "method": "browser.drive",
+      "description": "Drive tabs with async JS (parallel).",
       "properties": {
-        "steps": {
-          "description": "Up to 20, run in order until one fails; add a wait after a step that loads a page",
-          "type": "array",
-          "minItems": 1,
-          "maxItems": 20,
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-              "action": {
-                "enum": ["navigate", "click", "type", "press", "wait", "find", "read"]
-              },
-              "url": {
-                "type": "string",
-                "maxLength": 8192
-              },
-              "go": {
-                "enum": ["back", "forward", "reload"]
-              },
-              "field": {
-                "description": "type: a field's label, placeholder or name",
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 500
-              },
-              "query": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 500
-              },
-              "textGone": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 500
-              },
-              "selectorGone": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 512
-              },
-              "urlGone": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 2048
-              },
-              "networkIdle": {
-                "type": "boolean"
-              },
-              "timeoutMs": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 60000
-              },
-              "index": {
-                "type": "integer",
-                "minimum": 0
-              },
-              "text": {
-                "type": "string",
-                "maxLength": 20000
-              },
-              "role": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 40
-              },
-              "selector": {
-                "description": "read: whose text to return; default the page",
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 512
-              },
-              "replace": {
-                "type": "boolean"
-              },
-              "expectLabel": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 500
-              },
-              "x": {
-                "type": "number",
-                "minimum": 0
-              },
-              "y": {
-                "type": "number",
-                "minimum": 0
-              },
-              "submit": {
-                "type": "boolean"
-              },
-              "key": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 24
-              }
-            },
-            "required": ["action"]
-          }
+        "script": {
+          "description": "Async JS with browser.*; return JSON",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40000
         },
-        "report": {
-          "enum": ["outcome", "changes", "full"]
+        "tabId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "timeoutMs": {
+          "description": "Default 45000",
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 115000
+        },
+        "background": {
+          "type": "boolean"
         }
       },
-      "required": ["steps"]
+      "required": ["script"]
     },
     {
       "name": "browser_drag",
@@ -390,6 +328,10 @@
       "method": "browser.drag",
       "description": "Drag from one element or point to another.",
       "properties": {
+        "tabId": {
+          "type": "string",
+          "maxLength": 128
+        },
         "fromIndex": {
           "type": "integer",
           "minimum": 0
@@ -430,6 +372,10 @@
       "method": "browser.upload",
       "description": "Give files to a file input.",
       "properties": {
+        "tabId": {
+          "type": "string",
+          "maxLength": 128
+        },
         "paths": {
           "description": "Absolute file paths",
           "type": "array",
@@ -442,7 +388,7 @@
           "maxItems": 20
         },
         "index": {
-          "description": "The file input, or the button opening a chooser",
+          "description": "File input or button opening chooser",
           "type": "integer",
           "minimum": 0
         },
@@ -476,14 +422,26 @@
       "name": "browser_dialog",
       "row": {"verb": "answer", "kind": "edit", "icon": "message", "target": ["“{text}”", "the dialog"]},
       "method": "browser.dialog",
-      "description": "Answer an alert, confirm or prompt.",
+      "description": "Answer a dialog or HTTP auth.",
       "properties": {
+        "tabId": {
+          "type": "string",
+          "maxLength": 128
+        },
         "accept": {
           "type": "boolean"
         },
         "text": {
           "type": "string",
           "maxLength": 2000
+        },
+        "username": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "password": {
+          "type": "string",
+          "maxLength": 500
         },
         "report": {
           "enum": [
@@ -501,8 +459,12 @@
       "name": "browser_viewport",
       "row": {"verb": "resize", "kind": "edit", "icon": "resize", "target": ["{width}×{height}", "{preset}"]},
       "method": "browser.viewport",
-      "description": "Set this tab's viewport size or preset.",
+      "description": "Set this tab's viewport.",
       "properties": {
+        "tabId": {
+          "type": "string",
+          "maxLength": 128
+        },
         "width": {
           "type": "integer",
           "minimum": 200,
@@ -524,8 +486,12 @@
       "name": "browser_scroll",
       "row": {"verb": "scroll", "kind": "read", "icon": "mouse", "target": ["to “{text}”", "to {selector}", "to element {index}", "to the {to}", "{deltaY}px"]},
       "method": "browser.scroll",
-      "description": "Scroll to an element, by deltaY, or to an end.",
+      "description": "Scroll to an element, deltaY or end.",
       "properties": {
+        "tabId": {
+          "type": "string",
+          "maxLength": 128
+        },
         "deltaY": {
           "description": "Pixels; negative scrolls up",
           "type": "number"
@@ -537,7 +503,7 @@
           ]
         },
         "index": {
-          "description": "Element to bring into view, or whose container deltaY and to scroll",
+          "description": "Element to show or scroll container",
           "type": "integer",
           "minimum": 0
         },
@@ -564,10 +530,14 @@
       "name": "browser_evaluate",
       "row": {"verb": "eval", "kind": "execute", "icon": "code", "target": ["{script}"]},
       "method": "browser.evaluate",
-      "description": "Run a script in the page; returns JSON.",
+      "description": "Eval one tab's DOM; browser_drive for flows.",
       "properties": {
+        "tabId": {
+          "type": "string",
+          "maxLength": 128
+        },
         "script": {
-          "description": "An expression, or statements ending in return; may await",
+          "description": "JS expression or body ending in return; may await",
           "type": "string",
           "minLength": 1,
           "maxLength": 20000
@@ -586,8 +556,12 @@
       "name": "browser_network",
       "row": {"verb": "network", "kind": "read", "icon": "network", "target": ["“{filter}”", "request {id}", "recent requests"], "detail": ["{method}"]},
       "method": "browser.network",
-      "description": "List page requests with status and body.",
+      "description": "Page requests with status and body.",
       "properties": {
+        "tabId": {
+          "type": "string",
+          "maxLength": 128
+        },
         "limit": {
           "type": "integer",
           "minimum": 1,
@@ -615,7 +589,7 @@
           "minimum": 1
         },
         "since": {
-          "description": "Only since the last page load",
+          "description": "Since the last page load",
           "type": "string",
           "enum": [
             "navigation"
@@ -628,8 +602,12 @@
       "name": "browser_console",
       "row": {"verb": "read", "kind": "read", "icon": "terminal", "target": ["the page console"]},
       "method": "browser.console",
-      "description": "List page console messages and errors.",
+      "description": "Page console messages and errors.",
       "properties": {
+        "tabId": {
+          "type": "string",
+          "maxLength": 128
+        },
         "limit": {
           "type": "integer",
           "minimum": 1,
@@ -648,6 +626,10 @@
       "answer": "screenshot",
       "description": "Capture the tab or the whole page.",
       "properties": {
+        "tabId": {
+          "type": "string",
+          "maxLength": 128
+        },
         "fullPage": {
           "description": "Whole page, up to 14,400 px and 30 s",
           "type": "boolean"
@@ -657,7 +639,7 @@
           "type": "boolean"
         },
         "index": {
-          "description": "Capture only this element; or text, role or selector",
+          "description": "Element, text, role or selector",
           "type": "integer",
           "minimum": 0
         },
@@ -685,6 +667,10 @@
       "method": "browser.annotate",
       "description": "Box an element or caption the page.",
       "properties": {
+        "tabId": {
+          "type": "string",
+          "maxLength": 128
+        },
         "index": {
           "description": "Element to box; or x and y",
           "type": "integer",
@@ -719,11 +705,15 @@
       "method": "browser.record",
       "description": "Record this tab to MP4, or stop.",
       "properties": {
+        "tabId": {
+          "type": "string",
+          "maxLength": 128
+        },
         "stop": {
           "type": "boolean"
         },
         "path": {
-          "description": "Absolute .mp4 path; default Movies/Sikemux",
+          "description": ".mp4 path; default Movies/Sikemux",
           "type": "string",
           "maxLength": 4096
         }
@@ -736,6 +726,10 @@
       "method": "browser.wait",
       "description": "Wait for text, a selector, a URL or quiet network.",
       "properties": {
+        "tabId": {
+          "type": "string",
+          "maxLength": 128
+        },
         "text": {
           "type": "string",
           "minLength": 1,
@@ -757,47 +751,39 @@
           "maxLength": 512
         },
         "url": {
-          "description": "Until the URL contains this",
           "type": "string",
           "minLength": 1,
           "maxLength": 2048
         },
         "urlGone": {
-          "description": "Until the URL no longer contains this",
           "type": "string",
           "minLength": 1,
           "maxLength": 2048
         },
         "networkIdle": {
-          "description": "Until no request for 500 ms",
           "type": "boolean"
         },
         "script": {
-          "description": "A page expression; until it is truthy",
           "type": "string",
           "minLength": 1,
           "maxLength": 20000
         },
         "stable": {
-          "description": "A selector; until its text holds for quietMs",
           "type": "string",
           "minLength": 1,
           "maxLength": 512
         },
         "quietMs": {
-          "description": "With stable; default 1000",
           "type": "integer",
           "minimum": 100,
           "maximum": 60000
         },
         "timeoutMs": {
-          "description": "Default 10000",
           "type": "integer",
           "minimum": 0,
           "maximum": 180000
         },
         "ms": {
-          "description": "Fixed pause; prefer a condition",
           "type": "integer",
           "minimum": 0,
           "maximum": 30000
@@ -813,28 +799,12 @@
       "required": []
     },
     {
-      "name": "browser_switch_tab",
-      "row": {"verb": "switch", "kind": "move", "icon": "tabs", "target": ["tab {tabId}"]},
-      "method": "browser.tab.switch",
-      "description": "Switch to one of your tabs.",
-      "properties": {
-        "tabId": {
-          "type": "string",
-          "maxLength": 128
-        }
-      },
-      "required": [
-        "tabId"
-      ]
-    },
-    {
       "name": "browser_close_tab",
       "row": {"verb": "close", "kind": "edit", "icon": "close", "target": ["tab {tabId}"]},
       "method": "browser.tab.close",
       "description": "Close one of your tabs.",
       "properties": {
         "tabId": {
-          "description": "Default the tab in front",
           "type": "string",
           "maxLength": 128
         }
@@ -970,6 +940,9 @@
           "type": "string",
           "maxLength": 2000
         },
+        "submit": {
+          "type": "boolean"
+        },
         "report": {
           "enum": [
             "changes",
@@ -1033,12 +1006,18 @@
     },
     {
       "name": "sim_screenshot",
-      "row": {"verb": "shot", "kind": "read", "icon": "camera", "target": ["the simulator"]},
+      "row": {"verb": "shot", "kind": "read", "icon": "camera", "target": ["{path}", "the simulator"]},
       "method": "sim.screenshot",
       "answer": "screenshot",
       "offered": "simulator",
-      "description": "Capture the attached simulator's screen at its size in points.",
-      "properties": {},
+      "description": "Capture the attached simulator's screen at its size in points, optionally saving to path.",
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      },
       "required": []
     },
     {
@@ -1120,6 +1099,23 @@
       },
       "required": [
         "path"
+      ]
+    },
+    {
+      "name": "sim_uninstall",
+      "row": {"verb": "remove", "kind": "execute", "icon": "close", "target": ["{bundleId}"]},
+      "method": "sim.uninstall",
+      "offered": "simulator",
+      "description": "Uninstall an app on the attached simulator by bundle id.",
+      "properties": {
+        "bundleId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        }
+      },
+      "required": [
+        "bundleId"
       ]
     },
     {
@@ -1255,9 +1251,34 @@
       "row": {"verb": "read", "kind": "read", "icon": "log-lines", "target": ["{process} logs", "the simulator log"]},
       "method": "sim.logs",
       "offered": "simulator",
-      "description": "Read the attached simulator's log by cursor and generation, all of it or one process's.",
+      "description": "Read the attached simulator's log by cursor, optionally filtered by process, level, tag, search or exclude.",
       "properties": {
         "process": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "level": {
+          "type": "string",
+          "enum": [
+            "verbose",
+            "debug",
+            "info",
+            "warn",
+            "error"
+          ]
+        },
+        "tag": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "search": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "exclude": {
           "type": "string",
           "minLength": 1,
           "maxLength": 200
@@ -1299,12 +1320,13 @@
       "offered": "setup",
       "row": {"verb": "check", "kind": "execute", "icon": "check", "target": ["the setup on fresh checkouts"]},
       "method": "setup.check",
-      "description": "Prove sikemux.json's setup on two fresh checkouts: steps, processes' ports, check, removal.",
+      "description": "Prove sikemux.json setup on two fresh checkouts.",
       "properties": {},
       "required": []
     },
     {
       "name": "process_start",
+      "alwaysLoad": true,
       "row": {"verb": "start", "kind": "execute", "icon": "run", "target": ["{processId}", "{label}", "{command}"], "detail": ["{command}"]},
       "method": "process.start",
       "description": "Start a sikemux.json process or a command.",
@@ -1314,7 +1336,7 @@
           "type": "string"
         },
         "command": {
-          "description": "Shell command, when no processId; never cd out of the project",
+          "description": "Shell command (in project only)",
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
@@ -1468,7 +1490,7 @@
         },
         "mod": {
           "type": "string",
-          "description": "With kind mod: its id, its folder's name"
+          "description": "With kind mod: its folder's name"
         },
         "line": {
           "type": "integer",
@@ -1558,7 +1580,7 @@
       "description": "Check a page before you show it.",
       "properties": {
         "path": {
-          "description": "Absolute path of your HTML",
+          "description": "Absolute HTML or .md path",
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
@@ -1569,13 +1591,16 @@
           "maximum": 1600
         },
         "script": {
-          "description": "Runs in the page with its theme, as browser_evaluate; returns its result",
+          "description": "Runs in page; returns result",
           "type": "string",
           "minLength": 1,
           "maxLength": 20000
         },
         "picture": {
           "description": "false leaves the picture out",
+          "type": "boolean"
+        },
+        "fullPage": {
           "type": "boolean"
         },
         "selector": {
@@ -1593,7 +1618,7 @@
       "description": "Open a page in a desk tab.",
       "properties": {
         "path": {
-          "description": "Absolute path of your HTML; with title",
+          "description": "Absolute HTML/.md path; with title",
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
@@ -1604,7 +1629,7 @@
           "maxLength": 120
         },
         "id": {
-          "description": "A kept page's id from page_list, instead of path and title",
+          "description": "page_list id, not path+title",
           "type": "string",
           "minLength": 32,
           "maxLength": 32
@@ -1624,11 +1649,29 @@
           "maxLength": 200
         },
         "allProjects": {
-          "description": "true lists every project's, not just this one's",
+          "description": "Every project's",
           "type": "boolean"
         }
       },
       "required": []
+    },
+    {
+      "name": "page_share",
+      "row": {"verb": "share", "kind": "edit", "icon": "share", "target": ["page {id}"]},
+      "method": "page.share",
+      "description": "Share or unshare a page.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "stop": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id"
+      ]
     },
     {
       "name": "events_wait",
@@ -1650,13 +1693,13 @@
           "type": "string"
         },
         "until": {
-          "description": "With executionId: exit, ready (its readyWhen) or text it prints",
+          "description": "With executionId: exit, ready, or output text",
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
         },
         "file": {
-          "description": "Wait on this absolute path; with no text, until it stops changing",
+          "description": "Absolute path to watch until stable or matching text",
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
@@ -1679,7 +1722,7 @@
       "name": "agent_list",
       "row": {"verb": "list", "kind": "read", "icon": "agents", "target": ["{models} models", "agents"]},
       "method": "agent.list",
-      "description": "List Sikemux agents.",
+      "description": "List agents and hosts.",
       "properties": {
         "allProjects": {
           "type": "boolean"
@@ -1697,6 +1740,7 @@
     },
     {
       "name": "agent_send",
+      "alwaysLoad": true,
       "row": {"verb": "message", "kind": "edit", "icon": "message", "target": ["{to}"], "detail": ["{text}"]},
       "method": "agent.send",
       "description": "Message a Sikemux agent.",
@@ -1707,7 +1751,7 @@
           "minimum": 1
         },
         "work": {
-          "description": "true: starts work the person asked for this turn; never for a question or remark",
+          "description": "true: starts work asked this turn; never for a question or remark",
           "type": "boolean"
         },
         "to": {
@@ -1756,7 +1800,7 @@
           "minimum": 1
         },
         "work": {
-          "description": "true: starts work the person asked for this turn; never for a question or remark",
+          "description": "true: starts work asked this turn; never for a question or remark",
           "type": "boolean"
         },
         "cli": {
@@ -1766,7 +1810,7 @@
           "maxLength": 64
         },
         "title": {
-          "description": "Task in a few words, e.g. Fix cart total",
+          "description": "Few words, e.g. Fix cart total",
           "type": "string",
           "minLength": 1,
           "maxLength": 80
@@ -1787,13 +1831,13 @@
           "maxLength": 32
         },
         "provider": {
-          "description": "A connected model provider to pay for it",
+          "description": "Connected model provider to pay",
           "type": "string",
           "minLength": 1,
           "maxLength": 64
         },
         "report": {
-          "description": "false: it does not report back",
+          "description": "false: no reports",
           "type": "boolean"
         },
         "mode": {
@@ -1830,13 +1874,13 @@
           "maxLength": 4096
         },
         "host": {
-          "description": "Linked host to run it on",
+          "description": "Host, auto, or os/arch",
           "type": "string",
           "minLength": 1,
           "maxLength": 200
         },
         "uncommitted": {
-          "description": "With host: carry uncommitted changes too",
+          "description": "With host: carry uncommitted work",
           "type": "boolean"
         }
       },
@@ -1852,7 +1896,7 @@
       "description": "Who broke CI, a test or a commit; how to reach them.",
       "properties": {
         "target": {
-          "description": "Commit, path or path:line, test name, CI run URL or id, or ci",
+          "description": "Commit, path[:line], test, CI URL/id, or ci",
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
@@ -1914,12 +1958,13 @@
     },
     {
       "name": "agent_read",
+      "alwaysLoad": true,
       "row": {"verb": "read", "kind": "read", "icon": "message", "target": ["{agent}"]},
       "method": "agent.read",
       "description": "Read what an agent said.",
       "properties": {
         "agent": {
-          "description": "Or a teammate's task from task_list, with a question about it",
+          "description": "Or teammate's task from task_list, with a question",
           "type": "string",
           "minLength": 1,
           "maxLength": 200
@@ -1983,7 +2028,28 @@
       "name": "agent_close",
       "row": {"verb": "close", "kind": "edit", "icon": "close", "target": ["{agents}"]},
       "method": "agent.close",
-      "description": "Close agents; lists refusals.",
+      "description": "Close agents.",
+      "properties": {
+        "agents": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        }
+      },
+      "required": [
+        "agents"
+      ]
+    },
+    {
+      "name": "agent_stop",
+      "row": {"verb": "stop", "kind": "edit", "icon": "stop", "target": ["{agents}"]},
+      "method": "agent.stop",
+      "description": "Stop your agents' turns now.",
       "properties": {
         "agents": {
           "type": "array",
@@ -2059,10 +2125,41 @@
       ]
     },
     {
+      "name": "sign_in",
+      "row": {"verb": "sign in", "kind": "think", "icon": "user", "target": ["{connectors}", "{harnesses}"]},
+      "method": "plugins.signin",
+      "description": "Show sign-in card for connectors or harnesses.",
+      "properties": {
+        "connectors": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {"type": "string", "minLength": 1, "maxLength": 80}
+        },
+        "harnesses": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {"type": "string", "minLength": 1, "maxLength": 80}
+        },
+        "host": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "why": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        }
+      },
+      "required": ["why"]
+    },
+    {
       "name": "ask",
       "row": {"verb": "ask", "kind": "think", "icon": "message", "target": ["{question}"]},
       "method": "agent.ask",
-      "description": "Ask your lead, else the person.",
+      "description": "Ask lead/person; no prose.",
       "properties": {
         "question": {"type": "string", "minLength": 1, "maxLength": 8192},
         "choices": {
@@ -2073,22 +2170,23 @@
             "additionalProperties": false,
             "properties": {
               "label": {"type": "string", "minLength": 1, "maxLength": 200},
-              "picture": {"description": "For a choice of look: its screenshot or mockup", "type": "string", "minLength": 1, "maxLength": 4096}
+              "picture": {"description": "Choice screenshot or mockup", "type": "string", "minLength": 1, "maxLength": 4096}
             },
             "required": ["label"]
           }
         },
-        "blocked": {"description": "Default true: end your turn and wait", "type": "boolean"},
-        "secret": {"description": "The answer is a password or token", "type": "boolean"},
-        "kind": {"description": "Why it is the person's; do: a task for them; look: finished work to see (leads)", "type": "string", "enum": ["production", "money", "taste", "access", "do", "look"]},
+        "blocked": {"description": "Default true: wait for answer", "type": "boolean"},
+        "secret": {"description": "Password or token", "type": "boolean"},
+        "kind": {"description": "Why: do=task for person; look=work to see (leads)", "type": "string", "enum": ["money", "taste", "access", "do", "look"]},
         "title": {"description": "2-4 words naming it", "type": "string", "minLength": 1, "maxLength": 30},
         "link": {"type": "object", "additionalProperties": false, "properties": {"label": {"type": "string", "maxLength": 80}, "url": {"type": "string", "minLength": 1, "maxLength": 2048}}, "required": ["url"]},
+        "tabId": {"description": "Browser tab to hand over (do)", "type": "string", "minLength": 1, "maxLength": 128},
         "pick": {"description": "The choice you recommend", "type": "string", "minLength": 1, "maxLength": 200},
         "about": {"description": "Agent whose work it is, when not yours", "type": "string", "minLength": 1, "maxLength": 200},
-        "page": {"description": "Id of a page you showed that pictures it", "type": "string", "minLength": 32, "maxLength": 32},
-        "pages": {"description": "Several such page ids, in order; on edit, the new list", "type": "array", "maxItems": 6, "items": {"type": "string", "minLength": 32, "maxLength": 32}},
-        "edit": {"description": "questionId, or title, of your open call: change it in place with the fields given", "type": "string", "minLength": 1, "maxLength": 64},
-        "withdraw": {"description": "With edit: take the call back, once the person answered in chat or it no longer stands", "type": "boolean"}
+        "page": {"description": "Page id picturing it", "type": "string", "minLength": 32, "maxLength": 32},
+        "pages": {"description": "Page ids in order; on edit, replaces list", "type": "array", "maxItems": 6, "items": {"type": "string", "minLength": 32, "maxLength": 32}},
+        "edit": {"description": "Open call's questionId to edit in place", "type": "string", "minLength": 1, "maxLength": 64},
+        "withdraw": {"description": "With edit: take the call back", "type": "boolean"}
       },
       "required": []
     },
@@ -2205,17 +2303,17 @@
           }
         },
         "parent": {
-          "description": "0 takes it out from under one",
+          "description": "0: none",
           "type": "integer",
           "minimum": 0
         },
         "asked": {
-          "description": "Instead of task: close what the person asked for, the number agent_send's task takes",
+          "description": "Instead of task: close the person's ask number",
           "type": "integer",
           "minimum": 1
         },
         "commit": {
-          "description": "With asked: the commit that did it; omit if it needed no change",
+          "description": "With asked: commit that did it; omit if unchanged",
           "type": "string",
           "minLength": 4,
           "maxLength": 64
@@ -2229,7 +2327,6 @@
       "method": "decision.keep",
       "description": "Keep project decisions.",
       "properties": {
-        "environments": { "type": "array", "items": { "type": "object" }, "description": "Instead: propose the project's, in order, with why; see the guide" },
         "decision": {
           "description": "The one to correct or retire; omit to record one",
           "type": "integer",
@@ -2251,6 +2348,13 @@
         "person": {
           "description": "The person chose it, in their answer that started this turn",
           "type": "boolean"
+        },
+        "pinned": {
+          "type": "boolean"
+        },
+        "supersedes": {
+          "type": "integer",
+          "minimum": 1
         }
       },
       "required": []
@@ -2323,9 +2427,19 @@
             "kind"
           ]
         },
-        "yours": {
-          "description": "Kept for the person on every project",
+        "scope": {
+          "type": "string",
+          "enum": [
+            "project",
+            "personal"
+          ]
+        },
+        "pinned": {
           "type": "boolean"
+        },
+        "supersedes": {
+          "type": "integer",
+          "minimum": 1
         }
       },
       "required": [
@@ -2373,7 +2487,7 @@
           }
         },
         "check": {
-          "description": "How Sikemux tests knowledge from now on",
+          "description": "How to test it from now on",
           "type": "object",
           "properties": {
             "kind": {
@@ -2404,6 +2518,13 @@
         "dropCheck": {
           "description": "Stop testing knowledge",
           "type": "boolean"
+        },
+        "pinned": {
+          "type": "boolean"
+        },
+        "supersedes": {
+          "type": "integer",
+          "minimum": 1
         }
       },
       "required": [
@@ -2415,99 +2536,126 @@
       "row": {"verb": "list", "kind": "read", "icon": "book", "target": ["what Sikemux keeps"]},
       "method": "memory.list",
       "description": "List what is kept.",
-      "properties": {},
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["rules", "knowledge", "decisions", "goal"]
+        },
+        "query": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "scope": {
+          "type": "string",
+          "enum": ["all", "project", "personal", "org"]
+        },
+        "pinned": {
+          "type": "boolean"
+        },
+        "about": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "includeSuperseded": {
+          "type": "boolean"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        }
+      },
       "required": []
     },
     {
       "name": "trigger_add",
+      "alwaysLoad": true,
       "row": {"verb": "trigger", "kind": "edit", "icon": "bolt", "target": ["{title}"], "detail": ["after CI on {ci}", "after Rundeck run {rundeck}", "for {process}", "for {agent}", "daily at {daily}"]},
       "method": "trigger.add",
       "description": "Prompt this chat later.",
       "properties": {
         "title": {
-          "description": "What it is for, shown to the person",
           "type": "string",
           "minLength": 1,
           "maxLength": 120
         },
         "prompt": {
-          "description": "What this chat is sent when it fires",
           "type": "string",
           "minLength": 1,
           "maxLength": 8192
         },
         "in": {
-          "description": "Seconds from now, once",
+          "description": "Seconds from now",
           "type": "integer",
           "minimum": 60
         },
         "at": {
-          "description": "Once, at a time with offset: 2026-10-28T09:30:00+05:30",
+          "description": "ISO time with offset",
           "type": "string",
           "maxLength": 64
         },
         "every": {
-          "description": "Seconds between firings",
+          "description": "Repeat interval (s)",
           "type": "integer",
           "minimum": 60
         },
         "daily": {
-          "description": "HH:MM on this host's clock, each day",
+          "description": "HH:MM local",
           "type": "string",
           "maxLength": 5
         },
         "board": {
-          "description": "Add a board card instead of prompting this chat",
+          "description": "File a board card",
           "type": "boolean"
         },
         "webhook": {
-          "description": "Fire on each request to an address it returns",
+          "description": "Create webhook URL",
           "type": "boolean"
         },
         "check": {
-          "description": "With every or daily: fire only when this command's output changed",
+          "description": "Fire on output diff",
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
         },
         "ci": {
-          "description": "Fire once CI ends on this commit, branch or run",
+          "description": "Commit, branch or run",
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
         },
         "rundeck": {
-          "description": "Fire once this Rundeck run ends: its execution id or address",
+          "description": "Execution id or URL",
           "type": "string"
         },
         "process": {
-          "description": "Fire once this executionId ends; it comes in process_start's result, so start first",
+          "description": "executionId",
           "type": "string"
         },
         "agent": {
-          "description": "Fire once this agent gets to until",
+          "description": "Target agent",
           "type": "string"
         },
         "mod": {
-          "description": "Fire when others add or change documents in this mod/collection",
+          "description": "mod/collection",
           "type": "string"
         },
         "where": {
-          "description": "With mod: top-level fields a document must equal",
+          "description": "mod field filter",
           "type": "object"
         },
         "until": {
-          "description": "process: text it prints, or ready. agent: done, needs_you, idle or any",
+          "description": "ready/done/needs_you/idle/any",
           "type": "string"
         },
         "timeout": {
-          "description": "Seconds to wait before firing anyway",
+          "description": "Max wait (s)",
           "type": "integer",
           "minimum": 60,
           "maximum": 86400
         },
         "weekdays": {
-          "description": "With daily; default every day",
+          "description": "With daily",
           "type": "array",
           "maxItems": 7,
           "items": {
@@ -2546,6 +2694,7 @@
     },
     {
       "name": "git_commit",
+      "alwaysLoad": true,
       "row": {"verb": "commit", "kind": "edit", "icon": "commit", "target": ["{message}"]},
       "method": "git.commit",
       "description": "Commit only the lines you wrote.",
@@ -2571,15 +2720,15 @@
           "type": "boolean"
         },
         "land": {
-          "description": "Own checkout: queue your commits for its base branch; a message says how it ended",
+          "description": "Own checkout: queue your commits for its base branch",
           "type": "boolean"
         },
         "push": {
-          "description": "Push when the person or project rules say to; own checkout without land: to its own branch",
+          "description": "Push per rules; own checkout without land: its branch",
           "type": "boolean"
         },
         "force": {
-          "description": "After a rebase: replace the pushed branch; never main or release/*",
+          "description": "Replace pushed branch after rebase (never main/release/*)",
           "type": "boolean"
         }
       },
@@ -2609,16 +2758,66 @@
           "type": "string"
         },
         "source": {
-          "description": "Folder path or git URL to install from",
+          "description": "Folder path or git URL",
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
         },
         "subfolder": {
-          "description": "The skill's folder in that repository",
+          "description": "Skill's folder in it",
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
+        }
+      },
+      "required": ["action"]
+    },
+    {
+      "name": "room",
+      "row": {"verb": "room", "kind": "edit", "icon": "board", "target": ["{action} {topic}", "{action} {query}", "{action}"]},
+      "method": "room.call",
+      "description": "Project rooms.",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": ["list", "post", "read", "search", "subscribe", "artifact"]
+        },
+        "topic": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 96
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 65536
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["note", "finding", "question", "claim", "handoff", "hold", "result"]
+        },
+        "mentions": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "files": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "reply_to": {
+          "type": "string"
+        },
+        "since": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "query": {
+          "type": "string"
+        },
+        "wake": {
+          "type": "boolean"
+        },
+        "artifact_id": {
+          "type": "string"
         }
       },
       "required": ["action"]
@@ -2638,7 +2837,7 @@
           "type": "boolean"
         },
         "previous": {
-          "description": "The errors of the app's last run, kept after it ended",
+          "description": "The last run's errors",
           "type": "boolean"
         }
       },
@@ -2678,6 +2877,138 @@
         }
       },
       "required": []
+    },
+    {
+      "name": "vault_list",
+      "row": {"verb": "list", "kind": "read", "icon": "search", "target": ["{category} in vault", "vault"]},
+      "method": "vault.list",
+      "description": "List Vault entries.",
+      "properties": {
+        "category": {
+          "type": "string",
+          "enum": ["details", "secrets", "payments", "documents"]
+        },
+        "query": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "domain": {
+          "type": "string",
+          "maxLength": 255
+        }
+      },
+      "required": []
+    },
+    {
+      "name": "vault_request",
+      "row": {"verb": "ask", "kind": "think", "icon": "message", "target": ["for {title}", "for {category}"]},
+      "method": "vault.request",
+      "description": "Request Vault card (no prose).",
+      "properties": {
+        "category": {
+          "type": "string",
+          "enum": ["details", "secrets", "payments", "documents"]
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "key": {"type": "string", "minLength": 1, "maxLength": 64},
+              "label": {"type": "string", "maxLength": 120},
+              "kind": {"type": "string", "maxLength": 32},
+              "required": {"type": "boolean"},
+              "sensitive": {"type": "boolean"},
+              "placeholder": {"type": "string", "maxLength": 160},
+              "value": {"type": "string", "maxLength": 1024}
+            },
+            "required": ["key"]
+          },
+          "maxItems": 20
+        },
+        "filePath": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "domain": {
+          "type": "string",
+          "maxLength": 255
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "waitMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 55000
+        }
+      },
+      "required": ["category", "title"]
+    },
+    {
+      "name": "vault_fill",
+      "row": {"verb": "fill", "kind": "edit", "icon": "text", "target": ["into {field}", "into {selector}", "into element {index}", "{ref}"]},
+      "method": "vault.fill",
+      "description": "Blind-fill Vault ref.",
+      "properties": {
+        "ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "tabId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "field": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "selector": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "replace": {
+          "type": "boolean"
+        },
+        "submit": {
+          "type": "boolean"
+        }
+      },
+      "required": ["ref"]
+    },
+    {
+      "name": "desktop_drive",
+      "row": {"verb": "drive", "kind": "edit", "icon": "steps", "target": ["{script}"]},
+      "method": "desktop.drive",
+      "answer": "image",
+      "description": "Drive desktop apps (JS).",
+      "properties": {
+        "script": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40000
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 60000
+        }
+      },
+      "required": ["script"]
     }
   ]
 }

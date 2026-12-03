@@ -18,7 +18,9 @@ struct PairedDevice: Codable, Hashable, Identifiable {
     var pairedAt: Double
     var name: String?
     var model: String?
+    var hostKind: HostKind?
     var channel: BuildChannel?
+    var version: String?
     /// The project the device screen is scoped to; absent shows them all.
     var project: String?
     /// The host's theme colours as last seen, so its screens open in them before it connects.
@@ -33,13 +35,9 @@ struct PairedDevice: Codable, Hashable, Identifiable {
 
     var channelLabel: String? { channel?.label }
 
-    enum Kind { case laptop, desktop, mini }
-
-    var kind: Kind {
-        guard let model else { return .laptop }
-        if model.localizedCaseInsensitiveContains("macbook") { return .laptop }
-        if model.localizedCaseInsensitiveContains("mini") { return .mini }
-        return .desktop
+    var kind: HostKind {
+        if let hostKind, hostKind != .unknown { return hostKind }
+        return .laptop
     }
 }
 

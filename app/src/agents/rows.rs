@@ -6,6 +6,7 @@ use sikemux_calls::workspace::PinnedParams;
 use sikemux_view::device::{DeviceView, RecentInfo};
 use sikemux_view::inbox::{AgentShown, RemoteAgent};
 use sikemux_view::layout::PaneKind;
+use sikemux_view::turn::TurnPhase;
 use sikemux_view::workspace::{AgentFace, PinnedChat, ProjectInfo};
 use sikemux_wire::protocol::{AgentGroup, AgentStatus};
 
@@ -14,7 +15,7 @@ use crate::hosts::Place;
 use crate::tabs::shows;
 use crate::workbench::Workbench;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct AgentRow {
     pub id: String,
     pub provider: String,
@@ -52,6 +53,10 @@ pub struct AgentRow {
     pub place: Place,
     /// That host answers now. One that does not leaves the row as it last said.
     pub reachable: bool,
+    /// When this host last heard from it or its host, in Unix milliseconds.
+    pub last_heard: Option<u64>,
+    /// Elevated or severe host pressure summary with heaviest agent culprit.
+    pub pressure_hint: Option<String>,
     /// It is out of the main list until then, in Unix milliseconds.
     pub snoozed_until: Option<u64>,
     /// When it was settled out of the main list.
@@ -131,6 +136,14 @@ impl Workbench {
         })
     }
 
+    /// Agent `id`'s mark as the rail draws it, else the mark of its CLI `cli`.
+    pub fn agent_mark(&self, id: &str, cli: &str, size: f32, cx: &App) -> AnyElement {
+        match self.agent_by_id(id) {
+            Some(row) => row.mark(size, cx),
+            None => crate::ui::mark(cli, size, cx),
+        }
+    }
+
     /// The project's agents on the host in front, in the order the core lists them.
     pub fn agents_of(&self, project: &str) -> Vec<AgentRow> {
         self.agents_at(&self.place(), project)
@@ -159,7 +172,19 @@ impl Workbench {
     /// Every agent the rail lists on any host this window holds, with its project's name, those
     /// of `agent`'s own project first: who `agent` can name with an @.
     pub fn nameable_by(&self, agent: &str) -> Vec<(String, AgentRow)> {
-        let own = self.agent_by_id(agent).map(|row| (row.place, row.project));
+        let own = self
+            .agent_by_id(agent)
+            .map(|row| (row.place, row.project))
+            .or_else(|| {
+                let key = self.rooms.key_of(agent)?;
+                let project = self
+                    .view_at(&key.place)?
+                    .workspace
+                    .projects
+                    .iter()
+                    .find(|project| project.path.to_string_lossy() == key.project)?;
+                Some((key.place.clone(), project.id.clone()))
+            });
         let holds_own = |folded: &Folded| {
             (folded.copies.iter())
                 .any(|copy| own.as_ref() == Some(&(copy.place.clone(), copy.project.clone())))
@@ -313,7 +338,7 @@ pub(crate) fn rows_of(view: &DeviceView) -> impl Iterator<Item = &AgentShown> {
 }
 
 /// Each host's ranked rows as one list: a lead keeps its workers after it, and the lists are
-/// taken by whose next row started first, as each core orders its own.
+/// taken by whose next team stands highest in urgency and recency.
 fn merged(lists: Vec<Vec<AgentRow>>) -> Vec<AgentRow> {
     let mut teams: Vec<std::collections::VecDeque<Vec<AgentRow>>> = (lists.into_iter())
         .map(|list| {
@@ -333,9 +358,14 @@ fn merged(lists: Vec<Vec<AgentRow>>) -> Vec<AgentRow> {
     let mut rows = Vec::new();
     loop {
         let next = (teams.iter().enumerate())
-            .filter_map(|(at, list)| Some((at, list.front()?.first()?)))
-            .min_by_key(|(at, head)| (head.started_at.unwrap_or(u64::MAX), *at))
-            .map(|(at, _)| at);
+            .filter_map(|(at, list)| {
+                let team = list.front()?;
+                let urgency = team.iter().map(AgentRow::urgency_rank).min().unwrap_or(3);
+                let activity = team.iter().map(AgentRow::activity_at).max().unwrap_or(0);
+                Some((at, urgency, activity))
+            })
+            .min_by_key(|&(at, urgency, activity)| (std::cmp::Reverse(activity), urgency, at))
+            .map(|(at, _, _)| at);
         let Some(at) = next else {
             return rows;
         };
@@ -378,6 +408,8 @@ fn agent_row(row: &AgentShown, place: &Place) -> Option<AgentRow> {
         lead: row.lead.clone(),
         place: place.clone(),
         reachable: true,
+        last_heard: None,
+        pressure_hint: None,
         snoozed_until: row.snoozed_until,
         settled_at: row.settled_at,
         turn: row.turn.clone(),
@@ -407,10 +439,48 @@ pub fn asked_place(
 pub fn worker(worker: &RemoteAgent) -> Option<AgentRow> {
     let mut row = agent_row(&worker.shown, &Place::Account(worker.host_id.clone()))?;
     row.reachable = worker.reachable;
+    row.last_heard = worker.last_heard;
+    row.pressure_hint = worker.pressure_hint.clone();
     Some(row)
 }
 
 impl AgentRow {
+    pub(crate) fn urgency_rank(&self) -> u8 {
+        if self.group == AgentGroup::Blocked
+            || matches!(
+                self.turn.as_ref().map(|turn| turn.state),
+                Some(TurnPhase::NeedsYou)
+            )
+        {
+            0
+        } else if self.group == AgentGroup::Working
+            || matches!(
+                self.turn.as_ref().map(|turn| turn.state),
+                Some(TurnPhase::Working | TurnPhase::Waiting)
+            )
+        {
+            1
+        } else if self.group == AgentGroup::Done
+            || matches!(
+                self.turn.as_ref(),
+                Some(turn)
+                    if (turn.state == TurnPhase::Done && !turn.seen)
+                        || turn.state == TurnPhase::Failed
+            )
+        {
+            2
+        } else {
+            3
+        }
+    }
+
+    pub(crate) fn activity_at(&self) -> u64 {
+        let turn_since = self.turn.as_ref().map_or(0, |turn| turn.since);
+        self.active_at
+            .max(turn_since)
+            .max(self.started_at.unwrap_or(0))
+    }
+
     /// The name drawn beside the title, which an untitled row already shows as its title.
     pub fn handle(&self) -> Option<&str> {
         self.name.as_deref().filter(|_| self.titled)

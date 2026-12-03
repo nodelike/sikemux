@@ -43,6 +43,8 @@ pub struct BoardAbove {
     /// Knowledge is picked by the words of `task`, a lead's own, when given, and
     /// of the agent's card.
     pub memory_brief: fn(&Core, &str, Option<&str>) -> Option<String>,
+    /// Records a project decision change so memory deltas and search indexes stay fresh.
+    pub memory_decision_changed: fn(&Core, &str, String),
     /// Hands an agent a note from the board about its cards, with a line for the app.
     pub messages_from_board: for<'a> fn(&'a Arc<Core>, String, String, String) -> Told<'a>,
     /// Hands an agent a trigger's note, reopening it when it has closed and waking it when it
@@ -77,6 +79,8 @@ pub struct BoardAbove {
     pub chief_card_closed: fn(&Core, &str, u64, &str, &str),
     /// The person reopened a card the board closed by itself.
     pub chief_card_reopened: fn(&Core, &str, u64),
+    /// A card the agent held closed, with whether the agent closed it itself.
+    pub task_closed: fn(&Core, &str, bool),
     /// What a chat says when it starts on its agent's own model because an org's key, named by
     /// the provider or routed model, may not run in the folder.
     pub org_moved: fn(&Core, &Path, Option<&str>, Option<&str>) -> Option<Value>,

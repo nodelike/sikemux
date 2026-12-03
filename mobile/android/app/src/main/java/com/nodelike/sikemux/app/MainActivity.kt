@@ -1,0 +1,115 @@
+package com.nodelike.sikemux.app
+
+import android.content.Intent
+import android.graphics.Color
+import android.os.Build
+import android.os.Bundle
+import android.view.WindowManager
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.lifecycleScope
+import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.haptics.Haptics
+import com.nodelike.sikemux.haptics.LocalHaptics
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
+
+class MainActivity : FragmentActivity() {
+    private val container: AppContainer
+        get() = (application as SikemuxApp).container
+
+    private val callSecretActive = MutableStateFlow(false)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        installSplashScreen()
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            window.frameRateBoostOnTouchEnabled = true
+            window.isFrameRatePowerSavingsBalanced = true
+        }
+        handleIncomingIntent(intent)
+        container.startUpdatesIfNeeded()
+        observeWindowSecurity()
+
+        setContent {
+            CompositionLocalProvider(LocalHaptics provides Haptics.current()) {
+                SikemuxTheme {
+                    RootScreen(
+                        container = container,
+                        activity = this@MainActivity,
+                        onCallSecure = { secret -> callSecretActive.value = secret },
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        container.setForegroundActivity(this)
+        container.providerSignIn.resumed()
+        if (!container.showcaseMode.value) {
+            container.lockStore.onAppForeground()
+            container.accountStore.foreground()
+            container.updateController.onForegroundResume()
+        }
+        container.hub.onAppForeground()
+    }
+
+    override fun onPause() {
+        container.clearForegroundActivity(this)
+        if (!container.showcaseMode.value) {
+            container.lockStore.onAppInactive()
+        }
+        super.onPause()
+    }
+
+    override fun onStop() {
+        if (!container.showcaseMode.value) {
+            container.lockStore.onAppBackground()
+            container.accountStore.background()
+        }
+        container.hub.onAppBackground()
+        super.onStop()
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        val showcase = ShowcaseHarness.parseIntent(this, intent)
+        if (showcase != null) {
+            container.enterShowcase(showcase)
+            return
+        }
+        val uri = intent?.data ?: return
+        if (container.providerSignIn.handBack(uri)) return
+        container.router.openUri(uri)
+    }
+
+    private fun observeWindowSecurity() {
+        lifecycleScope.launch {
+            combine(container.lockStore.state, callSecretActive) { lockState, secret ->
+                lockState.on || secret
+            }.collect { secure ->
+                if (secure) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
+        }
+    }
+}

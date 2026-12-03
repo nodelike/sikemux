@@ -12,8 +12,8 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Window,
 };
 use serde_json::{json, Value};
-use sikemux_pty::agent_detection::ManifestReloadReport;
-use sikemux_pty::agent_detection::ManifestSourceKind;
+use sikemux_view::detection::ManifestReloadReport;
+use sikemux_view::detection::ManifestSourceKind;
 use tokio::sync::oneshot;
 
 use crate::core::{Ask, Detection};
@@ -176,13 +176,14 @@ pub fn render(
         .manifests
         .as_ref()
         .map_or(&[][..], |report| report.manifests.as_slice());
+    let modal_surface = crate::see_through::overlay(t.surface, &t);
     let signal = |title: String, detail: String| {
         div()
             .flex()
             .flex_col()
             .gap(px(3.))
             .p(SPACE_2)
-            .bg(t.surface)
+            .bg(modal_surface)
             .text_size(crate::theme::ui_text(TEXT_3XS))
             .text_color(t.text_secondary)
             .child(
@@ -218,7 +219,7 @@ pub fn render(
                 .w_full()
                 .pb(SPACE_2)
                 .pt(px(3.))
-                .bg(t.surface)
+                .bg(modal_surface)
                 .child(kicker(t!("agent detection manifests"))),
         )
         .children(manifests.iter().map(|manifest| {
@@ -270,7 +271,7 @@ pub fn render(
         .flex()
         .flex_col()
         .overflow_hidden()
-        .bg(t.surface)
+        .bg(modal_surface)
         .border(crate::theme::border())
         .border_color(t.border)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

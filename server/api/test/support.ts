@@ -118,9 +118,12 @@ export function testApp(
     places: NO_PLACES,
     relayAccessToken: null,
     stash: null,
+    r2: null,
+    previews: null,
     hookHosts: new HookHosts(),
     presence: new Presence(),
     txtRecords: async () => [],
+    inviteMail: null,
     billing: {
       provider: new StandInProvider("https://api.sikemux.com"),
       live: false,

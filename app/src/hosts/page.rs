@@ -25,7 +25,7 @@ use sikemux_view::layout::{OpenTab, PaneKind};
 use crate::core::Target;
 use crate::hosts::Place;
 use crate::reads::Read;
-use crate::theme::{self, Tokens};
+use crate::theme::Tokens;
 use crate::ui;
 use crate::workbench::Workbench;
 
@@ -63,7 +63,7 @@ impl Page {
         });
         Self {
             chosen: None,
-            table: false,
+            table: true,
             needs_you: false,
             span: StatsSpan::Hour,
             search,
@@ -85,6 +85,17 @@ pub fn pane(
     _window: &Window,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
+    if bench.agent_setup.found.is_none() && !bench.agent_setup.checking {
+        let this = cx.entity();
+        cx.defer(move |cx| {
+            this.update(cx, |bench, cx| {
+                if bench.agent_setup.found.is_none() && !bench.agent_setup.checking {
+                    bench.agent_setup.checking = true;
+                    crate::agents::setup::read(bench, cx);
+                }
+            });
+        });
+    }
     let listed = model::hosts(bench);
     let chosen = chosen_key(bench, &listed);
     let host = listed
@@ -305,5 +316,5 @@ fn ink(t: &Tokens, share: f32) -> Hsla {
 
 /// `tint` washed over the card, as an alert's ground.
 fn wash(tint: Hsla, t: &Tokens, share: f32) -> Hsla {
-    theme::mix(tint, t.surface_raised, share).opacity(0.55)
+    crate::see_through::mix_on_tier(tint, t.surface_raised, share).opacity(0.55)
 }

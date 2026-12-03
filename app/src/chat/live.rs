@@ -2,6 +2,7 @@
 //! questions the agent waits on, its subagents at work, its background tasks,
 //! the messages waiting their turn, and those share viewers wrote.
 
+use crate::stash::Piece;
 use crate::ui::Clicks;
 use gpui_kit::base::Button as BaseButton;
 use gpui_kit::prelude::FluentBuilder;
@@ -12,10 +13,9 @@ use gpui_kit::{
 use sikemux_calls::call;
 use sikemux_calls::chat::QueuedParams;
 use sikemux_calls::share::GuestMessageParams;
-use sikemux_calls::triggers::TriggerParams;
 use sikemux_view::chat::{
-    AsyncTask, ChatTrigger, QueuedMessage, SubagentCard, SubagentState, TaskState, TriggerWhen,
-    WorkflowAgent, WorkflowAgentState,
+    AgentLetter, AsyncTask, ChatTrigger, QueuedMessage, SubagentCard, SubagentState, TaskState,
+    TriggerWhen, WorkflowAgent, WorkflowAgentState,
 };
 
 use super::tools::word;
@@ -82,7 +82,7 @@ impl Label {
                     if let Some(chat) = bench.chats.open.get_mut(&agent) {
                         chat.toggle_group(&key);
                     }
-                    cx.notify();
+                    bench.parts.redraw(&bench.parts.stage, cx);
                 }))
             })
             .when(self.folded, |label| label.child(self.icon))
@@ -218,7 +218,6 @@ fn elapsed(task: &AsyncTask) -> Option<String> {
 const RUNNING: &str = "dock";
 const QUEUED: &str = "queued";
 const GUESTS: &str = "guests";
-const TRIGGERS: &str = "triggers";
 const HANDOFF: &str = "handoff";
 
 /// A group of the dock: what its header says, on its own or within the line the folded dock
@@ -232,20 +231,20 @@ struct Group {
 
 /// The sheet tucked under the composer's top edge, holding all that sits on the composer, a
 /// hairline between each part: what the agent asks of the person, the messages waiting their
-/// turn, what is running for it, and its triggers. Each group folds on its own; once all are
-/// folded they share one line.
+/// turn, and what is running for it. Each group folds on its own; once all are folded they
+/// share one line.
 pub fn dock(
+    bench: &Workbench,
     agent: &AgentRow,
     chat: &Chat,
     asks: Vec<AnyElement>,
     cx: &mut Context<Workbench>,
 ) -> Option<AnyElement> {
-    let handoff = handoff(agent, chat, cx);
+    let handoff = handoff(bench, agent, chat, cx);
     let guests = guests(&agent.id, chat, cx);
-    let queued = queued(&agent.id, chat, cx);
+    let queued = queued(bench, &agent.id, chat, cx);
     let running = running(agent, chat, cx);
-    let triggers = triggers(&agent.id, chat, cx);
-    let groups: Vec<Group> = [handoff, guests, queued, running, triggers]
+    let groups: Vec<Group> = [handoff, guests, queued, running]
         .into_iter()
         .flatten()
         .collect();
@@ -316,7 +315,7 @@ pub fn dock(
         .bg(linear_gradient(
             180.,
             linear_color_stop(t.surface_composer, 0.),
-            linear_color_stop(t.surface_sunken, 1.),
+            linear_color_stop(t.surface, 1.),
         ))
         .children(ruled);
     Some(
@@ -409,7 +408,7 @@ fn header(
                     }),
                 }
             }
-            cx.notify();
+            bench.parts.redraw(&bench.parts.stage, cx);
         }))
         .children(words)
         .child(div().flex_1())
@@ -464,7 +463,7 @@ fn running(agent: &AgentRow, chat: &Chat, cx: &mut Context<Workbench>) -> Option
     )];
     if chat.groups_folded.contains(RUNNING) {
         let subagent = (!subagents.is_empty())
-            .then(|| kind_count(ui::mark(&agent.provider, 13.), subagents.len(), &t));
+            .then(|| kind_count(ui::mark(&agent.provider, 13., cx), subagents.len(), &t));
         let tasks = kinds.iter().map(|(kind, group)| {
             let icon = ui::icon(task_icon(kind), 12.)
                 .text_color(tints.task)
@@ -497,7 +496,7 @@ fn running(agent: &AgentRow, chat: &Chat, cx: &mut Context<Workbench>) -> Option
             rows.extend(
                 task.agents
                     .iter()
-                    .map(|worker| workflow_agent(agent, worker, &t, &tints)),
+                    .map(|worker| workflow_agent(agent, worker, &t, &tints, cx)),
             );
         }
     }
@@ -571,7 +570,7 @@ fn stop_all(
 fn work_row(
     t: &Tokens,
     mark: AnyElement,
-    name: String,
+    name: impl IntoElement,
     detail: Option<(AnyElement, bool)>,
     meta: Option<String>,
     end: Option<AnyElement>,
@@ -588,10 +587,13 @@ fn work_row(
         .hover(|row| row.bg(t.surface_hover))
         .child(div().flex_none().flex().child(mark))
         .child(
-            ui::text(name, TEXT_XS_H, FontWeight::MEDIUM)
+            div()
+                .text_size(theme::ui_text(TEXT_XS_H))
+                .font_weight(FontWeight::MEDIUM)
                 .min_w_0()
                 .truncate()
                 .text_color(t.text_primary)
+                .child(name)
                 .map(|name| match detail.is_some() {
                     true => name.flex_shrink(1.).max_w(gpui_kit::relative(0.5)),
                     false => name.flex_1(),
@@ -642,7 +644,7 @@ fn subagent_row(
         let stopping = chat.stopping.contains(&card.session_id);
         stop(&agent.id, &card.session_id, &card.name, stopping, t, cx)
     });
-    subagent_line(card, &agent.provider, stop, t).into_any_element()
+    subagent_line(card, &agent.provider, stop, t, cx).into_any_element()
 }
 
 /// A subagent's row, drawn alike in the transcript and the dock: its name, what it is doing
@@ -652,6 +654,7 @@ pub(super) fn subagent_line(
     provider: &str,
     after: Option<AnyElement>,
     t: &Tokens,
+    cx: &gpui_kit::App,
 ) -> Div {
     let running = card.state == SubagentState::Running;
     let detail = match &card.last_tool {
@@ -697,7 +700,7 @@ pub(super) fn subagent_line(
         .into_any_element();
     work_row(
         t,
-        ui::mark(provider, 13.),
+        ui::mark(provider, 13., cx),
         card.name.clone(),
         Some((detail, false)),
         cost([model, tokens(card.tokens), calls]),
@@ -810,6 +813,7 @@ fn workflow_agent(
     worker: &WorkflowAgent,
     t: &Tokens,
     tints: &Tints,
+    cx: &gpui_kit::App,
 ) -> AnyElement {
     let detail = match worker.state {
         WorkflowAgentState::Failed => worker.error.clone().or(worker.phase.clone()),
@@ -840,7 +844,7 @@ fn workflow_agent(
     );
     let mark = div()
         .when(quiet, |mark| mark.opacity(0.6))
-        .child(ui::mark(&agent.provider, 13.))
+        .child(ui::mark(&agent.provider, 13., cx))
         .into_any_element();
     work_row(
         t,
@@ -869,13 +873,53 @@ fn queued_label(message: &QueuedMessage) -> String {
         .join(", ")
 }
 
-fn agent_label(provider: &str) -> &str {
-    sikemux_agents::agent_catalog::agent(provider).map_or(provider, |agent| agent.label)
+/// A queued message's one line, what it names drawn as the pills it was written with.
+fn queued_words(
+    bench: &Workbench,
+    message: &QueuedMessage,
+    agents: &[(String, String)],
+    cx: &gpui_kit::App,
+) -> AnyElement {
+    let line = one_line(&queued_label(message));
+    let named = super::attach::named(&message.text, &message.paths, &message.context, agents);
+    let mut words = div()
+        .flex()
+        .items_center()
+        .min_w_0()
+        .overflow_hidden()
+        .gap(SPACE_1);
+    let mut run = Vec::new();
+    for piece in crate::stash::pieces(&line, &named, &[]) {
+        match piece {
+            Piece::Word(word) => run.push(word),
+            Piece::Pill { id, label, .. } => {
+                if !run.is_empty() {
+                    words = words.child(std::mem::take(&mut run).join(" "));
+                }
+                let pill = super::attach::pill(&id, &label, None, bench, cx);
+                words = words.child(
+                    pill.flex_none()
+                        .h(px(18.))
+                        .text_size(theme::ui_text(TEXT_2XS)),
+                );
+            }
+        }
+    }
+    if !run.is_empty() {
+        let rest = div().min_w_0().flex_1().truncate().child(run.join(" "));
+        words = words.child(rest);
+    }
+    words.into_any_element()
 }
 
 /// What the chat's next message hands to the agent that took it over, or that starts it as a
 /// fork, with a button to send it without.
-fn handoff(agent: &AgentRow, chat: &Chat, cx: &mut Context<Workbench>) -> Option<Group> {
+fn handoff(
+    bench: &Workbench,
+    agent: &AgentRow,
+    chat: &Chat,
+    cx: &mut Context<Workbench>,
+) -> Option<Group> {
     let handoff = chat.state.as_ref()?.handoff.as_ref()?;
     let t = Tokens::get(cx).clone();
     let mut said = Vec::new();
@@ -897,23 +941,23 @@ fn handoff(agent: &AgentRow, chat: &Chat, cx: &mut Context<Workbench>) -> Option
     ));
     let lead = match handoff.forked_from {
         Some(_) => t!(
-            "Forked from a {agent} chat",
-            agent = agent_label(&handoff.from)
+            "Forked from a chat with {agent}",
+            agent = bench.reads.catalog.label(&handoff.from)
         ),
         None => t!(
             "Hands over to {agent}",
-            agent = agent_label(&agent.provider)
+            agent = bench.reads.catalog.label(&agent.provider)
         ),
     };
     let marks = div()
         .flex()
         .items_center()
         .gap(SPACE_1)
-        .child(ui::mark(&handoff.from, 12.))
+        .child(ui::mark(&handoff.from, 12., cx))
         .when(handoff.forked_from.is_none(), |marks| {
             marks
                 .child(div().text_color(t.text_disabled).child("→"))
-                .child(ui::mark(&agent.provider, 12.))
+                .child(ui::mark(&agent.provider, 12., cx))
         })
         .into_any_element();
     let words = vec![
@@ -950,11 +994,17 @@ fn handoff(agent: &AgentRow, chat: &Chat, cx: &mut Context<Workbench>) -> Option
 }
 
 /// Messages the person sent while a turn runs, waiting for it to end; while it
-/// takes words mid-turn, each can go into it now, or all at once.
-fn queued(agent: &str, chat: &Chat, cx: &mut Context<Workbench>) -> Option<Group> {
+/// takes words mid-turn, each can go into it now, or all at once. Under them, what other agents
+/// sent that waits for the agent's next turn.
+fn queued(
+    bench: &Workbench,
+    agent: &str,
+    chat: &Chat,
+    cx: &mut Context<Workbench>,
+) -> Option<Group> {
     let head = chat.state.as_ref()?;
     let waiting = &head.queued;
-    if waiting.is_empty() {
+    if waiting.is_empty() && head.mail.is_empty() {
         return None;
     }
     let t = Tokens::get(cx).clone();
@@ -990,10 +1040,11 @@ fn queued(agent: &str, chat: &Chat, cx: &mut Context<Workbench>) -> Option<Group
         .into_any_element();
     let words = vec![counted(
         arrow,
-        t!("{count} queued", count = waiting.len()),
+        t!("{count} queued", count = waiting.len() + head.mail.len()),
         &t,
     )];
-    let rows: Vec<AnyElement> = waiting
+    let named = super::attach::named_agents(bench, agent);
+    let mut rows: Vec<AnyElement> = waiting
         .iter()
         .map(|message| {
             let steer_one = steerable.then(|| {
@@ -1037,7 +1088,7 @@ fn queued(agent: &str, chat: &Chat, cx: &mut Context<Workbench>) -> Option<Group
             work_row(
                 &t,
                 mark,
-                one_line(&queued_label(message)),
+                queued_words(bench, message, &named, cx),
                 None,
                 None,
                 Some(end),
@@ -1045,12 +1096,35 @@ fn queued(agent: &str, chat: &Chat, cx: &mut Context<Workbench>) -> Option<Group
             .into_any_element()
         })
         .collect();
+    rows.extend(
+        head.mail
+            .iter()
+            .map(|letter| mail_row(bench, letter, &t, cx)),
+    );
     Some(Group {
         key: QUEUED,
         words,
         action,
         rows,
     })
+}
+
+/// A message another agent sent, or a trigger's prompt, waiting for the agent's next turn.
+fn mail_row(bench: &Workbench, letter: &AgentLetter, t: &Tokens, cx: &gpui_kit::App) -> AnyElement {
+    let (mark, sender) = match &letter.trigger {
+        Some(trigger) => (
+            ui::icon(Icon::Timer, 12.)
+                .text_color(t.text_tertiary)
+                .into_any_element(),
+            trigger.title.clone(),
+        ),
+        None => (
+            bench.agent_mark(&letter.agent_id, &letter.cli, 13., cx),
+            format!("@{}", letter.name.trim_start_matches('@')),
+        ),
+    };
+    let said = div().child(one_line(&letter.text)).into_any_element();
+    work_row(t, mark, sender, Some((said, false)), None, None).into_any_element()
 }
 
 /// A small button of the dock, washed in `tint`.
@@ -1170,7 +1244,7 @@ const WEEKDAYS: [&str; 7] = [
 ];
 
 /// How often a trigger fires, in a few words; none for one that fires once.
-fn repeats(when: &TriggerWhen) -> Option<String> {
+pub(crate) fn repeats(when: &TriggerWhen) -> Option<String> {
     match when {
         TriggerWhen::Once { .. }
         | TriggerWhen::Webhook { .. }
@@ -1213,66 +1287,6 @@ pub(crate) fn fires(trigger: &ChatTrigger) -> String {
         Some(repeats) => t!("{repeats} · next {next}", repeats = repeats, next = next),
         None => next,
     }
-}
-
-/// The triggers the agent set on its chat, each with when it next sends the chat its
-/// prompt, which the person can remove.
-fn triggers(agent: &str, chat: &Chat, cx: &mut Context<Workbench>) -> Option<Group> {
-    let set = &chat.state.as_ref()?.triggers;
-    if set.is_empty() {
-        return None;
-    }
-    let t = Tokens::get(cx).clone();
-    let clock = |size: f32| {
-        ui::icon(Icon::Timer, size)
-            .text_color(t.warn)
-            .into_any_element()
-    };
-    let words = vec![counted(
-        clock(11.),
-        match set.len() {
-            1 => t!("1 trigger").to_owned(),
-            count => t!("{count} triggers", count = count),
-        },
-        &t,
-    )];
-    let rows: Vec<AnyElement> = set
-        .iter()
-        .map(|trigger| {
-            let (agent, id) = (agent.to_owned(), trigger.id);
-            let (copy, remove) = trigger_buttons(
-                trigger,
-                &t,
-                cx.listener(move |bench, _, _, _| {
-                    bench
-                        .chat_target(&agent)
-                        .call_typed::<call::RemoveTrigger>(TriggerParams { trigger: id });
-                }),
-            );
-            let end = div()
-                .flex()
-                .items_center()
-                .gap(SPACE_1H)
-                .children(copy)
-                .child(remove)
-                .into_any_element();
-            work_row(
-                &t,
-                clock(12.),
-                trigger.title.clone(),
-                None,
-                Some(fires(trigger)),
-                Some(end),
-            )
-            .into_any_element()
-        })
-        .collect();
-    Some(Group {
-        key: TRIGGERS,
-        words,
-        action: None,
-        rows,
-    })
 }
 
 /// A trigger's buttons: one that copies a webhook's address, and one that removes it.

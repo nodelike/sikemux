@@ -47,25 +47,23 @@ fn main() {
         let behind = std::env::var_os(sikemux_process::vars::LAUNCH_BEHIND).is_some();
         #[cfg(feature = "drive")]
         let behind = behind || sikemux_gpui::drive::stays_behind();
-        let bounds = Bounds::centered(None, size(px(WINDOW_SIZE.0), px(WINDOW_SIZE.1)), cx);
+        let bounds = initial_window_bounds(cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(860.), px(540.))),
             titlebar: Some(TitlebarOptions {
                 title: Some("Sikemux".into()),
-                appears_transparent: cfg!(target_os = "macos"),
+                appears_transparent: cfg!(any(target_os = "macos", target_os = "windows")),
                 traffic_light_position: cfg!(target_os = "macos").then(window_buttons_at),
             }),
             window_decorations: Some(WindowDecorations::Server),
+            app_owns_titlebar_drag: true,
             app_id: Some(core::IDENTIFIER.into()),
             focus: !behind,
             ..Default::default()
         };
         #[expect(clippy::expect_used, reason = "the app cannot run without its window")]
         let (window, bench) = gpui_kit::open_window(options, cx, |window, cx| {
-            if let Err(error) = window.enable_scene_overlay() {
-                eprintln!("sikemux: pages will cover menus, with no overlay plane: {error}");
-            }
             cx.new(|cx| workbench::Workbench::new(link, window, cx))
         })
         .expect("window opens");
@@ -83,7 +81,11 @@ fn main() {
                 ("open the window", linked, std::time::SystemTime::now()),
             ],
         );
-        cx.on_app_quit(|_| async { crash_reports::stop() }).detach();
+        cx.on_app_quit(|_| async {
+            sikemux_gpui::clear_saved_clip();
+            crash_reports::stop()
+        })
+        .detach();
         sikemux_gpui::follow_opened(bench.clone(), opened, cx);
         #[cfg(feature = "drive")]
         sikemux_gpui::drive::listen(window, bench, cx);
@@ -102,6 +104,30 @@ fn x11_session() -> gpui_kit::GraphicalEnvironment {
         session.wayland_display = None;
     }
     session
+}
+
+fn initial_window_bounds(cx: &gpui_kit::App) -> Bounds<gpui_kit::Pixels> {
+    let desired = size(px(WINDOW_SIZE.0), px(WINDOW_SIZE.1));
+    let desired = if cfg!(target_os = "macos") {
+        desired
+    } else {
+        cx.primary_display().map_or(desired, |display| {
+            // Reserve room for window borders (and Linux server-side titlebars) so GPUI's
+            // client-to-window expansion does not push the top above y = 0 on small or 150% DPI displays.
+            let frame = if cfg!(target_os = "windows") {
+                size(px(24.), px(16.))
+            } else {
+                size(px(24.), px(48.))
+            };
+            let visible = display.visible_bounds().size;
+            let max_client = size(
+                (visible.width - frame.width).max(px(1.)),
+                (visible.height - frame.height).max(px(1.)),
+            );
+            desired.min(&max_client)
+        })
+    };
+    Bounds::centered(None, desired, cx)
 }
 
 /// Windows' Run entry starts the app, not the core, so a console window does not open at

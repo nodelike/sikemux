@@ -21,6 +21,9 @@ const PAGE = 50;
 /** The audit actions the org's log shows, by the name the log gives each. */
 const SHOWN: Record<string, OrgAuditAction> = {
   "org.created": "created",
+  "org.renamed": "renamed",
+  "org.logo_changed": "logo_changed",
+  "org.logo_removed": "logo_removed",
   "org.joined": "joined",
   "org.left": "left",
   "org.member_removed": "removed",
@@ -40,7 +43,7 @@ const SHOWN: Record<string, OrgAuditAction> = {
   "org.policy_changed": "policy_changed",
   "org.seat_moved": "seat_moved",
   "org_vault.created": "vault_created",
-  "org_vault.key_added": "vault_host_added",
+  "org_vault.host_let_in": "vault_host_added",
   "org_vault.rotated": "vault_rotated",
   "org_vault.entry_written": "vault_entry_written",
   "org_vault.entry_removed": "vault_entry_removed",
@@ -79,9 +82,9 @@ const doerOf = (row: Selectable<Tables["audit"]>) =>
       ? row.user_id
       : null;
 
-/** Who it happened to: the member whose computer was given the vault's key, or the row's person. */
+/** Who it happened to: the member whose computer was let into the vault, or the row's person. */
 const subjectOf = (row: Selectable<Tables["audit"]>) =>
-  row.action === "org_vault.key_added"
+  row.action === "org_vault.host_let_in"
     ? (text((row.detail as Record<string, unknown>).member) ?? null)
     : row.user_id;
 
@@ -100,6 +103,7 @@ function entryBody(
     from: role(detail.from),
     to: role(detail.to),
     team: text(detail.team),
+    name: text(detail.name),
     previousName: text(detail.previousName),
     domain: text(detail.domain),
     entryKind: row.action.startsWith("org_vault.entry_")

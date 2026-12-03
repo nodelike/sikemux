@@ -14,26 +14,37 @@ struct ChiefRow: View {
     /// Agents of several projects share the list, so the row names its project at its end.
     let mixed: Bool
     let now: Date
+    /// The fold key and team count, when agents hang under this chief.
+    var foldId: String?
+    var foldCount: Int?
+    /// A hidden agent inside this folded team needs the person.
+    var teamNeedsYou = false
     @State private var opening = false
     @State private var refused: String?
     /// The row is on screen, so the chat it asked for may open over it.
     @State private var here = false
 
     var body: some View {
+        Group {
+            if let foldId, let foldCount {
+                row { TreeFold(agentId: foldId, count: foldCount) }
+            } else {
+                row { EmptyView() }
+            }
+        }
+        .onAppear { here = true }
+        .onDisappear { here = false }
+    }
+
+    private func row<After: View>(@ViewBuilder after: () -> After) -> some View {
         let away = project.chiefHome?.awaySince
-        Row(
-            title: CallWords.chief, host: homeTag, aside: CallWords.chiefRole,
+        return Row(
+            title: CallWords.chief, host: homeTag, hostIcon: homeKind.icon, aside: mixed ? project.name : nil,
             detail: refused ?? away.map { CallWords.outOfReach(ChatWords.clock($0, now: now)) },
             onPress: open,
             mark: { AskerMark(agentId: shown?.agentId ?? "", provider: shown?.cli ?? "", chief: true) },
             end: {
-                HStack(spacing: 8) {
-                    if mixed {
-                        HStack(spacing: 4) {
-                            IconView(icon: Icons.folder, size: 11).foregroundStyle(palette.live)
-                            Text(project.name).font(Theme.ui(12)).foregroundStyle(palette.tertiary).lineLimit(1)
-                        }
-                    }
+                HStack(spacing: 6) {
                     if opening {
                         Working()
                     } else if away != nil && Hub.shared.device(core)?.access == .full {
@@ -44,14 +55,22 @@ struct ChiefRow: View {
                             .padding(.horizontal, 10)
                             .frame(height: 28)
                             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.borderStrong))
-                    } else if let shown {
-                        TurnMark(turn: shown.turn, now: now)
+                    } else {
+                        if teamNeedsYou && shown?.turn?.state != .needsYou {
+                            NeedsYou()
+                        }
+                        if let shown {
+                            TurnMark(turn: shown.turn, now: now)
+                        }
                     }
                 }
-            }
+            },
+            after: after
         )
-        .onAppear { here = true }
-        .onDisappear { here = false }
+    }
+
+    private var homeKind: HostKind {
+        project.chiefHome.flatMap { Hub.shared.device($0.host)?.kind } ?? .laptop
     }
 
     private var homeTag: String? {

@@ -26,9 +26,13 @@ const MOST_JOBS_WITH_OPTIONS: usize = 40;
 const CLOSEST_NAMES: usize = 5;
 
 pub fn path_of(detail: &JobDetail) -> String {
-    match detail.group.as_deref() {
-        Some(group) if !group.is_empty() => format!("{group}/{}", detail.name),
-        _ => detail.name.clone(),
+    path_in(detail.group.as_deref(), &detail.name)
+}
+
+pub fn path_in(group: Option<&str>, name: &str) -> String {
+    match group {
+        Some(group) if !group.is_empty() => format!("{group}/{name}"),
+        _ => name.to_owned(),
     }
 }
 
@@ -419,8 +423,6 @@ pub struct RunAsk {
     #[serde(default)]
     options: HashMap<String, String>,
     wait: Option<bool>,
-    #[serde(default)]
-    production: bool,
 }
 
 fn check_options(detail: &JobDetail, given: &HashMap<String, String>) -> RundeckResult<()> {
@@ -468,36 +470,9 @@ fn check_options(detail: &JobDetail, given: &HashMap<String, String>) -> Rundeck
     Ok(())
 }
 
-/// Where a job asked to run lands, read as the run itself reads it.
-#[derive(Serialize)]
-pub struct Place {
-    path: String,
-    production: bool,
-}
-
-pub async fn place(session: &Session, ask: RunAsk, prod_envs: &[String]) -> RundeckResult<Place> {
-    let detail = resolve(session, &ask.job, ask.project.as_deref()).await?;
-    Ok(Place {
-        production: crate::shape::is_production(
-            &detail.project,
-            detail.group.as_deref(),
-            prod_envs,
-        ),
-        path: path_of(&detail),
-    })
-}
-
-pub async fn run(session: &Session, ask: RunAsk, prod_envs: &[String]) -> RundeckResult<Outcome> {
+pub async fn run(session: &Session, ask: RunAsk) -> RundeckResult<Outcome> {
     let deadline = Instant::now() + WAIT_LIMIT;
     let detail = resolve(session, &ask.job, ask.project.as_deref()).await?;
-    if crate::shape::is_production(&detail.project, detail.group.as_deref(), prod_envs)
-        && !ask.production
-    {
-        return Err(RundeckError::BadArg(format!(
-            "{} runs in production. Ask the person first, and call again with production: true once they agree.",
-            path_of(&detail)
-        )));
-    }
     check_options(&detail, &ask.options)?;
     let started = executions::run(
         session,

@@ -26,6 +26,7 @@ pub mod side;
 mod start;
 pub mod switch;
 use crate::server::chat_state::ChatParts;
+use crate::server::workspace::ModelPick;
 use crate::server::workspace_state::WorkspaceParts;
 use sikemux_drivers::server::chat::states;
 mod turn;
@@ -38,7 +39,7 @@ use sikemux_fold::update::{notice, turn_answer};
 use sikemux_fold::UpdateKind;
 use sikemux_view::chat::{FailureKind, StopReason};
 use sikemux_view::questions::QuestionChoice;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -67,6 +68,8 @@ use super::model_proxy::{Grant as ModelGrant, KeptGrant};
 use super::{Core, CoreError, CoreResult};
 use feed::{Feed, FeedState, Standing};
 use kept::{Keeper, KeptAgent, KeptChat};
+#[cfg(any(test, feature = "testing"))]
+pub use native::complete_turn_for_test;
 pub use native::kill_and_reap;
 pub use native::terminal_cache_env;
 use native::Begin;
@@ -75,7 +78,7 @@ use sikemux_process::clock::epoch_ms;
 use turn::{Turn, TurnProgress};
 
 pub use actions::*;
-pub use offers::{models_of, read_models, tell_update, AgentModelsParams};
+pub use offers::{ask_offers, models_of, read_models, tell_update, AgentModelsParams};
 pub use registry::Chats;
 pub use start::*;
 
@@ -253,6 +256,8 @@ pub enum ChatCommand {
     DiscardFailed,
     /// Compacts the agent's session between turns, with nothing in the chat to show for it.
     Compact,
+    /// Asks the agent what the person sends next.
+    Suggest,
     /// Asks the agent's session for a handoff note between turns, while its cache is warm, for
     /// the fresh session that may replace it.
     TakeHandoff,
@@ -405,11 +410,45 @@ pub struct Chat {
     /// compacts more eagerly when idle.
     chief: AtomicBool,
     pub rotation: rotation::State,
+    streamed_at: AtomicU64,
+    seen_mem_rev: AtomicU64,
+    open_tools: Mutex<HashSet<String>>,
 }
 
 impl Chat {
     pub fn agent_id(&self) -> &str {
         &self.launch.agent_id
+    }
+
+    pub fn streamed_at(&self) -> Option<u64> {
+        let at = self.streamed_at.load(Ordering::Relaxed);
+        (at > 0).then_some(at)
+    }
+
+    pub fn has_open_tools(&self) -> bool {
+        !self.open_tools.locked().is_empty()
+    }
+
+    fn note_streamed(&self) {
+        self.streamed_at
+            .store(sikemux_process::clock::epoch_ms(), Ordering::Relaxed);
+    }
+
+    fn note_tool_state(&self, payload: &Value, started: bool) {
+        let update = &payload["update"];
+        let Some(id) = update.get("toolCallId").and_then(Value::as_str) else {
+            return;
+        };
+        let ended = matches!(
+            update.get("status").and_then(Value::as_str),
+            Some("completed" | "failed" | "cancelled" | "error")
+        );
+        let mut open = self.open_tools.locked();
+        if ended {
+            open.remove(id);
+        } else if started {
+            open.insert(id.to_owned());
+        }
     }
 
     /// Its agent's session hands over to fresh sessions and compacts more eagerly when idle: a
@@ -426,6 +465,18 @@ impl Chat {
     /// What Sikemux keeps for the project, as the chat began.
     pub fn brief(&self) -> Option<String> {
         self.brief.locked().clone()
+    }
+
+    pub fn set_brief(&self, brief: Option<String>) {
+        *self.brief.locked() = brief;
+    }
+
+    pub fn seen_mem_rev(&self) -> u64 {
+        self.seen_mem_rev.load(Ordering::Acquire)
+    }
+
+    pub fn set_seen_mem_rev(&self, rev: u64) {
+        self.seen_mem_rev.store(rev, Ordering::Release);
     }
 
     pub fn keep_task(&self, task: &str) {
@@ -503,7 +554,18 @@ impl Chat {
             return;
         }
         match UpdateKind::within(&payload) {
-            Some(UpdateKind::ToolCall) => self.note_tool_call(&payload),
+            Some(UpdateKind::ToolCall) => {
+                self.note_streamed();
+                self.note_tool_state(&payload, true);
+                self.note_tool_call(&payload);
+            }
+            Some(UpdateKind::ToolCallUpdate) => {
+                self.note_streamed();
+                self.note_tool_state(&payload, false);
+            }
+            Some(UpdateKind::AgentMessageChunk | UpdateKind::AgentThoughtChunk) => {
+                self.note_streamed();
+            }
             Some(UpdateKind::SessionInfoUpdate | UpdateKind::AccountSwitched) => {
                 self.note_session(&payload)
             }
@@ -552,6 +614,7 @@ impl Chat {
                 state.turn = Turn::Idle;
             }
         }
+        self.open_tools.locked().clear();
         if let Some(core) = self.core.upgrade() {
             (core.chat_above().note_activity)(&core, self.agent_id(), Activity::Started);
         }
@@ -583,6 +646,7 @@ impl Chat {
             }
             ((holds && !was_held).then_some(state.holds), by_person)
         };
+        self.open_tools.locked().clear();
         self.turn_over.notify_waiters();
         if let Some(hold) = new_hold {
             self.end_held_after(SUBAGENT_WAIT, hold, true);
@@ -614,6 +678,7 @@ impl Chat {
                 state.turn = Turn::Idle;
             }
         });
+        self.open_tools.locked().clear();
         self.turn_over.notify_waiters();
     }
 
@@ -664,8 +729,10 @@ impl Chat {
         let carries_on = ending
             .as_ref()
             .is_some_and(|ending| !matches!(ending, Ending::Stopped { .. }));
+        let finished = matches!(ending, Some(Ending::Finished));
+        self.meter.turn_ended(finished);
         if let Some(core) = self.core.upgrade() {
-            if matches!(ending, Some(Ending::Finished)) {
+            if finished {
                 (core.chat_above().questions_reply_read)(&core, self.agent_id());
             }
             (core.chat_above().note_activity)(&core, self.agent_id(), activity);
@@ -676,6 +743,17 @@ impl Chat {
         self.publish_state();
         if carries_on {
             self.send_queued_later();
+        }
+        self.suggest_if_watched();
+    }
+
+    /// Asks the agent what the person sends next, once for each finished turn and only while
+    /// someone has the chat open.
+    pub fn suggest_if_watched(&self) {
+        let resting = !self.turn_running() && !self.feed.has_queued() && !self.meter.compacting();
+        if resting && self.feed.watched() && self.meter.take_suggestion(self.provider() == "claude")
+        {
+            let _ = self.send(ChatCommand::Suggest);
         }
     }
 
@@ -801,10 +879,12 @@ impl Chat {
             if giving_up {
                 chat.feed.give_up_subagents();
             }
-            chat.tell_of_ending(
-                Activity::Finished { cancelled: false },
-                Some(Ending::Finished),
-            );
+            let cancelled = (core.chat_above().stopped_by_agent)(&core, &agent_id);
+            let ending = match cancelled {
+                true => Ending::Stopped { by_person: false },
+                false => Ending::Finished,
+            };
+            chat.tell_of_ending(Activity::Finished { cancelled }, Some(ending));
         });
     }
 
@@ -907,7 +987,14 @@ impl Chat {
                 state.turn = Turn::Idle;
             }
         }
+        self.open_tools.locked().clear();
         self.turn_over.notify_waiters();
+    }
+
+    /// Every process the chat's agent started that still runs.
+    fn processes(&self) -> Vec<u32> {
+        let agent = *self.agent.locked();
+        agent.map(KeptAgent::processes).unwrap_or_default()
     }
 
     pub fn note_agent(&self, pid: u32) {
@@ -938,6 +1025,7 @@ impl Chat {
                 .cloned(),
             reloadable: progress.reloadable,
             unstarted: self.unstarted(),
+            brief: self.brief(),
         });
     }
 
@@ -1089,6 +1177,13 @@ impl Chat {
         self.turn.locked().turn == Turn::Prompted
     }
 
+    pub fn can_steer(&self) -> bool {
+        self.feed
+            .start()
+            .and_then(|start| start.capabilities.get("steering").and_then(Value::as_bool))
+            .unwrap_or(false)
+    }
+
     /// A prompt this side sent is being answered from now. Answers whether one already was.
     pub fn start_prompted(&self) -> bool {
         self.message_waiting.store(false, Ordering::Release);
@@ -1174,7 +1269,13 @@ impl Chat {
         let options = start.setup.get("configOptions").unwrap_or(&Value::Null);
         if let Some(core) = self.core.upgrade() {
             if let Some(launcher) = &self.origin.launcher {
-                core.workspaces().note_config_options(launcher, options);
+                let launch = self.current_launch();
+                let told = ModelPick {
+                    model: launch.model,
+                    effort: launch.effort,
+                };
+                core.workspaces()
+                    .note_config_options(launcher, options, &told);
             }
             core.names()
                 .note_session(self.agent_id(), &start.session_id);
@@ -1210,6 +1311,11 @@ impl Chat {
 
     pub fn is_ready(&self) -> bool {
         matches!(*self.readiness.borrow(), Readiness::Ready(_))
+    }
+
+    /// Whether the session is still starting, so it may take a prompt any moment.
+    pub fn is_starting(&self) -> bool {
+        matches!(*self.readiness.borrow(), Readiness::Starting)
     }
 
     fn end(&self, error: Option<String>) {
@@ -1403,11 +1509,14 @@ impl Chat {
     pub fn send(&self, command: ChatCommand) -> CoreResult<()> {
         if self.unstarted.load(Ordering::Acquire) {
             match command {
+                ChatCommand::Compact | ChatCommand::TakeHandoff => {
+                    self.meter.compaction_over();
+                    return Ok(());
+                }
                 ChatCommand::Cancel
                 | ChatCommand::StopTask { .. }
                 | ChatCommand::DiscardFailed
-                | ChatCommand::Compact
-                | ChatCommand::TakeHandoff => return Ok(()),
+                | ChatCommand::Suggest => return Ok(()),
                 ChatCommand::HandOver { reply } => {
                     let _ = reply.send(Err("it had not started".into()));
                     return Ok(());
@@ -1568,6 +1677,7 @@ impl Chat {
             origin: self.origin.clone(),
             notice: None,
             unstarted: false,
+            brief: self.brief(),
         })
     }
 
@@ -1579,6 +1689,7 @@ impl Chat {
             origin: self.origin.clone(),
             notice: None,
             unstarted: self.unstarted(),
+            brief: self.brief(),
         })
     }
 
@@ -1652,6 +1763,7 @@ impl Chat {
                 agent: handed.released.record(),
                 cli_version: self.cli_version(),
                 model_grant: self.model_grant.locked().take().map(ModelGrant::hand_over),
+                brief: self.brief(),
             },
             released: handed.released,
             subscribers,
@@ -1677,6 +1789,8 @@ pub struct LiveChat {
     pub agent: native::AgentRecord,
     cli_version: Option<String>,
     model_grant: Option<KeptGrant>,
+    #[serde(default)]
+    brief: Option<String>,
 }
 
 /// A [`LiveChat`] and the pipes to its agent, still open in this process.
@@ -1717,6 +1831,9 @@ pub struct ChatRecord {
     /// Its agent never started, so it waits for the person again.
     #[serde(default)]
     pub unstarted: bool,
+    /// The immutable system-prompt brief snapshot the session started with.
+    #[serde(default)]
+    pub brief: Option<String>,
 }
 
 pub fn permission_gone() -> CoreError {

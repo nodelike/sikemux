@@ -37,13 +37,13 @@ macro_rules! program {
     };
 }
 
+static PANE_FILL: RawShaderProgram = program!("pane_fill");
 static FIELD: RawShaderProgram = program!("field");
 static KIND: RawShaderProgram = program!("kind");
 static PICTURE: RawShaderProgram = program!("picture");
 static SKY: RawShaderProgram = program!("sky");
 static POSTER_MARK: RawShaderProgram = program!("poster_mark");
 static TILE: RawShaderProgram = program!("tile");
-static GLOW: RawShaderProgram = program!("glow");
 static EDGE: RawShaderProgram = program!("edge");
 static BURST: RawShaderProgram = program!("burst");
 
@@ -61,7 +61,6 @@ const FIELD_SPEED: f32 = 0.5;
 /// How far the grid scrolls in a second at full drift, in points.
 const GRID_DRIFT: f32 = 8.;
 const SKY_SPEED: f32 = 0.35;
-const GLOW_SPEED: f32 = 1.;
 const TILE_SPEED: f32 = 1.2;
 /// The setup's tiles and mark move in seconds.
 const BREATHE_SPEED: f32 = 1.;
@@ -198,6 +197,18 @@ impl Default for Paces {
     }
 }
 
+pub fn welcome_theme_changed(cx: &mut App) {
+    super::welcome_dots::theme_changed(cx);
+}
+
+pub fn welcome_stage_begin() {
+    super::welcome_dots::stage_begin();
+}
+
+pub fn welcome_note_quiet(bounds: Bounds<Pixels>) {
+    super::welcome_dots::note_quiet(bounds);
+}
+
 impl Global for Paces {}
 
 impl Paces {
@@ -270,16 +281,42 @@ pub fn celebrate(moment: Option<&Celebration>, in_pane: Option<&str>, cx: &mut A
 /// Takes whether any agent on the host in front works, and which of its open agents work and
 /// which wait on the person, easing each backdrop up to speed at once when its work starts, or
 /// down to still a while after it stops.
-pub fn working(any: bool, agents: &[(String, AgentGroup)], cx: &mut App) {
+pub fn working(any: bool, agents: &[(&str, AgentGroup)], cx: &mut App) {
+    let present: HashSet<&str> = agents.iter().map(|(id, _)| *id).collect();
+    if let Some(current) = cx.try_global::<Paces>() {
+        let same_window = current.window.working == any;
+        let same_keys = current
+            .agents
+            .keys()
+            .all(|agent| present.contains(agent.as_str()));
+        let same_working = agents.iter().all(|(id, group)| {
+            current
+                .agents
+                .get(*id)
+                .is_some_and(|pace| pace.working == (*group == AgentGroup::Working))
+        });
+        let blocked_count = agents
+            .iter()
+            .filter(|(_, group)| *group == AgentGroup::Blocked)
+            .count();
+        let same_waiting = blocked_count == current.waiting.len()
+            && agents
+                .iter()
+                .filter(|(_, group)| *group == AgentGroup::Blocked)
+                .all(|(id, _)| current.waiting.contains(*id));
+        if same_window && same_keys && same_working && same_waiting {
+            return;
+        }
+    }
     let mut paces = cx.try_global::<Paces>().cloned().unwrap_or_default();
     let before = paces.agents.len();
     paces
         .agents
-        .retain(|agent, _| agents.iter().any(|(id, _)| id == agent));
+        .retain(|agent, _| present.contains(agent.as_str()));
     let mut changed = paces.agents.len() != before;
     let waiting: HashSet<String> = (agents.iter())
         .filter(|(_, group)| *group == AgentGroup::Blocked)
-        .map(|(id, _)| id.clone())
+        .map(|(id, _)| (*id).to_owned())
         .collect();
     let newly_waiting = waiting.iter().any(|id| !paces.waiting.contains(id));
     if waiting != paces.waiting {
@@ -287,9 +324,8 @@ pub fn working(any: bool, agents: &[(String, AgentGroup)], cx: &mut App) {
         changed = true;
     }
     let mut easing = Vec::new();
-    let all = std::iter::once((None, any)).chain(
-        (agents.iter()).map(|(id, group)| (Some(id.as_str()), *group == AgentGroup::Working)),
-    );
+    let all = std::iter::once((None, any))
+        .chain((agents.iter()).map(|(id, group)| (Some(*id), *group == AgentGroup::Working)));
     for (agent, working) in all {
         let pace = paces.pace(agent);
         if pace.working != working {
@@ -512,7 +548,7 @@ impl Grain {
             PaneBackdrop::Picture => self.wanted.is_none(),
             _ => self.worn.look.speed > 0.,
         };
-        self.skies > 0 || self.glowing || (paced && self.shown && self.strength() > 0. && drawn)
+        self.skies > 0 || (paced && self.shown && self.strength() > 0. && drawn)
     }
 
     /// The person's pane strength laid over what is worn, held where text over it still reads.
@@ -679,53 +715,54 @@ pub fn field(cx: &App) -> Option<AnyElement> {
     field_at(None, cx).map(|draw| draw(1.))
 }
 
+/// The pane's own surface painted on the window's ground layer under any grain or picture
+/// backdrop, following the shared see-through pane opacity tier.
+pub fn pane_fill(cx: &App) -> Option<AnyElement> {
+    let surface = Tokens::get(cx).surface.to_rgb();
+    if surface.a <= 0.001 {
+        return None;
+    }
+    let radius = inner_radius();
+    Some(
+        canvas(
+            |_, _, _| {},
+            move |bounds, (), window, _| {
+                let mut params = [0.; gpui::RAW_SHADER_PARAMS];
+                params[..2].copy_from_slice(&[window.ground_scale(), radius]);
+                params[4..8].copy_from_slice(&[surface.r, surface.g, surface.b, surface.a]);
+                let _ = window.paint_ground_shader(bounds, &PANE_FILL, params, None);
+            },
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element(),
+    )
+}
+
 /// What fills the frame of `agent`'s pane: its usual field, crossing over to a new chat's
 /// welcome as `glow` runs from 0 to 1, with its edge lit while the agent waits on the person.
 /// The welcome is the pane picture, strongly dithered, when one is set, and the glow when
 /// none is.
-pub fn pane_ground(agent: Option<&str>, cx: &App) -> impl Fn(f32) -> AnyElement + 'static {
+pub fn pane_ground(agent: Option<&str>, glow: f32, cx: &mut App) -> AnyElement {
     let field = field_at(agent, cx);
     let edge = agent.and_then(|agent| waiting_edge(agent, cx));
     let welcome_picture = welcome_picture(cx);
-    let accent = Tokens::get(cx).accent.to_rgb();
-    let (start, speed) = clock(GLOW_SPEED, cx);
-    move |glow| {
-        div()
-            .absolute()
-            .inset_0()
-            .children(
-                field
-                    .as_ref()
-                    .filter(|_| glow < 1.)
-                    .map(|draw| draw(1. - glow)),
-            )
-            .children(
-                welcome_picture
-                    .as_ref()
-                    .filter(|_| glow > 0.)
-                    .map(|draw| draw(glow)),
-            )
-            .children((glow > 0. && welcome_picture.is_none()).then(|| {
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, (), window, _| {
-                        let mut params = [0.; gpui::RAW_SHADER_PARAMS];
-                        params[..4].copy_from_slice(&[
-                            start,
-                            speed,
-                            window.ground_scale(),
-                            inner_radius(),
-                        ]);
-                        params[4..8].copy_from_slice(&[accent.r, accent.g, accent.b, glow]);
-                        let _ = window.paint_ground_shader(bounds, &GLOW, params, None);
-                    },
-                )
+    let dots = (glow > 0.).then(|| {
+        super::welcome_dots::view_for(agent, glow, welcome_picture.is_none(), inner_radius(), cx)
+    });
+    div()
+        .absolute()
+        .inset_0()
+        .children(field.filter(|_| glow < 1.).map(|draw| draw(1. - glow)))
+        .children(welcome_picture.filter(|_| glow > 0.).map(|draw| draw(glow)))
+        .children(dots.map(|view| {
+            div()
                 .absolute()
                 .inset_0()
-            }))
-            .children(edge.as_ref().map(|draw| draw()))
-            .into_any_element()
-    }
+                .child(view.into_element().isolated())
+        }))
+        .children(edge.map(|draw| draw()))
+        .into_any_element()
 }
 
 /// The warn dots along the edge of the pane of `agent` while it waits on the person, for a
@@ -870,7 +907,7 @@ fn picture_field(
 }
 
 fn inner_radius() -> f32 {
-    f32::from(radius_3()) - 1.
+    f32::from(theme::inside_pane_radius())
 }
 
 /// The pane's field drawn as solid as the number it is given, from 0 to 1.
@@ -1006,12 +1043,16 @@ fn kind_field(
     })
 }
 
-/// Keeps the ground moving while a new chat's glow is on screen.
+/// Wakes a new chat's particle animation when one opens, and stops it once none are shown.
 pub fn glow_shown(shown: bool, cx: &mut App) {
     let mut grain = cx.try_global::<Grain>().cloned().unwrap_or_default();
-    if grain.glowing != shown {
+    let changed = grain.glowing != shown;
+    if changed {
         grain.glowing = shown;
         cx.set_global(grain);
+    }
+    if changed && !shown {
+        super::welcome_dots::clear_all(cx);
     }
 }
 
@@ -1098,6 +1139,11 @@ fn mark_shape() -> Option<Arc<RenderImage>> {
             Some(Arc::new(RenderImage::new([image::Frame::new(pixels)])))
         })
         .clone()
+}
+
+/// The Sikemux mark spacer on a new chat's welcome screen; the particles draw into its recorded bounds.
+pub fn welcome_mark(span: f32) -> impl IntoElement + Styled {
+    super::welcome_dots::mark_placeholder(span)
 }
 
 /// The mark as a dither in the accent, come in as far as `resolved` says, with its dots
@@ -1226,39 +1272,43 @@ pub fn animate<V: 'static>(window: &mut Window, cx: &mut Context<V>, on_battery:
     })
     .detach();
     let ticking = Rc::new(RefCell::new(None));
-    let restart = |ticking: Rc<RefCell<Option<Task<()>>>>| {
+    let sync = |ticking: Rc<RefCell<Option<Task<()>>>>| {
         move |_: &mut V, window: &mut Window, cx: &mut Context<V>| {
-            if window.is_window_active() {
-                follow_reduced_motion(cx);
+            let want = should_tick(window, cx);
+            let mut slot = ticking.borrow_mut();
+            match (want, slot.is_some()) {
+                (true, false) => *slot = Some(spawn_tick(window, cx, on_battery)),
+                (false, true) => *slot = None,
+                _ => {}
             }
-            *ticking.borrow_mut() = tick(window, cx, on_battery);
         }
     };
-    let on_activation = restart(ticking.clone());
+    let on_activation = sync(ticking.clone());
     cx.observe_window_activation(window, move |bench, window, cx| {
         if window.is_window_active() {
+            follow_reduced_motion(cx);
             breathe(cx);
+            super::welcome_dots::window_activated(cx);
         }
         on_activation(bench, window, cx)
     })
     .detach();
-    let on_visibility = restart(ticking.clone());
+    let on_visibility = sync(ticking.clone());
     cx.observe_window_visibility(window, move |bench, _, window, cx| {
+        if window.is_visible() {
+            super::welcome_dots::window_activated(cx);
+        }
         on_visibility(bench, window, cx)
     })
     .detach();
-    cx.observe_global_in::<Grain>(window, restart(ticking.clone()))
+    cx.observe_global_in::<Grain>(window, sync(ticking.clone()))
         .detach();
-    cx.observe_global_in::<Paces>(window, restart(ticking))
+    cx.observe_global_in::<Paces>(window, sync(ticking))
         .detach();
 }
 
-fn tick<V: 'static>(
-    window: &Window,
-    cx: &mut Context<V>,
-    on_battery: fn(&V) -> bool,
-) -> Option<Task<()>> {
-    let moving = window.is_window_active()
+fn should_tick(window: &Window, cx: &App) -> bool {
+    window.is_window_active()
         && window.is_visible()
         && !cx.reduce_motion()
         && cx.try_global::<Grain>().is_some_and(|grain| {
@@ -1266,31 +1316,36 @@ fn tick<V: 'static>(
             grain.moving(paces.is_some_and(Paces::moving))
                 || (grain.worn.look.mood && paces.is_some_and(Paces::breathing))
                 || paces.is_some_and(|paces| paces.bursting().is_some())
-        });
-    moving.then(|| {
-        cx.spawn_in(window, async move |bench, cx| loop {
-            let Ok(wait) = bench.update_in(cx, |bench, window, cx| {
-                match cx
-                    .try_global::<Grain>()
-                    .is_some_and(|grain| grain.skies > 0 || grain.glowing)
-                {
-                    true => {
-                        window.present_shaders();
-                        #[cfg(feature = "drive")]
-                        SKY_PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    false => window.present_ground(),
-                }
-                let rate = match on_battery(bench) {
-                    true => BATTERY_FRAMES_PER_SECOND,
-                    false => FRAMES_PER_SECOND,
-                };
-                Duration::from_millis(1000 / rate)
-            }) else {
-                break;
-            };
-            cx.background_executor().timer(wait).await;
         })
+}
+
+fn spawn_tick<V: 'static>(
+    window: &Window,
+    cx: &mut Context<V>,
+    on_battery: fn(&V) -> bool,
+) -> Task<()> {
+    cx.spawn_in(window, async move |bench, cx| loop {
+        let Ok(wait) = bench.update_in(cx, |bench, window, cx| {
+            let skies = cx
+                .try_global::<Grain>()
+                .is_some_and(|grain| grain.skies > 0);
+            match skies {
+                true => {
+                    window.present_shaders();
+                    #[cfg(feature = "drive")]
+                    SKY_PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                false => window.present_ground(),
+            }
+            let rate = match on_battery(bench) {
+                true => BATTERY_FRAMES_PER_SECOND,
+                false => FRAMES_PER_SECOND,
+            };
+            Duration::from_millis(1000 / rate)
+        }) else {
+            break;
+        };
+        cx.background_executor().timer(wait).await;
     })
 }
 
@@ -1305,6 +1360,8 @@ pub fn drive_state(window: &Window, cx: &App) -> serde_json::Value {
     serde_json::json!({
         "skies": cx.try_global::<Grain>().map(|grain| grain.skies),
         "presents": SKY_PRESENTS.load(std::sync::atomic::Ordering::Relaxed),
+        "welcomeAwake": super::welcome_dots::drive_awake(),
+        "welcomePresents": super::welcome_dots::drive_presents(),
         "active": window.is_window_active(),
         "visible": window.is_visible(),
         "reduceMotion": cx.reduce_motion(),

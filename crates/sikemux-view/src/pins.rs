@@ -15,6 +15,9 @@ pub struct Pin {
     /// The page's address and title when the pin was placed.
     pub url: String,
     pub title: String,
+    /// Canonical `(agent_id, title)` artifact group so pins persist across artifact versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_group: Option<(String, String)>,
     /// The size the page was laid out at.
     pub width: u32,
     pub height: u32,
@@ -96,6 +99,8 @@ pub struct PlacePinParams {
     pub agent_id: String,
     pub url: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_group: Option<(String, String)>,
     pub width: u32,
     pub height: u32,
     pub label: String,
@@ -107,6 +112,30 @@ pub struct PlacePinParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<String>,
     pub note: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlacePinsParams {
+    pub agent_id: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_group: Option<(String, String)>,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub pins: Vec<PlacePinParams>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlacedPins {
+    pub ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

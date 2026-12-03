@@ -1,4 +1,4 @@
-import { useAuth, useClerk } from "@clerk/react";
+import { useAuth, useClerk, useUser } from "@clerk/react";
 import { errorCode, orReverify } from "@shared/account/account";
 import { ApiProblem } from "@shared/account/api";
 import type {
@@ -7,17 +7,32 @@ import type {
   FoldPreview,
   FoldWhy,
 } from "@sikemux/protocol";
+import { avatarSeed } from "@sikemux/protocol/avatar";
+import { IconArrowLeft, IconInfo, IconMail } from "@shared/ui/Icons";
 import { useEffect, useState } from "react";
 
 import { api, problemText, signedInToken } from "./api.ts";
-import { Panel } from "./Consent.tsx";
-import { RestoreAccount } from "./RestoreAccount.tsx";
+import { Avatar, PersonAvatar } from "./Avatar.tsx";
 import { DeleteAccount } from "./DeleteAccount.tsx";
-import { JOIN, RETURN_KEY, SIGNED_UP_FOR_KEY } from "./navigation.ts";
+import { useCheer } from "./Field.tsx";
+import { Gate, GateActions, Loading } from "./Frame.tsx";
+import { brandMark, iconMark } from "./marks.ts";
+import { maskEmail } from "./maskEmail.ts";
+import {
+  foldRoute,
+  JOIN,
+  RETURN_KEY,
+  SIGNED_UP_FOR_KEY,
+} from "./navigation.ts";
+import { RestoreAccount } from "./RestoreAccount.tsx";
 import { useReverified } from "./Reverify.tsx";
+import { Btn, Problem, Txt, useToast } from "./ui.tsx";
 
 const WAITING_KEY = "sikemux.fold";
 const SIGNED_IN_HERE_KEY = "sikemux.signedInHere";
+const LINK_MINUTES = 10;
+const LINK_WAITING_WORDS =
+  "Sign in with the account that holds the seat, to bring it to your own.";
 const settledKey = (userId: string) => `sikemux.oneAccount:${userId}`;
 
 /** A fold this tab started, waiting for the person's other account to confirm it. */
@@ -46,6 +61,39 @@ function dropWaiting() {
   sessionStorage.removeItem(WAITING_KEY);
 }
 
+export function captureFoldLink(): "captured" | "missing_secret" | null {
+  const id = foldRoute(location.pathname);
+  if (!id) return null;
+  const secret = location.hash.slice(1);
+  history.replaceState(null, "", "/");
+  if (!secret) return "missing_secret";
+  const waiting: Waiting = {
+    id,
+    secret,
+    expiresAt: new Date(Date.now() + LINK_MINUTES * 60_000).toISOString(),
+    why: "seat",
+    waitingWords: LINK_WAITING_WORDS,
+  };
+  sessionStorage.setItem(WAITING_KEY, JSON.stringify(waiting));
+  return "captured";
+}
+
+export function BrokenFoldLink({ onContinue }: { onContinue: () => void }) {
+  return (
+    <Gate
+      title="Nothing was brought over"
+      lede="This link is missing its security code. Start again from Sikemux Settings."
+      mark={iconMark("link")}
+      scene="sign"
+      tone="failed"
+    >
+      <GateActions>
+        <Btn onClick={onContinue}>Continue</Btn>
+      </GateActions>
+    </Gate>
+  );
+}
+
 function hintNow(): { hint?: FoldHint; inviteToken?: string } {
   if (location.pathname === JOIN && location.hash.length > 1)
     return { hint: "invite", inviteToken: location.hash.slice(1) };
@@ -58,7 +106,7 @@ function hintNow(): { hint?: FoldHint; inviteToken?: string } {
   return {};
 }
 
-type Gate =
+type FoldGate =
   | { kind: "checking" }
   | { kind: "open" }
   | { kind: "catch"; caught: FoldCatch; inviteToken?: string }
@@ -73,7 +121,7 @@ export function useFoldGate(
   onDeleted: (deletesAt?: string) => void,
 ) {
   const { getToken, userId } = useAuth();
-  const [gate, setGate] = useState<Gate>({ kind: "checking" });
+  const [gate, setGate] = useState<FoldGate>({ kind: "checking" });
   const [round, setRound] = useState(0);
 
   useEffect(() => {
@@ -145,9 +193,7 @@ export function useFoldGate(
         }}
       />
     ) : gate.kind === "checking" ? (
-      <Panel>
-        <p className="quiet">Loading…</p>
-      </Panel>
+      <Loading />
     ) : null;
 
   return { open: gate.kind === "open", screen };
@@ -221,9 +267,8 @@ function Catch({
   const [keeping, setKeeping] = useState(false);
   const [keepProblem, setKeepProblem] = useState<string>();
   const [deleting, setDeleting] = useState(false);
-  const address = caught.address ?? "this address";
+  const address = caught.address ? maskEmail(caught.address) : "this address";
 
-  if (confirm) return confirm;
   if (caught.deletesAt)
     return (
       <RestoreAccount deletesAt={caught.deletesAt} onRestored={onRestored} />
@@ -254,61 +299,56 @@ function Catch({
 
   const why = caught.why ?? "browser";
   return (
-    <Panel>
-      <h1>{caught.title}</h1>
-      <div className="consent-who">
-        <span className="ink">{address}</span>
+    <Gate
+      title={caught.title}
+      lede={caught.words}
+      mark={iconMark("mail")}
+      scene="sign"
+      tone={problem || keepProblem ? "failed" : "waiting"}
+      say={
+        caught.mustFold ? (
+          <Txt bad disabled={busy} onClick={() => setDeleting(true)}>
+            Delete this account instead
+          </Txt>
+        ) : undefined
+      }
+    >
+      {confirm}
+      <div className="gaddr">
+        <IconMail size={15} />
+        <span>{address}</span>
       </div>
-      <p className="lede">{caught.words}</p>
-      {problem || keepProblem ? (
-        <p className="problem" role="alert">
-          {problem ?? keepProblem}
-        </p>
-      ) : null}
-      <div className="consent-actions">
-        {caught.mustFold ? (
-          <button
-            type="button"
-            className="button"
-            disabled={busy}
-            onClick={() => void signOut({ redirectUrl: "/" })}
-          >
-            Sign out
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="button"
-            disabled={busy || keeping}
-            data-busy={keeping || undefined}
-            onClick={() => void keepNew()}
-          >
-            I'm new here
-          </button>
-        )}
-        <button
-          type="button"
-          className="button primary"
+      <Problem>{problem ?? keepProblem}</Problem>
+      <GateActions>
+        <Btn
           disabled={busy || keeping}
-          data-busy={busy || undefined}
+          busy={busy}
           onClick={() =>
             void start(why, why === "invite" ? inviteToken : undefined)
           }
         >
           Use my account
-        </button>
-      </div>
-      {caught.mustFold ? (
-        <button
-          type="button"
-          className="link"
-          disabled={busy}
-          onClick={() => setDeleting(true)}
-        >
-          Delete this account instead
-        </button>
-      ) : null}
-    </Panel>
+        </Btn>
+        {caught.mustFold ? (
+          <Btn
+            quiet
+            disabled={busy}
+            onClick={() => void signOut({ redirectUrl: "/" })}
+          >
+            Sign out
+          </Btn>
+        ) : (
+          <Btn
+            quiet
+            disabled={busy || keeping}
+            busy={keeping}
+            onClick={() => void keepNew()}
+          >
+            I&rsquo;m new here
+          </Btn>
+        )}
+      </GateActions>
+    </Gate>
   );
 }
 
@@ -317,21 +357,18 @@ export function FoldWaiting() {
   const [waiting, setWaiting] = useState(waitingFold);
   if (!waiting) return null;
   return (
-    <section className="panel fold-waiting">
-      <p className="lede">
-        {waiting.waitingWords}{" "}
-        <a
-          href="/"
-          onClick={(event) => {
-            event.preventDefault();
-            dropWaiting();
-            setWaiting(null);
-          }}
-        >
-          Cancel
-        </a>
-      </p>
-    </section>
+    <div className="gnote">
+      <IconInfo size={15} />
+      <span>{waiting.waitingWords}</span>
+      <Txt
+        onClick={() => {
+          dropWaiting();
+          setWaiting(null);
+        }}
+      >
+        Cancel
+      </Txt>
+    </div>
   );
 }
 
@@ -351,9 +388,13 @@ function ConfirmFold({
   onCancel: () => void;
 }) {
   const { getToken } = useAuth();
+  const { user } = useUser();
   const { signOut } = useClerk();
+  const cheer = useCheer();
+  const say = useToast();
   const [read, setRead] = useState<Read>({ state: "loading" });
   const [busy, setBusy] = useState(false);
+  const [copied, setCopied] = useState(false);
   const [problem, setProblem] = useState<string>();
   const { run, confirm } = useReverified(async () => {
     const token = await signedInToken(
@@ -393,60 +434,83 @@ function ConfirmFold({
     };
   }, [getToken, waiting]);
 
-  if (confirm) return confirm;
-
-  if (read.state === "loading")
-    return (
-      <Panel>
-        <p className="quiet">Loading…</p>
-      </Panel>
-    );
-
-  if (read.state === "failed")
-    return (
-      <Panel>
-        <h1>Nothing was brought over</h1>
-        <p className="problem" role="alert">
-          {read.problem}
-        </p>
-        {read.sameAccount ? (
-          <div className="consent-actions">
-            <button
-              type="button"
-              className="button primary"
-              onClick={() => void signOut({ redirectUrl: "/" })}
-            >
-              Sign in with another account
-            </button>
-            <button type="button" className="button" onClick={onCancel}>
-              Cancel
-            </button>
-          </div>
-        ) : (
-          <button type="button" className="button" onClick={onCancel}>
-            Continue
-          </button>
-        )}
-      </Panel>
-    );
+  if (read.state === "loading") return <Loading />;
 
   const seatComing = waiting.why === "seat";
 
+  if (read.state === "failed") {
+    const copyLink = () => {
+      const url = `${location.origin}/folds/${encodeURIComponent(waiting.id)}#${waiting.secret}`;
+      void navigator.clipboard.writeText(url).then(
+        () => {
+          setCopied(true);
+          say("Link copied");
+        },
+        () => say("Couldn't copy the link"),
+      );
+    };
+    return (
+      <Gate
+        title="Nothing was brought over"
+        lede={
+          read.sameAccount && seatComing
+            ? "You're signed into the destination account here — switch to your work browser space or sign in with the account holding the seat."
+            : read.problem
+        }
+        mark={read.sameAccount ? iconMark("mail") : iconMark("link")}
+        scene="sign"
+        tone="failed"
+        say={
+          read.sameAccount
+            ? undefined
+            : "Start again from the account you want to bring over."
+        }
+      >
+        <GateActions>
+          {read.sameAccount ? (
+            <>
+              {seatComing ? (
+                <Btn onClick={copyLink}>
+                  {copied ? "Link copied" : "Copy link"}
+                </Btn>
+              ) : null}
+              <Btn
+                quiet={seatComing}
+                onClick={() => void signOut({ redirectUrl: "/" })}
+              >
+                Sign in with another account
+              </Btn>
+              <Btn quiet onClick={onCancel}>
+                Cancel
+              </Btn>
+            </>
+          ) : (
+            <Btn onClick={onCancel}>Continue</Btn>
+          )}
+        </GateActions>
+      </Gate>
+    );
+  }
+
   if (read.state === "done")
     return (
-      <Panel>
-        <h1>{read.title}</h1>
-        <p className="lede">{read.words}</p>
-        <button
-          type="button"
-          className="button primary"
-          onClick={() =>
-            seatComing ? void signOut({ redirectUrl: "/team" }) : onDone()
-          }
-        >
-          {seatComing ? "Sign in" : "Continue"}
-        </button>
-      </Panel>
+      <Gate
+        title={read.title}
+        lede={read.words}
+        mark={brandMark}
+        scene="sign"
+        tone="worked"
+      >
+        <GateActions>
+          <Btn
+            onClick={() =>
+              seatComing ? void signOut({ redirectUrl: "/team" }) : onDone()
+            }
+          >
+            {seatComing ? "Sign in" : "Continue"}
+          </Btn>
+        </GateActions>
+      </Gate>
     );
 
   const { preview } = read;
@@ -457,6 +521,7 @@ function ConfirmFold({
     try {
       await run();
       dropWaiting();
+      cheer();
       setRead({
         state: "done",
         title: preview.doneTitle,
@@ -469,61 +534,80 @@ function ConfirmFold({
     }
   };
 
+  const fromLabel = seatComing ? "This account" : "The new account";
+  const toLabel = seatComing ? "Your other account" : "This account";
+  const fromDetail = maskEmail(preview.address);
+  const toDetail =
+    preview.keptName ||
+    (preview.keptAddress ? maskEmail(preview.keptAddress) : undefined) ||
+    (!seatComing ? user?.fullName || user?.username || undefined : undefined) ||
+    "Kept account";
+
   return (
-    <Panel>
-      <h1>{preview.title}</h1>
-      <div className="consent-who">
-        <span className="ink">{preview.address}</span>
+    <Gate
+      title={preview.title}
+      lede={preview.words}
+      mark={iconMark("users")}
+      scene="sign"
+      tone={problem ? "failed" : "waiting"}
+    >
+      {confirm}
+      <div className="twos">
+        <div className="twos-side">
+          {seatComing ? (
+            <Avatar size={32} />
+          ) : (
+            <PersonAvatar
+              seed={avatarSeed(preview.address)}
+              imageUrl={null}
+              size={32}
+            />
+          )}
+          <span className="twos-tx">
+            <b>{fromLabel}</b>
+            <small>{fromDetail}</small>
+          </span>
+        </div>
+        <IconArrowLeft size={16} className="twos-arrow" aria-hidden="true" />
+        <div className="twos-side">
+          {seatComing ? (
+            <PersonAvatar
+              seed={avatarSeed(preview.keptAddress ?? preview.keptName ?? "to")}
+              imageUrl={null}
+              size={32}
+            />
+          ) : (
+            <Avatar size={32} />
+          )}
+          <span className="twos-tx">
+            <b>{toLabel}</b>
+            <small>{toDetail}</small>
+          </span>
+        </div>
       </div>
-      <p className="lede">{preview.words}</p>
-      {problem ? (
-        <p className="problem" role="alert">
-          {problem}
-        </p>
-      ) : null}
-      <div className="consent-actions">
-        <button
-          type="button"
-          className="button"
-          disabled={busy}
-          onClick={onCancel}
-        >
-          Cancel
-        </button>
-        <button
-          type="button"
-          className="button primary"
-          disabled={busy}
-          data-busy={busy || undefined}
-          onClick={() => void bring()}
-        >
+      <Problem>{problem}</Problem>
+      <GateActions>
+        <Btn busy={busy} onClick={() => void bring()}>
           {seatComing ? "Move the seat" : "Bring it here"}
-        </button>
-      </div>
-    </Panel>
+        </Btn>
+        <Btn quiet disabled={busy} onClick={onCancel}>
+          Cancel
+        </Btn>
+      </GateActions>
+    </Gate>
   );
 }
 
-/** "Bring it here" on the Team page: a seat another of the person's accounts holds. */
+/** "Bring it here" where an org is started: a seat another of the person's accounts holds. */
 export function BringSeat() {
   const { start, busy, problem, confirm } = useStartFold();
-  if (confirm) return confirm;
   return (
     <>
-      <button
-        type="button"
-        className="button small"
-        disabled={busy}
-        data-busy={busy || undefined}
-        onClick={() => void start("seat")}
-      >
+      {confirm}
+      <Txt disabled={busy} onClick={() => void start("seat")}>
         Bring it here
-      </button>
-      {problem ? (
-        <p className="problem" role="alert">
-          {problem}
-        </p>
-      ) : null}
+      </Txt>
+      <Problem>{problem}</Problem>
     </>
   );
 }

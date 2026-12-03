@@ -3,8 +3,8 @@
 python3 -I ci/linux-window.py --app APP --core CORE --agent FAKE_AGENT --seed FAKE_CHAT --out DIR [--browser [--input]]
 
 The arguments are desk-checks.py's, run under an X server and a window manager (DISPLAY set). L1 opens the app
-and checks it shows a window with the seeded chat. With --browser, L6 has the fake agent show a page with
-page_show, which must leave a card in the chat that brings its desk tab forward drawn, and L2 has it open a desk browser tab on a local page
+and checks it shows a window with the seeded chat. With --browser, the fake agent shows a page with
+page_show, which must leave a card in the chat that brings the page's tab forward on the agent's desk (L6), where its page must be drawn (L10), and L2 has it open a desk browser tab on a local page
 through the agent browser tool, whose answer must report the desktop viewport an agent's tab is held at; with --input as well, L4 has it type into the page's field,
 press a key there and read the field back, L5 has the page ask a prompt the person sees in a dialog and the agent
 answers, L9 records the tab for a few seconds and checks the video with ffprobe, and L3 clicks a link there, all
@@ -52,15 +52,13 @@ def spread(shot, box):
     return tuple(map(float, said)) if len(said) == 2 else (0.0, 0.0)
 
 
-def page_drawn(run, name, region=None):
-    """Captures the window as `name` until a page area, the desk's unless `region` gives another, shows the
-    page: varied over the whole area and in the band its heading sits in. Says whether it did, and what the
-    area held."""
+def page_drawn(run, name):
+    """Captures the window as `name` until the desk's page area shows the page: varied over the whole area and
+    in the band its heading sits in. Says whether it did, and what the area held."""
     seen = ["no page on the desk"]
-    region = region or (lambda: run.desk().get("pageBounds"))
 
     def look():
-        bounds = region()
+        bounds = run.desk().get("pageBounds")
         run.capture(name)
         shot = run.out / f"{name}.png"
         if not bounds or not shot.exists():
@@ -80,12 +78,30 @@ def page_drawn(run, name, region=None):
 
 
 def shown_in_chat(run):
+    # A file to put over the page later, opened first since the turn's answer would push the card out of the chat.
+    path = str(run.root / "project/a.txt")
+    run.prompt(desk.json_tool("ui.open", {"kind": "file", "path": path}))
     said = run.prompt("show " + json.dumps({"path": str(run.root / "site/shown.html"), "title": "Kit shown"}))
     card = lambda: next((frame for name, frame in ((run.state() or {}).get("spots") or {}).items()
                          if name.startswith("page-card-")), None)
+
+    def loaded():
+        page = desk.active_page(run.desk())
+        return page if page.get("title") == "Kit shown page" and not page.get("loading") else None
+
+    def in_front():
+        return loaded() if not run.desk().get("front") else None
+
+    # The file is in front, so the page loads behind it.
     asked = time.time()
-    page = desk.until(lambda: (lambda page: page if page.get("title") == "Kit shown page" and not page.get("loading") else None)(desk.active_page(run.desk())), 40) or {}
+    page = desk.until(loaded, 40) or {}
     waited = f"its desk tab loaded {time.time() - asked:.1f} s after it was shown" if page else "no desk tab loaded it"
+    desk.show_kind(run, "files")
+    over = desk.in_view(run, f"desk-item-{run.agent}-a.txt")
+    if over:
+        x, y = desk.middle(over)
+        run.drive(f"click {x:.0f} {y:.0f}", "wait 1")
+    covered = desk.until(lambda: (run.desk().get("front") or {}).get("file") == path, 20)
     last = {}
 
     def settled_card():
@@ -96,13 +112,16 @@ def shown_in_chat(run):
 
     # The reply's last lines can still push the card up after it first shows, so click it only once it holds still.
     carded = desk.until(settled_card, 10)
-    # The tab opens behind the chat, as a person reading it would; clicking the card brings it forward.
     if carded:
-        x, y, width, height = carded
-        run.drive(f"click {x + width / 2:.0f} {y + height / 2:.0f}", "wait 1")
-    drawn, seen = page_drawn(run, "L6") if page and carded else (False, "")
-    run.say("L6", "PASS" if said.startswith("tool answered") and drawn and carded else "FAIL",
-            f"page_show answered {said[:120]!r}; {waited}; the chat's card {carded}; {seen}")
+        x, y = desk.middle(carded)
+        run.drive(f"click {x:.0f} {y:.0f}", "wait 1")
+    forward = desk.until(in_front, 10) if carded and covered else None
+    copies = [other for other in desk.pages(run.desk()) if other.get("title") == "Kit shown page"]
+    run.report("L6", said.startswith("tool answered") and bool(page) and bool(forward) and len(copies) == 1,
+               f"page_show answered {said[:120]!r}; {waited}; the chat's card {carded}; a file {'covered it' if covered else 'never covered it'}, "
+               f"and the click {'brought it forward' if forward else 'did not'}, in {len(copies)} tab(s)")
+    drawn, seen = page_drawn(run, "L10") if forward else (False, "")
+    run.report("L10", drawn, seen)
 
 
 def page_from_tool(run):
@@ -132,14 +151,16 @@ def typing_from_tool(run):
 def dialog_from_tool(run):
     before = windows(run.app.pid)
     run.prompt(desk.json_tool("browser.evaluate", {"script": "setTimeout(() => { window.answer = prompt('Your name?', 'nobody') }, 500), 'asked'"}))
-    shown = desk.until(lambda: [window for window in windows(run.app.pid) if window not in before], 10) or []
+    shown = desk.until(lambda: desk.spot(run, "page-dialog"), 10)
+    extra_windows = [window for window in windows(run.app.pid) if window not in before]
     run.capture("L5-shown")
     said = run.prompt(desk.json_tool("browser.dialog", {"accept": True, "text": "linux"}))
-    gone = desk.until(lambda: not [window for window in windows(run.app.pid) if window not in before], 10)
+    gone = desk.until(lambda: not desk.spot(run, "page-dialog"), 10)
     told = run.prompt(desk.json_tool("browser.evaluate", {"script": "window.answer"}))
     read = desk.answered(told)
-    run.report("L5", bool(shown) and bool(gone) and read.get("result") == "linux",
-               f"the person's dialog {shown or 'never showed'}, {'gone' if gone else 'still open'} after browser.dialog answered "
+    run.report("L5", bool(shown) and not extra_windows and bool(gone) and read.get("result") == "linux",
+               f"inline dialog {shown or 'never showed'}, extra X windows {extra_windows or 'none'}, "
+               f"{'gone' if gone else 'still open'} after browser.dialog answered "
                f"{said[:120]!r}; reading the page's prompt answered {told[:160]!r}")
 
 
@@ -218,7 +239,6 @@ def main():
         run.set_up()
         launch(run)
         if options.browser:
-            shown_in_chat(run)
             page_from_tool(run)
         else:
             run.leave("L6", "waits for the Linux browser (pass --browser once it draws a page)")
@@ -233,6 +253,8 @@ def main():
             run.leave("L5", "waits for input in the Linux browser (pass --browser --input once dialogs reach the agent)")
             run.leave("L9", "waits for input in the Linux browser (pass --browser --input to record a tab)")
             run.leave("L3", "waits for input in the Linux browser (pass --browser --input once clicks reach a page)")
+        if options.browser:
+            shown_in_chat(run)
         link_handoff(run)
         follows_motion(run)
     finally:

@@ -1,21 +1,27 @@
 name: Nightly
 run-name: Nightly
 
-# Starts Release on the newest commit of main that passed CI, after each green CI and hourly, when it is newer
-# than the last nightly and the one still building. Release then cancels that older build, unless
-# it has not been building long enough to finish, so a busy main still publishes.
+# Starts Release on the newest commit of main that passed CI at most every 3 hours (or immediately
+# via workflow_dispatch / scripts/nightly.sh now). When a Release or push CI run on main fails only
+# because GitHub never assigned a runner, reruns only its failed jobs up to a bound.
 on:
   schedule:
-    - cron: "7 * * * *"
-  # GitHub often skips the schedule, so a green CI on main starts it too.
+    - cron: "7 */3 * * *"
   workflow_run:
-    workflows: [CI]
+    workflows: [CI, Release]
     types: [completed]
     branches: [main]
   workflow_dispatch:
+    inputs:
+      sha:
+        description: Optional commit on main to build immediately; empty uses the newest green main
+        type: string
+        default: ""
 
 permissions:
   actions: write
+  # Reads check-run annotations to tell an unacquired runner (and jobs waiting on it) from a real failure.
+  checks: read
   contents: read
 
 concurrency:
@@ -26,23 +32,127 @@ jobs:
   start:
     name: Start the newest green main
     if: >-
-      vars.NIGHTLY_HOLD == '' && (github.event_name != 'workflow_run' ||
-      (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success'))
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.name == 'CI' && github.event.workflow_run.event == 'push' &&
+      (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure')) ||
+      (github.event.workflow_run.name == 'Release' &&
+      (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure' ||
+      github.event.workflow_run.conclusion == 'cancelled'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Start Release when main has something new
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Rerun runner shortages or start Release when main has something new
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          # A nightly building longer than this is stuck behind the Mac queue, so a newer one replaces it.
+          EVENT_NAME: ${{ github.event_name }}
+          TRIGGER_WORKFLOW: ${{ github.event.workflow_run.name }}
+          TRIGGER_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          INPUT_SHA: ${{ inputs.sha }}
+          NIGHTLY_HOLD: ${{ vars.NIGHTLY_HOLD }}
+          MIN_INTERVAL_MINUTES: 180
+          # A nightly waiting or building longer than this lets a newer one queue behind it.
           REPLACE_AFTER_MINUTES: 90
+          # Attempt 1 plus up to 3 reruns of failed jobs when every failure was an unacquired runner.
+          MAX_ATTEMPTS: 4
         run: |
-          newest="$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" \
-            --jq '.workflow_runs[0].head_sha // empty')"
-          if [[ -z "$newest" ]]; then
-            echo "No green CI run on main" >>"$GITHUB_STEP_SUMMARY"
+          ci_row="$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=1" \
+            --jq '.workflow_runs[0] // empty | select(.status == "completed" and .conclusion == "failure") | "\(.id) \(.run_attempt) \(.path) \(.head_sha)"')"
+          if [[ -n "$ci_row" ]]; then
+            read -r ci_id ci_attempt ci_path ci_sha <<<"$ci_row"
+            if (( ci_attempt < MAX_ATTEMPTS )) && scripts/is-runner-shortage.sh "$ci_id" "$ci_attempt" "$ci_path" "$ci_sha"; then
+              gh api -X POST "repos/$GH_REPO/actions/runs/$ci_id/rerun-failed-jobs"
+              echo "Reran failed jobs of CI run $ci_id (attempt $((ci_attempt + 1))/$MAX_ATTEMPTS) after runner shortage" >>"$GITHUB_STEP_SUMMARY"
+            else
+              echo "Leaving CI run $ci_id red (attempt $ci_attempt/$MAX_ATTEMPTS)" >>"$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+          if [[ "$EVENT_NAME" == workflow_run && "$TRIGGER_WORKFLOW" == CI && "$TRIGGER_CONCLUSION" != success ]]; then
             exit 0
+          fi
+
+          if [[ -n "$NIGHTLY_HOLD" ]]; then
+            echo "Nightlies are held: $NIGHTLY_HOLD" >>"$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          last_row="$(gh release list --limit 30 --json tagName,publishedAt \
+            --jq '[.[] | select(.tagName | test("^v.*-nightly\\."))][0] // empty | "\(.tagName) \(.publishedAt)"')"
+          last_tag=""
+          last_published=""
+          last=""
+          if [[ -n "$last_row" ]]; then
+            read -r last_tag last_published <<<"$last_row"
+            last="$(gh api "repos/$GH_REPO/commits/$last_tag" --jq .sha)"
+          fi
+
+          is_newer() {
+            [[ -z "$2" ]] && return 0
+            [[ "$(gh api "repos/$GH_REPO/compare/$2...$1" --jq .status)" == ahead ]]
+          }
+
+          release_runs="$(gh api "repos/$GH_REPO/actions/workflows/release.yml/runs?per_page=20")"
+          stable_building="$(jq -r '[.workflow_runs[] | select(.event == "push" and .status != "completed")][0] // empty | "\(.id) \(.head_sha)"' <<<"$release_runs")"
+          if [[ -n "$stable_building" ]]; then
+            read -r stable_id stable_sha <<<"$stable_building"
+            echo "Letting stable release run $stable_id ($stable_sha) finish" >>"$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          building_row="$(jq -r '[.workflow_runs[] | select(.event == "workflow_dispatch" and .status != "completed")][0] // empty |
+            "\((.display_title | try (capture("(?<sha>[0-9a-f]{40})").sha) catch null) // .head_sha) \(.created_at)"' <<<"$release_runs")"
+          building_sha=""
+          building_since=""
+          if [[ -n "$building_row" ]]; then
+            read -r building_sha building_since <<<"$building_row"
+            minutes=$(( ($(date +%s) - $(date -d "$building_since" +%s)) / 60 ))
+            if [[ "$EVENT_NAME" != workflow_dispatch ]] && (( minutes < REPLACE_AFTER_MINUTES )); then
+              echo "Letting the nightly from $building_sha finish (${minutes} min since created)" >>"$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          else
+            failed_row="$(jq -r '.workflow_runs[0] // empty | select(.conclusion == "failure") |
+              "\(.event) \(.id) \(.run_attempt) \(.path) \(.head_sha) \(if .event == "push" then .head_sha else ((.display_title | try (capture("(?<sha>[0-9a-f]{40})").sha) catch null) // .head_sha) end)"' <<<"$release_runs")"
+            if [[ -n "$failed_row" ]]; then
+              read -r failed_event failed_id failed_attempt failed_path failed_wf_sha failed_sha <<<"$failed_row"
+              if (( failed_attempt < MAX_ATTEMPTS )) &&
+                { [[ "$failed_event" == push ]] || is_newer "$failed_sha" "$last"; } &&
+                scripts/is-runner-shortage.sh "$failed_id" "$failed_attempt" "$failed_path" "$failed_wf_sha"; then
+                gh api -X POST "repos/$GH_REPO/actions/runs/$failed_id/rerun-failed-jobs"
+                echo "Reran failed jobs of Release run $failed_id ($failed_event from $failed_sha, attempt $((failed_attempt + 1))/$MAX_ATTEMPTS) after runner shortage" >>"$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+            fi
+          fi
+
+          if [[ "$EVENT_NAME" != workflow_dispatch && -n "$last_published" ]]; then
+            since_last=$(( ($(date +%s) - $(date -d "$last_published" +%s)) / 60 ))
+            if (( since_last < MIN_INTERVAL_MINUTES )); then
+              echo "Last nightly ($last_tag) published ${since_last} min ago; waiting until ${MIN_INTERVAL_MINUTES} min (use scripts/nightly.sh now to override)" >>"$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+
+          if [[ "$EVENT_NAME" == workflow_dispatch && -n "$INPUT_SHA" ]]; then
+            newest="$(gh api "repos/$GH_REPO/commits/$INPUT_SHA" --jq .sha)"
+            relation="$(gh api "repos/$GH_REPO/compare/$newest...main" --jq .status)"
+            if [[ "$relation" != ahead && "$relation" != identical ]]; then
+              echo "::error::$INPUT_SHA ($newest) is not on main ($relation)"
+              exit 1
+            fi
+          else
+            newest="$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1" \
+              --jq '.workflow_runs[0].head_sha // empty')"
+            if [[ -z "$newest" ]]; then
+              echo "No green CI run on main" >>"$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
           fi
 
           # GitHub refuses this job's token a tag on a commit whose workflows differ from main's,
@@ -54,31 +164,9 @@ jobs:
             exit 0
           fi
 
-          last_tag="$(gh release list --limit 30 --json tagName --jq '[.[].tagName | select(test("^v.*-nightly\\."))][0] // empty')"
-          last=""
-          [[ -n "$last_tag" ]] && last="$(gh api "repos/$GH_REPO/commits/$last_tag" --jq .sha)"
-
-          building="$(gh run list --workflow release.yml --event workflow_dispatch --limit 20 \
-            --json status,displayTitle,createdAt \
-            --jq '[.[] | select(.status != "completed")][0] // empty | "\(.displayTitle | sub("^Release nightly from "; "")) \(.createdAt)"')"
-          building_sha="${building%% *}"
-          building_since="${building#* }"
-
-          is_newer() {
-            [[ -z "$2" ]] && return 0
-            [[ "$(gh api "repos/$GH_REPO/compare/$2...$1" --jq .status)" == ahead ]]
-          }
           if ! is_newer "$newest" "$last" || ! is_newer "$newest" "$building_sha"; then
             echo "Nothing newer than ${last_tag:-the last nightly} or the build in progress: $newest" >>"$GITHUB_STEP_SUMMARY"
             exit 0
-          fi
-
-          if [[ -n "$building" ]]; then
-            minutes=$(( ($(date +%s) - $(date -d "$building_since" +%s)) / 60 ))
-            if (( minutes < REPLACE_AFTER_MINUTES )); then
-              echo "Letting the nightly from $building_sha finish (${minutes} min in); $newest goes next hour" >>"$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
           fi
 
           gh workflow run release.yml --ref main -f "sha=$newest"

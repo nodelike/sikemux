@@ -8,11 +8,13 @@ mod config;
 mod history;
 mod items;
 mod notifications;
+mod running;
 mod state;
 mod subagents;
 
 use sikemux_fold::UpdateKind;
 use std::collections::HashMap;
+use std::convert::Infallible;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -28,6 +30,7 @@ use super::file_link;
 use super::models::Models;
 use super::parts::{parts, picture, Part};
 use super::pending::{Answered, Purpose};
+use super::predict;
 use super::process::{Lines, Process, Reading, Released, Writer};
 use super::rpc::Rpc;
 use super::rpc_driver::{self, RpcAgent};
@@ -36,13 +39,10 @@ use super::session::{self, Backend, Opened, Prompt, Sink, Steered};
 use crate::sessions::for_agent::context_text;
 use approvals::Question;
 use commands::Command;
-use state::{user_input_told, Predict, Reply, Session};
+use running::Left;
+use state::{user_input_told, Reply, Session};
 
 type Driver = rpc_driver::Driver<Session>;
-
-/// Codex has no suggestion of its own, so a finished turn is followed by one cheap question on
-/// the same thread. Codex releases without `thread/sample` refuse it, and nothing is shown.
-const PREDICT_NEXT: &str = "Predict the next message the user will send in this conversation. Reply with only that message, written as the user would type it, in under 20 words. Do not use tools. If there is no clear next step, reply with nothing.";
 
 impl RpcAgent for Session {
     type Reply = Asked;
@@ -60,24 +60,8 @@ impl RpcAgent for Session {
             .and_then(Value::as_str)
     }
 
-    fn carry_out(driver: &Driver, Predict(turn): Predict) {
-        let driver = driver.clone();
-        tokio::spawn(async move {
-            let thread = driver.session_id();
-            let params = json!({
-                "threadId": thread,
-                "expectedTurnId": turn,
-                "prompt": PREDICT_NEXT,
-                "effort": "low",
-            });
-            if let Ok(answer) = driver.rpc.request("thread/sample", params).await {
-                if let Some(text) = answer.get("text").and_then(Value::as_str) {
-                    driver
-                        .sink
-                        .update(&thread, sikemux_fold::update::prompt_suggestion(text));
-                }
-            }
-        });
+    fn carry_out(_: &Driver, own: Infallible) {
+        match own {}
     }
 
     fn notification(driver: &Driver, method: &str, params: Value) {
@@ -108,6 +92,24 @@ impl RpcAgent for Session {
                 driver
                     .sink
                     .ask(request, reply, |reply| driver.responder(reply));
+            }
+        }
+    }
+
+    fn end_left_running(driver: &Driver, turn_id: &str) {
+        let left = driver.session.locked().running.interrupted(turn_id);
+        for left in left {
+            match left {
+                Left::Command(params) => drop(
+                    driver
+                        .rpc
+                        .start("thread/backgroundTerminals/terminate", params),
+                ),
+                Left::Subagent(turn, params) => drop(driver.rpc.send_for(
+                    "turn/interrupt",
+                    params,
+                    Purpose::Interrupt(turn),
+                )),
             }
         }
     }
@@ -170,8 +172,14 @@ pub async fn read_options(
     command: sikemux_process::command::AsyncCommand,
 ) -> Result<Value, String> {
     let params = json!({ "cursor": null, "limit": null, "includeHidden": false });
-    let listed =
-        crate::agent_accounts::usage::codex_ask(command, "model/list", params, "models").await?;
+    let listed = crate::agent_accounts::usage::codex_ask_with_timeout(
+        command,
+        "model/list",
+        params,
+        "models",
+        crate::agent_accounts::usage::MODEL_LOOKUP_TIMEOUT,
+    )
+    .await?;
     let models = config::models(
         listed
             .get("data")
@@ -222,6 +230,55 @@ fn thread_gone(error: &str) -> bool {
         ]
         .iter()
         .any(|said| error.contains(said))
+}
+
+async fn turns_page(
+    rpc: &Rpc,
+    thread_id: &str,
+    cursor: &Value,
+) -> Result<(Vec<Value>, Option<String>), String> {
+    let mut page = rpc
+        .request(
+            "thread/turns/list",
+            json!({
+                "threadId": thread_id,
+                "cursor": cursor,
+                "itemsView": "full",
+                "sortDirection": "desc",
+            }),
+        )
+        .await?;
+    let mut listed = match page.get_mut("data").map(Value::take) {
+        Some(Value::Array(listed)) => listed,
+        _ => Vec::new(),
+    };
+    listed.reverse();
+    let next = page
+        .get("nextCursor")
+        .and_then(Value::as_str)
+        .filter(|next| cursor != *next)
+        .map(str::to_owned);
+    Ok((listed, next))
+}
+
+fn block_on<T: Send + 'static>(
+    handle: &tokio::runtime::Handle,
+    future: impl std::future::Future<Output = T> + Send + 'static,
+) -> Result<T, String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    handle.spawn(async move {
+        let _ = tx.send(future.await);
+    });
+    let wait = || {
+        rx.recv()
+            .map_err(|_| "The chat closed while loading earlier turns".to_owned())
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(current) if current.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(wait)
+        }
+        _ => wait(),
+    }
 }
 
 /// The turns of `thread_id` after `latest`, oldest first, read from the newest back; none when
@@ -413,6 +470,7 @@ impl Codex {
         let rpc = &self.driver.rpc;
         let sink = &self.driver.sink;
         let thread_id = &self.kept.thread_id;
+        let mut earlier_cursor = None;
         let turns = if sink.reloading() {
             self.driver.session.locked().turns.titled = true;
             let Some(Reach::Turn(latest)) = sink.reach(thread_id) else {
@@ -425,11 +483,24 @@ impl Codex {
             sink.loaded();
             turns
         } else {
-            let turns = list_turns(rpc, thread_id).await?;
-            if let Some(title) = history::thread_title(thread, &turns) {
+            let (turns, next) = turns_page(rpc, thread_id, &Value::Null).await?;
+            if next.is_some() {
+                sink.leave_room();
+            }
+            let title = if next.is_some() {
+                thread["name"]
+                    .as_str()
+                    .and_then(history::title)
+                    .or_else(|| thread["preview"].as_str().and_then(history::title))
+                    .or_else(|| history::thread_title(thread, &turns))
+            } else {
+                history::thread_title(thread, &turns)
+            };
+            if let Some(title) = title {
                 sink.update(thread_id, sikemux_fold::update::session_title(&title));
                 self.driver.session.locked().turns.titled = true;
             }
+            earlier_cursor = next;
             turns
         };
         let children = subagent_histories(rpc, &turns).await;
@@ -452,6 +523,30 @@ impl Codex {
             .extend(history::message_turns(&turns));
         if let Some(latest) = turns.last().and_then(|turn| turn["id"].as_str()) {
             sink.reached(thread_id, Reach::Turn(latest.to_owned()));
+        }
+        if let Some(cursor) = earlier_cursor {
+            let rpc = rpc.clone();
+            let thread_id = thread_id.clone();
+            let handle = tokio::runtime::Handle::current();
+            let mut next_cursor = Some(cursor);
+            sink.tell_earlier(Box::new(move || loop {
+                let Some(cur) = next_cursor.take() else {
+                    return Ok(None);
+                };
+                let rpc = rpc.clone();
+                let id = thread_id.clone();
+                let (turns, next, children) = block_on(&handle, async move {
+                    let (turns, next) = turns_page(&rpc, &id, &Value::String(cur)).await?;
+                    let children = subagent_histories(&rpc, &turns).await;
+                    Ok::<_, String>((turns, next, children))
+                })??;
+                next_cursor = next;
+                let mut out = Vec::new();
+                history::replay(&thread_id, &turns, &children, &items::read_file, &mut out);
+                if !out.is_empty() {
+                    return Ok(Some(out));
+                }
+            }));
         }
         Ok(())
     }
@@ -574,7 +669,10 @@ impl Backend for Codex {
             .map(|read| read.get("account").cloned().unwrap_or(Value::Null))
             .unwrap_or(Value::Null);
         let models = if launch.model_provider.is_some() {
-            Models::default()
+            Models {
+                listed: Vec::new(),
+                takes_unlisted: true,
+            }
         } else {
             list_models(&rpc).await.map_err(failed)?
         };
@@ -615,12 +713,15 @@ impl Backend for Codex {
         let mut lost = false;
         let opened = match &launch.resume_id {
             Some(thread_id) => {
-                let resumed = rpc
-                    .request(
-                        "thread/resume",
-                        json!({ "threadId": thread_id, "cwd": cwd, "config": session_config, "excludeTurns": true }),
-                    )
-                    .await;
+                let mut params = json!({ "threadId": thread_id, "cwd": cwd, "config": session_config, "excludeTurns": true });
+                if let (Some(instructions), Some(fields)) = (&instructions, params.as_object_mut())
+                {
+                    fields.insert(
+                        "developerInstructions".to_owned(),
+                        instructions.as_str().into(),
+                    );
+                }
+                let resumed = rpc.request("thread/resume", params).await;
                 match resumed {
                     Err(error) if thread_gone(&error) => {
                         lost = true;
@@ -815,6 +916,35 @@ impl Backend for Codex {
             .await?;
         self.driver.session.locked().turns.rewound(&turn_id);
         Ok(None)
+    }
+
+    /// Codex releases without `thread/sample` refuse it, and nothing is shown.
+    fn suggest(&mut self) {
+        let Some(turn) = self.driver.session.locked().latest_turn.clone() else {
+            return;
+        };
+        let driver = self.driver.clone();
+        tokio::spawn(async move {
+            let thread = driver.session_id();
+            let params = json!({
+                "threadId": thread,
+                "expectedTurnId": turn,
+                "prompt": predict::QUESTION,
+                "effort": "low",
+            });
+            let Ok(answer) = driver.rpc.request("thread/sample", params).await else {
+                return;
+            };
+            if driver.session.locked().latest_turn.as_ref() != Some(&turn) {
+                return;
+            }
+            let said = answer.get("text").and_then(Value::as_str);
+            if let Some(message) = said.and_then(predict::message) {
+                driver
+                    .sink
+                    .update(&thread, sikemux_fold::update::prompt_suggestion(message));
+            }
+        });
     }
 
     async fn closed(&self) -> String {

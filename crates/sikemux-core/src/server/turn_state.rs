@@ -18,7 +18,6 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sikemux_process::clock::epoch_ms;
-use sikemux_view::calls::CallResult;
 use sikemux_view::chat::FailureKind;
 use sikemux_view::turn::{
     ChecksStand, Landed, NextStep, Remedy, TurnCall, TurnDone, TurnFailed, TurnPhase, TurnState,
@@ -31,7 +30,7 @@ use super::changed::What;
 use super::inbox::{self, Fault};
 use super::{Core, CoreError, CoreResult};
 use crate::git::Git;
-use crate::text::clipped_line;
+use crate::text::{clipped_line, one_line};
 
 /// The most of the agent's own words a line it is told carries.
 const MAX_TOLD_CHARS: usize = 200;
@@ -63,17 +62,17 @@ fn is_zero(count: &usize) -> bool {
 
 /// How the agent's latest turn ended, as [`inbox::Turns`] keeps it.
 pub(crate) struct Ended {
-    /// None while it runs, and once the person stopped it.
+    /// None while it runs, and once it was stopped.
     pub at: Option<u64>,
     pub started_at: u64,
     /// When the ask it works on began, once the person or its own lead started a turn of its.
     pub asked_at: Option<u64>,
     /// What its plan left open as it ended by itself.
     pub left: Option<String>,
-    /// The commit a deploy to a place before production passed at.
-    pub staged: Option<String>,
     pub problem: Option<Problem>,
     pub work: Option<Work>,
+    /// The agent that stopped it, and that it waits for since.
+    pub stop_by: Option<String>,
 }
 
 pub(crate) struct Problem {
@@ -156,28 +155,48 @@ impl Gathered {
     }
 }
 
-/// What the agent waits on the person for: its oldest permission or call, with how many wait.
+/// What the agent waits on the person for: its oldest permission, call or sign-in card, with how
+/// many wait.
 fn call_of(core: &Core, gathered: &Gathered, agent_id: &str) -> Option<TurnCall> {
     let asked = gathered.asks.get(agent_id).map_or(&[][..], Vec::as_slice);
     let call = core.person_calls().of_agent(agent_id);
-    let count = (asked.len() + call.as_ref().map_or(0, |call| call.count)) as u32;
-    let older = |ask: &&Ask| {
-        call.as_ref()
-            .is_none_or(|call| ask.at <= call.waiting_since)
-    };
-    let permission = asked.first().filter(older).map(|ask| TurnCall {
+    let card = super::sign_in_asks::waiting(core, agent_id);
+    let vault = core.agent_vault().waiting_for(agent_id);
+    let count = asked.len()
+        + call.as_ref().map_or(0, |call| call.count)
+        + usize::from(card.is_some())
+        + vault.as_ref().map_or(0, |(_, _, _, n)| *n);
+    let permission = asked.first().map(|ask| TurnCall {
         id: ask.id.clone(),
         question: ask.question.clone(),
         waiting_since: ask.at,
-        count,
+        count: 0,
     });
-    permission.or_else(|| {
-        call.map(|call| TurnCall {
-            id: call.id,
-            question: call.question,
-            waiting_since: call.waiting_since,
-            count,
-        })
+    let call = call.map(|call| TurnCall {
+        id: call.id,
+        question: call.question,
+        waiting_since: call.waiting_since,
+        count: 0,
+    });
+    let card = card.map(|(card, since)| TurnCall {
+        question: super::sign_in_asks::words(&card),
+        id: card.id,
+        waiting_since: since,
+        count: 0,
+    });
+    let vault = vault.map(|(id, question, waiting_since, _)| TurnCall {
+        id,
+        question,
+        waiting_since,
+        count: 0,
+    });
+    let oldest = [permission, call, card, vault]
+        .into_iter()
+        .flatten()
+        .min_by_key(|waiting| waiting.waiting_since)?;
+    Some(TurnCall {
+        count: count as u32,
+        ..oldest
     })
 }
 
@@ -222,13 +241,9 @@ pub(crate) fn all(core: &Core) -> HashMap<String, TurnState> {
     all_from(core, &chats, &sessions)
 }
 
-/// How `agent_id`'s turn stands, worked out now from its own facts alone.
-pub(crate) fn now(core: &Core, agent_id: &str) -> Option<TurnState> {
+/// What `agent_id`'s turn reads of the others, gathered from its own facts alone.
+fn gathered_for(core: &Core, agent_id: &str) -> Gathered {
     let mid_turn = |id: &str| core.agent_now(id).mid_turn();
-    let status = match mid_turn(agent_id) {
-        true => AgentStatus::Working,
-        false => AgentStatus::Idle,
-    };
     let mut asks: HashMap<String, Vec<Ask>> = HashMap::new();
     if let Some(chat) = core.chats().get(agent_id) {
         asks.insert(
@@ -258,12 +273,21 @@ pub(crate) fn now(core: &Core, agent_id: &str) -> Option<TurnState> {
     };
     let mut leads = core.harness().questions.waiting_on_leads();
     leads.retain(|worker, _| worker == agent_id);
-    let gathered = Gathered {
+    Gathered {
         asks,
         workers,
         leads,
         teams: HashMap::from([(agent_id.to_owned(), team)]),
+    }
+}
+
+/// How `agent_id`'s turn stands, worked out now from its own facts alone.
+pub(crate) fn now(core: &Core, agent_id: &str) -> Option<TurnState> {
+    let status = match core.agent_now(agent_id).mid_turn() {
+        true => AgentStatus::Working,
+        false => AgentStatus::Idle,
     };
+    let gathered = gathered_for(core, agent_id);
     of(core, &gathered, agent_id, status)
 }
 
@@ -271,7 +295,7 @@ fn ask_of(attention: sikemux_wire::protocol::Attention) -> Ask {
     let choices = attention.choices;
     Ask {
         id: attention.id,
-        question: choices.title.or(choices.command).unwrap_or_default(),
+        question: one_line(&choices.title.or(choices.command).unwrap_or_default()),
         at: attention.at,
     }
 }
@@ -320,6 +344,14 @@ pub(crate) fn of(
         .and_then(|ended| ended.at)
         .or_else(|| core.seen().active_at(agent_id))
         .unwrap_or_else(epoch_ms);
+    if let Some(by) = ended.as_ref().and_then(|ended| ended.stop_by.as_deref()) {
+        let mut state = standing(TurnPhase::Stopped, rested_at);
+        state.stopped = Some(TurnStopped {
+            left: None,
+            by: Some(core.names().name_or_id(by)),
+        });
+        return Some(state);
+    }
     if let Some(failed) = ended
         .as_ref()
         .and_then(|ended| failed(core, agent_id, ended))
@@ -336,13 +368,17 @@ pub(crate) fn of(
     let ended = ended?;
     let Some(at) = ended.at else {
         let mut state = standing(TurnPhase::Stopped, rested_at);
-        state.stopped = Some(TurnStopped { left: None });
+        state.stopped = Some(TurnStopped {
+            left: None,
+            by: None,
+        });
         return Some(state);
     };
     if let Some(left) = &ended.left {
         let mut state = standing(TurnPhase::Stopped, at);
         state.stopped = Some(TurnStopped {
             left: Some(left.clone()),
+            by: None,
         });
         return Some(state);
     }
@@ -466,15 +502,19 @@ fn wait_of(core: &Core, gathered: &Gathered, agent_id: &str, rested_at: u64) -> 
     set.or_else(|| background_task(core, agent_id, rested_at))
 }
 
-/// A background task of the agent's still running after its turn ended, which wakes it as it ends.
+/// A background task or subagent of the agent's still running after its turn ended, which wakes it
+/// as it ends.
 fn background_task(core: &Core, agent_id: &str, rested_at: u64) -> Option<TurnWait> {
-    let task = core.chats().get(agent_id)?.feed.running_task()?;
+    let chat = core.chats().get(agent_id)?;
+    let what = match chat.feed.running_task() {
+        Some(task) if task.is_empty() => "a background task".to_owned(),
+        Some(task) => format!("background task {task}"),
+        None if chat.feed.running_subagents() > 0 => "a subagent".to_owned(),
+        None => return None,
+    };
     Some(TurnWait {
         kind: TurnWaitKind::Process,
-        what: match task.is_empty() {
-            true => "a background task".to_owned(),
-            false => format!("background task {task}"),
-        },
+        what,
         started_at: rested_at,
         expected_ms: None,
         until: None,
@@ -519,18 +559,9 @@ fn failed(core: &Core, agent_id: &str, ended: &Ended) -> Option<TurnFailed> {
     })
 }
 
-/// Where the chat's work is, as git last said, and what can be done with it. Landed work that
-/// shipped or went to staging since its commit was made reads so.
-fn done(core: &Core, agent_id: &str, ended: &Ended, work: &Work) -> TurnDone {
-    let shipped = (core.person_calls().latest_outcome(agent_id))
-        .filter(|outcome| outcome.result == CallResult::Shipped)
-        .filter(|outcome| work.head_at.is_none_or(|made| outcome.at >= made));
-    let staged = ended.staged.is_some() && ended.staged == work.head;
-    let changes = match work.changes {
-        WorkAt::Landed if shipped.is_some() => WorkAt::Shipped,
-        WorkAt::Landed if staged => WorkAt::Staged,
-        changes => changes,
-    };
+/// Where the chat's work is, as git last said, and what can be done with it.
+fn done(core: &Core, _agent_id: &str, _ended: &Ended, work: &Work) -> TurnDone {
+    let changes = work.changes;
     let verdict = (work.changes != WorkAt::Uncommitted)
         .then_some(work.head.as_deref())
         .flatten()
@@ -540,10 +571,7 @@ fn done(core: &Core, agent_id: &str, ended: &Ended, work: &Work) -> TurnDone {
         Some(false) => ChecksStand::Failed,
         None => ChecksStand::NotChecked,
     };
-    let places = super::board::deploys_to(core, &work.project);
-    let can_roll_back = shipped.as_ref().is_some_and(|outcome| outcome.roll_back);
-    let mut next = next_steps(changes, places);
-    next.retain(|next| next.step != TurnStep::RollBack || can_roll_back);
+    let mut next = next_steps(changes);
     if work.can_try && changes != WorkAt::None {
         for step in &mut next {
             step.primary = false;
@@ -560,38 +588,22 @@ fn done(core: &Core, agent_id: &str, ended: &Ended, work: &Work) -> TurnDone {
         changes,
         checks,
         tests: None,
-        healthy: shipped.and_then(|outcome| outcome.healthy),
+        healthy: None,
         next,
     }
 }
 
-/// The steps that take the work on from `changes`, by where the project deploys: before
-/// production, and at all. The first that needs no call is the main one.
-fn next_steps(changes: WorkAt, (staging, production): (bool, bool)) -> Vec<NextStep> {
+/// The steps that take the work on from `changes`.
+fn next_steps(changes: WorkAt) -> Vec<NextStep> {
     let steps: Vec<TurnStep> = match changes {
-        WorkAt::None | WorkAt::Unknown => Vec::new(),
         WorkAt::Uncommitted => vec![TurnStep::Commit],
         WorkAt::Committed => vec![TurnStep::Push],
-        WorkAt::Landed => [
-            staging.then_some(TurnStep::DeployStaging),
-            production.then_some(TurnStep::ShipProduction),
-        ]
-        .into_iter()
-        .flatten()
-        .collect(),
-        WorkAt::Staged => [production.then_some(TurnStep::ShipProduction)]
-            .into_iter()
-            .flatten()
-            .collect(),
-        WorkAt::Shipped => vec![TurnStep::RollBack],
+        _ => Vec::new(),
     };
-    let primary = steps
-        .iter()
-        .position(|step| !matches!(step, TurnStep::ShipProduction | TurnStep::RollBack));
     (steps.into_iter().enumerate())
         .map(|(at, step)| NextStep {
             step,
-            primary: Some(at) == primary,
+            primary: at == 0,
         })
         .collect()
 }
@@ -658,7 +670,7 @@ fn work_of(core: &Arc<Core>, agent_id: &str) -> Option<Work> {
     };
     let project = (core.names().get(agent_id).map(|named| named.project))
         .unwrap_or_else(|| core.workspaces().project_of(&cwd));
-    let handoff = inbox::handoff(core, agent_id);
+    let handoff = inbox::handoff_sync(core, agent_id);
     let head = Git::quick(&cwd).trimmed(&["rev-parse", "HEAD"]).ok();
     let head_at = Git::quick(&cwd)
         .trimmed(&["log", "-1", "--format=%ct", "HEAD"])
@@ -784,15 +796,11 @@ pub(crate) fn left_open(core: &Core, agent_id: &str) -> Option<String> {
     core.chats().get(agent_id)?.feed.plan_left(started)
 }
 
-/// Whether the agent ends its turn on a wake it set itself: CI, a run, a one-time timer, its
-/// commits in line to land, or a worker of its at work.
+/// Whether the agent's turn waits on something set to wake it — the same wait `agent_list` and
+/// every row show as `TurnPhase::Waiting`.
 pub(crate) fn set_a_wake(core: &Core, agent_id: &str) -> bool {
-    core.triggers()
-        .wait_of(agent_id, epoch_ms(), |_| None)
-        .is_some()
-        || super::edits::queue::in_line(core, agent_id).is_some()
-        || (core.workspaces().agent_leads().iter())
-            .any(|(worker, lead)| lead == agent_id && core.agent_now(worker).mid_turn())
+    let gathered = gathered_for(core, agent_id);
+    wait_of(core, &gathered, agent_id, epoch_ms()).is_some()
 }
 
 /// How a turn that ended stands, in words for agents: the agent's own line, and another agent's
@@ -818,7 +826,13 @@ pub(crate) fn line(turn: &TurnState) -> Option<String> {
             format!("done, {changes}, {checks}")
         }
         TurnPhase::Stopped => {
-            match (turn.stopped.as_ref()).and_then(|stopped| stopped.left.as_ref()) {
+            let stopped = turn.stopped.as_ref();
+            if let Some(by) = stopped.and_then(|stopped| stopped.by.as_ref()) {
+                return Some(format!(
+                    "stopped by @{by}; a message from it, a lead above it or the person starts it again"
+                ));
+            }
+            match stopped.and_then(|stopped| stopped.left.as_ref()) {
                 Some(left) => format!(
                     "stopped with this left open: {}; nothing is set to wake it",
                     clipped_line(left, MAX_TOLD_CHARS)
@@ -888,9 +902,18 @@ pub(crate) fn listed_line(
     })
 }
 
-/// The agent's own line, sent with the person's next message so it knows where its work stands
-/// as the person sees it.
+/// The agent's own line, sent with the person's next message when its last turn needs attention.
 pub(crate) fn told(turn: &TurnState) -> Option<ChatContext> {
+    if turn.state == TurnPhase::Done
+        && turn.done.as_ref().is_none_or(|done| {
+            matches!(
+                done.changes,
+                WorkAt::None | WorkAt::Landed | WorkAt::Staged | WorkAt::Shipped
+            ) && done.checks != ChecksStand::Failed
+        })
+    {
+        return None;
+    }
     Some(ChatContext {
         uri: format!("{FOR_AGENT_URI}turn"),
         title: "Your last turn".to_owned(),
@@ -1158,5 +1181,32 @@ mod tests {
         let done = done.expect("where the work is");
         assert_eq!(done.changes, WorkAt::Uncommitted);
         assert!(done.next.iter().any(|next| next.step == TurnStep::Commit));
+    }
+
+    #[test]
+    fn told_omits_routine_done_turns_and_keeps_actionable_ones() {
+        let make = |changes: WorkAt, checks: ChecksStand| TurnState {
+            state: TurnPhase::Done,
+            since: 1,
+            on: None,
+            done: Some(TurnDone {
+                changes,
+                checks,
+                tests: None,
+                healthy: None,
+                next: Vec::new(),
+            }),
+            wait: None,
+            call: None,
+            stopped: None,
+            failed: None,
+            seen: false,
+        };
+        assert!(told(&make(WorkAt::None, ChecksStand::NotChecked)).is_none());
+        assert!(told(&make(WorkAt::Landed, ChecksStand::Pass)).is_none());
+        assert!(told(&make(WorkAt::Shipped, ChecksStand::Pass)).is_none());
+        assert!(told(&make(WorkAt::Uncommitted, ChecksStand::NotChecked)).is_some());
+        assert!(told(&make(WorkAt::Committed, ChecksStand::Pass)).is_some());
+        assert!(told(&make(WorkAt::None, ChecksStand::Failed)).is_some());
     }
 }

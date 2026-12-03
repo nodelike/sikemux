@@ -116,6 +116,194 @@ enum AgentTree {
         }
         return top
     }
+
+    struct Rollup {
+        let urgency: Int
+        let activity: Int
+    }
+
+    struct RankedSubtree<Item> {
+        let rootId: String
+        let rollup: Rollup
+        let items: [Item]
+    }
+
+    struct TeamRank: Comparable {
+        let activity: Int
+        let emptyChief: Bool
+        let urgency: Int
+        let seq: Int
+
+        static func < (lhs: Self, rhs: Self) -> Bool {
+            if lhs.activity != rhs.activity { return lhs.activity > rhs.activity }
+            if lhs.emptyChief != rhs.emptyChief { return !lhs.emptyChief && rhs.emptyChief }
+            if lhs.urgency != rhs.urgency { return lhs.urgency < rhs.urgency }
+            return lhs.seq < rhs.seq
+        }
+    }
+
+    static func urgencyRank(group: AgentGroup, turn: TurnState?, unread: Bool, failed: Bool) -> Int {
+        if group == .blocked || turn?.state == .needsYou { return 0 }
+        if group == .working || turn?.state == .working || turn?.state == .waiting { return 1 }
+        if group == .done || unread || failed
+            || (turn?.state == .done && turn?.seen != true)
+            || turn?.state == .failed
+        {
+            return 2
+        }
+        return 3
+    }
+
+    static func urgencyRank(_ agent: AgentShown) -> Int {
+        urgencyRank(group: agent.group, turn: agent.turn, unread: agent.unread, failed: agent.failed)
+    }
+
+    static func urgencyRank(_ worker: RemoteAgent) -> Int {
+        urgencyRank(group: worker.group, turn: worker.turn, unread: worker.unread, failed: worker.failed)
+    }
+
+    static func activityAt(activeAt: Int?, turn: TurnState?, startedAt: Int?) -> Int {
+        max(activeAt ?? 0, max(turn?.since ?? 0, startedAt ?? 0))
+    }
+
+    static func activityAt(_ agent: AgentShown) -> Int {
+        activityAt(activeAt: agent.activeAt, turn: agent.turn, startedAt: agent.startedAt)
+    }
+
+    static func activityAt(_ worker: RemoteAgent) -> Int {
+        activityAt(activeAt: worker.activeAt, turn: worker.turn, startedAt: worker.startedAt)
+    }
+
+    static func splitRankedSubtrees<Item>(
+        _ items: [Item],
+        id: (Item) -> String,
+        lead: (Item) -> String?,
+        urgency: (Item) -> Int,
+        activity: (Item) -> Int,
+        startedAt: (Item) -> Int
+    ) -> [RankedSubtree<Item>] {
+        orderSubtrees(
+            items, id: id, lead: lead, urgency: urgency, activity: activity,
+            startedAt: startedAt, rankRoots: true)
+    }
+
+    static func sortTree<Item>(
+        _ items: [Item],
+        id: (Item) -> String,
+        lead: (Item) -> String?,
+        urgency: (Item) -> Int,
+        activity: (Item) -> Int,
+        startedAt: (Item) -> Int
+    ) -> [Item] {
+        orderSubtrees(
+            items, id: id, lead: lead, urgency: urgency, activity: activity,
+            startedAt: startedAt, rankRoots: true
+        ).flatMap(\.items)
+    }
+
+    static func sortChildTree<Item>(
+        _ items: [Item],
+        id: (Item) -> String,
+        lead: (Item) -> String?,
+        startedAt: (Item) -> Int
+    ) -> [Item] {
+        orderSubtrees(
+            items, id: id, lead: lead, urgency: { _ in 3 }, activity: { _ in 0 },
+            startedAt: startedAt, rankRoots: false
+        ).flatMap(\.items)
+    }
+
+    private static func orderSubtrees<Item>(
+        _ items: [Item],
+        id: (Item) -> String,
+        lead: (Item) -> String?,
+        urgency: (Item) -> Int,
+        activity: (Item) -> Int,
+        startedAt: (Item) -> Int,
+        rankRoots: Bool
+    ) -> [RankedSubtree<Item>] {
+        guard !items.isEmpty else { return [] }
+        let ids = items.map(id)
+        let leads = items.map(lead)
+        let urgencies = items.map(urgency)
+        let activities = items.map(activity)
+        let starts = items.map(startedAt)
+        let at = Dictionary(ids.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+        let parent: [Int?] = leads.enumerated().map { index, lead in
+            guard let lead, let up = at[lead], up != index else { return nil }
+            return up
+        }
+        var children = Array(repeating: [Int](), count: items.count)
+        for (index, up) in parent.enumerated() {
+            if let up { children[up].append(index) }
+        }
+
+        var rollups: [Rollup?] = Array(repeating: nil, count: items.count)
+        var visiting = Array(repeating: false, count: items.count)
+        func computeRollup(_ index: Int) -> Rollup {
+            if let cached = rollups[index] { return cached }
+            let own = Rollup(urgency: urgencies[index], activity: activities[index])
+            if visiting[index] { return own }
+            visiting[index] = true
+            var bestUrgency = own.urgency
+            var bestActivity = own.activity
+            for child in children[index] {
+                let sub = computeRollup(child)
+                if sub.urgency < bestUrgency { bestUrgency = sub.urgency }
+                if sub.activity > bestActivity { bestActivity = sub.activity }
+            }
+            visiting[index] = false
+            let result = Rollup(urgency: bestUrgency, activity: bestActivity)
+            rollups[index] = result
+            return result
+        }
+        for index in items.indices { _ = computeRollup(index) }
+
+        func comesBefore(_ lhs: Int, _ rhs: Int) -> Bool {
+            let a = rollups[lhs] ?? Rollup(urgency: 3, activity: 0)
+            let b = rollups[rhs] ?? Rollup(urgency: 3, activity: 0)
+            if a.activity != b.activity { return a.activity > b.activity }
+            if a.urgency != b.urgency { return a.urgency < b.urgency }
+            if activities[lhs] != activities[rhs] { return activities[lhs] > activities[rhs] }
+            return ids[lhs] < ids[rhs]
+        }
+        func childComesBefore(_ lhs: Int, _ rhs: Int) -> Bool {
+            if starts[lhs] != starts[rhs] { return starts[lhs] > starts[rhs] }
+            return ids[lhs] < ids[rhs]
+        }
+        for index in children.indices { children[index].sort(by: childComesBefore) }
+        let roots = items.indices.filter { parent[$0] == nil }
+            .sorted(by: rankRoots ? comesBefore : childComesBefore)
+
+        var placed = Array(repeating: false, count: items.count)
+        func gather(_ index: Int, into bucket: inout [Item]) {
+            guard !placed[index] else { return }
+            placed[index] = true
+            bucket.append(items[index])
+            for child in children[index] { gather(child, into: &bucket) }
+        }
+
+        var subtrees: [RankedSubtree<Item>] = []
+        for root in roots where !placed[root] {
+            var bucket: [Item] = []
+            gather(root, into: &bucket)
+            subtrees.append(
+                RankedSubtree(
+                    rootId: ids[root],
+                    rollup: rollups[root] ?? Rollup(urgency: 3, activity: 0),
+                    items: bucket))
+        }
+        for index in items.indices where !placed[index] {
+            var bucket: [Item] = []
+            gather(index, into: &bucket)
+            subtrees.append(
+                RankedSubtree(
+                    rootId: ids[index],
+                    rollup: rollups[index] ?? Rollup(urgency: 3, activity: 0),
+                    items: bucket))
+        }
+        return subtrees
+    }
 }
 
 /// The spines, ticks and corners that hang a row under its lead, and the line dropping from its mark to its team.

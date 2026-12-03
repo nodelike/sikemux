@@ -14,7 +14,7 @@ use gpui_kit::{
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
     WeakEntity, Window,
 };
-use sikemux_view::workspace::{ProjectInfo, SpaceInfo};
+use sikemux_view::workspace::{ProjectInfo, SpaceInfo, Workspace};
 
 use crate::icons::Icon;
 use crate::theme::{radius_2, Tokens, SPACE_0, SPACE_1, SPACE_2, TEXT_3XS_H, TEXT_XS};
@@ -134,12 +134,14 @@ impl Render for DraggedSpace {
 impl Render for SpaceEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Tokens::get(cx).clone();
-        let spaces = self
-            .bench
-            .upgrade()
+        let bench_entity = self.bench.upgrade();
+        let spaces = bench_entity
+            .as_ref()
             .and_then(|bench| {
-                let bench = bench.read(cx);
-                Some(bench.this_view()?.workspace.spaces.clone())
+                bench
+                    .read(cx)
+                    .this_view()
+                    .map(|view| view.workspace.spaces.clone())
             })
             .unwrap_or_default();
         self.names
@@ -149,6 +151,14 @@ impl Render for SpaceEditor {
             .enumerate()
             .map(|(at, space)| {
                 let field = self.name_field(&space.id, &space.name, window, cx);
+                let live_name = {
+                    let typed = field.read(cx).value().trim().to_owned();
+                    if typed.is_empty() {
+                        space.name.clone()
+                    } else {
+                        typed
+                    }
+                };
                 let dragged = DraggedSpace {
                     id: space.id.clone(),
                     name: space.name.clone().into(),
@@ -158,6 +168,20 @@ impl Render for SpaceEditor {
                 let (deleted, removed) = (self.bench.clone(), space.id.clone());
                 let row = SharedString::from(format!("space-edit-{}", space.id));
                 let worn_glyph = Icon::named(&space.icon);
+                let profile_control = bench_entity.as_ref().map(|entity| {
+                    crate::browser_profiles::profile_picker_trigger(
+                        SharedString::from(format!("space-prof-{}", space.id)),
+                        entity.read(cx),
+                        self.bench.clone(),
+                        crate::browser_profiles::PickerMode::Space {
+                            space_id: space.id.clone(),
+                            space_name: live_name,
+                            current_profile_id: space.browser_profile.clone(),
+                        },
+                        Anchor::TopRight,
+                        true,
+                    )
+                });
                 div()
                     .id(row.clone())
                     .group(row.clone())
@@ -210,6 +234,14 @@ impl Render for SpaceEditor {
                             ),
                     )
                     .child(div().flex_1().min_w_0().child(Input::new(&field).small()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .children(profile_control),
+                    )
                     .child(
                         div()
                             .opacity(0.)
@@ -345,14 +377,36 @@ pub fn anchor(bench: &Workbench, width: f32, cx: &mut Context<Workbench>) -> imp
         .content(move |_, _, cx| {
             let t = Tokens::get(cx);
             div()
-                .w(px(width))
+                .w(px(width.max(392.)))
                 .mt(SPACE_1)
                 .rounded(radius_2() + px(3.))
                 .bg(t.surface_overlay)
+                .backdrop_blur(px(20.))
                 .border(crate::theme::border())
                 .border_color(t.border)
                 .when_some(editor, |pop, editor| pop.child(editor))
         })
+}
+
+/// What having no space of its own means for a project whose copies on one host are `copies`:
+/// its parent's space where it follows one, so nobody is offered a No Space that does nothing.
+pub fn unchosen_label<'a>(
+    workspace: &Workspace,
+    mut copies: impl Iterator<Item = &'a ProjectInfo>,
+) -> SharedString {
+    let followed = copies
+        .find_map(|copy| copy.space_parent.as_ref())
+        .and_then(|id| workspace.projects.iter().find(|project| project.id == *id))
+        .and_then(|parent| {
+            let id = parent.space.as_ref()?;
+            let space = workspace.spaces.iter().find(|space| space.id == *id)?;
+            Some(t!(
+                "Same as {parent} ({space})",
+                parent = parent.name,
+                space = space.name
+            ))
+        });
+    followed.unwrap_or_else(|| t!("No Space").into()).into()
 }
 
 impl Workbench {
@@ -386,6 +440,7 @@ impl Workbench {
                     id: id.clone(),
                     name,
                     icon: "folder".into(),
+                    browser_profile: None,
                 });
                 crate::core::Target::here(&bench.asks)
                     .call_typed::<call::SetSpaces>(SpacesParams { spaces });
@@ -440,14 +495,32 @@ impl Workbench {
 
     /// Deletes the space once the person agrees; its projects stay open and show under All.
     pub fn delete_space(&mut self, id: String, cx: &mut Context<Self>) {
-        let name = self
+        let space = self
             .this_view()
             .and_then(|view| view.workspace.spaces.iter().find(|space| space.id == id))
+            .cloned();
+        let name = space
+            .as_ref()
             .map(|space| space.name.clone())
             .unwrap_or_default();
+        let kept_profile = space
+            .as_ref()
+            .and_then(|space| space.browser_profile.as_deref())
+            .and_then(|pid| self.browser_profile_by_id(pid))
+            .map(|profile| profile.name);
+        let note = match &kept_profile {
+            Some(profile_name) => format!(
+                "Its projects stay open under All. Browser profile “{profile_name}” is kept."
+            ),
+            None => t!("Its projects stay open and show under All.").to_owned(),
+        };
+        let toast_msg = match &kept_profile {
+            Some(profile_name) => format!("Space {name} deleted · profile “{profile_name}” kept"),
+            None => format!("Space {name} deleted"),
+        };
         self.confirm(
             t!("Delete “{name}”?", name = name),
-            t!("Its projects stay open and show under All."),
+            note,
             t!("Delete"),
             true,
             move |bench, yes, _, cx| {
@@ -455,25 +528,10 @@ impl Workbench {
                     return;
                 }
                 bench.edit_spaces(|spaces| spaces.retain(|space| space.id != id));
-                let held: Vec<String> = bench
-                    .this_view()
-                    .map(|view| {
-                        view.workspace
-                            .projects
-                            .iter()
-                            .filter(|project| project.space.as_ref() == Some(&id))
-                            .map(|project| project.id.clone())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                for project in held {
-                    crate::core::Target::here(&bench.asks).call_typed::<call::UpdateProject>(
-                        UpdateProjectParams::space(project, None),
-                    );
-                }
                 if bench.space.as_ref() == Some(&id) {
                     bench.show_space(None, cx);
                 }
+                bench.notify(crate::toast::success(toast_msg.clone()), cx);
             },
             cx,
         );
@@ -491,6 +549,6 @@ impl Workbench {
                 self.activate_project(&first.id);
             }
         }
-        cx.notify();
+        self.parts.redraw(&self.parts.side, cx);
     }
 }

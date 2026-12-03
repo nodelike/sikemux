@@ -4,7 +4,6 @@ use sikemux_process::sync::Locked;
 
 use super::{kept, Board, Card, Core, State};
 use crate::server::board_state::BoardParts;
-use crate::server::repo_state::RepoParts;
 use crate::server::workspace_state::WorkspaceParts;
 
 /// Keeps each board under its project's record: the repository's identity, else the folder
@@ -58,8 +57,8 @@ pub fn rekey(core: &Core) {
     }
 }
 
-/// Points each board at its folder on this host, and at the places kept for that folder.
-fn placed(core: &Core, state: &mut State) {
+/// Points each board at its folder on this host.
+fn placed(_core: &Core, state: &mut State) {
     let folders: HashMap<String, String> = (state.keys.iter())
         .map(|(folder, key)| (key.clone(), folder.clone()))
         .collect();
@@ -73,9 +72,6 @@ fn placed(core: &Core, state: &mut State) {
             std::mem::replace(&mut board.folder, folder.clone()),
             folder.clone(),
         ));
-        let kept = core.places().of(folder);
-        board.settings.places = kept.places;
-        board.settings.places_confirmed = kept.confirmed;
     }
     for (old, new) in moved {
         state.dirty.remove(&old);

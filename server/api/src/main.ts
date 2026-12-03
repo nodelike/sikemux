@@ -19,42 +19,27 @@ import { migrate, readMigrations } from "./migrations.ts";
 import { flushSentry, startSentry } from "./sentry.ts";
 import { startServer } from "./server.ts";
 import { checkStashFiles, StashFiles } from "./stash/files.ts";
+import { R2Client, readR2Settings } from "./storage/r2.ts";
 import { purgeHookDeliveries } from "./hooks/purge.ts";
+import { purgePages } from "./pages/store.ts";
 import { purgeStash } from "./stash/purge.ts";
 import { purgeVaultUses } from "./vault/purge.ts";
 import { purgeModRemovals } from "./mods/purge.ts";
-import { endPlanGifts, givePro } from "./billing/gifts.ts";
+import {
+  setTeamAudience,
+  setTeamVaults,
+  TEAM_AUDIENCES,
+  TEAM_VAULTS,
+} from "./billing/team-audience.ts";
 import {
   promoteUpdate,
   publishUpdate,
-  rollBackUpdate,
   UpdateRefused,
   withdrawUpdate,
 } from "./updates/publish.ts";
 
-const MAX_DIRECTIVE_FILE_BYTES = 16 * 1024;
-
 const updatesCertificate = () =>
   readFileSync(new URL("./updates-certificate.pem", import.meta.url), "utf8");
-
-/** Reads the `{ directive, signature }` file CI sends to roll phones back. */
-function readDirectiveFile(path: string) {
-  const bytes = readFileSync(path);
-  if (bytes.length > MAX_DIRECTIVE_FILE_BYTES)
-    throw new UpdateRefused("The directive file is too large.");
-  let value: unknown;
-  try {
-    value = JSON.parse(bytes.toString("utf8"));
-  } catch {
-    throw new UpdateRefused("The directive file is not JSON.");
-  }
-  const { directive, signature } = (value ?? {}) as Record<string, unknown>;
-  if (typeof directive !== "string" || typeof signature !== "string")
-    throw new UpdateRefused(
-      "The directive file must hold a directive and a signature, both strings.",
-    );
-  return { directive: Buffer.from(directive, "utf8"), signature };
-}
 
 function startLogging(level: Level) {
   const log = createLogger(level);
@@ -127,41 +112,64 @@ const COMMANDS: Record<string, () => void | Promise<void>> = {
     ),
   purge() {
     const config = loadPurgeConfig(process.env);
+    const r2 = config.r2 ? new R2Client(config.r2) : null;
+    const stashTarget =
+      config.stashDir || r2 ? { dir: config.stashDir, r2 } : null;
     return withDatabase(config, "purging failed", async (database, log) => {
       await purgeAccounts(database.db, log);
       await pruneHistory(database.db, log);
-      await purgeStash(database.db, config.stashDir, log);
+      await purgePages(database.db, log);
+      await purgeStash(database.db, stashTarget, log);
       await purgeHookDeliveries(database.db, log);
       await purgeVaultUses(database.db, log);
       await purgeModRemovals(database.db, log);
-      await endPlanGifts(database.db, log);
     });
   },
-  "give-pro"() {
-    const days = Number(process.argv[3]);
-    if (!Number.isInteger(days) || days < 1) {
-      startLogging("info").fatal("usage: give-pro <days>");
+  "team-audience"() {
+    const audience = TEAM_AUDIENCES.find((known) => known === process.argv[3]);
+    if (!audience) {
+      startLogging("info").fatal(
+        `usage: team-audience <${TEAM_AUDIENCES.join("|")}>`,
+      );
       process.exitCode = 2;
       return;
     }
     return withDatabase(
       loadMigrationConfig(process.env),
-      "giving Pro failed",
-      async (database, log) => {
-        await givePro(database.db, days, log);
-      },
+      "setting who Team is open to failed",
+      ({ db }, log) => setTeamAudience(db, audience, log),
+    );
+  },
+  "team-vaults"() {
+    const vaults = TEAM_VAULTS.find((known) => known === process.argv[3]);
+    if (!vaults) {
+      startLogging("info").fatal(
+        `usage: team-vaults <${TEAM_VAULTS.join("|")}>`,
+      );
+      process.exitCode = 2;
+      return;
+    }
+    return withDatabase(
+      loadMigrationConfig(process.env),
+      "setting whether orgs' vaults are open failed",
+      ({ db }, log) => setTeamVaults(db, vaults, log),
     );
   },
   "publish-update": updateCommand(
     "publish-update",
     async (database, log, first, second) => {
-      if (!first || !second)
+      const problems: string[] = [];
+      const r2Settings = readR2Settings(process.env, problems);
+      if (problems.length) throw new UpdateRefused(problems.join("; "));
+      const assetsR2 = r2Settings ? new R2Client(r2Settings) : null;
+      if (!first || (!second && !assetsR2))
         throw new UpdateRefused(
-          "usage: publish-update <unpacked bundle> <asset folder>",
+          "usage: publish-update <unpacked bundle> [asset folder]",
         );
       const published = await publishUpdate(database.db, {
         dir: resolve(first),
-        assetsDir: resolve(second),
+        ...(second ? { assetsDir: resolve(second) } : {}),
+        assetsR2,
         certificate: updatesCertificate(),
       });
       log.info(
@@ -183,21 +191,6 @@ const COMMANDS: Record<string, () => void | Promise<void>> = {
           ? "withdrew an update"
           : "the update was already withdrawn",
       );
-    },
-  ),
-  "roll-back-update": updateCommand(
-    "roll-back-update",
-    async (database, log, first, second) => {
-      if (!first || !second)
-        throw new UpdateRefused(
-          "usage: roll-back-update <update id> <directive file>",
-        );
-      const rolledBack = await rollBackUpdate(database.db, {
-        id: first,
-        ...readDirectiveFile(resolve(second)),
-        certificate: updatesCertificate(),
-      });
-      log.info(rolledBack, "rolled phones back from an update");
     },
   ),
   "promote-update": updateCommand(

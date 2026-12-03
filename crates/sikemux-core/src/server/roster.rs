@@ -2,8 +2,10 @@
 //! those on linked hosts. What the agents' tools list, read and close comes from here.
 
 use crate::server::agent_now::AgentNowCore;
+use crate::server::chat_state::ChatParts;
 use crate::server::device_view::DeviceViewCore;
 use crate::server::parts::Parts;
+use crate::server::remote_state::RemoteParts;
 use crate::server::workspace_state::{WorkspaceCore, WorkspaceParts};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -77,17 +79,31 @@ pub(crate) fn hears_of(core: &Core, agent_id: &str) -> Hears {
         .map_or(Hears::Person, Hears::Chief)
 }
 
-/// An agent's status, with one at rest that has a task or messages waiting
-/// for it counted as about to start its next turn.
+/// An agent's status as other agents are told it.
 pub(crate) fn standing(agent: &Listed, core: &Core) -> AgentStatus {
+    let unstarted = agent.status == AgentStatus::Starting
+        && (core.chats().get(&agent.agent_id)).is_some_and(|chat| chat.unstarted());
+    let has_mail = core.harness().mailbox.has_waiting(&agent.agent_id)
+        && core.inbox().stopped_by(&agent.agent_id).is_none();
+    stands(agent.status, unstarted, has_mail)
+}
+
+/// A chat whose agent starts only once it is written to is asleep, not starting, since
+/// nothing of it is on its way up. An agent at rest that has a task or messages waiting
+/// for it counts as about to start its next turn.
+fn stands(status: AgentStatus, unstarted: bool, has_mail: bool) -> AgentStatus {
+    let status = match status {
+        AgentStatus::Starting if unstarted => AgentStatus::Asleep,
+        status => status,
+    };
     let resting = matches!(
-        agent.status,
+        status,
         AgentStatus::Idle | AgentStatus::Done | AgentStatus::Asleep
     );
-    if resting && core.harness().mailbox.has_waiting(&agent.agent_id) {
+    if resting && has_mail {
         AgentStatus::Starting
     } else {
-        agent.status
+        status
     }
 }
 
@@ -253,13 +269,31 @@ pub(crate) async fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         let project = super::caller::project_of(&core, &request);
         let caller = request.agent_id.clone().unwrap_or_default();
         let rows = rows(&core, (!all).then_some(project.as_str()), &caller);
-        let now = super::now::text_of_path(&core, &project);
+        let now = super::now::text_of_path(&core, &project, full);
+        let hosts = hosts_summary(&core, full);
         if !full {
             let lines: Vec<String> = rows.iter().map(line).collect();
-            return Ok(json!({ "project": project, "now": now, "agents": lines }));
+            let mut out = json!({ "project": project, "now": now, "agents": lines });
+            if let (Some(hosts), Some(fields)) = (hosts, out.as_object_mut()) {
+                fields.insert("hosts".into(), hosts);
+            }
+            return Ok(out);
         }
+        let rows: Vec<Value> = rows
+            .into_iter()
+            .map(|mut row| {
+                if let Some(fields) = row.as_object_mut() {
+                    for key in ["name", "startedBy"] {
+                        if let Some(name) = fields.get(key).and_then(Value::as_str) {
+                            fields.insert(key.into(), super::names::at_name(name).into());
+                        }
+                    }
+                }
+                row
+            })
+            .collect();
         let updates = core.updates().status();
-        Ok(json!({
+        let mut out = json!({
             "project": project,
             "now": now,
             "core": {
@@ -268,23 +302,38 @@ pub(crate) async fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                 "tookOver": since(Some(updates.running_since).filter(|at| *at != 0), epoch_ms()),
             },
             "agents": rows,
-        }))
+        });
+        if let (Some(hosts), Some(fields)) = (hosts, out.as_object_mut()) {
+            fields.insert("hosts".into(), hosts);
+        }
+        Ok(out)
     })
     .await
     .map_err(|error| error.to_string())
 }
 
+const LIST_TITLE_CHARS: usize = 60;
+
 /// One line for an agent's row: who it is, how it stands and what it last did.
 fn line(row: &Value) -> String {
     let field = |key: &str| row.get(key).and_then(Value::as_str);
+    let cli = field("cli").unwrap_or_default();
     let mut line = format!(
         "@{} ({}) {}, {}",
         field("name").unwrap_or("?"),
         field("agentId").unwrap_or_default(),
-        field("cli").unwrap_or_default(),
+        cli,
         field("status").unwrap_or_default(),
     );
+    if let Some(title) = field("title") {
+        let title = crate::text::one_line(title);
+        if !title.is_empty() && !title.eq_ignore_ascii_case(cli) {
+            let clipped = crate::text::clipped(&title, LIST_TITLE_CHARS).replace('"', "'");
+            line.push_str(&format!("; \"{clipped}\""));
+        }
+    }
     for (label, key) in [
+        ("branch ", "branch"),
         ("", "turn"),
         ("started by @", "startedBy"),
         ("on ", "host"),
@@ -292,6 +341,21 @@ fn line(row: &Value) -> String {
     ] {
         if let Some(value) = field(key).filter(|value| !value.is_empty()) {
             line.push_str(&format!("; {label}{value}"));
+        }
+    }
+    for ask in row
+        .get("asksPerson")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        line.push_str(&format!("; asks the person {ask}"));
+    }
+    if row.get("unreachable") == Some(&Value::Bool(true)) {
+        match field("lastHeard") {
+            Some(last) => line.push_str(&format!("; unreachable (last heard {last})")),
+            None => line.push_str("; unreachable"),
         }
     }
     if row.get("you").is_some() {
@@ -302,6 +366,128 @@ fn line(row: &Value) -> String {
     line
 }
 
+fn hosts_summary(core: &Core, full: bool) -> Option<Value> {
+    use super::hosts::machine::{status_here, HostStatus, PROTOCOL_GEN};
+    const GIB: u64 = 1 << 30;
+
+    let links = core.remote().links();
+    if links.is_empty() {
+        return None;
+    }
+    let now = epoch_ms();
+    let local = status_here(core);
+    let compact_line = |name: &str, status: &HostStatus| -> String {
+        let total_gb = (status.memory_total + GIB / 2) / GIB;
+        let free_gb = (status.memory_free() + GIB / 2) / GIB;
+        let mut parts = vec![
+            format!("{}/{}", status.os, status.arch),
+            format!("{}c", status.cores),
+            format!("{free_gb}/{total_gb} GB free"),
+            format!("active {}", status.active_agents),
+        ];
+        if status.builds_in_use > 0 {
+            parts.push(format!("builds {}", status.builds_in_use));
+        }
+        let hot = status.pressure.hot_axes();
+        if !hot.is_empty() {
+            let axes = hot
+                .into_iter()
+                .map(|(axis, level)| format!("{axis}:{}", level.as_str()))
+                .collect::<Vec<_>>()
+                .join(",");
+            if let Some(culprit) = &status.heaviest_agent {
+                parts.push(format!("pressure {axes} (heaviest @{})", culprit.name));
+            } else {
+                parts.push(format!("pressure {axes}"));
+            }
+        }
+        if !status.capabilities.is_empty() {
+            parts.push(format!("caps {}", status.capabilities.join("/")));
+        }
+        if !status.tools.is_empty() {
+            parts.push(format!("tools {}", status.tools.join("/")));
+        }
+        if !status.clis.is_empty() {
+            let clis = status
+                .clis
+                .iter()
+                .map(|entry| format!("{}:{}%", entry.cli, entry.room_pct))
+                .collect::<Vec<_>>()
+                .join(",");
+            parts.push(format!("clis {clis}"));
+        }
+        if status.protocol_gen != PROTOCOL_GEN {
+            parts.push(format!(
+                "update peer (gen {} != {PROTOCOL_GEN})",
+                status.protocol_gen
+            ));
+        }
+        format!("{name} ({})", parts.join(", "))
+    };
+    if !full {
+        let mut lines = vec![compact_line("this", &local)];
+        for link in links {
+            let connected = core.hosts().is_connected(&link.id);
+            let peer = core.hosts().machines.peer(&link.id);
+            if connected {
+                if let Some(peer) = peer {
+                    lines.push(compact_line(&link.name, &peer.status));
+                } else if let Some(gen) = core.hosts().machines.incompatible_gen(&link.id) {
+                    lines.push(format!(
+                        "{} (connected; update peer: gen {gen} != {PROTOCOL_GEN})",
+                        link.name
+                    ));
+                } else {
+                    lines.push(format!("{} ({}, connected)", link.name, link.platform));
+                }
+            } else {
+                let last = core
+                    .hosts()
+                    .last_heard(&link.id)
+                    .or(link.last_seen)
+                    .and_then(|at| since(Some(at), now));
+                match last {
+                    Some(last) => lines.push(format!("{} (away, last heard {last})", link.name)),
+                    None => lines.push(format!("{} (away)", link.name)),
+                }
+            }
+        }
+        return Some(Value::Array(lines.into_iter().map(Value::String).collect()));
+    }
+    let mut entries = vec![json!({
+        "name": "this",
+        "self": true,
+        "reach": "connected",
+        "status": local,
+    })];
+    for link in links {
+        let connected = core.hosts().is_connected(&link.id);
+        let peer = core.hosts().machines.peer(&link.id);
+        let last_heard_ms = core
+            .hosts()
+            .last_heard(&link.id)
+            .or_else(|| peer.as_ref().map(|peer| peer.heard_at))
+            .or(link.last_seen);
+        let mut entry = json!({
+            "name": link.name,
+            "id": link.id,
+            "self": false,
+            "reach": if connected { "connected" } else { "away" },
+            "lastHeard": since(last_heard_ms, now),
+        });
+        if let Some(fields) = entry.as_object_mut() {
+            if let Some(peer) = peer {
+                fields.insert("status".into(), json!(peer.status));
+            }
+            if let Some(gen) = core.hosts().machines.incompatible_gen(&link.id) {
+                fields.insert("incompatibleProtocolGen".into(), gen.into());
+            }
+        }
+        entries.push(entry);
+    }
+    Some(Value::Array(entries))
+}
+
 /// The agents in `project`, or in every project without one, as `agent_list` answers
 /// `caller`.
 pub(crate) fn rows(core: &Core, project: Option<&str>, caller: &str) -> Vec<Value> {
@@ -310,22 +496,36 @@ pub(crate) fn rows(core: &Core, project: Option<&str>, caller: &str) -> Vec<Valu
         .iter()
         .filter_map(|agent| Some((agent.agent_id.clone(), agent.name.clone()?)))
         .collect();
+    let branches: HashMap<String, String> = core
+        .workspaces()
+        .agents()
+        .into_iter()
+        .filter_map(|agent| {
+            let branch = agent.worktree?.branch;
+            (!branch.is_empty()).then_some((agent.id, branch))
+        })
+        .collect();
     let now = epoch_ms();
     let turns = super::turn_state::all(core);
     agents
         .iter()
-        .filter(|agent| project.is_none_or(|project| agent.project == project))
+        .filter(|agent| project.is_none_or(|project| reaches(core, agent, project, caller)))
         .map(|agent| {
             let host = host_of(core, agent);
-            let reachable = core
-                .hosts()
-                .team
-                .get(&agent.agent_id)
+            let foreign = core.hosts().team.get(&agent.agent_id);
+            let reachable = foreign
+                .as_ref()
                 .is_none_or(|foreign| core.hosts().reachable(&foreign.host));
+            let last_heard = foreign.as_ref().and_then(|foreign| {
+                foreign
+                    .last_heard
+                    .or(foreign.active_at)
+                    .or_else(|| core.hosts().last_heard(&foreign.host))
+            });
             let status = if reachable {
                 status_word(standing(agent, core))
             } else {
-                "out of reach"
+                "unreachable"
             };
             let mut row = json!({
                 "name": agent.name,
@@ -343,6 +543,15 @@ pub(crate) fn rows(core: &Core, project: Option<&str>, caller: &str) -> Vec<Valu
                 "canMessage": agent.reach != Reach::Stopped && agent.agent_id != caller,
             });
             if let Some(fields) = row.as_object_mut() {
+                if !reachable {
+                    fields.insert("unreachable".into(), true.into());
+                    if let Some(last) = since(last_heard, now) {
+                        fields.insert("lastHeard".into(), last.into());
+                    }
+                }
+                if let Some(branch) = branches.get(&agent.agent_id) {
+                    fields.insert("branch".into(), branch.clone().into());
+                }
                 if let Some(parent) = &agent.parent {
                     fields.insert(
                         "startedBy".into(),
@@ -351,6 +560,10 @@ pub(crate) fn rows(core: &Core, project: Option<&str>, caller: &str) -> Vec<Valu
                             .unwrap_or_else(|| parent.clone())
                             .into(),
                     );
+                }
+                let asks = core.harness().questions.asks_person(&agent.agent_id);
+                if !asks.is_empty() {
+                    fields.insert("asksPerson".into(), asks.into());
                 }
                 if agent.agent_id == caller {
                     fields.insert("you".into(), true.into());
@@ -365,13 +578,33 @@ pub(crate) fn rows(core: &Core, project: Option<&str>, caller: &str) -> Vec<Valu
                 if let Some(host) = host {
                     fields.insert("host".into(), host.into());
                 }
-                if project.is_none() {
+                if project.is_none_or(|project| agent.project != project) {
                     fields.insert("project".into(), agent.project.clone().into());
                 }
             }
             row
         })
         .collect()
+}
+
+/// The agents the call lists, as it names them.
+pub(crate) fn wanted(request: &HarnessRequest, to: &str) -> Result<Vec<String>, String> {
+    match request.params.get("agents") {
+        Some(Value::Array(agents)) if !agents.is_empty() => agents
+            .iter()
+            .map(|agent| agent.as_str().map(str::to_owned))
+            .collect::<Option<_>>()
+            .ok_or_else(|| "agents must be names or ids".into()),
+        _ => Err(format!("agents must list the agents to {to}")),
+    }
+}
+
+/// Whether `caller` started the agent, directly or down the line.
+pub(crate) fn started_by(core: &Core, agent_id: &str, caller: &str) -> bool {
+    core.names()
+        .leads_of(agent_id)
+        .iter()
+        .any(|lead| lead == caller)
 }
 
 /// Closes agents the caller started, or that one of its workers started, or one that no open agent
@@ -383,14 +616,7 @@ pub(crate) async fn close(core: &Arc<Core>, request: &HarnessRequest) -> Result<
         .agent_id
         .clone()
         .ok_or("agent_close needs the calling agent's id")?;
-    let wanted: Vec<String> = match request.params.get("agents") {
-        Some(Value::Array(agents)) if !agents.is_empty() => agents
-            .iter()
-            .map(|agent| agent.as_str().map(str::to_owned))
-            .collect::<Option<_>>()
-            .ok_or("agents must be names or ids")?,
-        _ => return Err("agents must list the agents to close".into()),
-    };
+    let wanted = wanted(request, "close")?;
     let (here, request, caller_id) = (core.clone(), request.clone(), caller.clone());
     let (mut closed, left, remote, mut refused) = blocking(move || {
         let (core, caller) = (here, caller_id);
@@ -404,10 +630,16 @@ pub(crate) async fn close(core: &Arc<Core>, request: &HarnessRequest) -> Result<
             match closable(&core, &agents, &waited_on, to, &project, &caller) {
                 Ok(target) if target.reach == Reach::Remote => remote.push(target.agent_id),
                 Ok(target) => {
-                    let name = target.name.unwrap_or_else(|| target.agent_id.clone());
+                    let name = target
+                        .name
+                        .as_deref()
+                        .map(super::names::at_name)
+                        .unwrap_or_else(|| target.agent_id.clone());
                     closing.push((target.agent_id, name));
                 }
-                Err(why) => refused.push(json!({ "agent": to, "reason": why })),
+                Err(why) => {
+                    refused.push(json!({ "agent": super::names::at_name(to), "reason": why }))
+                }
             }
         }
         let ids: Vec<String> = closing.iter().map(|(id, _)| id.clone()).collect();
@@ -424,7 +656,7 @@ pub(crate) async fn close(core: &Arc<Core>, request: &HarnessRequest) -> Result<
     .map_err(|error| error.to_string())?;
     for agent_id in remote {
         match super::hosts::route::close(core, &caller, &agent_id).await {
-            Ok(name) => closed.push(name),
+            Ok(name) => closed.push(super::names::at_name(&name)),
             Err(why) => refused.push(json!({ "agent": agent_id, "reason": why })),
         }
     }
@@ -454,14 +686,7 @@ pub(crate) async fn move_account(
         .filter(|account| !account.is_empty())
         .ok_or("account must name the account to move to")?
         .to_owned();
-    let wanted: Vec<String> = match request.params.get("agents") {
-        Some(Value::Array(agents)) if !agents.is_empty() => agents
-            .iter()
-            .map(|agent| agent.as_str().map(str::to_owned))
-            .collect::<Option<_>>()
-            .ok_or("agents must be names or ids")?,
-        _ => return Err("agents must list the agents to move".into()),
-    };
+    let wanted = wanted(request, "move")?;
     let (here, request) = (core.clone(), request.clone());
     let (moving, mut refused) = blocking(move || {
         let project = super::caller::project_of(&here, &request);
@@ -476,6 +701,13 @@ pub(crate) async fn move_account(
                 found => found,
             };
             let chosen = target.and_then(|target| {
+                let kind = crate::agent_catalog::agent(&target.cli);
+                if let Some(kind) = kind.filter(|kind| kind.accounts_by_hand) {
+                    return Err(format!(
+                        "only the person moves {}'s chats to another account",
+                        kind.label
+                    ));
+                }
                 let takers = super::chat::accounts(&here, &target.agent_id)
                     .map_err(|error| error.to_string())?;
                 let named = |other: &&sikemux_wire::protocol::ChatAccount| {
@@ -493,7 +725,9 @@ pub(crate) async fn move_account(
             });
             match chosen {
                 Ok((target, account_id)) => moving.push((target, account_id)),
-                Err(why) => refused.push(json!({ "agent": to, "reason": why })),
+                Err(why) => {
+                    refused.push(json!({ "agent": super::names::at_name(to), "reason": why }))
+                }
             }
         }
         Ok((moving, refused))
@@ -502,7 +736,11 @@ pub(crate) async fn move_account(
     .map_err(|error| error.to_string())?;
     let mut moved = Vec::new();
     for (target, account_id) in moving {
-        let name = target.name.unwrap_or_else(|| target.agent_id.clone());
+        let name = target
+            .name
+            .as_deref()
+            .map(super::names::at_name)
+            .unwrap_or_else(|| target.agent_id.clone());
         match super::chat::move_to_account(core, &target.agent_id, &account_id).await {
             Ok(()) => moved.push(name),
             Err(why) => refused.push(json!({ "agent": name, "reason": why.to_string() })),
@@ -538,20 +776,39 @@ fn closable(
         return Ok(target);
     }
     if let Some(waiter) = waited_on.get(&target.agent_id) {
-        let name = target.name.clone().unwrap_or(target.agent_id.clone());
+        let name = target
+            .name
+            .as_deref()
+            .map(super::names::at_name)
+            .unwrap_or_else(|| target.agent_id.clone());
         return Err(format!(
-            "@{waiter} is waiting on {name}, so closing it is not yours to do yet"
+            "{} is waiting on {name}, so closing it is not yours to do yet",
+            super::names::at_name(waiter)
         ));
     }
-    let led = core.names().leads_of(&target.agent_id);
-    if led.iter().any(|lead| lead == caller) {
+    if core.harness().questions.has_open_tab_ask(&target.agent_id) {
+        let name = target
+            .name
+            .as_deref()
+            .map(super::names::at_name)
+            .unwrap_or_else(|| target.agent_id.clone());
+        return Err(format!(
+            "{name} has an open browser takeover ask waiting on the person, so closing it now would destroy its live tab"
+        ));
+    }
+    if started_by(core, &target.agent_id, caller) {
         return Ok(target);
     }
+    let led = core.names().leads_of(&target.agent_id);
     let orphan = !led.is_empty() && !led.iter().any(|lead| core.agent_now(lead).open());
     if orphan {
         return Ok(target);
     }
-    let name = target.name.clone().unwrap_or(target.agent_id.clone());
+    let name = target
+        .name
+        .as_deref()
+        .map(super::names::at_name)
+        .unwrap_or_else(|| target.agent_id.clone());
     Err(format!(
         "{name} is not one you started, so Sikemux closes it once it is finished"
     ))
@@ -604,15 +861,22 @@ pub(crate) fn resolve(
             "No open agent is called {wanted}; agent_list shows the agents you can message. One you started that closed is read by agent_read and reopened by agent_send; any other is found by agent_sessions, or who_wrote for its commit, and reopened by agent_spawn with resume set to its sessionId"
         ))),
         ([], [], elsewhere) => Err(format!(
-            "No agent in your project or on your team is called {wanted}. {}; pass its agent id if you mean it",
+            "No agent in your project or on your team is called {}. {}; pass its agent id if you mean it",
+            crate::server::names::at_name(wanted),
             elsewhere
                 .iter()
-                .map(|agent| format!("{wanted} ({}) is in {}", agent.agent_id, agent.project))
+                .map(|agent| format!(
+                    "{} ({}) is in {}",
+                    crate::server::names::at_name(wanted),
+                    agent.agent_id,
+                    agent.project
+                ))
                 .collect::<Vec<_>>()
                 .join(", ")
         )),
         (_, many, _) => Err(format!(
-            "More than one agent is called {wanted}: {}. Pass the agent id instead",
+            "More than one agent is called {}: {}. Pass the agent id instead",
+            crate::server::names::at_name(wanted),
             many.iter()
                 .map(|agent| match host_of(core, agent) {
                     Some(host) => format!("{} on {host}", agent.agent_id),
@@ -640,9 +904,167 @@ fn teammates_work(core: &Core, project: &str, wanted: &str) -> Option<String> {
 /// Whether a bare name from `caller` may mean `agent`: it works in the
 /// caller's project, or on the caller's team on any host.
 pub(crate) fn reaches(core: &Core, agent: &Listed, project: &str, caller: &str) -> bool {
+    if agent.project == project {
+        return true;
+    }
+    if caller.is_empty() {
+        return false;
+    }
     let top = match (&agent.reach, &agent.parent) {
         (Reach::Remote, Some(parent)) => core.names().team_of(parent),
         _ => core.names().team_of(&agent.agent_id),
     };
-    agent.project == project || top == core.names().team_of(caller)
+    top == core.names().team_of(caller) || started_by(core, &agent.agent_id, caller)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::ports::{self, ListeningPort, PortOwner};
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::ServerCore;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn default_agent_list_and_project_ports_include_spawned_sub_repo_workers() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let parent_dir = tempfile::tempdir().unwrap();
+        let sub_repo_dir = parent_dir.path().join("academy-mobile");
+        std::fs::create_dir_all(&sub_repo_dir).unwrap();
+        let other_dir = tempfile::tempdir().unwrap();
+
+        let parent_project = crate::server::workspace::add_project(
+            &core,
+            AddProjectParams::at(parent_dir.path().to_owned()),
+        )
+        .await
+        .unwrap();
+        let sub_project = crate::server::workspace::add_project(
+            &core,
+            AddProjectParams::at(sub_repo_dir.clone()),
+        )
+        .await
+        .unwrap();
+        let other_project = crate::server::workspace::add_project(
+            &core,
+            AddProjectParams::at(other_dir.path().to_owned()),
+        )
+        .await
+        .unwrap();
+
+        let parent_path = parent_project.path.to_string_lossy().into_owned();
+        let sub_path = sub_project.path.to_string_lossy().into_owned();
+        let other_path = other_project.path.to_string_lossy().into_owned();
+
+        let register = |id: &str,
+                        name: &str,
+                        project_id: &str,
+                        project_path: &str,
+                        cwd: &std::path::Path,
+                        parent: Option<&str>| {
+            let draft: serde_json::Map<String, Value> = serde_json::from_value(json!({
+                "id": id,
+                "provider": "antigravity",
+                "project": project_id,
+                "cwd": cwd,
+                "title": id,
+                "permissionMode": "auto",
+                "terminal": true,
+            }))
+            .unwrap();
+            core.workspaces().put_agent_draft(draft).unwrap();
+            core.names().adopt(
+                crate::server::names::Adopted {
+                    agent_id: id,
+                    name,
+                    project: project_path.to_owned(),
+                    parent,
+                    provider: "antigravity",
+                    reports: parent.is_some(),
+                    task: None,
+                },
+                [id.to_owned()].into(),
+            );
+        };
+
+        register(
+            "agent-chief",
+            "Chief",
+            &parent_project.id,
+            &parent_path,
+            &parent_project.path,
+            None,
+        );
+        register(
+            "agent-leafa",
+            "Leafa",
+            &sub_project.id,
+            &sub_path,
+            &sub_project.path,
+            Some("agent-chief"),
+        );
+        register(
+            "agent-other",
+            "Other",
+            &other_project.id,
+            &other_path,
+            &other_project.path,
+            None,
+        );
+
+        let listed = rows(&core, Some(&parent_path), "agent-chief");
+        let ids: Vec<&str> = listed
+            .iter()
+            .filter_map(|row| row["agentId"].as_str())
+            .collect();
+        assert!(ids.contains(&"agent-chief"), "chief missing: {listed:?}");
+        assert!(
+            ids.contains(&"agent-leafa"),
+            "spawned sub-repo worker missing from default agent_list: {listed:?}"
+        );
+        assert!(
+            !ids.contains(&"agent-other"),
+            "unrelated project agent leaked into agent_list: {listed:?}"
+        );
+
+        let leafa = listed
+            .iter()
+            .find(|row| row["agentId"] == "agent-leafa")
+            .unwrap();
+        assert_eq!(leafa["project"].as_str(), Some(sub_path.as_str()));
+        let chief = listed
+            .iter()
+            .find(|row| row["agentId"] == "agent-chief")
+            .unwrap();
+        assert!(chief.get("project").is_none());
+
+        let listening = vec![
+            ListeningPort {
+                port: 4100,
+                address: "127.0.0.1".into(),
+                pid: 100,
+                process: "agy".into(),
+                project: Some(sub_path.clone()),
+                owner: PortOwner::Agent {
+                    agent_id: "agent-leafa".into(),
+                    label: "Leafa".into(),
+                    session_id: None,
+                },
+            },
+            ListeningPort {
+                port: 4200,
+                address: "127.0.0.1".into(),
+                pid: 200,
+                process: "agy".into(),
+                project: Some(other_path),
+                owner: PortOwner::Agent {
+                    agent_id: "agent-other".into(),
+                    label: "Other".into(),
+                    session_id: None,
+                },
+            },
+        ];
+        let project_ports = ports::for_project(&core, listening, &parent_project.path);
+        let port_numbers: Vec<u16> = project_ports.iter().map(|p| p.listening.port).collect();
+        assert_eq!(port_numbers, vec![4100]);
+    }
 }

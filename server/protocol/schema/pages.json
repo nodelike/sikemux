@@ -1,0 +1,155 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "pages.json",
+  "$defs": {
+    "PageId": {
+      "description": "A shared page's id: 16 random bytes the host picks, in unpadded base64url.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{22}$"
+    },
+    "PageShare": {
+      "description": "A page the host shared. Its HTML is sealed with the key in the link, so the server cannot read it.",
+      "type": "object",
+      "properties": {
+        "id": { "$ref": "#/$defs/PageId" },
+        "expiresAt": {
+          "description": "When the link stops working, in Unix milliseconds.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "views": {
+          "description": "How many times a viewer has opened the page.",
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": ["id", "expiresAt", "views"],
+      "additionalProperties": false
+    },
+    "PageShareState": {
+      "description": "A shared page as it stands, and whether the host stopped it.",
+      "type": "object",
+      "properties": {
+        "id": { "$ref": "#/$defs/PageId" },
+        "expiresAt": {
+          "description": "When the link stops or stopped working, in Unix milliseconds.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "views": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ended": {
+          "description": "The host stopped sharing it. An expired page is not ended; its expiresAt is past.",
+          "type": "boolean"
+        }
+      },
+      "required": ["id", "expiresAt", "views", "ended"],
+      "additionalProperties": false
+    },
+    "PageAssetId": {
+      "description": "An opaque asset identifier inside a chunked shared page.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "PageUploadAssetInput": {
+      "description": "A chunked-AEAD asset to upload directly to R2 for a shared page.",
+      "type": "object",
+      "properties": {
+        "id": { "$ref": "#/$defs/PageAssetId" },
+        "size": {
+          "description": "Encrypted ciphertext byte length of the asset.",
+          "type": "integer",
+          "minimum": 16
+        }
+      },
+      "required": ["id", "size"],
+      "additionalProperties": false
+    },
+    "PageUploadStartRequest": {
+      "description": "Starts a direct-to-R2 upload session for a shared page and its chunked assets.",
+      "type": "object",
+      "properties": {
+        "viewerCheck": {
+          "description": "SHA-256 hex of the viewer proof derived from the link key.",
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "anyone": { "type": "boolean" },
+        "expiresAt": {
+          "description": "When the share link stops working, in Unix milliseconds.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "title": { "type": "string" },
+        "sharedBy": { "type": "string" },
+        "manifestSize": {
+          "description": "Byte length of the sealed manifest text to upload directly to R2.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "assets": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/PageUploadAssetInput" }
+        }
+      },
+      "required": ["viewerCheck", "manifestSize"],
+      "additionalProperties": false
+    },
+    "PageUploadTarget": {
+      "description": "A presigned R2 PUT URL for uploading a sealed object.",
+      "type": "object",
+      "properties": {
+        "url": { "type": "string" },
+        "contentType": { "type": "string" }
+      },
+      "required": ["url", "contentType"],
+      "additionalProperties": false
+    },
+    "PageUploadAssetTarget": {
+      "description": "A presigned R2 PUT URL for one chunked-AEAD asset.",
+      "type": "object",
+      "properties": {
+        "id": { "$ref": "#/$defs/PageAssetId" },
+        "url": { "type": "string" },
+        "contentType": { "type": "string" }
+      },
+      "required": ["id", "url", "contentType"],
+      "additionalProperties": false
+    },
+    "PageUploadSession": {
+      "description": "Presigned R2 PUT targets for a shared page manifest and its encrypted assets.",
+      "type": "object",
+      "properties": {
+        "revision": { "$ref": "#/$defs/PageId" },
+        "expiresAt": {
+          "description": "When the presigned upload session expires, in Unix milliseconds.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "manifest": { "$ref": "#/$defs/PageUploadTarget" },
+        "assets": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/PageUploadAssetTarget" }
+        }
+      },
+      "required": ["revision", "expiresAt", "manifest", "assets"],
+      "additionalProperties": false
+    },
+    "PageAssetUrl": {
+      "description": "A short-lived presigned R2 GET URL for a chunked-AEAD asset.",
+      "type": "object",
+      "properties": {
+        "url": { "type": "string" },
+        "expiresAt": {
+          "description": "When the presigned URL expires, in Unix milliseconds.",
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": ["url", "expiresAt"],
+      "additionalProperties": false
+    }
+  }
+}

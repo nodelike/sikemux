@@ -242,7 +242,8 @@ async fn acted(line: &str, window: AnyWindowHandle, cx: &mut AsyncApp) -> Result
     }
 }
 
-/// `cmd+shift+p` as the keystroke GPUI parses, with the step files' key names.
+/// `cmd+shift+p` as the keystroke GPUI reports, with the step files' key names. Shift with a
+/// symbol or digit is the character it types, so `cmd+shift+[` is `cmd-{`.
 fn keystroke(combo: &str, os: gpui_kit::OperatingSystem) -> Option<Keystroke> {
     let parts: Vec<&str> = combo.trim().split('+').collect();
     let (key, held) = parts.split_last()?;
@@ -260,7 +261,12 @@ fn keystroke(combo: &str, os: gpui_kit::OperatingSystem) -> Option<Keystroke> {
         .chain([key])
         .collect::<Vec<_>>()
         .join("-");
-    Keystroke::parse_with_os(&spelled, os).ok()
+    let mut pressed = Keystroke::parse_with_os(&spelled, os).ok()?;
+    if let Some(typed) = crate::keymap::shifted(&pressed.key).filter(|_| pressed.modifiers.shift) {
+        pressed.key = typed.to_owned();
+        pressed.modifiers.shift = false;
+    }
+    Some(pressed)
 }
 
 fn moved(position: Point<Pixels>, pressed_button: Option<MouseButton>) -> PlatformInput {
@@ -439,6 +445,7 @@ impl Workbench {
             DeskItem::Terminal { session, title } => {
                 json!({ "terminal": title, "session": session })
             }
+            DeskItem::Mod(id) => json!({ "mod": id }),
         };
         let desk = |agent: &String| {
             let page = desks.pages.get(agent);
@@ -466,7 +473,7 @@ impl Workbench {
             });
             json!({
                 "open": self.desk_open_anywhere(agent),
-                "kind": match desks.kinds.get(agent).copied().unwrap_or_default() {
+                "kind": match self.stored_desk_kind(agent, cx) {
                     DeskKind::Simulator => "simulator",
                     DeskKind::Calls => "calls",
                     DeskKind::Tasks => "tasks",
@@ -499,6 +506,8 @@ impl Workbench {
                 sikemux_view::prefs::TabRailPage::Agents => "agents",
                 sikemux_view::prefs::TabRailPage::Terminals => "terminals",
                 sikemux_view::prefs::TabRailPage::Files => "files",
+                sikemux_view::prefs::TabRailPage::Pages => "pages",
+                sikemux_view::prefs::TabRailPage::Mods => "mods",
             },
             "railBounds": self.rails.frame.get(),
             "tree": self.files.drive_state(),

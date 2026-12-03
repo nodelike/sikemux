@@ -84,12 +84,11 @@ pub fn mark_terminals(saved: &mut Saved) {
 
 /// Names the account each chat kept before chats named theirs ran on: the one its agent was
 /// set to then.
-pub fn name_accounts(saved: &mut Saved) {
+pub fn name_accounts(saved: &mut Saved, of: fn(&crate::agent_catalog::AgentEntry) -> bool) {
     let book = saved.accounts.clone().unwrap_or_default();
     for kept in &mut saved.agents {
         let agent = &mut kept.agent;
-        let keeps_accounts =
-            crate::agent_catalog::agent(&agent.provider).is_some_and(|entry| entry.accounts);
+        let keeps_accounts = crate::agent_catalog::agent(&agent.provider).is_some_and(of);
         if agent.profile_id.is_none() && keeps_accounts {
             agent.profile_id = Some(book.chosen(&agent.provider));
         }
@@ -144,6 +143,7 @@ fn from_app(saved: &mut Saved, app: &Value, earlier: &Earlier) {
                 id: text(space, "id")?,
                 name: text(space, "name").unwrap_or_default(),
                 icon: text(space, "icon").unwrap_or_default(),
+                browser_profile: text(space, "browserProfile"),
             })
         })
         .collect();
@@ -177,6 +177,8 @@ fn from_app(saved: &mut Saved, app: &Value, earlier: &Earlier) {
                 id: text(session, "id")?,
                 name: text(session, "name").unwrap_or_else(|| cwd.clone()),
                 space: space_of(&cwd),
+                space_parent: None,
+                space_followed: false,
                 code_hosts: code_hosts_of(&cwd),
                 path: cwd.into(),
                 pinned: session["pinned"].as_bool().unwrap_or(false),
@@ -196,6 +198,7 @@ fn from_app(saved: &mut Saved, app: &Value, earlier: &Earlier) {
                 calls: 0,
                 cloning: None,
                 shared: None,
+                browser_profile: None,
             })
         })
         .filter(|project| project.path.is_absolute())
@@ -298,8 +301,10 @@ fn from_app(saved: &mut Saved, app: &Value, earlier: &Earlier) {
                 fallbacks: stopped
                     .map(|stopped| stopped.fallbacks.clone())
                     .unwrap_or_default(),
+                accounts: std::collections::BTreeMap::new(),
                 program: None,
                 held: false,
+                moved: false,
                 place: ListPlace::default(),
             });
         }

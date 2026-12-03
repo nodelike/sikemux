@@ -77,9 +77,11 @@ overlays! {
     /// The process the person is writing in the Add a process dialog, while it is open.
     adding_task: crate::tasks::add_task::AddTask => AddingTask, Dialog, true, crate::tasks::add_task::view;
     adding_provider: crate::add_provider::AddProvider => AddingProvider, Dialog, true, crate::add_provider::view;
+    adding_browser_profile: crate::browser_profiles::AddBrowserProfile => AddingBrowserProfile, Dialog, true, crate::browser_profiles::add_modal_view;
     buddy_picker: crate::buddy_picker::BuddyPicker => BuddyPicker, Dialog, true, crate::buddy_picker::view;
     sharing: crate::share::Sharing => Sharing, Dialog, true, crate::share::view;
     installing_mod: crate::mod_install::Installing => InstallingMod, Dialog, true, crate::mod_install::view;
+    installing_theme: crate::theme_install::Installing => InstallingTheme, Dialog, true, crate::theme_install::view;
     /// A task its checks held back, waiting on the person. Its card hangs under the top bar and
     /// asks nothing of the keys.
     run_check: crate::tasks::run_check::RunCheck => RunCheck, InPlace, false;

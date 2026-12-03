@@ -1,4 +1,5 @@
 use sikemux_calls::call;
+use sikemux_calls::chat::ChatLeftOutParams;
 use sikemux_calls::chat::ChatPageParams;
 use sikemux_calls::chat::ToolDetailParams;
 use sikemux_calls::chat_find::FindAnswer;
@@ -9,7 +10,7 @@ use sikemux_calls::streams::StreamParams;
 use sikemux_calls::workspace::AgentPatch;
 use sikemux_calls::workspace::UpdateAgentParams;
 use sikemux_view::changed::Topic;
-use sikemux_view::chat::{ChatPage, ToolDetail};
+use sikemux_view::chat::{ChatPage, RestoredPart, ToolDetail};
 use sikemux_view::device::HostInfo;
 use sikemux_view::layout::At;
 use sikemux_view::layout::OpenTab;
@@ -17,6 +18,7 @@ use sikemux_view::layout::PaneKind;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,7 +31,7 @@ use sikemux_client::client::{Attached, ClientError, ClientEvent, CoreClient};
 use sikemux_client::remote::SecretKey;
 use sikemux_grid::{decode_frame, decode_lines, Frame, Lines};
 use sikemux_hostkit::cli_paths;
-use sikemux_hostkit::core_start::{self, StartError};
+use sikemux_hostkit::core_start::{self, StartError, Started};
 use sikemux_hostkit::login_item::{self, CoreLaunch};
 use sikemux_linked::{Happened, Linked};
 use sikemux_process::sync::Locked;
@@ -103,14 +105,18 @@ pub enum Update {
     HostReach(String, bool),
     /// Another host's home folder, by the host's key, as its core says it once reached.
     HostHome(String, String),
-    /// Why this app cannot reach the account's other hosts at all, or `None` once it can.
-    HostsUnavailable(Option<String>),
+    /// Why this app cannot reach the account's other hosts at all.
+    HostsUnavailable(String),
+    /// The app is on the network, under this key.
+    OnNetwork(String),
     /// This host went offline, came back, or woke.
     Network(NetworkChange),
 }
 
 pub enum ChatNews {
     Attached(ChatAttachment),
+    /// What a new chat's attach answered, which may come before its tab does.
+    Arrived(ChatAttachment),
     /// The core took the message sent, and what it answered the attach that followed it.
     Taken(Option<ChatAttachment>),
     /// The chat's changes numbered `seq`, read on the thread that heard them, or why they
@@ -137,6 +143,11 @@ pub enum ChatNews {
         tool: String,
         detail: ToolDetail,
     },
+    /// A message's text parts with its left-out sentences restored by the core.
+    LeftOut {
+        message: String,
+        parts: Vec<RestoredPart>,
+    },
     /// The core turned down what the person sent, which goes back to them with why.
     Refused {
         error: String,
@@ -158,6 +169,9 @@ pub enum ChatNews {
 pub enum Screenful {
     Frame(Frame),
     Lines(Lines),
+    LinesFailed {
+        start: u64,
+    },
     Copied(String),
     Found(FindResult),
     /// Where the shell is and how its last command went, as it stood on attaching.
@@ -224,7 +238,13 @@ impl Watch {
     /// Whether `topic` changing for the project folder `project`, or for every project when
     /// none, could move what `read` reads. Git, code host and board changes name the folder
     /// that moved, so a watch on another project's folder lets them pass.
-    fn moved_by(&self, read: Read, topic: Topic, project: Option<&str>) -> bool {
+    fn moved_by(
+        &self,
+        read: Read,
+        topic: Topic,
+        project: Option<&str>,
+        paths: Option<&[String]>,
+    ) -> bool {
         if !read.topics().contains(&topic) {
             return false;
         }
@@ -232,13 +252,86 @@ impl Watch {
             .folder
             .as_deref()
             .filter(|_| matches!(topic, Topic::Git | Topic::CodeHost | Topic::Boards));
-        match (folder, project) {
+        let in_scope = match (folder, project) {
             (Some(folder), Some(project)) => {
                 Path::new(folder).starts_with(project) || Path::new(project).starts_with(folder)
             }
             _ => true,
+        };
+        if !in_scope {
+            return false;
         }
+        if topic == Topic::Git {
+            if let (Some(folder), Some(project), Some(paths)) = (folder, project, paths) {
+                return paths_affect_folder(folder, project, paths, read == Read::GitProjectRepo);
+            }
+        }
+        true
     }
+}
+
+fn relative_slash_path(base: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(base).ok()?;
+    let mut parts = Vec::new();
+    for component in rel.components() {
+        parts.push(component.as_os_str().to_str()?);
+    }
+    Some(parts.join("/"))
+}
+
+fn is_structural_repo_path(path: &str) -> bool {
+    if path == ".git" || path == ".git/config" || path.starts_with(".git/") {
+        return true;
+    }
+    match path.split_once('/') {
+        None => !path.starts_with('.'),
+        Some((_, rest)) => rest == ".git" || rest == ".git/config",
+    }
+}
+
+pub(crate) fn paths_affect_folder(
+    folder: &str,
+    project: &str,
+    paths: &[String],
+    structural_only: bool,
+) -> bool {
+    let (folder_path, project_path) = (Path::new(folder), Path::new(project));
+    if folder_path == project_path {
+        if !structural_only {
+            return !paths.is_empty();
+        }
+        return paths.iter().any(|path| is_structural_repo_path(path));
+    }
+    if let Some(rel) = relative_slash_path(project_path, folder_path) {
+        return paths.iter().any(|path| {
+            if path == &rel
+                || rel
+                    .strip_prefix(path.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+            {
+                return true;
+            }
+            let Some(inside) = path
+                .strip_prefix(rel.as_str())
+                .and_then(|rest| rest.strip_prefix('/'))
+            else {
+                return false;
+            };
+            !structural_only || is_structural_repo_path(inside)
+        });
+    }
+    if let Some(rel) = relative_slash_path(folder_path, project_path) {
+        if !structural_only {
+            return !paths.is_empty();
+        }
+        if rel.contains('/') {
+            return false;
+        }
+        return paths
+            .iter()
+            .any(|path| path == ".git" || path == ".git/config");
+    }
+    false
 }
 
 /// What the core is asked about how it detects agents.
@@ -442,6 +535,11 @@ pub enum ChatAsk {
         agent: String,
         tool: String,
     },
+    /// A message's text parts with its left-out sentences put back, from `chatLeftOut`.
+    LeftOut {
+        agent: String,
+        message: String,
+    },
 }
 
 impl ChatAsk {
@@ -465,7 +563,8 @@ impl ChatAsk {
             | ChatAsk::Mode { agent, .. }
             | ChatAsk::Config { agent, .. }
             | ChatAsk::StopTask { agent, .. }
-            | ChatAsk::Detail { agent, .. } => agent,
+            | ChatAsk::Detail { agent, .. }
+            | ChatAsk::LeftOut { agent, .. } => agent,
         }
     }
 }
@@ -582,11 +681,13 @@ impl Beginning {
 
 /// Starts a chat on `client`'s core and brings its tab to the front there:
 /// as soon as `begun` names the new chat, rather than once its agent's program is ready, which
-/// takes a real agent seconds.
+/// takes a real agent seconds. The chat is attached to as its tab opens, so its first frame
+/// has what the core says of it.
 async fn open_chat_on(
     client: Arc<CoreClient>,
     chat: NewChat,
     begun: Option<oneshot::Receiver<String>>,
+    updates: mpsc::UnboundedSender<Update>,
 ) {
     let NewChat {
         launcher,
@@ -608,6 +709,18 @@ async fn open_chat_on(
             }
         }
     };
+    let show = |agent: String| {
+        let (client, project, updates) = (&client, &project, &updates);
+        async move {
+            let shown = async {
+                if let Ok(attachment) = attach(client, &agent, None).await {
+                    let news = ChatNews::Arrived(attachment);
+                    let _ = updates.send(Update::Chat(agent.clone(), news));
+                }
+            };
+            tokio::join!(shown, open_tab(client, project, &agent));
+        }
+    };
     let asked = client.ask(ask::StartChat {
         launcher,
         project: project.clone(),
@@ -618,7 +731,7 @@ async fn open_chat_on(
     let (begun, shown) = {
         let early = async {
             let agent = begun?.await.ok()?;
-            tokio::join!(wake(agent.clone()), open_tab(&client, &project, &agent));
+            tokio::join!(show(agent.clone()), wake(agent.clone()));
             Some(agent)
         };
         tokio::pin!(asked, early);
@@ -631,7 +744,7 @@ async fn open_chat_on(
     match opened {
         Ok((agent, _)) => {
             if shown.as_ref() != Some(&agent) {
-                tokio::join!(wake(agent.clone()), open_tab(&client, &project, &agent));
+                tokio::join!(show(agent.clone()), wake(agent.clone()));
             }
             if let Some(started) = started {
                 let _ = started.send(agent);
@@ -712,6 +825,12 @@ impl From<ClientError> for CallError {
                 detail,
                 gone: false,
             },
+            ClientError::Disconnected => Self {
+                kind: None,
+                message: error.to_string(),
+                detail: None,
+                gone: true,
+            },
             other => other.to_string().into(),
         }
     }
@@ -778,7 +897,7 @@ async fn reach_hosts(
         return None;
     }
     let unavailable = |reason: String| {
-        let _ = updates.send(Update::HostsUnavailable(Some(reason)));
+        let _ = updates.send(Update::HostsUnavailable(reason));
     };
     let key = if sikemux_keychain::ready().is_ok() {
         tokio::task::spawn_blocking(device_key)
@@ -800,7 +919,7 @@ async fn reach_hosts(
         .unwrap_or_default();
     match Linked::bind(key, relays, NAME, std::env::consts::OS).await {
         Ok(linked) => {
-            let _ = updates.send(Update::HostsUnavailable(None));
+            let _ = updates.send(Update::OnNetwork(linked.0.id()));
             Some(linked)
         }
         Err(error) => {
@@ -960,6 +1079,16 @@ impl Method {
             name: C::METHOD,
             params,
         }
+    }
+
+    /// The params, when this is the call `C`.
+    #[cfg(test)]
+    pub(crate) fn params_of<C: Call>(&self) -> Option<C::Params>
+    where
+        C::Params: DeserializeOwned,
+    {
+        let params = (self.name == C::METHOD).then(|| self.params.clone())?;
+        serde_json::from_value(params).ok()
     }
 }
 
@@ -1268,6 +1397,43 @@ const SHUT_DOWN_ANSWER: Duration = Duration::from_secs(20);
 /// A connection that held this long was a working one, so the next reconnect is quick again.
 const HELD: Duration = Duration::from_secs(10);
 
+/// How long a deferred upgrade or an announced handover may take before a disconnect counts as unexpected.
+const DEFERRED_HANDOVER_WINDOW: Duration = Duration::from_secs(150);
+const HANDOVER_WINDOW: Duration = Duration::from_secs(30);
+/// How long to wait quietly for the new core after a handover closes the socket.
+const HANDOVER_RECONNECT: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct Handover(Mutex<Option<Instant>>);
+
+impl Handover {
+    fn expect_for(&self, duration: Duration) {
+        let until = Instant::now() + duration;
+        let mut deadline = self.0.locked();
+        if deadline.is_none_or(|current| until > current) {
+            *deadline = Some(until);
+        }
+    }
+
+    fn expected(&self) -> bool {
+        self.0.locked().is_some_and(|until| Instant::now() <= until)
+    }
+}
+
+fn expected_disconnect(handing_over: &Handover, stopping: &AtomicBool) -> bool {
+    handing_over.expected() || stopping.load(Ordering::Acquire) || crate::updates::is_restarting()
+}
+
+fn should_report_call_error(
+    error: &ClientError,
+    handing_over: &Handover,
+    stopping: &AtomicBool,
+    restarting: bool,
+) -> bool {
+    !(matches!(error, ClientError::Disconnected)
+        && (handing_over.expected() || stopping.load(Ordering::Acquire) || restarting))
+}
+
 async fn run(
     home: Home,
     updates: mpsc::UnboundedSender<Update>,
@@ -1282,11 +1448,13 @@ async fn run(
     let failed = FailedWatches::default();
     let mut reconnect = Backoff::new(Duration::from_secs(1), Duration::from_secs(30));
     loop {
+        let mut deferred_handover = false;
         if let (Some(launch), Some(build)) = (&home.launch, &home.build) {
             let force =
                 forced_update_marker().is_some_and(|marker| std::fs::remove_file(marker).is_ok());
             match core_start::start(IDENTIFIER, launch, build, force).await {
-                Ok(()) | Err(StartError::Unreachable(_)) => {}
+                Ok(Started::Ready) | Err(StartError::Unreachable(_)) => {}
+                Ok(Started::Upgrading) => deferred_handover = true,
                 Err(StartError::Incompatible { reason, .. }) => {
                     eprintln!("sikemux: the core cannot be used: {reason}");
                     let _ = updates.send(Update::Lost(reason));
@@ -1298,30 +1466,62 @@ async fn run(
         match CoreClient::connect(&home.socket).await {
             Ok((client, mut events)) => {
                 let connected = Instant::now();
-                let mut stopping = false;
+                let stopping = Arc::new(AtomicBool::new(false));
+                let handing_over = Arc::new(Handover::default());
+                if deferred_handover
+                    && home
+                        .build
+                        .as_ref()
+                        .is_some_and(|build| !client.hello().build.same_build(build))
+                {
+                    handing_over.expect_for(DEFERRED_HANDOVER_WINDOW);
+                }
                 let client = Arc::new(client);
                 let _ = updates.send(Update::Connected(client.hello().build.version.clone()));
-                if let Err(error) = client
-                    .call(
-                        "configureAgentManifests",
-                        json!({ "manifestDir": home.manifest_dir }),
-                    )
-                    .await
-                {
-                    eprintln!("sikemux: the core could not read the agent manifests: {error}");
-                }
                 if let Err(error) = client.ask(ask::WatchView).await {
-                    let _ = updates.send(Update::Lost(error.to_string()));
+                    if !expected_disconnect(&handing_over, &stopping) {
+                        let _ = updates.send(Update::Lost(error.to_string()));
+                    }
                 }
-                if let Err(error) = client.ask(ask::RegisterWindow).await {
-                    eprintln!("sikemux: the core would not hand this window its calls: {error}");
+                let mut remote_on: Option<bool> = None;
+                let (remote_init_tx, remote_init_rx) =
+                    mpsc::unbounded_channel::<sikemux_wire::protocol::RemoteStatus>();
+                let mut remote_init = Some(remote_init_rx);
+                {
+                    let client = client.clone();
+                    let manifest_dir = home.manifest_dir.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = client
+                            .call(
+                                "configureAgentManifests",
+                                json!({ "manifestDir": manifest_dir }),
+                            )
+                            .await
+                        {
+                            eprintln!(
+                                "sikemux: the core could not read the agent manifests: {error}"
+                            );
+                        }
+                    });
                 }
-                let mut remote_on = client
-                    .remote_status()
-                    .await
-                    .ok()
-                    .map(|status| status.enabled);
-                start_at_login(&home, remote_on);
+                {
+                    let client = client.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = client.ask(ask::RegisterWindow).await {
+                            eprintln!(
+                                "sikemux: the core would not hand this window its calls: {error}"
+                            );
+                        }
+                    });
+                }
+                {
+                    let client = client.clone();
+                    tokio::spawn(async move {
+                        if let Ok(status) = client.remote_status().await {
+                            let _ = remote_init_tx.send(status);
+                        }
+                    });
+                }
                 for (&key, watch) in &watches.here {
                     read(&client, key, watch, (&current, &failed), &updates);
                 }
@@ -1340,6 +1540,22 @@ async fn run(
                 let mut beginnings: Vec<Beginning> = Vec::new();
                 loop {
                     tokio::select! {
+                        status = async {
+                            match remote_init.as_mut() {
+                                Some(rx) => rx.recv().await,
+                                None => std::future::pending().await,
+                            }
+                        } => match status {
+                            Some(status) => {
+                                remote_init = None;
+                                if remote_on != Some(status.enabled) {
+                                    remote_on = Some(status.enabled);
+                                    start_at_login(&home, remote_on);
+                                }
+                                let _ = updates.send(Update::Remote(Box::new(status)));
+                            }
+                            None => remote_init = None,
+                        },
                         settled = settled.recv() => match settled {
                             Some((Place::This, settled)) => streams.settle(settled),
                             Some((Place::Account(host), settled)) => {
@@ -1417,8 +1633,12 @@ async fn run(
                             }
                             Some(ClientEvent::Event(Event::Changed { topic, project, paths })) => {
                                 let topic = Topic::of_json(&topic);
-                                stopping |= topic == Topic::Stopping;
-                                for (&key, watch) in watches.here.iter().filter(|(&key, watch)| watch.moved_by(key, topic, project.as_deref())) {
+                                if topic == Topic::Stopping {
+                                    stopping.store(true, Ordering::Release);
+                                } else if topic == Topic::HandingOver {
+                                    handing_over.expect_for(HANDOVER_WINDOW);
+                                }
+                                for (&key, watch) in watches.here.iter().filter(|(&key, watch)| watch.moved_by(key, topic, project.as_deref(), paths.as_deref())) {
                                     read(&client, key, watch, (&current, &failed), &updates);
                                 }
                                 let _ = updates.send(Update::Changed { place: Place::This, topic, project, paths });
@@ -1493,7 +1713,7 @@ async fn run(
                                         .get(&host)
                                         .into_iter()
                                         .flatten()
-                                        .filter(|(&key, watch)| watch.moved_by(key, topic, project.as_deref()));
+                                        .filter(|(&key, watch)| watch.moved_by(key, topic, project.as_deref(), paths.as_deref()));
                                     for (&key, watch) in changed {
                                         read_on(&linked, &host, key, watch, &current, &updates);
                                     }
@@ -1599,14 +1819,14 @@ async fn run(
                                     }
                                 },
                                 Ask::StartChat(chat) => {
-                                    let linked = linked.clone();
+                                    let (linked, updates) = (linked.clone(), updates.clone());
                                     tokio::spawn(async move {
                                         let client = match &linked {
                                             Some(linked) => linked.client(&host).await.ok(),
                                             None => None,
                                         };
                                         match client {
-                                            Some(client) => open_chat_on(client, chat, None).await,
+                                            Some(client) => open_chat_on(client, chat, None, updates).await,
                                             None => eprintln!("sikemux: {host} is out of reach, so no chat started there"),
                                         }
                                     });
@@ -1667,10 +1887,22 @@ async fn run(
                                 tokio::spawn(async move { chat(&client, ask, &updates).await });
                             }
                             Some(Ask::Call(method)) => {
-                                let (client, updates) = (client.clone(), updates.clone());
+                                let (client, updates, handing_over, stopping) = (
+                                    client.clone(),
+                                    updates.clone(),
+                                    handing_over.clone(),
+                                    stopping.clone(),
+                                );
                                 tokio::spawn(async move {
                                     if let Err(error) = client.call(method.name, method.params).await {
-                                        let _ = updates.send(Update::Failed(error.to_string()));
+                                        if should_report_call_error(
+                                            &error,
+                                            &handing_over,
+                                            &stopping,
+                                            crate::updates::is_restarting(),
+                                        ) {
+                                            let _ = updates.send(Update::Failed(error.to_string()));
+                                        }
                                     }
                                 });
                             }
@@ -1678,7 +1910,7 @@ async fn run(
                             Some(Ask::StartChat(chat)) => {
                                 let (begun, heard) = oneshot::channel();
                                 beginnings.push(Beginning { launcher: chat.launcher.clone(), begun });
-                                tokio::spawn(open_chat_on(client.clone(), chat, Some(heard)));
+                                tokio::spawn(open_chat_on(client.clone(), chat, Some(heard), updates.clone()));
                             }
                             Some(Ask::StartCore) => {}
                             Some(Ask::Shutdown) => {
@@ -1724,7 +1956,7 @@ async fn run(
                         },
                     }
                 }
-                if stopping {
+                if stopping.load(Ordering::Acquire) {
                     let _ = updates.send(Update::Stopped);
                     if !wait_to_start(&home, &mut asks, &mut watches).await {
                         return;
@@ -1732,37 +1964,63 @@ async fn run(
                     reconnect.reset();
                     continue;
                 }
-                let _ = updates.send(Update::Lost("the core closed the connection".into()));
-                if connected.elapsed() >= HELD {
+                if handing_over.expected() {
+                    let socket = home.socket.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        sikemux_corekit::client::wait_for_core(&socket, HANDOVER_RECONNECT)
+                    })
+                    .await;
                     reconnect.reset();
+                    continue;
+                }
+                if !crate::updates::is_restarting() {
+                    let _ = updates.send(Update::Lost("the core closed the connection".into()));
+                    if connected.elapsed() >= HELD {
+                        reconnect.reset();
+                    }
                 }
             }
             Err(error) => {
-                eprintln!("sikemux: no core answers: {error}");
-                let socket = home.socket.clone();
-                let stuck = tokio::task::spawn_blocking(move || core_start::stuck(&socket))
+                if deferred_handover {
+                    let socket = home.socket.clone();
+                    if tokio::task::spawn_blocking(move || {
+                        sikemux_corekit::client::wait_for_core(&socket, HANDOVER_RECONNECT)
+                    })
                     .await
-                    .ok()
-                    .flatten();
-                let Some(pid) = stuck else {
-                    let _ = updates.send(Update::Lost(error.to_string()));
-                    tokio::time::sleep(reconnect.next()).await;
-                    continue;
-                };
-                eprintln!("sikemux: the core, pid {pid}, holds the socket but does not answer");
-                let _ = updates.send(Update::Stuck(pid));
-                if !wait_to_start(&home, &mut asks, &mut watches).await {
-                    return;
-                }
-                let socket = home.socket.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    if core_start::stuck(&socket) == Some(pid) && !core_start::end(&socket, pid) {
-                        eprintln!("sikemux: the core, pid {pid}, would not stop");
+                    .is_ok_and(|res| res.is_ok())
+                    {
+                        reconnect.reset();
+                        continue;
                     }
-                })
-                .await;
-                reconnect.reset();
-                continue;
+                }
+                if !crate::updates::is_restarting() {
+                    eprintln!("sikemux: no core answers: {error}");
+                    let socket = home.socket.clone();
+                    let stuck = tokio::task::spawn_blocking(move || core_start::stuck(&socket))
+                        .await
+                        .ok()
+                        .flatten();
+                    let Some(pid) = stuck else {
+                        let _ = updates.send(Update::Lost(error.to_string()));
+                        tokio::time::sleep(reconnect.next()).await;
+                        continue;
+                    };
+                    eprintln!("sikemux: the core, pid {pid}, holds the socket but does not answer");
+                    let _ = updates.send(Update::Stuck(pid));
+                    if !wait_to_start(&home, &mut asks, &mut watches).await {
+                        return;
+                    }
+                    let socket = home.socket.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if core_start::stuck(&socket) == Some(pid) && !core_start::end(&socket, pid)
+                        {
+                            eprintln!("sikemux: the core, pid {pid}, would not stop");
+                        }
+                    })
+                    .await;
+                    reconnect.reset();
+                    continue;
+                }
             }
         }
         tokio::time::sleep(reconnect.next()).await;
@@ -2038,6 +2296,26 @@ async fn chat(client: &CoreClient, ask: ChatAsk, updates: &mpsc::UnboundedSender
                 }
             }
         }
+        ChatAsk::LeftOut { agent, message } => {
+            let asked = ChatLeftOutParams {
+                agent_id: agent.clone(),
+                message_id: message.clone(),
+            };
+            match called::<call::ChatLeftOut>(client, asked).await {
+                Ok(got) => (
+                    agent,
+                    ChatNews::LeftOut {
+                        message,
+                        parts: got.parts,
+                    },
+                ),
+                Err(error) => {
+                    return eprintln!(
+                        "sikemux: the core refused a message's left-out text: {error}"
+                    )
+                }
+            }
+        }
         ChatAsk::Mode { agent, mode } => {
             return report(
                 "switch the mode of",
@@ -2122,9 +2400,13 @@ fn report(what: &str, done: Result<(), ClientError>) {
 
 enum Settled {
     Attached(SessionId, Attached),
+    AttachFailed,
     Detached(StreamId),
     Resized(SessionId),
 }
+
+const MAX_EARLY_STREAMS: usize = 32;
+const MAX_EARLY_FRAMES_PER_STREAM: usize = 64;
 
 /// The least time between two resizes of one terminal, each of which has the core wrap its
 /// whole scrollback again, so dragging a divider sends the sizes it settles on, not every one.
@@ -2140,9 +2422,11 @@ struct Streams {
     sessions: HashMap<StreamId, SessionId>,
     streams: HashMap<SessionId, StreamId>,
     early: HashMap<StreamId, Vec<Vec<u8>>>,
+    attaching: usize,
     settle_tx: mpsc::UnboundedSender<(Place, Settled)>,
     /// The terminals with a resize on its way, and the size asked for since, sent after it.
     resizing: HashMap<SessionId, Option<(u16, u16)>>,
+    inputs: HashMap<SessionId, mpsc::UnboundedSender<TerminalInput>>,
 }
 
 impl Streams {
@@ -2159,8 +2443,10 @@ impl Streams {
             sessions: HashMap::new(),
             streams: HashMap::new(),
             early: HashMap::new(),
+            attaching: 0,
             settle_tx: settle_tx.clone(),
             resizing: HashMap::new(),
+            inputs: HashMap::new(),
         }
     }
 
@@ -2177,13 +2463,24 @@ impl Streams {
                     self.send(session, Screenful::Frame(frame));
                 }
             }
-            None => self.early.entry(stream).or_default().push(bytes),
+            None if self.attaching == 0 => {}
+            None => {
+                if !self.early.contains_key(&stream) && self.early.len() >= MAX_EARLY_STREAMS {
+                    return;
+                }
+                let queued = self.early.entry(stream).or_default();
+                if queued.len() >= MAX_EARLY_FRAMES_PER_STREAM {
+                    queued.remove(0);
+                }
+                queued.push(bytes);
+            }
         }
     }
 
     fn settle(&mut self, settled: Settled) {
         match settled {
             Settled::Attached(session, attached) => {
+                self.attaching = self.attaching.saturating_sub(1);
                 self.sessions.insert(attached.stream, session);
                 self.streams.insert(session, attached.stream);
                 if let Some(shell) = attached.shell {
@@ -2192,6 +2489,15 @@ impl Streams {
                 self.frame(attached.stream, attached.frame);
                 for bytes in self.early.remove(&attached.stream).unwrap_or_default() {
                     self.frame(attached.stream, bytes);
+                }
+                if self.attaching == 0 {
+                    self.early.clear();
+                }
+            }
+            Settled::AttachFailed => {
+                self.attaching = self.attaching.saturating_sub(1);
+                if self.attaching == 0 {
+                    self.early.clear();
                 }
             }
             Settled::Detached(stream) => {
@@ -2235,6 +2541,7 @@ impl Streams {
         let stream = self.streams.get(&session).copied();
         match ask {
             TerminalAsk::Attach => {
+                self.attaching += 1;
                 let (settle, host) = (self.settle_tx.clone(), self.place.clone());
                 tokio::spawn(async move {
                     match client.attach(session).await {
@@ -2242,12 +2549,14 @@ impl Streams {
                             drop(settle.send((host, Settled::Attached(session, attached))))
                         }
                         Err(error) => {
-                            eprintln!("sikemux: terminal {session} would not attach: {error}")
+                            eprintln!("sikemux: terminal {session} would not attach: {error}");
+                            drop(settle.send((host, Settled::AttachFailed)));
                         }
                     }
                 });
             }
             TerminalAsk::Detach => {
+                self.inputs.remove(&session);
                 let Some(stream) = self.streams.remove(&session) else {
                     return;
                 };
@@ -2262,22 +2571,39 @@ impl Streams {
                     client.ack(stream, frame);
                 }
             }
-            TerminalAsk::Input(input) => drop(tokio::spawn(async move {
-                client.ask(ask::TerminalInput { id: session, input }).await
-            })),
+            TerminalAsk::Input(input) => {
+                let spawn = |client: Arc<CoreClient>| {
+                    let (tx, mut rx) = mpsc::unbounded_channel();
+                    tokio::spawn(async move {
+                        while let Some(input) = rx.recv().await {
+                            let _ = client.ask(ask::TerminalInput { id: session, input }).await;
+                        }
+                    });
+                    tx
+                };
+                let tx = self
+                    .inputs
+                    .entry(session)
+                    .or_insert_with(|| spawn(client.clone()));
+                if let Err(mpsc::error::SendError(input)) = tx.send(input) {
+                    *tx = spawn(client);
+                    let _ = tx.send(input);
+                }
+            }
             TerminalAsk::Resize(cols, rows) => self.resize(session, cols, rows),
             TerminalAsk::Lines { start, count } => {
                 let (updates, place) = (self.updates.clone(), self.place.clone());
                 tokio::spawn(async move {
-                    if let Some(lines) = client
+                    let screenful = match client
                         .lines(session, start, count)
                         .await
                         .ok()
                         .and_then(|bytes| decode_lines(&bytes))
                     {
-                        let _ =
-                            updates.send(Update::Terminal(place, session, Screenful::Lines(lines)));
-                    }
+                        Some(lines) => Screenful::Lines(lines),
+                        None => Screenful::LinesFailed { start },
+                    };
+                    let _ = updates.send(Update::Terminal(place, session, screenful));
                 });
             }
             TerminalAsk::Copy(range) => {
@@ -2385,4 +2711,53 @@ fn send_read(
 
 pub fn utc_offset_minutes() -> i32 {
     chrono::Local::now().offset().local_minus_utc() / 60
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    use sikemux_client::client::ClientError;
+
+    use super::{should_report_call_error, Handover};
+
+    #[test]
+    fn suppresses_disconnect_toast_only_for_expected_handover_or_restart() {
+        let handover = Handover::default();
+        let stopping = AtomicBool::new(false);
+
+        assert!(should_report_call_error(
+            &ClientError::Disconnected,
+            &handover,
+            &stopping,
+            false,
+        ));
+        assert!(should_report_call_error(
+            &ClientError::Core("boom".into()),
+            &handover,
+            &stopping,
+            true,
+        ));
+        assert!(!should_report_call_error(
+            &ClientError::Disconnected,
+            &handover,
+            &stopping,
+            true,
+        ));
+
+        handover.expect_for(Duration::from_secs(5));
+        assert!(!should_report_call_error(
+            &ClientError::Disconnected,
+            &handover,
+            &stopping,
+            false,
+        ));
+        assert!(should_report_call_error(
+            &ClientError::Core("refused".into()),
+            &handover,
+            &stopping,
+            false,
+        ));
+    }
 }

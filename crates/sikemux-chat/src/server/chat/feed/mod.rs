@@ -27,8 +27,8 @@ use super::super::connection::{ClientConn, ClientId};
 use super::history::{History, HistoryState, Page, MAX_HISTORY_BYTES};
 use super::queue::{batch_len, Queued, MAX_QUEUED};
 use super::states::Subagent;
-use sikemux_fold::{AgentNeed, Fold, PageOf, PAGE_BYTES as ROW_BYTES};
 use sikemux_fold::{Agents, ChatEventKind, Place, UpdateKind};
+use sikemux_fold::{Fold, PageOf, PAGE_BYTES as ROW_BYTES};
 
 mod gifs;
 pub mod replay;
@@ -73,6 +73,8 @@ pub struct Inner {
     settle_scheduled: bool,
     catch_up_scheduled: bool,
     start: Option<ChatStart>,
+    config_options: Option<Value>,
+    status: Option<Value>,
     permission_mode: PermissionMode,
     title: Option<String>,
     /// The session ended, so nobody new is let in to wait for events that
@@ -85,6 +87,8 @@ pub struct Inner {
     /// What viewers of the chat's share link wrote, oldest first.
     guests: Vec<GuestMessage>,
     triggers: Vec<ChatTrigger>,
+    /// What the core's mailbox holds for the agent, as the agent will read it.
+    mail: Vec<String>,
     goal: Option<ChatGoal>,
     /// What the chat's next message hands over, as the core keeps it.
     handoff: Option<sikemux_view::chat::Handoff>,
@@ -94,14 +98,10 @@ pub struct Inner {
     chief: bool,
     /// The chief that hears what the person types here.
     chief_hears: Option<String>,
-    /// What other agents need of the person.
-    needs: Vec<AgentNeed>,
     /// The folder the chat's agent works in, and where its edits sit in their files,
     /// for each fold made for it.
     work: Option<(PathBuf, Place)>,
     agents: Option<Agents>,
-    /// A new chat whose agent waits for the person: clients take it up before it starts.
-    waits_for_person: bool,
     /// The session the history follows, and how far into its CLI's record it reaches.
     reach: Option<(String, Reach)>,
     /// The CLI's record of the session holds more before what the chat holds.
@@ -147,6 +147,10 @@ pub struct Feed {
     viewed: AtomicU64,
     /// When the agent last said anything, in epoch ms.
     heard: AtomicU64,
+    /// Whether `inner.fold` is kept warm without active subscribers.
+    warm_fold: AtomicBool,
+    /// When the last subscriber left while keeping `inner.fold` warm, in epoch ms.
+    detached_at: AtomicU64,
     /// Share viewers' messages wait for the person, read without the chat's lock.
     guests_waiting: AtomicBool,
     earlier: Mutex<Option<Earlier>>,
@@ -232,6 +236,11 @@ impl Feed {
         self.inner.locked().fold.is_none()
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    pub fn drop_fold(&self) {
+        self.drop_warm_fold();
+    }
+
     /// With `history`, everything the chat says is also kept in a file there,
     /// for clients to page back through.
     pub fn new(
@@ -272,19 +281,23 @@ impl Feed {
             held: AtomicUsize::new(0),
             viewed: AtomicU64::new(epoch_ms()),
             heard: AtomicU64::new(epoch_ms()),
+            warm_fold: AtomicBool::new(false),
+            detached_at: AtomicU64::new(0),
             guests_waiting: AtomicBool::new(false),
             earlier: Mutex::new(None),
             stand: Mutex::default(),
             inner: Mutex::new(Inner {
                 subscribers: HashMap::new(),
                 replay: Replay::new(MAX_REPLAY_BYTES, MAX_REPLAY_EVENTS, history),
-                fold: Some(Fold::new(permission_mode)),
+                fold: None,
                 offers_effort: false,
                 flush_scheduled: false,
                 flushed_at: None,
                 settle_scheduled: false,
                 catch_up_scheduled: false,
                 start: None,
+                config_options: None,
+                status: None,
                 permission_mode,
                 title: None,
                 cost_usd: None,
@@ -293,16 +306,15 @@ impl Feed {
                 queued: Vec::new(),
                 guests: Vec::new(),
                 triggers: Vec::new(),
+                mail: Vec::new(),
                 goal: None,
                 handoff: None,
                 expired_cache: None,
                 turn: None,
                 chief: false,
                 chief_hears: None,
-                needs: Vec::new(),
                 work: None,
                 agents: None,
-                waits_for_person: false,
                 reach: None,
                 has_earlier: false,
                 earlier_unsent: false,
@@ -322,8 +334,7 @@ impl Feed {
     ) -> Arc<Self> {
         let feed = Self::new(agent_id, permission_mode, None);
         if let Some(dir) = dir {
-            let path = |name: &str| dir.join(format!("{name}.jsonl"));
-            if let Err(error) = std::fs::rename(path(from), path(&feed.id)) {
+            if let Err(error) = super::history::rename(dir, from, &feed.id) {
                 if error.kind() != std::io::ErrorKind::NotFound {
                     eprintln!(
                         "sikemux core: a chat's history was not kept through the restart: {error}"
@@ -343,10 +354,18 @@ impl Feed {
             .iter()
             .rev()
             .find_map(|(_, _, event)| session_title(&event.payload));
+        let config_options = replay
+            .standing
+            .iter()
+            .rev()
+            .find_map(|(_, _, event)| config_options_in(&event.payload).cloned());
         let mut inner = self.inner.locked();
         inner.replay = replay;
         inner.title = title;
+        inner.config_options = config_options;
+        inner.status = None;
         inner.fold = None;
+        self.clear_warm();
         self.account(&inner);
     }
 
@@ -354,9 +373,23 @@ impl Feed {
     pub fn restored(agent_id: String, state: FeedState) -> Arc<Self> {
         let mut replay = state.replay;
         replay.history = state.history.map(History::reopen);
+        replay.persist_missing();
         replay.seq = state.seq;
         replay.unsent = true;
         replay.unnumbered = state.seq + 1;
+        let config_options = replay
+            .standing
+            .iter()
+            .rev()
+            .find_map(|(_, _, event)| config_options_in(&event.payload).cloned())
+            .or_else(|| {
+                state
+                    .start
+                    .as_ref()
+                    .and_then(|start| start.setup.get("configOptions"))
+                    .filter(|options| options.is_array())
+                    .cloned()
+            });
         let feed = Self::counted(Arc::new_cyclic(|me| Self {
             me: me.clone(),
             agent_id,
@@ -366,6 +399,8 @@ impl Feed {
             held: AtomicUsize::new(0),
             viewed: AtomicU64::new(epoch_ms()),
             heard: AtomicU64::new(epoch_ms()),
+            warm_fold: AtomicBool::new(false),
+            detached_at: AtomicU64::new(0),
             guests_waiting: AtomicBool::new(false),
             earlier: Mutex::new(None),
             stand: Mutex::default(),
@@ -379,6 +414,8 @@ impl Feed {
                 settle_scheduled: false,
                 catch_up_scheduled: false,
                 start: state.start,
+                config_options,
+                status: None,
                 permission_mode: state.permission_mode,
                 title: state.title,
                 cost_usd: None,
@@ -387,16 +424,15 @@ impl Feed {
                 queued: Vec::new(),
                 guests: Vec::new(),
                 triggers: Vec::new(),
+                mail: Vec::new(),
                 goal: None,
                 handoff: None,
                 expired_cache: None,
                 turn: None,
                 chief: false,
                 chief_hears: None,
-                needs: Vec::new(),
                 work: None,
                 agents: None,
-                waits_for_person: false,
                 reach: state.reach,
                 has_earlier: false,
                 earlier_unsent: false,
@@ -414,6 +450,8 @@ impl Feed {
         let mut inner = self.inner.locked();
         self.flush_locked(&mut inner);
         inner.closed = true;
+        inner.fold = None;
+        self.clear_warm();
         let subscribers = inner
             .subscribers
             .drain()
@@ -463,7 +501,20 @@ impl Feed {
                         &json!(start),
                         0,
                     );
+                } else if let Some(status) = &inner.status {
+                    fold.apply(inner.replay.next_index, ChatEventKind::Status, status, 0);
                 }
+                let first_entry = inner.replay.entries.front();
+                let first_index = first_entry.map_or(inner.replay.next_index, |entry| entry.index);
+                let has_earlier = inner.replay.is_trimmed()
+                    || inner
+                        .replay
+                        .history
+                        .as_ref()
+                        .and_then(History::first)
+                        .is_some_and(|first| first < first_index);
+                let cut_mid_turn =
+                    has_earlier && first_entry.is_none_or(|entry| !entry.starts_turn);
                 fold.answering(inner.replay.held_ask());
                 for (index, seq, event) in inner.replay.fold_events() {
                     let at = event
@@ -474,11 +525,15 @@ impl Feed {
                     fold.number(seq);
                     fold.apply(index, event.kind, &event.payload, at);
                 }
+                if cut_mid_turn || fold.floor().is_some_and(|floor| floor < first_index) {
+                    fold.set_cut_start();
+                }
                 // The events kept may no longer reach back to where a long turn started.
                 fold.set_running(inner.replay.in_turn);
                 fold.set_queued(queued_view(&inner.queued));
                 fold.set_guests(inner.guests.clone());
                 fold.set_triggers(inner.triggers.clone());
+                fold.set_mail(&inner.mail);
                 fold.set_goal(inner.goal.clone());
                 fold.set_handoff(inner.handoff.clone());
                 fold.set_expired_cache(inner.expired_cache.clone());
@@ -486,7 +541,6 @@ impl Feed {
                 fold.set_chief(inner.chief);
                 fold.set_chief_hears(inner.chief_hears.clone());
                 fold.set_shown(self.stand.locked().shown.clone());
-                fold.set_needs(inner.needs.clone());
                 if inner.replay.is_trimmed() && !inner.replay.keeps_history() {
                     fold.set_earlier_lost();
                 }
@@ -586,11 +640,34 @@ impl Feed {
         if let Some(cost) = reported_cost(&payload) {
             inner.cost_usd = Some(cost);
         }
+        match kind {
+            ChatEventKind::Ready => {
+                inner.status = None;
+                if let Some(options) = payload
+                    .get("setup")
+                    .and_then(|setup| setup.get("configOptions"))
+                    .filter(|options| options.is_array())
+                {
+                    inner.config_options = Some(options.clone());
+                }
+            }
+            ChatEventKind::Status => {
+                inner.status = Some(payload.clone());
+            }
+            ChatEventKind::SessionUpdate => {
+                if let Some(options) = config_options_in(&payload) {
+                    inner.config_options = Some(options.clone());
+                }
+            }
+            _ => {}
+        }
         self.fold_in(inner, index, kind, &payload);
         if kind == ChatEventKind::SessionUpdate {
             self.flush_later(inner);
         } else {
-            self.flush_locked(inner);
+            if !inner.subscribers.is_empty() || inner.holding || inner.fold.is_some() {
+                self.flush_locked(inner);
+            }
             self.let_go(inner);
         }
         index
@@ -672,6 +749,15 @@ impl Feed {
 
     pub fn has_queued(&self) -> bool {
         !self.inner.locked().queued.is_empty()
+    }
+
+    pub fn queued_ids(&self) -> Vec<String> {
+        self.inner
+            .locked()
+            .queued
+            .iter()
+            .map(|message| message.id.clone())
+            .collect()
     }
 
     /// Takes the waiting messages `ids`, or with none the next that go out together.
@@ -762,6 +848,21 @@ impl Feed {
         }
     }
 
+    /// What the mailbox holds for the agent changed; clients already hearing the chat are told.
+    pub fn set_mail(&self, mail: Vec<String>) {
+        let mut inner = self.inner.locked();
+        if inner.mail == mail {
+            return;
+        }
+        if let Some(fold) = inner.fold.as_mut() {
+            fold.set_mail(&mail);
+            inner.mail = mail;
+            self.flush_locked(&mut inner);
+        } else {
+            inner.mail = mail;
+        }
+    }
+
     /// The chief that hears what the person types here changed.
     pub fn set_chief_hears(&self, chief: Option<String>) {
         let mut inner = self.inner.locked();
@@ -842,19 +943,6 @@ impl Feed {
         }
     }
 
-    /// What other agents need of the person changed; clients already hearing the chat are told.
-    pub fn set_needs(&self, needs: &[AgentNeed]) {
-        let mut inner = self.inner.locked();
-        if inner.needs == needs {
-            return;
-        }
-        inner.needs = needs.to_vec();
-        if let Some(fold) = inner.fold.as_mut() {
-            fold.set_needs(needs.to_vec());
-            self.flush_locked(&mut inner);
-        }
-    }
-
     /// An agent one of its running calls reaches has just been named; clients already hearing
     /// the chat are told.
     pub fn rename_agents(&self) {
@@ -897,6 +985,7 @@ impl Feed {
         inner.closed = false;
         if inner.subscribers.is_empty() {
             inner.fold = None;
+            self.clear_warm();
         }
         let bytes = inner.replay.rest();
         self.account(&inner);
@@ -914,6 +1003,7 @@ impl Feed {
     pub fn woke(&self) {
         if let Some(history) = self.inner.locked().replay.history.as_mut() {
             history.outlive_chat(false);
+            history.decompress();
         }
     }
 
@@ -931,6 +1021,12 @@ impl Feed {
     pub fn let_out(&self) {
         let mut inner = self.inner.locked();
         if !inner.holding {
+            return;
+        }
+        if inner.subscribers.is_empty() {
+            inner.holding = false;
+            inner.earlier_unsent = false;
+            self.let_go(&mut inner);
             return;
         }
         self.flush_locked(&mut inner);
@@ -1002,14 +1098,47 @@ impl Feed {
         }
     }
 
-    /// Lets clients take up a new chat whose agent has not started, as it waits for the person.
-    pub fn wait_for_person(&self) {
-        self.inner.locked().waits_for_person = true;
-    }
-
     pub fn set_start(&self, start: ChatStart) {
         let mut inner = self.inner.locked();
+        if inner
+            .reach
+            .as_ref()
+            .is_some_and(|(followed, _)| *followed != start.session_id)
+        {
+            inner.reach = None;
+        }
+        if let Some(options) = start
+            .setup
+            .get("configOptions")
+            .filter(|options| options.is_array())
+        {
+            inner.config_options = Some(options.clone());
+        }
         inner.start = Some(start);
+    }
+
+    /// Lets go of what the chat's last agent offers, as another agent takes the chat up.
+    pub fn leave_agent(self: &Arc<Self>) {
+        {
+            let mut inner = self.inner.locked();
+            inner.start = None;
+            inner.config_options = None;
+            inner.status = None;
+            inner.reach = None;
+            inner.offers_effort = false;
+            if let Some(fold) = inner.fold.as_mut() {
+                fold.leave_agent();
+            }
+        }
+        for update in [
+            json!({ "sessionUpdate": UpdateKind::ConfigOptionUpdate, "configOptions": [] }),
+            json!({ "sessionUpdate": UpdateKind::AvailableCommandsUpdate, "availableCommands": [] }),
+        ] {
+            self.emit(
+                ChatEventKind::SessionUpdate,
+                json!({ "sessionId": self.agent_id, "update": update }),
+            );
+        }
     }
 
     pub fn set_permission_mode(&self, mode: PermissionMode) {
@@ -1114,7 +1243,12 @@ impl Feed {
 
     /// What the agent last called this session, as the host's rail shows it.
     pub fn title(&self) -> Option<String> {
-        self.inner.locked().title.clone()
+        let inner = self.inner.locked();
+        if inner.chief {
+            Some(sikemux_view::chat::CHIEF_ROLE.to_owned())
+        } else {
+            inner.title.clone()
+        }
     }
 
     /// What the agent's CLI last said this session has cost, in dollars.
@@ -1153,6 +1287,14 @@ impl Feed {
         inner.replay.exchanges(count, longest)
     }
 
+    /// What the agent wrote back to its newest messages, as [`Replay::answers`] picks it.
+    pub fn answers(&self, count: usize, longest: usize) -> Vec<String> {
+        let mut inner = self.inner.locked();
+        inner.replay.reload();
+        self.account(&inner);
+        inner.replay.answers(count, longest)
+    }
+
     /// Every exchange with the person, whole, and the commands the agent ran with their
     /// outcomes, for another agent taking the chat over.
     pub fn handed_over(&self) -> HandedOver {
@@ -1184,6 +1326,15 @@ impl Feed {
         inner.replay.reload();
         self.account(&inner);
         inner.replay.person_said()
+    }
+
+    /// Whether the person wrote directly in the turn in progress, or the last one (not only an
+    /// ask answer).
+    pub fn person_wrote_directly(&self) -> bool {
+        let mut inner = self.inner.locked();
+        inner.replay.reload();
+        self.account(&inner);
+        inner.replay.person_wrote_directly()
     }
 
     pub fn last_answer(&self) -> Option<String> {
@@ -1288,7 +1439,12 @@ impl Feed {
     }
 
     pub fn config_options(&self) -> Option<Value> {
-        self.inner.locked().fold.as_ref()?.config_options().cloned()
+        let inner = self.inner.locked();
+        inner
+            .fold
+            .as_ref()
+            .and_then(|fold| fold.config_options().cloned())
+            .or_else(|| inner.config_options.clone())
     }
 
     pub fn forget_permission(&self, request_id: &str) {
@@ -1385,9 +1541,11 @@ impl Feed {
         for _ in 0..2 {
             let planned = self.inner.locked().replay.plan(side, turns)?;
             let mut events = match &planned.reader {
-                Some(reader) => reader
-                    .range(planned.lo, planned.hi)
-                    .map_err(|error| error.to_string())?,
+                Some(reader) => match reader.range(planned.lo, planned.hi) {
+                    Ok(events) => events,
+                    Err(_) if !reader.still_current() => continue,
+                    Err(error) => return Err(error.to_string()),
+                },
                 None => Vec::new(),
             };
             if planned
@@ -1493,6 +1651,18 @@ impl super::find::Rows for FindRows<'_> {
     fn superseded(&self) -> bool {
         self.feed.finding.locked().get(&self.client) != Some(&self.number)
     }
+}
+
+fn config_options_in(payload: &Value) -> Option<&Value> {
+    let update = payload.get("update")?;
+    if UpdateKind::parse(update.get("sessionUpdate")?.as_str()?)
+        != Some(UpdateKind::ConfigOptionUpdate)
+    {
+        return None;
+    }
+    update
+        .get("configOptions")
+        .filter(|options| options.is_array())
 }
 
 fn reported_cost(payload: &Value) -> Option<f64> {
@@ -1650,5 +1820,95 @@ mod tests {
         let page = feed.history(&feed.id, first as u64 * 5, 100).unwrap();
         assert_eq!(prompts(&page.rows), asks(0..first));
         assert!(!feed.excerpt(None, 3, usize::MAX).said.is_empty());
+    }
+
+    #[tokio::test]
+    async fn restored_feed_flushes_in_memory_entries_when_disk_history_lagged_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let feed = Feed::new(
+            "agent".into(),
+            PermissionMode::WorkspaceWrite,
+            Some(dir.path()),
+        );
+        {
+            let mut inner = feed.inner.lock().unwrap();
+            for n in 0..2 {
+                turn(&mut inner.replay, n);
+            }
+            inner.replay.settle();
+        }
+        let feed_id = feed.id().to_owned();
+        let plain = dir.path().join(format!("{feed_id}.jsonl"));
+        let stale_zst = dir.path().join(format!("{feed_id}.jsonl.zst"));
+        let stale_copy = dir.path().join("stale.jsonl");
+        std::fs::copy(&plain, &stale_copy).unwrap();
+
+        {
+            let mut inner = feed.inner.lock().unwrap();
+            for n in 2..5 {
+                turn(&mut inner.replay, n);
+            }
+            inner.replay.settle();
+        }
+        let (state, _) = feed.release().unwrap();
+        std::fs::remove_file(&plain).unwrap();
+        super::super::history::compress_file(dir.path(), "stale").unwrap();
+        std::fs::rename(dir.path().join("stale.jsonl.zst"), &stale_zst).unwrap();
+
+        let restored = Feed::restored("agent".into(), state);
+        {
+            let mut inner = restored.inner.lock().unwrap();
+            turn(&mut inner.replay, 5);
+            inner.replay.settle();
+        }
+        assert!(restored.rest() > 0);
+        restored.outlive_chat();
+        drop(restored);
+
+        let kept = Feed::kept(
+            "agent".into(),
+            PermissionMode::WorkspaceWrite,
+            dir.path(),
+            &feed_id,
+        );
+        let mut inner = kept.inner.lock().unwrap();
+        kept.fold(&mut inner);
+        let older = Feed::holds_older(&inner);
+        let view = kept.fold(&mut inner).view(older);
+        assert_eq!(prompts(&view.rows), asks(0..6));
+    }
+
+    #[tokio::test]
+    async fn recovering_keeps_compressed_history_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let feed = Feed::new(
+            "agent".into(),
+            PermissionMode::WorkspaceWrite,
+            Some(dir.path()),
+        );
+        let old_id = feed.id().to_owned();
+        {
+            let mut inner = feed.inner.lock().unwrap();
+            for n in 0..3 {
+                turn(&mut inner.replay, n);
+            }
+        }
+        assert!(feed.rest() > 0);
+        assert!(dir.path().join(format!("{old_id}.jsonl.zst")).is_file());
+        feed.outlive_chat();
+        drop(feed);
+
+        let recovered = Feed::recovering(
+            "agent".into(),
+            PermissionMode::WorkspaceWrite,
+            Some(dir.path()),
+            &old_id,
+        );
+        recovered.recover(dir.path());
+        let mut inner = recovered.inner.lock().unwrap();
+        recovered.fold(&mut inner);
+        let older = Feed::holds_older(&inner);
+        let view = recovered.fold(&mut inner).view(older);
+        assert_eq!(prompts(&view.rows), asks(0..3));
     }
 }

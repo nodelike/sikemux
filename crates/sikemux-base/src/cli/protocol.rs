@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::methods::{BROWSER_METHODS, HARNESS_METHODS, SIM_METHODS};
+use super::methods::{BROWSER_METHODS, DESKTOP_METHODS, HARNESS_METHODS, SIM_METHODS};
 
 pub const CLI_PROTOCOL_VERSION: u16 = 2;
 /// Room for a message between agents of up to 64 KB, escaped.
@@ -297,9 +297,6 @@ pub const COMMIT_MADE_METHOD: &str = "git.made";
 /// What the git shim asks before a command that could take in or throw away
 /// other agents' work, not a tool.
 pub const GIT_GUARD_METHOD: &str = "git.guard";
-/// What the shim and the hook ask before an action that leaves this machine,
-/// such as a push or a deploy, not a tool.
-pub const SHIP_CHECK_METHOD: &str = "ship.check";
 /// What git and gh, on a remote with an identity of the agents' own, ask for a credential that
 /// lasts one command, not a tool.
 pub const GIT_CREDENTIAL_METHOD: &str = "git.credential";
@@ -312,8 +309,6 @@ pub const GH_MERGE_METHOD: &str = "gh.merge";
 /// What an agent's `gh run list`, `view` or `watch` hands the core, which answers from the CI it
 /// holds for everyone. Not a tool.
 pub const GH_RUN_METHOD: &str = "gh.run";
-/// How a deploy the core let go ended, from the shim that ran it.
-pub const SHIP_RAN_METHOD: &str = "ship.ran";
 /// `sikemux chat` outside every agent asks the person to let it in, and waits for the answer.
 pub const OUTSIDE_SIGN_IN_METHOD: &str = "outside.signIn";
 pub const OUTSIDE_SIGN_IN_WAIT_METHOD: &str = "outside.signInWait";
@@ -340,6 +335,13 @@ pub const SIM_CANCEL_METHOD: &str = "sim.cancel";
 
 pub fn is_sim_method(method: &str) -> bool {
     SIM_METHODS.contains(&method) || method == SIM_OFFERED_METHOD || method == SIM_CANCEL_METHOD
+}
+
+/// The tools server sends this when the agent cancels an in-flight desktop call.
+pub const DESKTOP_CANCEL_METHOD: &str = "desktop.cancel";
+
+pub fn is_desktop_method(method: &str) -> bool {
+    DESKTOP_METHODS.contains(&method) || method == DESKTOP_CANCEL_METHOD
 }
 
 pub fn is_plugin_method(method: &str) -> bool {
@@ -375,6 +377,7 @@ pub fn validate_harness(request: &HarnessRequest) -> Result<(), String> {
     if !HARNESS_METHODS.contains(&request.method.as_str())
         && !is_browser_method(&request.method)
         && !is_sim_method(&request.method)
+        && !is_desktop_method(&request.method)
         && !is_plugin_method(&request.method)
         && request.method != PLUGINS_CHANGED_METHOD
         && request.method != TOOLS_MANIFEST_METHOD
@@ -385,8 +388,6 @@ pub fn validate_harness(request: &HarnessRequest) -> Result<(), String> {
         && request.method != GIT_OUTBOX_METHOD
         && request.method != GH_MERGE_METHOD
         && request.method != GH_RUN_METHOD
-        && request.method != SHIP_CHECK_METHOD
-        && request.method != SHIP_RAN_METHOD
         && request.method != OUTSIDE_SIGN_IN_METHOD
         && request.method != OUTSIDE_SIGN_IN_WAIT_METHOD
         && request.method != OUTSIDE_CALL_METHOD

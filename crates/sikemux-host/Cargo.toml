@@ -12,9 +12,12 @@ name = "sikemux-host"
 path = "src/main.rs"
 
 [features]
-default = ["aws", "bitbucket", "database", "forgejo", "github", "gitlab", "googleplay", "jira", "linear", "rundeck", "signoz", "slack", "vercel"]
+default = ["aws", "bitbucket", "cloudflare", "database", "forgejo", "github", "gitlab", "googleplay", "jira", "linear", "rundeck", "signoz", "slack", "vercel"]
+# Films and pictures only: browser sign-ins end by themselves, with no browser and no Keychain.
+stand-in-sign-ins = []
 aws = ["dep:sikemux-plugin-aws"]
 bitbucket = ["dep:sikemux-plugin-bitbucket"]
+cloudflare = ["dep:sikemux-plugin-cloudflare"]
 forgejo = ["dep:sikemux-plugin-forgejo"]
 gitlab = ["dep:sikemux-plugin-gitlab"]
 googleplay = ["dep:sikemux-plugin-googleplay"]
@@ -29,10 +32,16 @@ vercel = ["dep:sikemux-plugin-vercel"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-base64 = "0.22"
+base64.workspace = true
+futures-util = { version = "0.3", default-features = false }
+getrandom = "0.3"
+hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "gzip", "stream", "form"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 semver = "1"
+sha2 = "0.11"
+url = "2"
 uuid = { version = "1", features = ["v4", "v7"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "time", "sync", "io-util", "net"] }
 log = "0.4"
@@ -45,10 +54,12 @@ sikemux-wire = { path = "../sikemux-wire" }
 sikemux-loopback = { path = "../sikemux-loopback" }
 sikemux-keychain = { path = "../sikemux-keychain" }
 sikemux-process = { path = "../sikemux-process" }
+sikemux-release = { path = "../sikemux-release" }
 sikemux-pty = { path = "../sikemux-pty" }
 sikemux-plugin-api = { path = "../sikemux-plugin-api" }
 sikemux-plugin-aws = { path = "../../plugins/aws", optional = true }
 sikemux-plugin-bitbucket = { path = "../../plugins/bitbucket", optional = true }
+sikemux-plugin-cloudflare = { path = "../../plugins/cloudflare", optional = true }
 sikemux-plugin-forgejo = { path = "../../plugins/forgejo", optional = true }
 sikemux-plugin-gitlab = { path = "../../plugins/gitlab", optional = true }
 sikemux-plugin-database = { path = "../../plugins/database", optional = true }
@@ -74,6 +85,8 @@ workspace-hack = { version = "0.1", path = "../workspace-hack" }
 [dev-dependencies]
 tempfile = "3"
 sikemux-agents = { path = "../sikemux-agents" }
+sikemux-drivers = { path = "../sikemux-drivers" }
+sikemux-fold = { path = "../sikemux-fold" }
 
 [lints]
 workspace = true

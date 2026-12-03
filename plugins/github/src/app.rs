@@ -92,10 +92,6 @@ impl Listing for App {
     fn identity(&self) -> Option<String> {
         Some(format!("{IDENTITY_PREFIX}{}", self.key_account()))
     }
-
-    fn starts_kept(&self) -> bool {
-        self.organization
-    }
 }
 
 static APP_BOOK: Listed<App> = Listed::new(APPS_FILE, "apps", "id", None, KEYS);
@@ -319,11 +315,11 @@ pub async fn merge(data_dir: &Path, remote: &str, merge: Merge) -> GithubResult<
 fn permissions(reach: Reach) -> Vec<(&'static str, &'static str)> {
     let contents = match reach {
         Reach::Agent => "read",
-        Reach::Core | Reach::CoreWorkflows => "write",
+        Reach::Core => "write",
     };
     let mut permissions = vec![("contents", contents)];
     permissions.extend(OTHER_PERMISSIONS);
-    if reach == Reach::CoreWorkflows {
+    if reach == Reach::Core {
         permissions.push(("workflows", "write"));
     }
     permissions

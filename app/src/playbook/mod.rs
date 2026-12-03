@@ -1,140 +1,140 @@
-//! A project's Playbook in a tab of its own: what the person decided once that every later
-//! agent goes by, then the project's settings: what Sikemux keeps for it, its processes and
-//! check command, the repository its Git views use, and its sikemux.json.
-
-mod automation;
-mod decisions;
-mod landing;
-mod new_trigger;
-mod places;
-mod rules;
-pub(crate) mod said;
-mod setup;
-
-use crate::ui::Clicks;
-pub(crate) use decisions::{overrule, reopen_card, undo_overrule};
-pub(crate) use rules::{restore as restore_rule, undo_kept as undo_rule};
-
-use sikemux_calls::tasks::ProjectConfigRead;
-use sikemux_calls::tasks::ProjectParams;
-use sikemux_calls::tasks::TrustProjectParams;
-use sikemux_corekit::tasks::config::ConfigError;
-use sikemux_corekit::tasks::config::ConfigLoad;
-use sikemux_corekit::tasks::config::ProjectCheck;
-use sikemux_corekit::tasks::config::Stated;
-use sikemux_view::layout::At;
-use sikemux_view::layout::OpenTab;
-use sikemux_view::prefs::PreferenceChange;
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::rc::Rc;
 
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::switch::Switch;
+use gpui_kit::base::Button as BaseButton;
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
+    canvas, div, px, AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Window,
 };
-use sikemux_calls::playbook::PlaybookParams;
-use sikemux_calls::tasks::Source;
-use sikemux_calls::tasks::TaskView;
-use sikemux_view::layout::PaneKind;
-use sikemux_view::playbook::Playbook;
-use sikemux_view::workspace::ProjectInfo;
-
-use crate::icons::Icon;
-use crate::motion;
-use crate::settings::{self, rows};
-use crate::theme::{
-    self, Tokens, SPACE_0, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_3H, SPACE_6, TEXT_2XS_H,
-    TEXT_3XS, TEXT_SM, TEXT_XS, TEXT_XS_H,
-};
-use crate::ui::{self, Button, Field, IconButton, Variant};
-use crate::workbench::Workbench;
 use sikemux_agents::git::status::DiscoveredRepo;
 use sikemux_calls::call;
 use sikemux_calls::git::call as git_call;
-use sikemux_calls::tasks::RemoveTaskParams;
-use sikemux_calls::tasks::SetCheckParams;
+use sikemux_calls::playbook::PlaybookParams;
+use sikemux_calls::setup::SetupState;
+use sikemux_calls::tasks::{
+    ProjectConfigRead, ProjectParams, RemoveTaskParams, SetCheckParams, Source, TaskView,
+};
 use sikemux_calls::workspace::UpdateProjectParams;
+use sikemux_corekit::tasks::config::{ConfigLoad, ProjectCheck, Stated};
+use sikemux_view::layout::{At, OpenTab, PaneKind};
+use sikemux_view::playbook::Playbook;
+use sikemux_view::prefs::PreferenceChange;
+use sikemux_view::workspace::ProjectInfo;
 
-#[derive(Clone, Copy, Default, PartialEq)]
-enum Page {
+mod decisions;
+mod memory;
+mod new_trigger;
+mod overview;
+pub(crate) mod said;
+mod settings;
+
+pub(crate) use decisions::{overrule, reopen_card, undo_overrule};
+pub(crate) use memory::{
+    flip_kept_scope as flip_rule_scope, restore as restore_rule, undo_kept as undo_rule,
+};
+
+use self::decisions::DecisionFilter;
+use self::memory::{DraftMemory, Inspector, MemoryScope};
+use crate::icons::Icon;
+use crate::settings::rows;
+use crate::theme::{
+    self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, TEXT_2XS, TEXT_SM, TEXT_XS,
+};
+use crate::toast;
+use crate::ui::{self, Field, IconButton};
+use crate::workbench::Workbench;
+
+const COLUMN_WIDTH: f32 = 768.;
+const WIDE_SETTINGS_WIDTH: f32 = 860.;
+const PAD_X: f32 = 32.;
+const GUTTER_BREAKPOINT: f32 = 780.;
+const STATS_BREAKPOINT: f32 = 540.;
+const ROWS_BREAKPOINT: f32 = 500.;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Tab {
     #[default]
-    Rules,
-    Places,
-    Landing,
-    Automation,
-    General,
-    Processes,
-    Setup,
-    Git,
-    Config,
+    Overview,
+    Memory,
+    Decisions,
+    Settings,
 }
 
-/// What the Playbook decided, above the settings, which a hairline parts.
-const DECIDED: [(Page, &str, Icon); 4] = [
-    (Page::Rules, n!("Rules"), Icon::Book),
-    (Page::Places, n!("Places"), Icon::Shield),
-    (Page::Landing, n!("Landing"), Icon::Merge),
-    (Page::Automation, n!("Automation"), Icon::Bolt),
+const TABS: [(Tab, &str); 4] = [
+    (Tab::Overview, n!("Overview")),
+    (Tab::Memory, n!("Memory")),
+    (Tab::Decisions, n!("Decisions")),
+    (Tab::Settings, n!("Settings")),
 ];
 
-const SETTINGS: [(Page, &str, Icon); 5] = [
-    (Page::General, n!("General"), Icon::Settings),
-    (Page::Processes, n!("Processes"), Icon::Run),
-    (Page::Setup, n!("Setup"), Icon::Wrench),
-    (Page::Git, "Git", Icon::Git),
-    (Page::Config, "sikemux.json", Icon::Code),
-];
-
-/// What a project's Playbook tab keeps between frames.
 pub struct PlaybookTab {
-    page: Page,
-    /// What the core last said of the project's sikemux.json.
-    config: Option<ProjectConfigRead>,
-    /// The repositories directly inside the project's folder.
-    repos: Option<Vec<DiscoveredRepo>>,
-    /// What a new checkout of the project runs, and its last check on fresh checkouts.
-    setup: Option<sikemux_calls::setup::SetupState>,
-    check: Entity<InputState>,
-    /// The name of a place the person adds, and what it is recognised by.
-    place_name: Entity<InputState>,
-    place_fact: Entity<InputState>,
-    /// While the person adds a place, which kind of fact recognises it.
-    adding: Option<usize>,
-    /// Whether the check field has been given the command sikemux.json names.
-    check_filled: bool,
+    tab: Tab,
+    pane_width: Rc<Cell<f32>>,
+    scroll: ScrollHandle,
     filter: Entity<InputState>,
+    snoozed_open: bool,
+    mem_scope: MemoryScope,
+    mem_pinned_only: bool,
+    mem_stale_only: bool,
+    mem_inspector: Option<Inspector>,
+    mem_editing: bool,
+    mem_draft: DraftMemory,
+    mem_editor: Entity<TextareaState>,
+    revealed: HashSet<u64>,
+    checking_stale: HashSet<u64>,
+    dream_log_open: bool,
+    dream_changes_open: HashSet<String>,
+    dec_filter: DecisionFilter,
+    open_decision: Option<(Option<u64>, u64)>,
+    overruling_decision: Option<(Option<u64>, u64)>,
+    overrule_input: Entity<InputState>,
+    config: Option<ProjectConfigRead>,
+    setup: Option<SetupState>,
+    repos: Option<Vec<DiscoveredRepo>>,
     space: rows::Choice,
-    /// The spaces the space choice was made with, so a new one remakes it.
-    spaces: Vec<String>,
-    /// The folders of found tasks the person opened.
-    opened: HashSet<String>,
+    spaces: SpaceOffer,
+    check: Entity<InputState>,
     new_trigger: Option<new_trigger::NewTrigger>,
-    _typing: Vec<Subscription>,
+    confirm_remove: bool,
+    _inputs: Vec<Subscription>,
+}
+
+impl PlaybookTab {
+    fn wide_gutter(&self) -> bool {
+        self.pane_width.get() > GUTTER_BREAKPOINT
+    }
+
+    fn wide_stats(&self) -> bool {
+        self.pane_width.get() > STATS_BREAKPOINT
+    }
+
+    fn wide_rows(&self) -> bool {
+        self.pane_width.get() > ROWS_BREAKPOINT
+    }
 }
 
 impl Workbench {
-    /// Opens the Playbook of the project in front on its Rules page.
     pub(crate) fn open_rules(&mut self) {
         let folder = self
             .project()
             .map(|project| project.path.to_string_lossy().into_owned());
         if let Some(tab) = folder.and_then(|folder| self.project_settings.get_mut(&folder)) {
-            tab.page = Page::Rules;
+            tab.tab = Tab::Memory;
         }
         self.open_playbook();
     }
 
-    /// Opens the Playbook of the project in front.
     pub fn open_playbook(&self) {
         if let Some(project) = self.project().map(|project| project.id.clone()) {
             self.open_project_settings(&project);
         }
     }
 
-    /// Opens the Playbook of project `id`, in `folder`, on its Automation page.
     pub(crate) fn open_automation(
         &mut self,
         id: &str,
@@ -142,13 +142,12 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.project_settings.contains_key(folder) {
-            make(self, folder.to_owned(), window, cx);
-        }
-        if let Some(tab) = self.project_settings.get_mut(folder) {
-            tab.page = Page::Automation;
+        self.ensure_playbook_tab(folder, window, cx);
+        if let Some(settings) = self.project_settings.get_mut(folder) {
+            settings.tab = Tab::Settings;
         }
         self.open_project_settings(id);
+        self.parts.redraw_stage(cx);
     }
 
     pub fn open_project_settings(&self, id: &str) {
@@ -162,18 +161,17 @@ impl Workbench {
         ));
     }
 
-    /// Reads every Playbook held again, as after the core says one moved.
     pub(crate) fn playbooks_moved(&self, cx: &mut Context<Self>) {
-        for folder in self.playbooks.keys() {
-            self.reload_playbook(folder, cx);
+        let folders: Vec<String> = self.playbooks.keys().cloned().collect();
+        for folder in folders {
+            self.reload_playbook(&folder, cx);
         }
     }
 
     pub(crate) fn playbook_of(&self, folder: &str) -> Option<&Playbook> {
-        self.playbooks.get(folder)?.as_ref()
+        self.playbooks.get(folder).and_then(Option::as_ref)
     }
 
-    /// Reads the Playbook of the project in `folder` once, to keep it from then on.
     pub(crate) fn want_playbook(&mut self, folder: &str, cx: &mut Context<Self>) {
         if self.playbooks.contains_key(folder) {
             return;
@@ -182,109 +180,13 @@ impl Workbench {
         self.reload_playbook(folder, cx);
     }
 
-    fn reload_playbook(&self, folder: &str, cx: &mut Context<Self>) {
-        let asked = self
-            .target()
-            .request_typed::<call::Playbook>(PlaybookParams {
-                project: folder.to_owned(),
-            });
-        let folder = folder.to_owned();
-        cx.spawn(async move |bench, cx| {
-            let Ok(playbook) = asked.await else {
-                return;
-            };
-            let _ = bench.update(cx, |bench, cx| {
-                bench.playbooks.insert(folder, Some(playbook));
-                bench.parts.redraw_stage(cx);
-            });
-        })
-        .detach();
-    }
-
-    fn project_at(&self, folder: &str) -> Option<&ProjectInfo> {
+    pub(super) fn project_at(&self, folder: &str) -> Option<&ProjectInfo> {
         self.projects()
             .iter()
             .find(|project| project.path == Path::new(folder))
     }
 
-    fn settings_of(&mut self, folder: &str) -> Option<&mut PlaybookTab> {
-        self.project_settings.get_mut(folder)
-    }
-
-    fn reload_config(&self, folder: &str, cx: &mut Context<Self>) {
-        let asked = self
-            .target()
-            .request_typed::<call::ProjectConfig>(ProjectParams {
-                project: folder.to_owned(),
-            });
-        let folder = folder.to_owned();
-        cx.spawn(async move |bench, cx| {
-            let Ok(config) = asked.await else {
-                return;
-            };
-            let _ = bench.update(cx, |bench, cx| {
-                if let Some(settings) = bench.settings_of(&folder) {
-                    settings.config = Some(config);
-                }
-                bench.parts.redraw_stage(cx);
-            });
-        })
-        .detach();
-    }
-
-    fn save_check(&self, folder: &str, cx: &mut Context<Self>) {
-        let Some(settings) = self.project_settings.get(folder) else {
-            return;
-        };
-        let typed = settings.check.read(cx).value().trim().to_owned();
-        let saved = settings.config.as_ref().map_or("", check_command);
-        if typed == saved {
-            return;
-        }
-        let saving = self
-            .target()
-            .request_typed::<call::SetCheck>(SetCheckParams {
-                project: folder.to_owned(),
-                command: typed,
-            });
-        let folder = folder.to_owned();
-        self.report(
-            saving,
-            t!("The check command was not saved"),
-            move |bench, _, cx| bench.reload_config(&folder, cx),
-            cx,
-        );
-    }
-
-    fn trust_config(&self, folder: &str, cx: &mut Context<Self>) {
-        let Some(fingerprint) = self
-            .project_settings
-            .get(folder)
-            .and_then(|settings| settings.config.as_ref())
-            .and_then(|config| match &config.load {
-                ConfigLoad::Valid { fingerprint, .. } => Some(fingerprint.clone()),
-                ConfigLoad::Invalid { fingerprint, .. } => fingerprint.clone(),
-                ConfigLoad::Absent { .. } => None,
-            })
-        else {
-            return;
-        };
-        let trusting = self
-            .target()
-            .request_typed::<call::TrustProject>(TrustProjectParams {
-                project: folder.to_owned(),
-                fingerprint,
-            });
-        let folder = folder.to_owned();
-        cx.spawn(async move |bench, cx| {
-            if trusting.await.is_ok() {
-                let _ = bench.update(cx, |bench, cx| bench.reload_config(&folder, cx));
-            }
-        })
-        .detach();
-    }
-
-    fn remove_task(&mut self, folder: &str, task: &TaskView, cx: &mut Context<Self>) {
+    pub(super) fn remove_task(&mut self, folder: &str, task: &TaskView, cx: &mut Context<Self>) {
         let (id, label) = (&task.id, &task.label);
         let body = match task.source {
             Source::Personal => t!("It comes out of .sikemux/tasks.json."),
@@ -310,7 +212,7 @@ impl Workbench {
         );
     }
 
-    fn set_project_map<T>(
+    pub(super) fn set_project_map<T>(
         &self,
         change: fn(BTreeMap<String, T>) -> PreferenceChange,
         mut map: BTreeMap<String, T>,
@@ -321,114 +223,414 @@ impl Workbench {
             Some(value) => map.insert(folder.to_owned(), value),
             None => map.remove(folder),
         };
-        settings::set(self, change(map));
+        crate::settings::set(self, change(map));
+    }
+
+    pub(super) fn reload_playbook(&self, folder: &str, cx: &mut Context<Self>) {
+        let asked = self
+            .target()
+            .request_typed::<call::Playbook>(PlaybookParams {
+                project: folder.to_owned(),
+            });
+        let folder = folder.to_owned();
+        cx.spawn(async move |bench, cx| {
+            let Ok(playbook) = asked.await else {
+                return;
+            };
+            let _ = bench.update(cx, |bench, cx| {
+                bench.playbooks.insert(folder, Some(playbook));
+                bench.parts.redraw_stage(cx);
+                bench.redraw_composers(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn settings_of(&mut self, folder: &str) -> Option<&mut PlaybookTab> {
+        self.project_settings.get_mut(folder)
+    }
+
+    pub(super) fn set_playbook_tab(&mut self, folder: &str, tab: Tab, cx: &mut Context<Self>) {
+        if let Some(settings) = self.settings_of(folder) {
+            settings.tab = tab;
+            settings.confirm_remove = false;
+            settings.scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
+        }
+        if tab == Tab::Settings {
+            self.reload_setup(folder, cx);
+        }
+        self.parts.redraw_stage(cx);
+    }
+
+    pub(super) fn open_memory_entry(
+        &mut self,
+        folder: &str,
+        id: u64,
+        edit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self
+            .playbook_of(folder)
+            .and_then(|p| memory::find_entry(p, id))
+            .map(|e| e.text.clone())
+            .unwrap_or_default();
+        if let Some(settings) = self.settings_of(folder) {
+            settings.mem_inspector = Some(Inspector::Entry(id));
+            settings.mem_editing = edit;
+            settings.dream_log_open = false;
+            if edit {
+                settings.mem_editor.update(cx, |ed, cx| {
+                    ed.set_value(text, window, cx);
+                    ed.focus(window, cx);
+                });
+            }
+        }
+        self.parts.redraw_stage(cx);
+    }
+
+    pub(super) fn open_memory_new(
+        &mut self,
+        folder: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(settings) = self.settings_of(folder) {
+            settings.mem_inspector = Some(Inspector::New);
+            settings.mem_editing = false;
+            settings.dream_log_open = false;
+            settings.mem_draft = DraftMemory {
+                knowledge: false,
+                personal: settings.mem_scope == MemoryScope::Yours,
+                pinned: false,
+                sensitive: false,
+            };
+            settings.mem_editor.update(cx, |ed, cx| {
+                ed.set_value("", window, cx);
+                ed.focus(window, cx);
+            });
+        }
+        self.parts.redraw_stage(cx);
+    }
+
+    pub(super) fn close_memory_inspector(&mut self, folder: &str, cx: &mut Context<Self>) {
+        if let Some(settings) = self.settings_of(folder) {
+            settings.mem_inspector = None;
+            settings.mem_editing = false;
+        }
+        self.parts.redraw_stage(cx);
+    }
+
+    pub(super) fn toggle_reveal(&mut self, folder: &str, id: u64, cx: &mut Context<Self>) {
+        if let Some(settings) = self.settings_of(folder) {
+            if !settings.revealed.remove(&id) {
+                settings.revealed.insert(id);
+            }
+        }
+        self.parts.redraw_stage(cx);
+    }
+
+    pub(super) fn toggle_dream_log(&mut self, folder: &str, cx: &mut Context<Self>) {
+        if let Some(settings) = self.settings_of(folder) {
+            settings.dream_log_open = !settings.dream_log_open;
+        }
+        self.parts.redraw_stage(cx);
+    }
+
+    pub(super) fn toggle_dream_change(&mut self, folder: &str, id: String, cx: &mut Context<Self>) {
+        if let Some(settings) = self.settings_of(folder) {
+            if !settings.dream_changes_open.remove(&id) {
+                settings.dream_changes_open.insert(id);
+            }
+        }
+        self.parts.redraw_stage(cx);
+    }
+
+    pub(super) fn set_checking_stale(
+        &mut self,
+        folder: &str,
+        id: u64,
+        checking: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(settings) = self.settings_of(folder) {
+            if checking {
+                settings.checking_stale.insert(id);
+            } else {
+                settings.checking_stale.remove(&id);
+            }
+        }
+        self.parts.redraw_stage(cx);
+    }
+
+    pub(super) fn apply_dream_state(
+        &mut self,
+        folder: &str,
+        dreaming: sikemux_view::playbook::DreamState,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(Some(playbook)) = self.playbooks.get_mut(folder) {
+            playbook.dreaming = Some(dreaming);
+        }
+        self.parts.redraw_stage(cx);
+        self.reload_playbook(folder, cx);
+    }
+
+    pub(super) fn apply_playbook(
+        &mut self,
+        folder: &str,
+        playbook: Playbook,
+        cx: &mut Context<Self>,
+    ) {
+        self.playbooks.insert(folder.to_owned(), Some(playbook));
+        self.parts.redraw_stage(cx);
+    }
+
+    fn reload_config(&self, folder: &str, window: &Window, cx: &mut Context<Self>) {
+        let asked = self
+            .target()
+            .request_typed::<call::ProjectConfig>(ProjectParams {
+                project: folder.to_owned(),
+            });
+        let folder = folder.to_owned();
+        let handle = window.window_handle();
+        cx.spawn(async move |bench, cx| {
+            let Ok(config) = asked.await else {
+                return;
+            };
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = bench.update(cx, |bench, cx| {
+                    let check = check_command(&config).to_owned();
+                    if let Some(settings) = bench.settings_of(&folder) {
+                        settings.config = Some(config);
+                        settings
+                            .check
+                            .update(cx, |input, cx| input.set_value(check, window, cx));
+                    }
+                    bench.parts.redraw_stage(cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn save_check_command(&mut self, folder: &str, cx: &mut Context<Self>) {
+        let Some(settings) = self.project_settings.get(folder) else {
+            return;
+        };
+        let command = settings.check.read(cx).value().trim().to_owned();
+        let saved = settings.config.as_ref().map_or("", check_command);
+        if command == saved {
+            return;
+        }
+        let asked = self
+            .target()
+            .request_typed::<call::SetCheck>(SetCheckParams {
+                project: folder.to_owned(),
+                command: command.clone(),
+            });
+        let folder = folder.to_owned();
+        self.report(
+            asked,
+            t!("Check command was not saved"),
+            move |bench, _, cx| {
+                let msg = if command.is_empty() {
+                    t!("Check command cleared")
+                } else {
+                    t!("Check command saved")
+                };
+                bench.notify(toast::success(msg), cx);
+                bench.reload_playbook(&folder, cx);
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn trust_config(&mut self, folder: &str, cx: &mut Context<Self>) {
+        let fingerprint = self
+            .project_settings
+            .get(folder)
+            .and_then(|s| s.config.as_ref())
+            .and_then(|c| match &c.load {
+                ConfigLoad::Valid { fingerprint, .. } => Some(fingerprint.clone()),
+                _ => None,
+            });
+        let Some(fingerprint) = fingerprint else {
+            return;
+        };
+        let asked = self.target().request_typed::<call::TrustProject>(
+            sikemux_calls::tasks::TrustProjectParams {
+                project: folder.to_owned(),
+                fingerprint,
+            },
+        );
+        let folder = folder.to_owned();
+        self.report(
+            asked,
+            t!("Could not trust sikemux.json"),
+            move |bench, _, cx| {
+                if let Some(cfg) = bench.settings_of(&folder).and_then(|s| s.config.as_mut()) {
+                    cfg.trusted = true;
+                }
+                bench.notify(toast::success(t!("sikemux.json trusted")), cx);
+                bench.parts.redraw_stage(cx);
+            },
+            cx,
+        );
+    }
+
+    fn reload_repos(&self, folder: &str, cx: &mut Context<Self>) {
+        let asked =
+            self.target()
+                .request_typed::<git_call::DiscoverRepos>(git_call::DiscoverRepos {
+                    root: folder.to_owned(),
+                });
+        let folder = folder.to_owned();
+        cx.spawn(async move |bench, cx| {
+            let Ok(repos) = asked.await else {
+                return;
+            };
+            let _ = bench.update(cx, |bench, cx| {
+                if let Some(settings) = bench.settings_of(&folder) {
+                    settings.repos = Some(repos);
+                }
+                bench.parts.redraw_stage(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn ensure_playbook_tab(&mut self, folder: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.project_settings.contains_key(folder) {
+            return;
+        }
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Filter…")));
+        let mem_editor = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(4, 12)
+                .placeholder(t!("Say it the way you would tell an agent."))
+        });
+        let overrule_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t!("What should happen instead?")));
+        let check = cx.new(|cx| InputState::new(window, cx).placeholder("pnpm check"));
+
+        let folder_check = folder.to_owned();
+        let subs = vec![
+            cx.subscribe(&filter, |bench, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    bench.parts.redraw_stage(cx);
+                }
+            }),
+            cx.subscribe(&mem_editor, |bench, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    bench.parts.redraw_stage(cx);
+                }
+            }),
+            cx.subscribe(&check, move |bench, _, event, cx| {
+                if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    bench.save_check_command(&folder_check, cx);
+                }
+            }),
+        ];
+
+        let (space, spaces) = space_choice(self, folder, window, cx);
+        self.project_settings.insert(
+            folder.to_owned(),
+            PlaybookTab {
+                tab: Tab::Overview,
+                pane_width: Rc::new(Cell::new(960.)),
+                scroll: ScrollHandle::new(),
+                filter,
+                snoozed_open: false,
+                mem_scope: MemoryScope::Project,
+                mem_pinned_only: false,
+                mem_stale_only: false,
+                mem_inspector: None,
+                mem_editing: false,
+                mem_draft: DraftMemory::default(),
+                mem_editor,
+                revealed: HashSet::new(),
+                checking_stale: HashSet::new(),
+                dream_log_open: false,
+                dream_changes_open: HashSet::new(),
+                dec_filter: DecisionFilter::All,
+                open_decision: None,
+                overruling_decision: None,
+                overrule_input,
+                config: None,
+                setup: None,
+                repos: None,
+                space,
+                spaces,
+                check,
+                new_trigger: None,
+                confirm_remove: false,
+                _inputs: subs,
+            },
+        );
+        self.want_playbook(folder, cx);
+        self.reload_config(folder, window, cx);
+        self.reload_setup(folder, cx);
+        self.reload_repos(folder, cx);
     }
 }
 
-fn make(bench: &mut Workbench, folder: String, window: &mut Window, cx: &mut Context<Workbench>) {
-    let check = cx.new(|cx| InputState::new(window, cx).placeholder(t!("pnpm check")));
-    let filter = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Filter processes")));
-    let place_name = cx.new(|cx| {
-        InputState::new(window, cx).placeholder(t!("Its name, such as acme.dev on Vercel"))
-    });
-    let place_fact = cx.new(|cx| {
-        InputState::new(window, cx)
-            .placeholder(t!("Its address, command or name, as the menu shows"))
-    });
-    let saving = {
-        let folder = folder.clone();
-        cx.subscribe(&check, move |bench, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
-                bench.save_check(&folder, cx);
-            }
-        })
-    };
-    let filtering = cx.subscribe(&filter, |bench, _, event: &InputEvent, cx| {
-        if let InputEvent::Change = event {
-            bench.parts.redraw_stage(cx);
+#[derive(PartialEq)]
+struct SpaceOffer {
+    labels: Vec<SharedString>,
+    spaces: Vec<String>,
+    chosen: usize,
+}
+
+impl SpaceOffer {
+    fn of(bench: &Workbench, folder: &str) -> Self {
+        let project = bench.project_at(folder);
+        let Some(workspace) = bench.shown().map(|view| &view.workspace) else {
+            return Self {
+                labels: vec![t!("No Space").into()],
+                spaces: Vec::new(),
+                chosen: 0,
+            };
+        };
+        let unchosen = crate::space_editor::unchosen_label(workspace, project.into_iter());
+        let chosen = project
+            .filter(|project| !project.space_followed)
+            .and_then(|project| project.space.as_ref())
+            .and_then(|chosen| {
+                workspace
+                    .spaces
+                    .iter()
+                    .position(|space| space.id == *chosen)
+            })
+            .map_or(0, |at| at + 1);
+        Self {
+            labels: std::iter::once(unchosen)
+                .chain(
+                    workspace
+                        .spaces
+                        .iter()
+                        .map(|space| space.name.clone().into()),
+                )
+                .collect(),
+            spaces: (workspace.spaces.iter())
+                .map(|space| space.id.clone())
+                .collect(),
+            chosen,
         }
-    });
-    let (space, spaces) = space_choice(bench, &folder, window, cx);
-    bench.project_settings.insert(
-        folder.clone(),
-        PlaybookTab {
-            page: Page::default(),
-            config: None,
-            repos: None,
-            setup: None,
-            check,
-            place_name,
-            place_fact,
-            adding: None,
-            check_filled: false,
-            filter,
-            space,
-            spaces,
-            opened: HashSet::new(),
-            new_trigger: None,
-            _typing: vec![saving, filtering],
-        },
-    );
-    bench.reload_config(&folder, cx);
-    bench.playbooks.insert(folder.clone(), None);
-    bench.reload_playbook(&folder, cx);
-    bench.reload_setup(&folder, cx);
-    let finding =
-        bench
-            .target()
-            .request_typed::<git_call::DiscoverRepos>(git_call::DiscoverRepos {
-                root: folder.clone(),
-            });
-    cx.spawn(async move |bench, cx| {
-        let repos = finding.await.ok();
-        let _ = bench.update(cx, |bench, cx| {
-            if let Some(settings) = bench.settings_of(&folder) {
-                settings.repos = Some(repos.unwrap_or_default());
-            }
-            bench.parts.redraw_stage(cx);
-        });
-    })
-    .detach();
-    bench.parts.redraw_stage(cx);
+    }
 }
 
-fn space_ids(bench: &Workbench) -> Vec<String> {
-    bench.shown().map_or(Vec::new(), |view| {
-        view.workspace
-            .spaces
-            .iter()
-            .map(|space| space.id.clone())
-            .collect()
-    })
-}
-
-/// The dropdown of spaces the project can be listed under, and the spaces it offers.
 fn space_choice(
     bench: &Workbench,
     folder: &str,
     window: &mut Window,
     cx: &mut Context<Workbench>,
-) -> (rows::Choice, Vec<String>) {
-    let spaces = space_ids(bench);
-    let mut labels = vec![SharedString::from(t!("No Space"))];
-    if let Some(view) = bench.shown() {
-        labels.extend(
-            view.workspace
-                .spaces
-                .iter()
-                .map(|space| SharedString::from(space.name.clone())),
-        );
-    }
-    let current = bench
-        .project_at(folder)
-        .and_then(|project| project.space.as_ref());
-    let chosen = current
-        .and_then(|current| spaces.iter().position(|space| space == current))
-        .map_or(0, |at| at + 1);
-    let (offered, folder) = (spaces.clone(), folder.to_owned());
+) -> (rows::Choice, SpaceOffer) {
+    let offer = SpaceOffer::of(bench, folder);
+    let (offered, folder) = (offer.spaces.clone(), folder.to_owned());
     let choice = rows::Choice::new(
-        labels,
-        chosen,
+        offer.labels.clone(),
+        offer.chosen,
         move |bench, at, _| {
             let Some(project) = bench.project_at(&folder).map(|project| project.id.clone()) else {
                 return;
@@ -441,7 +643,7 @@ fn space_choice(
         window,
         cx,
     );
-    (choice, spaces)
+    (choice, offer)
 }
 
 fn remake_space(
@@ -458,795 +660,436 @@ fn remake_space(
     bench.parts.redraw_stage(cx);
 }
 
-/// The settings tab of the project in `folder`.
+pub(super) fn inherited_profile_name(bench: &Workbench, folder: &str) -> String {
+    let profiles = bench.browser_profiles();
+    bench
+        .project_at(folder)
+        .and_then(|p| p.space.as_deref())
+        .and_then(|sid| {
+            bench
+                .shown()
+                .and_then(|view| view.workspace.spaces.iter().find(|s| s.id == sid))
+        })
+        .and_then(|space| space.browser_profile.as_deref())
+        .and_then(|pid| profiles.iter().find(|p| p.id == pid))
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| bench.global_default_browser_profile().name)
+}
+
 pub fn pane(
     bench: &Workbench,
     folder: &str,
     window: &Window,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
-    let Some(settings) = bench.project_settings.get(folder) else {
-        let folder = folder.to_owned();
-        cx.defer_in(window, move |bench, window, cx| {
-            make(bench, folder, window, cx)
-        });
-        return ui::pane(cx).into_any_element();
-    };
-    if let (false, Some(config)) = (settings.check_filled, &settings.config) {
-        let check = check_command(config).to_owned();
-        let folder = folder.to_owned();
-        cx.defer_in(window, move |bench, window, cx| {
-            if let Some(settings) = bench.settings_of(&folder) {
-                settings.check_filled = true;
-                settings
-                    .check
-                    .update(cx, |input, cx| input.set_value(check, window, cx));
-            }
-        });
-    }
-    if settings.spaces != space_ids(bench) {
-        let folder = folder.to_owned();
-        cx.defer_in(window, move |bench, window, cx| {
-            remake_space(bench, folder, window, cx)
-        });
-    }
-    let t = Tokens::get(cx).clone();
     let this = cx.entity();
-    let name = bench
-        .project_at(folder)
-        .map_or_else(|| folder.to_owned(), |project| project.name.clone());
-    let invalid = settings
-        .config
-        .as_ref()
-        .is_some_and(|config| matches!(config.load, ConfigLoad::Invalid { .. }));
-    let playbook = bench.playbook_of(folder);
-    let counts = playbook.map(|playbook| {
-        (
-            playbook.rules.len(),
-            places::production(&playbook.places),
-            playbook.automation.len(),
-        )
-    });
-    let page_row = |&(page, label, icon): &(Page, &'static str, Icon)| {
-        let (this, folder) = (this.clone(), folder.to_owned());
-        let on = settings.page == page;
-        let ink = if on { t.text_primary } else { t.text_secondary };
-        let count = match (page, counts) {
-            (Page::Rules, Some((rules, _, _))) => rules,
-            (Page::Places, Some((_, places, _))) => places,
-            (Page::Automation, Some((_, _, lines))) => lines,
-            _ => 0,
-        };
-        div()
-            .id(SharedString::from(format!("project-page-{label}")))
-            .flex()
-            .items_center()
-            .gap(SPACE_2)
-            .h(px(28.))
-            .px(SPACE_2)
-            .rounded(theme::radius_2())
-            .text_size(crate::theme::ui_text(TEXT_SM))
-            .text_color(ink)
-            .when(on, |row| row.bg(t.surface_chosen))
-            .when(!on, |row| row.hover(|row| row.bg(t.surface_hover)))
-            .child(ui::icon(icon, 13.).text_color(ink))
-            .child(div().flex_1().child(crate::i18n::tr(label)))
-            .when(count > 0, |row| {
-                row.child(
-                    div()
-                        .text_size(crate::theme::ui_text(TEXT_2XS_H))
-                        .text_color(t.text_tertiary)
-                        .child(count.to_string()),
-                )
-            })
-            .when(page == Page::Config && invalid, |row| {
-                row.child(div().text_color(t.danger).child("!"))
-            })
-            .clicks(move |_, _, cx| {
-                this.update(cx, |bench, cx| {
-                    if let Some(settings) = bench.settings_of(&folder) {
-                        settings.page = page;
-                    }
-                    if page == Page::Setup {
-                        bench.reload_setup(&folder, cx);
-                    }
+    let Some(settings) = bench.project_settings.get(folder) else {
+        let folder_owned = folder.to_owned();
+        let this_init = this.clone();
+        let handle = window.window_handle();
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                this_init.update(cx, |bench, cx| {
+                    bench.ensure_playbook_tab(&folder_owned, window, cx);
                     bench.parts.redraw_stage(cx);
-                })
-            })
+                });
+            });
+        });
+        return ui::pane(cx)
+            .bg(rows::card_fill(cx))
+            .child(
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(theme::ui_text(TEXT_XS))
+                    .text_color(Tokens::get(cx).text_tertiary)
+                    .child(t!("Reading…")),
+            )
+            .into_any_element();
     };
-    let nav = DECIDED
-        .iter()
-        .map(page_row)
-        .map(IntoElement::into_any_element)
-        .chain([div()
-            .h(px(1.))
-            .mx(SPACE_2)
-            .my(SPACE_1H)
-            .bg(t.line_soft)
-            .into_any_element()])
-        .chain(
-            SETTINGS
-                .iter()
-                .map(page_row)
-                .map(IntoElement::into_any_element),
-        )
-        .collect::<Vec<_>>();
-    let revealed = PathBuf::from(folder);
-    let side = div()
-        .w(px(200.))
-        .flex_none()
-        .flex()
-        .flex_col()
-        .gap(SPACE_0)
-        .p(SPACE_3)
-        .border_r(crate::theme::border())
-        .border_color(t.border)
+
+    if SpaceOffer::of(bench, folder) != settings.spaces {
+        let folder = folder.to_owned();
+        cx.defer_in(window, move |bench, window, cx| {
+            remake_space(bench, folder, window, cx);
+        });
+    }
+
+    let t = Tokens::get(cx).clone();
+    let playbook = bench.playbook_of(folder);
+    let query_raw = settings.filter.read(cx).value().to_string();
+    let query = query_raw.trim().to_lowercase();
+    let (active_asks, _) = overview::project_asks(bench, folder);
+    let has_waiting_asks = !active_asks.is_empty();
+
+    let header = top_strip(
+        bench,
+        settings,
+        folder,
+        has_waiting_asks,
+        !query.is_empty(),
+        &this,
+        cx,
+    );
+
+    let also_bar = (!query.is_empty())
+        .then(|| {
+            let mut other_hits: Vec<(Tab, &'static str, usize)> = Vec::new();
+            for (tab, label) in TABS {
+                if tab == settings.tab {
+                    continue;
+                }
+                let n = match tab {
+                    Tab::Overview => overview::filter_count(bench, folder, &query),
+                    Tab::Memory => memory::filter_count(playbook, &query),
+                    Tab::Decisions => decisions::filter_count(playbook, &query),
+                    Tab::Settings => {
+                        settings::filter_count(bench, settings, playbook, folder, &query, cx)
+                    }
+                };
+                if n > 0 {
+                    other_hits.push((tab, label, n));
+                }
+            }
+            (!other_hits.is_empty()).then(|| {
+                div()
+                    .mb(px(14.))
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(SPACE_1)
+                    .text_size(theme::ui_text(TEXT_XS))
+                    .text_color(t.text_tertiary)
+                    .child(div().mr(SPACE_1).child(t!("Also in")))
+                    .children(other_hits.into_iter().map(|(tab, label, count)| {
+                        let (this_go, folder_go) = (this.clone(), folder.to_owned());
+                        BaseButton::new(SharedString::from(format!("home-also-{tab:?}")))
+                            .h(px(24.))
+                            .px(px(8.))
+                            .rounded(theme::radius_2())
+                            .flex()
+                            .items_center()
+                            .gap(SPACE_1)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_secondary)
+                            .hover({
+                                let hover = t.surface_hover;
+                                let ink = t.text_primary;
+                                move |s| s.bg(hover).text_color(ink)
+                            })
+                            .on_click(move |_, _, cx| {
+                                let folder = folder_go.clone();
+                                this_go.update(cx, |bench, cx| {
+                                    bench.set_playbook_tab(&folder, tab, cx)
+                                });
+                            })
+                            .child(crate::i18n::tr(label))
+                            .child(
+                                div()
+                                    .text_size(theme::ui_text(TEXT_2XS))
+                                    .font_features(theme::tabular())
+                                    .text_color(t.text_tertiary)
+                                    .child(count.to_string()),
+                            )
+                    }))
+            })
+        })
+        .flatten();
+
+    let content = match settings.tab {
+        Tab::Overview => overview::page(bench, settings, playbook, folder, &query, &this, cx),
+        Tab::Memory => memory::page(settings, playbook, folder, &query, &this, cx),
+        Tab::Decisions => decisions::page(bench, settings, playbook, folder, &query, &this, cx),
+        Tab::Settings => settings::page(bench, settings, playbook, folder, &query, &this, cx),
+    };
+
+    let inspector = (settings.tab == Tab::Memory)
+        .then(|| memory::inspector(settings, playbook, folder, &this, cx))
+        .flatten();
+
+    let col_max = if settings.tab == Tab::Settings && settings.wide_gutter() {
+        WIDE_SETTINGS_WIDTH + PAD_X * 2.
+    } else {
+        COLUMN_WIDTH + PAD_X * 2.
+    };
+
+    let main_scroll = div()
+        .id(SharedString::from(format!("home-scroll-{folder}")))
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .h_full()
+        .overflow_y_scroll()
+        .track_scroll(&settings.scroll)
         .child(
             div()
-                .px(SPACE_2)
-                .pb(SPACE_2H)
+                .w_full()
+                .max_w(px(col_max))
+                .mx_auto()
+                .px(px(PAD_X))
+                .pt(px(26.))
+                .pb(px(96.))
                 .flex()
                 .flex_col()
-                .gap(SPACE_0)
-                .child(
-                    div()
-                        .text_size(crate::theme::ui_text(15.))
-                        .text_color(t.text_primary)
-                        .truncate()
-                        .child(name),
-                )
-                .child(
-                    ui::mono(
-                        crate::ui::path::tilde(folder, bench.home_at(&bench.place()).as_deref()),
-                        TEXT_3XS,
-                        cx,
-                    )
-                    .truncate(),
-                ),
-        )
-        .children(nav)
-        .child(div().flex_1())
-        .child(
-            Button::new(
-                "project-reveal",
-                crate::i18n::tr(ui::REVEAL),
-                Variant::Outline,
-            )
-            .icon(Icon::Folder)
-            .on_click(move |_, _, cx| cx.reveal_path(&revealed)),
+                .children(also_bar)
+                .children(content),
         );
-    let body: Vec<AnyElement> = match settings.page {
-        Page::Rules => rules::page(playbook, folder, &this, cx),
-        Page::Places => places::page(settings, playbook, folder, &this, cx),
-        Page::Landing => landing::page(playbook, folder, &this, cx),
-        Page::Automation => automation::page(bench, settings, playbook, folder, &this, cx),
-        Page::General => vec![general(bench, settings, folder, &this, cx)],
-        Page::Processes => tasks(bench, settings, folder, &this, cx),
-        Page::Setup => setup::page(settings, folder, &this, cx),
-        Page::Git => vec![git(bench, settings, folder, &this, cx)],
-        Page::Config => vec![config(settings, folder, &this, cx)],
-    };
+
+    let width_cell = settings.pane_width.clone();
+    let measure = canvas(
+        move |bounds, window, _| {
+            let next: f32 = bounds.size.width.into();
+            let prev = width_cell.get();
+            if next > 1. && (next - prev).abs() > 2. {
+                let crossed = (prev > GUTTER_BREAKPOINT) != (next > GUTTER_BREAKPOINT)
+                    || (prev > STATS_BREAKPOINT) != (next > STATS_BREAKPOINT)
+                    || (prev > ROWS_BREAKPOINT) != (next > ROWS_BREAKPOINT);
+                width_cell.set(next);
+                if crossed {
+                    window.refresh();
+                }
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_full();
+
     ui::pane(cx)
-        .flex()
-        .child(side)
+        .bg(rows::card_fill(cx))
         .child(
             div()
-                .id(SharedString::from(format!("project-settings-{folder}")))
-                .flex_1()
-                .min_w_0()
-                .overflow_y_scroll()
-                .bg(rows::card_fill(cx))
+                .relative()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(measure)
+                .child(header)
                 .child(
                     div()
-                        .max_w(px(720.))
+                        .flex_1()
+                        .min_h_0()
                         .flex()
-                        .flex_col()
-                        .gap(px(28.))
-                        .px(px(28.))
-                        .py(SPACE_6)
-                        .children(body),
+                        .flex_row()
+                        .child(main_scroll)
+                        .children(inspector),
                 ),
         )
         .into_any_element()
 }
 
-fn general(
+fn top_strip(
     bench: &Workbench,
     settings: &PlaybookTab,
     folder: &str,
+    has_waiting_asks: bool,
+    has_query: bool,
     this: &Entity<Workbench>,
-    cx: &mut Context<Workbench>,
+    cx: &App,
 ) -> AnyElement {
-    let preferences = bench.preferences();
-    let worktree = bench
-        .project_at(folder)
-        .is_some_and(|project| project.worktree_default);
-    let servers = crate::editor::language_servers_allowed(bench, folder);
-    let (on_worktree, on_servers) = (this.clone(), this.clone());
-    let (worktree_folder, servers_folder) = (folder.to_owned(), folder.to_owned());
-    let defaults = preferences.agent_worktree_defaults.clone();
-    let body = div()
-        .child(rows::row(
-            t!("New chats start in a worktree"),
-            Some(t!("An agent gets its own checkout, so its edits stay off your branch until you merge them.")),
-            Switch::new("project-worktree").checked(worktree).on_change(
-                move |on: &bool, _, cx| {
-                    let on = *on;
-                    let defaults = defaults.clone();
-                    on_worktree.update(cx, |bench, _| {
-                        bench.set_project_map(
-                            PreferenceChange::AgentWorktreeDefaults,
-                            defaults,
-                            &worktree_folder,
-                            on.then_some(true),
-                        )
-                    })
-                },
-            ),
-            cx,
-        ))
-        .child(rows::row(
-            t!("Language servers"),
-            Some(t!("They can run code from the project, such as its build scripts. Only allow them for projects you trust.")),
-            Switch::new("project-language-servers").checked(servers).on_change(
-                move |on: &bool, _, cx| {
-                    let on = *on;
-                    on_servers.update(cx, |bench, _| {
-                        crate::editor::allow_language_servers(bench, servers_folder.clone(), on)
-                    })
-                },
-            ),
-            cx,
-        ))
-        .child(rows::row(
-            t!("Space"),
-            Some(t!("The rail shows the project under this space.")),
-            settings.space.view(),
-            cx,
-        ));
-    rows::section(
-        t!("General"),
-        None,
-        Some(t!("Kept in Sikemux, not in the repository.").into()),
-        false,
-        body,
-        cx,
-    )
-}
-
-/// Whether the person made the task, for the team or for themselves, rather than the build
-/// files it was found in.
-fn own(task: &TaskView) -> bool {
-    !matches!(task.source, Source::Detected | Source::Rerun)
-}
-
-fn run_button(
-    id: SharedString,
-    task: &TaskView,
-    folder: &str,
-    this: &Entity<Workbench>,
-) -> IconButton {
-    let label = &task.label;
-    let (this, folder) = (this.clone(), folder.to_owned());
-    let task_id = task.id.clone();
-    IconButton::new(id, Icon::Run, t!("Run {label}", label = label))
-        .small()
-        .on_click(move |_, _, cx| {
-            this.update(cx, |bench, cx| {
-                bench.start_task_in(folder.clone(), &task_id, cx)
-            })
-        })
-}
-
-fn tasks(
-    bench: &Workbench,
-    settings: &PlaybookTab,
-    folder: &str,
-    this: &Entity<Workbench>,
-    cx: &mut Context<Workbench>,
-) -> Vec<AnyElement> {
     let t = Tokens::get(cx).clone();
-    let listed = bench
-        .feeds
-        .in_front()
-        .tasks
-        .as_ref()
-        .filter(|read| read.project.as_os_str() == folder)
-        .map(|read| read.tasks.clone());
-    let all = listed.clone().unwrap_or_default();
-    let mine: Vec<&TaskView> = all.iter().filter(|task| own(task)).collect();
-    let mine_rows = mine.iter().enumerate().map(|(at, task)| {
-        let (remove, folder_owned, task_owned) = (this.clone(), folder.to_owned(), (*task).clone());
-        let cwd = task.cwd.clone();
-        div()
-            .flex()
-            .items_center()
-            .gap(SPACE_3)
-            .px(SPACE_3H)
-            .py(SPACE_2)
-            .border_b(crate::theme::border())
-            .border_color(t.line_soft)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(SPACE_0)
-                    .child(
-                        div()
-                            .text_size(crate::theme::ui_text(TEXT_SM))
-                            .text_color(t.text_primary)
-                            .child(task.label.clone()),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .font_family(theme::mono_font())
-                            .text_size(crate::theme::ui_text(TEXT_2XS_H))
-                            .text_color(t.text_tertiary)
-                            .child(task.command.clone()),
-                    ),
-            )
-            .when(cwd != ".", |row| row.child(ui::meta(cwd, cx)))
-            .child(ui::meta(
-                if task.source == Source::Personal {
-                    t!("Only me")
-                } else {
-                    t!("Team")
-                },
-                cx,
-            ))
-            .child(run_button(
-                SharedString::from(format!("own-run-{at}")),
-                task,
-                folder,
-                this,
-            ))
-            .child({
-                let (editing, folder, task) = (this.clone(), folder.to_owned(), (*task).clone());
-                IconButton::new(
-                    SharedString::from(format!("own-edit-{at}")),
-                    Icon::Pencil,
-                    t!("Edit"),
-                )
-                .small()
-                .on_click(move |_, window, cx| {
-                    editing.update(cx, |bench, cx| bench.edit_task(&folder, &task, window, cx))
-                })
-            })
-            .child(
-                IconButton::new(
-                    SharedString::from(format!("own-remove-{at}")),
-                    Icon::Trash,
-                    t!("Remove"),
-                )
-                .small()
-                .on_click(move |_, _, cx| {
-                    remove.update(cx, |bench, cx| {
-                        bench.remove_task(&folder_owned, &task_owned, cx)
-                    })
-                }),
-            )
-            .into_any_element()
-    });
-    let mine_body: AnyElement = match (&listed, mine.is_empty()) {
-        (None, _) => rows::note(t!("Reading the project's processes…"), cx),
-        (Some(_), true) => rows::note(t!("No processes of your own yet."), cx),
-        (Some(_), false) => div().children(mine_rows).into_any_element(),
-    };
-    let adding = this.clone();
-    let add = Button::new("project-add-task", t!("Add a process"), Variant::Outline)
-        .icon(Icon::Plus)
-        .on_click(move |_, window, cx| adding.update(cx, |bench, cx| bench.add_task(window, cx)));
-    let mut sections = vec![rows::section_with(
-        t!("Your processes"),
-        None,
-        Some(add.into_any_element()),
-        Some(t!("Commands you and agents start. For the team goes in sikemux.json, which you commit; Only me stays in .sikemux/, which Git ignores.").into()),
-        false,
-        mine_body,
-        cx,
-    )];
-    let found: Vec<&TaskView> = all.iter().filter(|task| !own(task)).collect();
-    if !found.is_empty() {
-        let words = settings.filter.read(cx).value().trim().to_lowercase();
-        let shown: Vec<&TaskView> = found
-            .iter()
-            .copied()
-            .filter(|task| {
-                words.is_empty()
-                    || format!("{} {} {}", task.label, task.command, task.cwd)
-                        .to_lowercase()
-                        .contains(&words)
-            })
-            .collect();
-        let mut folders: Vec<(String, Vec<&TaskView>)> = Vec::new();
-        for task in &shown {
-            let cwd = task.cwd.clone();
-            match folders.iter_mut().find(|(each, _)| *each == cwd) {
-                Some((_, group)) => group.push(task),
-                None => folders.push((cwd, vec![task])),
+    let project = bench.project_at(folder);
+    let project_name = project
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| crate::ui::path::file_name(Path::new(folder)));
+    let branch_pill = project
+        .and_then(|p| p.git.as_ref())
+        .filter(|g| !g.branch.is_empty())
+        .map(|git| {
+            let mut extra = String::new();
+            if git.ahead > 0 {
+                extra.push_str(&format!(" ↑{}", git.ahead));
             }
-        }
-        let single = folders.len() == 1;
-        let groups = folders.into_iter().map(|(cwd, group)| {
-            let open =
-                !words.is_empty() || single || settings.opened.contains(&cwd) != (cwd == ".");
-            let (toggle, folder_owned, cwd_owned) = (this.clone(), folder.to_owned(), cwd.clone());
-            let suffix = format!(" ({cwd})");
-            let head = div()
-                .id(SharedString::from(format!("found-folder-{cwd}")))
+            if git.behind > 0 {
+                extra.push_str(&format!(" ↓{}", git.behind));
+            }
+            let branch = git.branch.clone();
+            BaseButton::new("home-strip-branch")
+                .h(px(24.))
+                .px(px(7.))
+                .rounded(theme::radius_2())
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(5.))
+                .font_family(theme::mono_font())
+                .text_size(theme::ui_text(TEXT_2XS))
+                .text_color(t.text_tertiary)
+                .hover({
+                    let hover = t.surface_hover;
+                    let ink = t.text_secondary;
+                    move |s| s.bg(hover).text_color(ink)
+                })
+                .on_click(|_, window, cx| {
+                    crate::keymap::dispatch(crate::workbench::actions::FocusGit::ID, window, cx);
+                })
+                .child(ui::icon(Icon::Git, 12.).text_color(t.text_tertiary))
+                .child(div().text_color(t.text_secondary).child(branch))
+                .when(!extra.is_empty(), |btn| btn.child(extra))
+        });
+
+    let tabs = TABS.into_iter().map(|(tab, label)| {
+        let active = settings.tab == tab;
+        let show_dot = tab == Tab::Overview && has_waiting_asks;
+        let (this_tab, folder_tab) = (this.clone(), folder.to_owned());
+        BaseButton::new(SharedString::from(format!("home-tab-{tab:?}")))
+            .relative()
+            .h(px(26.))
+            .px(px(10.))
+            .rounded(theme::radius_2())
+            .flex()
+            .flex_none()
+            .items_center()
+            .text_size(theme::ui_text(TEXT_SM))
+            .font_weight(FontWeight::MEDIUM)
+            .when(active, |btn| {
+                btn.bg(t.surface_chosen).text_color(t.text_primary)
+            })
+            .when(!active, |btn| {
+                let hover = t.surface_hover;
+                let ink = t.text_secondary;
+                btn.text_color(t.text_tertiary)
+                    .hover(move |s| s.bg(hover).text_color(ink))
+            })
+            .on_click(move |_, _, cx| {
+                let folder = folder_tab.clone();
+                this_tab.update(cx, |bench, cx| bench.set_playbook_tab(&folder, tab, cx));
+            })
+            .child(crate::i18n::tr(label))
+            .when(show_dot, |btn| {
+                btn.child(
+                    div()
+                        .absolute()
+                        .top(px(4.))
+                        .right(px(3.))
+                        .size(px(5.))
+                        .rounded_full()
+                        .bg(t.warn),
+                )
+            })
+    });
+
+    let clear_btn = has_query.then(|| {
+        let filter = settings.filter.clone();
+        IconButton::new("home-filter-clear", Icon::Close, t!("Clear filter"))
+            .small()
+            .on_click(move |_, window, cx| {
+                filter.update(cx, |input, cx| input.set_value("", window, cx));
+            })
+    });
+
+    let col_max = if settings.tab == Tab::Settings && settings.wide_gutter() {
+        WIDE_SETTINGS_WIDTH + PAD_X * 2.
+    } else {
+        COLUMN_WIDTH + PAD_X * 2.
+    };
+
+    div()
+        .h(px(44.))
+        .flex_none()
+        .w_full()
+        .border_b(theme::border())
+        .border_color(t.line_soft)
+        .child(
+            div()
+                .h_full()
+                .w_full()
+                .max_w(px(col_max))
+                .mx_auto()
+                .px(px(PAD_X))
                 .flex()
                 .items_center()
                 .gap(SPACE_1H)
-                .px(SPACE_3H)
-                .py(px(7.))
-                .text_size(crate::theme::ui_text(TEXT_XS_H))
-                .text_color(t.text_secondary)
-                .hover(|row| row.bg(t.surface_hover))
-                .child(motion::turn(
-                    format!("task-folder-chevron:{cwd}"),
-                    motion::fold_angle(open),
-                    motion::LIST_FOLD,
-                    ui::icon(Icon::Chevron, 11.),
-                ))
-                .child(div().flex_1().child(if cwd == "." {
-                    t!("Project root").to_owned()
-                } else {
-                    cwd.clone()
-                }))
-                .child(ui::meta(group.len().to_string(), cx))
-                .clicks(move |_, _, cx| {
-                    toggle.update(cx, |bench, cx| {
-                        if let Some(settings) = bench.settings_of(&folder_owned) {
-                            if !settings.opened.remove(&cwd_owned) {
-                                settings.opened.insert(cwd_owned.clone());
-                            }
-                        }
-                        bench.parts.redraw_stage(cx);
-                    })
-                });
-            let tasks = group
-                .into_iter()
-                .enumerate()
-                .filter(|_| open)
-                .map(|(at, task)| {
-                    let label = task.label.clone();
-                    let label = label
-                        .strip_suffix(&suffix)
-                        .map_or(label.clone(), str::to_owned);
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(theme::ui_text(TEXT_SM))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_primary)
+                        .whitespace_nowrap()
+                        .child(project_name),
+                )
+                .children(branch_pill)
+                .child(
+                    div()
+                        .w(theme::border())
+                        .h(px(14.))
+                        .mx(SPACE_1)
+                        .flex_none()
+                        .bg(t.line),
+                )
+                .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(SPACE_3)
-                        .pl(px(31.))
-                        .pr(SPACE_3H)
-                        .py(px(5.))
-                        .child(
-                            div()
-                                .w(px(160.))
-                                .flex_none()
-                                .truncate()
-                                .text_size(crate::theme::ui_text(TEXT_XS_H))
-                                .text_color(t.text_primary)
-                                .child(label),
-                        )
+                        .gap(px(2.))
+                        .min_w_0()
+                        .children(tabs),
+                )
+                .child(div().flex_1().min_w(px(8.)))
+                .child(
+                    div()
+                        .w(px(if has_query { 196. } else { 148. }))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(SPACE_1)
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
-                                .font_family(theme::mono_font())
-                                .text_size(crate::theme::ui_text(TEXT_2XS_H))
-                                .text_color(t.text_tertiary)
-                                .child(task.command.clone()),
+                                .child(Field::new(&settings.filter).small()),
                         )
-                        .child(run_button(
-                            SharedString::from(format!("found-run-{cwd}-{at}")),
-                            task,
-                            folder,
-                            this,
-                        ))
-                });
-            div()
-                .border_b(crate::theme::border())
-                .border_color(t.line_soft)
-                .child(head)
-                .children(tasks)
-                .into_any_element()
-        });
-        let body = div()
-            .child(
-                div()
-                    .px(SPACE_3H)
-                    .py(SPACE_2H)
-                    .border_b(crate::theme::border())
-                    .border_color(t.line_soft)
-                    .child(Field::new(&settings.filter)),
-            )
-            .children(groups)
-            .when(shown.is_empty(), |body| {
-                body.child(rows::note(t!("No process matches."), cx))
-            });
-        sections.push(rows::section(
-            t!("Found in the build files"),
-            Some(match shown.len() {
-                1 => t!("1 process").into(),
-                count => t!("{count} processes", count = count).into(),
-            }),
-            Some(t!("Read from package.json, Cargo, Maven, Gradle and the rest; change those files to change these.").into()),
-            false,
-            body,
-            cx,
-        ));
-    }
-    let invalid = settings
-        .config
-        .as_ref()
-        .is_some_and(|config| matches!(config.load, ConfigLoad::Invalid { .. }));
-    sections.push(rows::section(
-        t!("Check"),
-        None,
-        Some(t!("Sikemux runs it on each commit, and agents run it on a card's change when its pull request has no CI.").into()),
-        false,
-        rows::row(
-            t!("Check command"),
-            Some(if invalid {
-                t!("sikemux.json has mistakes; fix them to change the check.")
-            } else {
-                t!("Saved in sikemux.json for everyone. Leave it empty for none.")
-            }),
-            div().w(px(240.)).child(Field::new(&settings.check).mono()),
-            cx,
-        ),
-        cx,
-    ));
-    sections
-}
-
-fn git(
-    bench: &Workbench,
-    settings: &PlaybookTab,
-    folder: &str,
-    this: &Entity<Workbench>,
-    cx: &mut Context<Workbench>,
-) -> AnyElement {
-    let t = Tokens::get(cx).clone();
-    let itself = bench
-        .project_at(folder)
-        .is_some_and(|project| project.git.is_some());
-    let preferences = bench.preferences();
-    let chosen = preferences.default_git_repos.get(folder).cloned();
-    let body: AnyElement = match &settings.repos {
-        _ if itself => rows::note(
-            t!("This project folder is a repository itself, so its Git views use it."),
-            cx,
-        ),
-        None => rows::note(t!("Looking for repositories…"), cx),
-        Some(repos) if repos.is_empty() => rows::note(
-            t!("There is no repository in this folder or the folders directly inside it."),
-            cx,
-        ),
-        Some(repos) => {
-            let choice = |id: SharedString,
-                          on: bool,
-                          mark: Option<Icon>,
-                          name: String,
-                          detail: String,
-                          changes: u64,
-                          pick: Option<String>| {
-                let (this, folder, repos) = (
-                    this.clone(),
-                    folder.to_owned(),
-                    preferences.default_git_repos.clone(),
-                );
-                div()
-                    .id(id)
-                    .flex()
-                    .items_center()
-                    .gap(SPACE_2H)
-                    .px(SPACE_3H)
-                    .py(px(9.))
-                    .border_b(crate::theme::border())
-                    .border_color(t.line_soft)
-                    .when(on, |row| row.bg(t.surface_chosen))
-                    .when(!on, |row| row.hover(|row| row.bg(t.surface_hover)))
-                    .children(mark.map(|mark| ui::icon(mark, 12.).text_color(t.text_secondary)))
-                    .child(
-                        div()
-                            .text_size(crate::theme::ui_text(TEXT_SM))
-                            .text_color(t.text_primary)
-                            .child(name),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(crate::theme::ui_text(TEXT_2XS_H))
-                            .text_color(t.text_tertiary)
-                            .child(detail),
-                    )
-                    .when(changes > 0, |row| {
-                        row.child(ui::meta(t!("{changes} changed", changes = changes), cx))
-                    })
-                    .clicks(move |_, _, cx| {
-                        let (repos, pick) = (repos.clone(), pick.clone());
-                        this.update(cx, |bench, _| {
-                            bench.set_project_map(
-                                PreferenceChange::DefaultGitRepos,
-                                repos,
-                                &folder,
-                                pick,
-                            )
-                        })
-                    })
-                    .into_any_element()
-            };
-            let only = repos.len() == 1;
-            let first = choice(
-                "repo-ask".into(),
-                chosen.is_none(),
-                None,
-                if only {
-                    t!("The only one inside")
-                } else {
-                    t!("Ask each time")
-                }
-                .to_owned(),
-                match repos.as_slice() {
-                    [repo] => repo.name.clone(),
-                    _ => t!("the Git pane lists them").to_owned(),
-                },
-                0,
-                None,
-            );
-            let listed = repos.iter().map(|repo| {
-                let path = repo.path.clone();
-                let branch = repo.branch.as_str();
-                choice(
-                    SharedString::from(format!("repo-{path}")),
-                    chosen.as_deref() == Some(path.as_str()),
-                    Some(Icon::Git),
-                    repo.name.clone(),
-                    if branch.is_empty() {
-                        t!("no commits")
-                    } else {
-                        branch
-                    }
-                    .to_owned(),
-                    repo.changes as u64,
-                    Some(path),
-                )
-            });
-            let opened = chosen.as_deref().and_then(|chosen| {
-                Path::new(chosen)
-                    .file_name()
-                    .map(|name| t!("Git views open {name}.", name = name.to_string_lossy()))
-            });
-            div()
-                .child(first)
-                .children(listed)
-                .children(opened.map(|opened| rows::note(opened, cx)))
-                .into_any_element()
-        }
-    };
-    rows::section(
-        t!("Default git repository"),
-        None,
-        Some(t!("When the project folder holds several repositories, its Git pane, the branch in the top bar, the diff pane and new agent worktrees use this one.").into()),
-        false,
-        body,
-        cx,
-    )
-}
-
-fn config(
-    settings: &PlaybookTab,
-    folder: &str,
-    this: &Entity<Workbench>,
-    cx: &mut Context<Workbench>,
-) -> AnyElement {
-    let t = Tokens::get(cx).clone();
-    let Some(config) = &settings.config else {
-        return rows::section(
-            "sikemux.json",
-            None,
-            None,
-            false,
-            rows::note(t!("Reading sikemux.json…"), cx),
-            cx,
-        );
-    };
-    let trusted = config.trusted;
-    let errors: &[ConfigError] = match &config.load {
-        ConfigLoad::Invalid { errors, .. } => errors,
-        _ => &[],
-    };
-    let (label, about) = match (&config.load, trusted) {
-        (ConfigLoad::Absent { .. }, _) => (
-            t!("Not made yet"),
-            t!("Adding a process for the team makes it.").to_owned(),
-        ),
-        (ConfigLoad::Invalid { .. }, _) => (
-            t!("Has mistakes"),
-            match errors.len() {
-                1 => t!("1 problem; Sikemux ignores the file until it is fixed.").to_owned(),
-                count => t!(
-                    "{count} problems; Sikemux ignores the file until they are fixed.",
-                    count = count
+                        .children(clear_btn),
                 ),
-            },
-        ),
-        (_, true) => (
-            t!("Trusted"),
-            t!("Sikemux runs its commands without asking until the file changes.").to_owned(),
-        ),
-        (_, false) => (
-            t!("Not trusted yet"),
-            t!("Sikemux asks before it runs any of its commands.").to_owned(),
-        ),
-    };
-    let path = PathBuf::from(match &config.load {
-        ConfigLoad::Absent { path }
-        | ConfigLoad::Invalid { path, .. }
-        | ConfigLoad::Valid { path, .. } => path,
-    });
-    let (valid, absent) = (
-        matches!(config.load, ConfigLoad::Valid { .. }),
-        matches!(config.load, ConfigLoad::Absent { .. }),
-    );
-    let (trusting, opening, folder) = (this.clone(), this.clone(), folder.to_owned());
-    let controls = div()
+        )
+        .into_any_element()
+}
+
+pub(super) fn section_head(
+    title: &str,
+    count: Option<SharedString>,
+    sub: Option<SharedString>,
+    right: Option<AnyElement>,
+    cx: &App,
+) -> AnyElement {
+    let t = Tokens::get(cx);
+    div()
+        .h(px(24.))
+        .mb(px(4.))
         .flex()
-        .gap(SPACE_1H)
-        .when(valid && !trusted, |controls| {
-            controls.child(
-                Button::new("config-trust", t!("Trust"), Variant::Outline).on_click(
-                    move |_, _, cx| {
-                        trusting.update(cx, |bench, cx| bench.trust_config(&folder, cx))
-                    },
-                ),
-            )
-        })
-        .when(!absent, |controls| {
-            controls.child(
-                Button::new("config-open", t!("Open"), Variant::Outline).on_click(
-                    move |_, _, cx| opening.update(cx, |bench, cx| bench.open_file(&path, cx)),
-                ),
-            )
-        });
-    let mistakes = errors.iter().map(|error| {
-        div()
-            .flex()
-            .gap(SPACE_2)
-            .px(SPACE_3H)
-            .py(SPACE_1H)
-            .text_size(crate::theme::ui_text(TEXT_XS))
-            .child(
-                div()
-                    .font_family(theme::mono_font())
-                    .text_color(t.text_secondary)
-                    .child(error.path.clone()),
-            )
-            .child(
-                div()
-                    .text_color(t.text_tertiary)
-                    .child(error.message.clone()),
-            )
-    });
-    rows::section(
-        "sikemux.json",
-        None,
-        Some(t!("The project's actions, processes and preview, checked into the repository for everyone who opens it.").into()),
-        false,
-        div()
-            .child(rows::row_with(None, label, Some(about.into()), controls, cx))
-            .children(mistakes),
-        cx,
-    )
+        .items_center()
+        .gap(SPACE_2H)
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_baseline()
+                .gap(SPACE_2)
+                .child(ui::caps(title, cx))
+                .children(count.map(|c| {
+                    div()
+                        .text_size(theme::ui_text(TEXT_2XS))
+                        .font_features(theme::tabular())
+                        .text_color(t.text_tertiary)
+                        .child(c)
+                })),
+        )
+        .children(sub.map(|s| {
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(theme::ui_text(TEXT_XS))
+                .text_color(t.text_tertiary)
+                .child(s)
+        }))
+        .child(div().flex_1().min_w(px(12.)).h(theme::border()).bg(t.line))
+        .children(right.map(|el| div().flex_none().child(el)))
+        .into_any_element()
 }
 
-/// The command the project checks itself with, when it names one rather than CI.
 fn check_command(config: &ProjectConfigRead) -> &str {
     let ConfigLoad::Valid { config, .. } = &config.load else {
         return "";

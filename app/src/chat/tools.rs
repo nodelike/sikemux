@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use gpui::{Context, Render};
 use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     div, px, relative, AnyElement, App, ClipboardItem, Div, ElementId, FontWeight, HighlightStyle,
     Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollHandle, SharedString,
@@ -16,8 +17,8 @@ use gpui_kit::{
 };
 use gpui_transcript::{FileKind, FilePress};
 use sikemux_view::chat::{
-    ChatPart, DiffLine, DiffSummary, OutputPage, OutputSummary, ToolAction, ToolCall, ToolDetail,
-    ToolIntent, ToolRow,
+    ChatPart, DiffLine, DiffSummary, NamedAgent, OutputPage, OutputSummary, ToolAction, ToolCall,
+    ToolDetail, ToolIntent, ToolRow,
 };
 
 use super::Drawn;
@@ -345,6 +346,7 @@ fn arrivals(
 /// agent is still adding to it, or the reader opened it, each call's row.
 pub fn run(
     parts: &[&ChatPart],
+    named: &[NamedAgent],
     live: bool,
     looks: &Drawn,
     window: &mut Window,
@@ -371,6 +373,7 @@ pub fn run(
         1 => t!("1 tool call").to_owned(),
         count => t!("{count} tool calls", count = count),
     };
+    let aria = SharedString::from(calls_said.clone());
     let label = match (&said, current.is_some()) {
         (Some(said), _) => div()
             .min_w_0()
@@ -397,6 +400,9 @@ pub fn run(
     let (reader, hover, ink) = (looks.reader.clone(), looks.hover, looks.ink);
     let sum = div()
         .id(SharedString::from(format!("run:{key}")))
+        .role(gpui::Role::Button)
+        .aria_label(aria)
+        .test_support()
         .h(px(22.))
         .ml(px(-6.))
         .px(SPACE_1H)
@@ -458,7 +464,7 @@ pub fn run(
     );
     let body = (shown > 0.).then(|| {
         let rows = calls.iter().enumerate().map(|(ix, call)| {
-            let row = row(call, ix + 1 == calls.len(), kind, looks, window, cx);
+            let row = row(call, named, ix + 1 == calls.len(), kind, looks, window, cx);
             let id = &call.tool.tool_call_id;
             if !arriving.contains(id) {
                 return row;
@@ -556,6 +562,7 @@ fn opened_detail(
 /// it did, what it was about, and how long it took, opening onto its detail.
 fn row(
     call: &Call,
+    named: &[NamedAgent],
     last: bool,
     kind: usize,
     looks: &Drawn,
@@ -568,7 +575,7 @@ fn row(
     let opens = call.opens();
     let open = opens && looks.reading.tools.calls.contains(&id);
     let tint = tint(call, looks);
-    let target = (!row.target.is_empty()).then(|| target(row, running, &id, looks, cx));
+    let target = (!row.target.is_empty()).then(|| target(row, named, running, &id, looks, cx));
     let elapsed = if call.status() == ToolStatus::Cancelled {
         Some(t!("stopped").into_any_element())
     } else if running {
@@ -670,22 +677,58 @@ fn row(
     node.into_any_element()
 }
 
-/// The agents the call reached, each as the chip prose draws it, then what it said of them:
-/// for an agent it started, the task in full ink and the model it runs on.
-fn agent_pills(row: &ToolRow, running: bool, id: &str, looks: &Drawn, cx: &App) -> Option<Div> {
+/// A pill for each agent a call reached, when every one is an agent the core knows.
+pub(super) fn agents_reached(
+    row: &ToolRow,
+    named: &[NamedAgent],
+    size: f32,
+    looks: &Drawn,
+    cx: &App,
+) -> Option<Vec<AnyElement>> {
     if row.agents.is_empty() {
         return None;
     }
     let bench = looks.bench.upgrade()?;
     let from = bench.read(cx).chat_target(&looks.agent);
-    let names = row
-        .target
-        .split(", ")
-        .map(|name| name.trim_start_matches('@'));
+    let names = (row.target.split(", ")).map(|name| name.trim_start_matches('@'));
     let pills = (row.agents.iter().zip(names)).map(|(agent, name)| {
-        let mark = looks.mark_of(agent, &looks.provider, TEXT_2XS + 1., cx);
-        super::agent_pill_of(agent, name, mark, TEXT_2XS, from.clone(), &looks.bench, cx)
+        let closed = named.iter().find(|known| known.agent_id == *agent);
+        let mark = if bench.read(cx).agent_by_id(agent).is_some() {
+            looks.mark_of(agent, &looks.provider, size + 1., cx)
+        } else if let Some(closed) = closed {
+            if closed.name == "Chief" {
+                crate::ui::chief_mark(size + 1.)
+            } else if closed.face.is_some() || closed.cli.is_some() {
+                let cli = closed.cli.as_deref().unwrap_or_default();
+                crate::ui::still_mark(
+                    cli,
+                    closed.face.as_ref(),
+                    sikemux_wire::protocol::AgentGroup::Idle,
+                    size + 1.,
+                    cx,
+                )
+            } else {
+                looks.mark_of(agent, &looks.provider, size + 1., cx)
+            }
+        } else {
+            looks.mark_of(agent, &looks.provider, size + 1., cx)
+        };
+        super::agent_pill_of(agent, name, mark, size, from.clone(), &looks.bench, cx)
     });
+    Some(pills.collect())
+}
+
+/// The agents the call reached, each as the chip prose draws it, then what it said of them:
+/// for an agent it started, the task in full ink and the model it runs on.
+fn agent_pills(
+    row: &ToolRow,
+    named: &[NamedAgent],
+    running: bool,
+    id: &str,
+    looks: &Drawn,
+    cx: &App,
+) -> Option<Div> {
+    let pills = agents_reached(row, named, TEXT_2XS, looks, cx)?;
     let started = row.intent == ToolIntent::Start;
     let words = |said: Div| match started {
         true => said
@@ -721,10 +764,17 @@ fn agent_pills(row: &ToolRow, running: bool, id: &str, looks: &Drawn, cx: &App) 
 
 /// Where the call reached, in its row: a file it names opens as a file the chat names does,
 /// and a page it names as a link does, without opening or closing the row.
-fn target(row: &ToolRow, running: bool, id: &str, looks: &Drawn, cx: &App) -> Div {
+fn target(
+    row: &ToolRow,
+    named: &[NamedAgent],
+    running: bool,
+    id: &str,
+    looks: &Drawn,
+    cx: &App,
+) -> Div {
     let ink = if running { looks.quiet } else { looks.ink };
     let text = row.target.as_str();
-    if let Some(pills) = agent_pills(row, running, id, looks, cx) {
+    if let Some(pills) = agent_pills(row, named, running, id, looks, cx) {
         return pills;
     }
     if running && !text.is_empty() {
@@ -745,15 +795,29 @@ fn target(row: &ToolRow, running: bool, id: &str, looks: &Drawn, cx: &App) -> Di
                 }),
             ))
         }
-        None => web_link(text).map(|range| {
-            let url = text.get(range.clone()).unwrap_or_default().to_owned();
-            let open: Opens = std::rc::Rc::new(move |press, window, cx| {
-                if !matches!(press, FilePress::Menu(_)) {
-                    super::link::open(&url, &agent, &bench, window, cx)
-                }
-            });
-            (range, open)
-        }),
+        None => {
+            if let Some(range) = web_link(text) {
+                let url = text.get(range.clone()).unwrap_or_default().to_owned();
+                let open: Opens = std::rc::Rc::new(move |press, window, cx| {
+                    if !matches!(press, FilePress::Menu(_)) {
+                        super::link::open(&url, &agent, &bench, window, cx)
+                    }
+                });
+                Some((range, open))
+            } else if let Some(range) = room_link(row, text) {
+                let topic = text.get(range.clone()).unwrap_or_default().to_owned();
+                let open: Opens = std::rc::Rc::new(move |press, _, cx| {
+                    if !matches!(press, FilePress::Menu(_)) {
+                        let _ = bench.update(cx, |bench, cx| {
+                            bench.open_room_for_agent(&agent, &topic, cx)
+                        });
+                    }
+                });
+                Some((range, open))
+            } else {
+                None
+            }
+        }
     };
     let named = row
         .path
@@ -813,6 +877,23 @@ fn target(row: &ToolRow, running: bool, id: &str, looks: &Drawn, cx: &App) -> Di
 }
 
 type Opens = std::rc::Rc<dyn Fn(FilePress, &mut gpui_kit::Window, &mut App)>;
+
+/// Where a `#room` topic sits in a room tool row's target, so clicking opens the room pane.
+fn room_link(row: &ToolRow, text: &str) -> Option<std::ops::Range<usize>> {
+    let is_room_verb = matches!(
+        row.verb.as_deref(),
+        Some("posted" | "shared" | "read" | "follow" | "room" | "search")
+    );
+    if !is_room_verb {
+        return None;
+    }
+    let start = text.find('#')?;
+    let rest = text.get(start + 1..)?;
+    let len = rest
+        .find(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '-' | '_' | ':' | '.'))
+        .unwrap_or(rest.len());
+    (len > 0).then_some(start..start + 1 + len)
+}
 
 /// Where a web address starts and ends in a row's target, its closing punctuation left out.
 fn web_link(text: &str) -> Option<std::ops::Range<usize>> {
@@ -913,6 +994,9 @@ fn detail(call: &Call, looks: &Drawn, cx: &mut App) -> AnyElement {
 fn well(looks: &Drawn) -> Div {
     div()
         .rounded(px(8.))
+        .overflow_hidden()
+        .border(crate::theme::border())
+        .border_color(looks.tints.well_border)
         .bg(looks.tints.sunken)
         .font_family(theme::mono_font())
         .text_size(crate::theme::ui_text(TEXT_XS))

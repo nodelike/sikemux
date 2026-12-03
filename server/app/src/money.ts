@@ -22,11 +22,22 @@ export const FEATURE_WORDS: Record<PlanFeature, string> = {
   org_github:
     "Connect GitHub once; git works on every host and agents never see a token",
   org_bot_triggers:
-    "Triggers run as the org bot and ask the people or teams they name",
+    "Triggers run as the org bot and ask the people or groups they name",
   chat_handover: "Hand a task to a teammate, with its decisions and context",
-  org_roles: "Owner, admin, user; teams; email domains",
+  org_roles: "Owner, admin, member; groups; email domains",
   org_policy: "Policy, audit log, one bill",
 };
+
+/** Team features the preview does not open to everyone in it. */
+const NOT_IN_PREVIEW = new Set<PlanFeature>([
+  "org_hosts",
+  "org_shared_setup",
+  "org_model_keys",
+  "org_github",
+  "org_bot_triggers",
+]);
+
+export const inPreview = (feature: PlanFeature) => !NOT_IN_PREVIEW.has(feature);
 
 /** What a plan adds over the one before it in the catalog. */
 export function featuresAdded(catalog: BillingCatalog, plan: PlanId) {
@@ -72,7 +83,6 @@ export const PER: Record<BillingInterval, string> = {
 };
 
 export const UNIT_WORD: Record<BillingProduct["unit"], string> = {
-  account: "",
   seat: "a seat",
   box: "a box",
 };

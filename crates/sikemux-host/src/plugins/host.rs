@@ -14,7 +14,9 @@ use tokio::runtime::{Handle, Runtime};
 use tokio::task::JoinHandle;
 
 use super::builtin;
-use sikemux_core::server::plugins::{AgentTool, Manifest, PluginFailure};
+use crate::remote_mcp::RemoteMcpManager;
+use sikemux_core::server::plugins::{AgentTool, Gated, Manifest, PluginFailure};
+use sikemux_view::plugins::Listed;
 
 struct Loaded {
     plugin: Arc<dyn Plugin>,
@@ -24,6 +26,8 @@ struct Loaded {
 }
 
 const PLUGIN_THREADS: usize = 2;
+const PLUGIN_MAX_BLOCKING_THREADS: usize = 8;
+const PLUGIN_BLOCKING_KEEP_ALIVE: Duration = Duration::from_secs(5);
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const AGENT_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -31,6 +35,7 @@ const AGENT_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 /// other plugins but never the terminals and agents on the core's runtime.
 pub struct PluginHost {
     plugins: BTreeMap<String, Loaded>,
+    remote_mcp: Arc<RemoteMcpManager>,
     runtime: Option<Runtime>,
     spawner: Handle,
     /// Switched off in Settings: still built in, but nothing reaches them.
@@ -61,6 +66,8 @@ impl PluginHost {
     ) -> std::io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(PLUGIN_THREADS)
+            .max_blocking_threads(PLUGIN_MAX_BLOCKING_THREADS)
+            .thread_keep_alive(PLUGIN_BLOCKING_KEEP_ALIVE)
             .thread_name("sikemux-plugin")
             .enable_all()
             .build()?;
@@ -96,8 +103,51 @@ impl PluginHost {
                 },
             );
         }
+        let mut reserved_families: HashSet<String> = loaded
+            .values()
+            .filter_map(|item| item.manifest.family.as_ref().map(|f| f.name.clone()))
+            .collect();
+        for name in [
+            "guide",
+            "call",
+            "browser",
+            "sim",
+            "desktop",
+            "agent",
+            "agents",
+            "board",
+            "memory",
+            "mod",
+            "page",
+            "vault",
+            "git",
+            "review",
+            "task",
+            "tasks",
+            "trigger",
+            "triggers",
+            "skills",
+            "theme",
+            "sign_in",
+            "ask",
+            "decide",
+            "why",
+            "who_wrote",
+            "workspace",
+            "process",
+            "setup",
+            "ui",
+            "app",
+            "events",
+        ] {
+            reserved_families.insert(name.to_owned());
+        }
+        let remote_mcp = Arc::new(
+            RemoteMcpManager::new(data_root, reserved_families).map_err(std::io::Error::other)?,
+        );
         Ok(Self {
             plugins: loaded,
+            remote_mcp,
             spawner: runtime.handle().clone(),
             runtime: Some(runtime),
             disabled: RwLock::default(),
@@ -173,6 +223,34 @@ impl PluginHost {
         self.plugins
             .get(id)
             .is_some_and(|loaded| !loaded.manifest.tools.is_empty())
+            || self.remote_mcp.offers_agent_tools(id)
+    }
+
+    pub fn remote_listed(&self) -> Vec<Listed> {
+        let disabled = self.disabled.read_locked().clone();
+        self.remote_mcp.listed(&disabled)
+    }
+
+    pub fn remote_lookup(&self, named: &str) -> Option<(String, String)> {
+        self.remote_mcp.lookup(named)
+    }
+
+    pub fn remote_names(&self) -> Vec<String> {
+        self.remote_mcp.known_names()
+    }
+
+    pub fn is_remote_mcp(&self, id: &str) -> bool {
+        self.remote_mcp.owns_plugin(id)
+    }
+
+    pub fn remote_agent_tools(&self) -> Vec<Value> {
+        let disabled = self.disabled.read_locked().clone();
+        self.remote_mcp.agent_tools(&disabled)
+    }
+
+    pub fn remote_gated(&self, name: &str) -> Option<Gated> {
+        let disabled = self.disabled.read_locked().clone();
+        self.remote_mcp.gated(&disabled, name)
     }
 
     pub fn shell_variables(&self) -> Vec<String> {
@@ -369,22 +447,38 @@ impl PluginHost {
         name: &str,
         arguments: Value,
     ) -> Result<Value, PluginFailure> {
-        let (plugin, tool) = self.agent_tool(name).ok_or_else(|| {
-            PluginFailure::new(
-                "sikemux",
-                FailureCategory::own("other"),
-                format!("no plugin offers the tool `{name}`"),
-            )
-        })?;
-        if tool.approve.is_some() {
-            return Err(PluginFailure::new(
-                plugin,
-                FailureCategory::own("other"),
-                format!("`{name}` runs only once the person approves it"),
-            ));
+        if let Some((plugin, tool)) = self.agent_tool(name) {
+            if tool.approve.is_some() {
+                return Err(PluginFailure::new(
+                    plugin,
+                    FailureCategory::own("other"),
+                    format!("`{name}` runs only once the person approves it"),
+                ));
+            }
+            let (plugin, method) = (plugin.to_owned(), tool.method.clone());
+            return self.call(&plugin, &method, arguments).await;
         }
-        let (plugin, method) = (plugin.to_owned(), tool.method.clone());
-        self.call(&plugin, &method, arguments).await
+        let disabled = self.disabled.read_locked().clone();
+        let remote = Arc::clone(&self.remote_mcp);
+        let owned_name = name.to_owned();
+        let task = self.spawner.spawn(async move {
+            remote
+                .call_agent_tool(&disabled, &owned_name, arguments)
+                .await
+        });
+        match tokio::time::timeout(CALL_TIMEOUT, task).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(stopped)) => Err(PluginFailure::new(
+                "sikemux",
+                FailureCategory::Stopped,
+                stopped.to_string(),
+            )),
+            Err(_) => Err(PluginFailure::new(
+                "sikemux",
+                FailureCategory::TimedOut,
+                format!("`{name}` did not answer within {}s", CALL_TIMEOUT.as_secs()),
+            )),
+        }
     }
 
     pub async fn call(
@@ -393,6 +487,39 @@ impl PluginHost {
         method: &str,
         params: Value,
     ) -> Result<Value, PluginFailure> {
+        if self.remote_mcp.owns_plugin(id) {
+            if id != crate::remote_mcp::MANAGEMENT_PLUGIN_ID && !self.is_enabled(id) {
+                return Err(failure(
+                    id,
+                    PluginError::new(
+                        FailureCategory::Disabled,
+                        format!("`{id}` is switched off in Settings"),
+                    ),
+                ));
+            }
+            let remote = Arc::clone(&self.remote_mcp);
+            let owned_id = id.to_owned();
+            let owned_method = method.to_owned();
+            let task = self
+                .spawner
+                .spawn(async move { remote.call(&owned_id, &owned_method, params).await });
+            return match tokio::time::timeout(CALL_TIMEOUT, task).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(stopped)) => Err(PluginFailure::new(
+                    id,
+                    FailureCategory::Stopped,
+                    stopped.to_string(),
+                )),
+                Err(_) => Err(PluginFailure::new(
+                    id,
+                    FailureCategory::TimedOut,
+                    format!(
+                        "`{method}` did not answer within {}s",
+                        CALL_TIMEOUT.as_secs()
+                    ),
+                )),
+            };
+        }
         let loaded = self.get(id)?;
         let plugin = Arc::clone(&loaded.plugin);
         let context = Arc::clone(&loaded.context);
@@ -412,6 +539,33 @@ impl PluginHost {
         params: Value,
         sink: StreamSink,
     ) -> Result<(), PluginFailure> {
+        if self.remote_mcp.owns_plugin(id) {
+            if !self.is_enabled(id) {
+                return Err(failure(
+                    id,
+                    PluginError::new(
+                        FailureCategory::Disabled,
+                        format!("`{id}` is switched off in Settings"),
+                    ),
+                ));
+            }
+            let remote = Arc::clone(&self.remote_mcp);
+            let owned_id = id.to_owned();
+            let owned_method = method.to_owned();
+            let task = self
+                .spawner
+                .spawn(async move { remote.stream(&owned_id, &owned_method, params, sink).await });
+            let _stopping = StopOnDrop(task.abort_handle());
+            return match task.await {
+                Ok(Err(error)) if error.category == FailureCategory::StreamClosed => Ok(()),
+                Ok(result) => result,
+                Err(stopped) => Err(PluginFailure::new(
+                    id,
+                    FailureCategory::Stopped,
+                    stopped.to_string(),
+                )),
+            };
+        }
         let loaded = self.get(id)?;
         let plugin = Arc::clone(&loaded.plugin);
         let context = Arc::clone(&loaded.context);

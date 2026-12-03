@@ -39,7 +39,19 @@ pub struct Resting {
     pub feed: Arc<Feed>,
     /// The chat's meter as it fell asleep, taken up again as it wakes.
     pub meter: super::cap::KeptMeter,
-    pub claude: bool,
+    pub provider: String,
+}
+
+pub struct Inserted {
+    pub chat: Arc<Chat>,
+    pub queue: mpsc::UnboundedReceiver<ChatCommand>,
+    pub replaced: Vec<Arc<Feed>>,
+}
+
+enum TakenRest {
+    Same(Resting),
+    Other(Arc<Feed>),
+    None,
 }
 
 /// The most history kept for chats asleep or closed in all; past it, the one read least lately
@@ -151,7 +163,7 @@ impl Chats {
             agent_id: chat.agent_id().to_owned(),
             feed: chat.feed.clone(),
             meter: chat.meter.kept(),
-            claude: chat.provider() == "claude",
+            provider: chat.provider().to_owned(),
         });
     }
 
@@ -164,9 +176,14 @@ impl Chats {
         let launch = chat.current_now();
         let start = chat.feed.start();
         let follows = chat.feed.followed();
-        let session = (follows.as_ref().map(|(session, _)| session.clone()))
-            .or_else(|| start.as_ref().map(|start| start.session_id.clone()))
-            .or_else(|| launch.resume_id.clone());
+        let session = (start.as_ref().map(|start| start.session_id.clone()))
+            .or_else(|| launch.resume_id.clone())
+            .or_else(|| follows.as_ref().map(|(session, _)| session.clone()))
+            .or_else(|| {
+                (self.shelf.get(chat.agent_id()))
+                    .filter(|shelved| shelved.feed == chat.feed.id())
+                    .map(|shelved| shelved.session)
+            });
         let Some(session) = session else {
             return;
         };
@@ -200,7 +217,7 @@ impl Chats {
         let before = self.shelf.put(chat.agent_id(), shelved);
         if let (Some(dir), Some(before)) = (self.history.as_deref(), before) {
             if before.feed != feed {
-                let _ = std::fs::remove_file(dir.join(format!("{}.jsonl", before.feed)));
+                history::remove(dir, &before.feed);
             }
         }
         while let Some(oldest) = self.shelf.over(SHELF_BYTES) {
@@ -228,7 +245,7 @@ impl Chats {
         if session.is_some_and(|session| session != shelved.session) {
             return None;
         }
-        if !dir.join(format!("{}.jsonl", shelved.feed)).is_file() {
+        if !history::exists(dir, &shelved.feed) {
             self.shelf.take(agent_id);
             return None;
         }
@@ -254,11 +271,18 @@ impl Chats {
         feed.outlive_chat();
         self.resting.locked().push(Resting {
             agent_id: agent_id.to_owned(),
-            claude: shelved.claude,
+            provider: shelved.provider,
             feed: feed.clone(),
             meter: Default::default(),
         });
         Some(feed)
+    }
+
+    pub fn know_agents(&self, core: &Arc<Core>, agent_id: &str, feed: &Feed) {
+        feed.know_agents(Arc::new(Book {
+            core: Arc::downgrade(core),
+            caller: agent_id.to_owned(),
+        }));
     }
 
     /// The feeds chats kept while they sleep, which clients still read, by agent.
@@ -271,31 +295,49 @@ impl Chats {
     /// The feed the agent's chat kept while it slept, no longer kept apart, when it follows
     /// `session` if one is named. One that follows another session is let go of here, and
     /// stays on disk.
-    pub fn take_rest(
-        &self,
-        agent_id: &str,
-        session: Option<&str>,
-    ) -> Option<(Arc<Feed>, super::cap::KeptMeter)> {
+    pub fn take_rest(&self, agent_id: &str, session: Option<&str>) -> Option<Resting> {
+        match self.take_rest_for(agent_id, session) {
+            TakenRest::Same(rested) => Some(rested),
+            TakenRest::Other(_) | TakenRest::None => None,
+        }
+    }
+
+    fn take_rest_for(&self, agent_id: &str, session: Option<&str>) -> TakenRest {
         let mut resting = self.resting.locked();
-        let at = resting
+        let Some(at) = resting
             .iter()
-            .position(|resting| resting.agent_id == agent_id)?;
+            .position(|resting| resting.agent_id == agent_id)
+        else {
+            return TakenRest::None;
+        };
         let rested = resting.remove(at);
         let other = (self.shelf.get(agent_id))
             .is_some_and(|shelved| session.is_some_and(|session| session != shelved.session));
         if other {
-            return None;
+            return TakenRest::Other(rested.feed);
         }
         self.shelf.woke(agent_id);
         rested.feed.woke();
-        Some((rested.feed, rested.meter))
+        TakenRest::Same(rested)
     }
 
-    /// The sleeping chats' feeds, each with its meter and whether it is Claude's.
-    pub fn resting_meters(&self) -> Vec<(Arc<Feed>, super::cap::KeptMeter, bool)> {
+    /// The sleeping chats' feeds, each with its meter and provider.
+    pub fn resting_meters(&self) -> Vec<(Arc<Feed>, super::cap::KeptMeter, String)> {
         (self.resting.locked().iter())
-            .map(|resting| (resting.feed.clone(), resting.meter, resting.claude))
+            .map(|resting| {
+                (
+                    resting.feed.clone(),
+                    resting.meter,
+                    resting.provider.clone(),
+                )
+            })
             .collect()
+    }
+
+    /// Whether the agent's sleeping chat last ran `provider`.
+    pub fn rests_as(&self, agent_id: &str, provider: &str) -> bool {
+        (self.resting.locked().iter())
+            .any(|resting| resting.agent_id == agent_id && resting.provider == provider)
     }
 
     /// The person's switch for a sleeping chat whose cache expired.
@@ -303,17 +345,18 @@ impl Chats {
         &self,
         agent_id: &str,
         keep: bool,
-    ) -> Option<(Arc<Feed>, super::cap::KeptMeter, bool)> {
+    ) -> Option<(Arc<Feed>, super::cap::KeptMeter, String)> {
         let mut resting = self.resting.locked();
         let rested = resting
             .iter_mut()
             .find(|resting| resting.agent_id == agent_id)?;
         rested.meter.keep_history(keep);
-        Some((rested.feed.clone(), rested.meter, rested.claude))
+        Some((rested.feed.clone(), rested.meter, rested.provider.clone()))
     }
 
     /// Lets go of what a chat that cannot be opened again kept, its history file with it.
     pub fn forget(&self, agent_id: &str) {
+        let _one_at_a_time = self.unshelving.locked();
         self.resting
             .locked()
             .retain(|resting| resting.agent_id != agent_id);
@@ -322,8 +365,46 @@ impl Chats {
             return;
         };
         if self.get(agent_id).is_none() {
-            let _ = std::fs::remove_file(dir.join(format!("{}.jsonl", shelved.feed)));
+            history::remove(dir, &shelved.feed);
         }
+    }
+
+    /// Compresses a shelved feed's plain history file only while it is neither active nor in
+    /// memory, serialized against unshelve so a waking chat's file is never unlinked under it.
+    pub fn compress_shelved(&self, agent_id: &str, feed: &str) -> Option<u64> {
+        let dir = self.history.as_deref()?;
+        if !history::plain_exists(dir, feed) {
+            return None;
+        }
+        let bytes = {
+            let _one_at_a_time = self.unshelving.locked();
+            if self
+                .chats
+                .locked()
+                .iter()
+                .any(|(id, chat)| id == agent_id || chat.feed.id() == feed)
+            {
+                return None;
+            }
+            if self
+                .resting
+                .locked()
+                .iter()
+                .any(|resting| resting.agent_id == agent_id || resting.feed.id() == feed)
+            {
+                return None;
+            }
+            let still_resting = self
+                .shelf
+                .get(agent_id)
+                .is_some_and(|shelved| !shelved.running && shelved.feed == feed);
+            if !still_resting {
+                return None;
+            }
+            history::compress_file(dir, feed).ok()??
+        };
+        self.shelf.update_bytes(agent_id, feed, bytes);
+        Some(bytes)
     }
 
     /// Lets go of the kept history of each chat closed or asleep whose agent no longer keeps
@@ -433,11 +514,15 @@ impl Chats {
         Some(task)
     }
 
-    /// Ends the agent's chat, which the person closed, keeping its history to show when it
-    /// is opened again.
+    /// Ends the agent's chat, which the person closed, and every command it runs, keeping its
+    /// history to show when it is opened again.
     pub fn close(&self, agent_id: &str) {
         if let Some(chat) = self.take(agent_id) {
+            let processes = chat.processes();
             Self::halt(&chat);
+            for pid in processes {
+                sikemux_process::terminate_tree(pid, true);
+            }
             self.shelve(&chat);
             // The workspace saves the close soon after, so the history must be findable first.
             self.shelf.flush();
@@ -506,7 +591,7 @@ impl Chats {
         launch: ChatLaunch,
         origin: Origin,
         kept: Option<(Arc<Feed>, TurnProgress)>,
-    ) -> CoreResult<(Arc<Chat>, mpsc::UnboundedReceiver<ChatCommand>)> {
+    ) -> CoreResult<Inserted> {
         let mut chats = self.chats.locked();
         if chats.contains_key(&launch.agent_id) {
             return Err("This chat is already running".into());
@@ -514,20 +599,35 @@ impl Chats {
         let (commands, queue) = mpsc::unbounded_channel();
         // A chat waking from sleep goes on in the feed it slept with, so a client reading
         // that feed hears it wake, and the history its start replays is already there.
-        let rested = kept
-            .is_none()
-            .then(|| self.take_rest(&launch.agent_id, launch.resume_id.as_deref()))
-            .flatten();
+        let mut replaced = Vec::new();
+        let rested = if kept.is_none() {
+            match self.take_rest_for(&launch.agent_id, launch.resume_id.as_deref()) {
+                TakenRest::Same(rested) => Some(rested),
+                TakenRest::Other(feed) => {
+                    replaced.push(feed);
+                    None
+                }
+                TakenRest::None => None,
+            }
+        } else {
+            None
+        };
         let history_shown = rested.is_some();
-        let rested_meter = rested.as_ref().map(|(_, meter)| *meter);
+        let rested_meter = rested.as_ref().map(|rested| rested.meter);
         let (feed, flags) = kept.unwrap_or_else(|| {
-            let feed = rested.map(|(feed, _)| feed).unwrap_or_else(|| {
-                Feed::new(
+            let feed = match rested {
+                Some(rested) => {
+                    if rested.provider != launch.provider || launch.resume_id.is_none() {
+                        rested.feed.leave_agent();
+                    }
+                    rested.feed
+                }
+                None => Feed::new(
                     launch.agent_id.clone(),
                     launch.permission_mode,
                     self.history.as_deref(),
-                )
-            });
+                ),
+            };
             (feed, TurnProgress::default())
         });
         let offers_effort = crate::agent_catalog::agent(&launch.provider)
@@ -537,12 +637,10 @@ impl Chats {
             feed.offer_effort();
         }
         feed.work_in(launch.cwd.clone());
-        feed.know_agents(Arc::new(Book {
-            core: Arc::downgrade(core),
-            caller: launch.agent_id.clone(),
-        }));
+        self.know_agents(core, &launch.agent_id, &feed);
         feed.set_handoff(self.handoffs.shown(&launch.agent_id));
         (core.chat_above().triggers_seed)(core, &feed, &launch.agent_id);
+        (core.chat_above().messages_seed)(core, &feed, &launch.agent_id);
         let chief = core.workspaces().is_chief(&launch.agent_id);
         if chief {
             feed.seat_chief();
@@ -579,6 +677,9 @@ impl Chats {
             meter: Default::default(),
             chief: AtomicBool::new(capped),
             rotation: Default::default(),
+            streamed_at: AtomicU64::new(0),
+            seen_mem_rev: AtomicU64::new(0),
+            open_tools: Mutex::default(),
             wanted: tokio::sync::Notify::new(),
             person_came: tokio::sync::Notify::new(),
             answering: Mutex::new(None),
@@ -605,20 +706,45 @@ impl Chats {
         if let Some(hold) = held {
             chat.end_held_after(SUBAGENT_WAIT, hold, true);
         }
-        self.resting
-            .locked()
-            .retain(|resting| resting.agent_id != chat.agent_id());
+        let mut resting = self.resting.locked();
+        while let Some(pos) = resting
+            .iter()
+            .position(|item| item.agent_id == chat.agent_id())
+        {
+            replaced.push(resting.remove(pos).feed);
+        }
+        drop(resting);
         chats.insert(chat.agent_id().to_owned(), chat.clone());
         // A goal that ended while it slept gets its line in the chat now.
         (core.chat_above().board_wake)(core);
-        Ok((chat, queue))
+        Ok(Inserted {
+            chat,
+            queue,
+            replaced,
+        })
     }
 }
 
 impl crate::server::part::Part for Chats {
     fn start(&self, core: &Arc<Core>) -> Vec<tokio::task::JoinHandle<()>> {
         self.resets.arm_saved(core);
-        vec![super::reset::wake_on_readings(core)]
+        let mut tasks = vec![super::reset::wake_on_readings(core)];
+        if self.history.is_some() {
+            let core = core.clone();
+            tasks.push(tokio::spawn(async move {
+                let resting = core.chats().shelf.resting_feeds();
+                if resting.is_empty() {
+                    return;
+                }
+                let _ = tokio::task::spawn_blocking(move || {
+                    for (agent_id, feed) in resting {
+                        core.chats().compress_shelved(&agent_id, &feed);
+                    }
+                })
+                .await;
+            }));
+        }
+        tasks
     }
 
     fn flush(&self) {
@@ -659,6 +785,25 @@ impl sikemux_fold::AgentBook for Book {
 
     fn model(&self, agent_id: &str) -> Option<String> {
         self.core.upgrade()?.workspaces().agent(agent_id)?.model
+    }
+
+    fn started_names(&self) -> Vec<String> {
+        self.core
+            .upgrade()
+            .map(|core| core.names().worker_names(&self.caller))
+            .unwrap_or_default()
+    }
+
+    fn mention(&self, name: &str) -> Option<sikemux_view::chat::NamedAgent> {
+        let core = self.core.upgrade()?;
+        let (agent_id, name, cli) = core.names().named_in_project(name, &self.caller)?;
+        let face = core.faces().of_closed(&agent_id);
+        Some(sikemux_view::chat::NamedAgent {
+            agent_id,
+            name,
+            cli,
+            face,
+        })
     }
 }
 
@@ -702,5 +847,57 @@ mod tests {
         assert!(history.join("newer-feed.jsonl").is_file());
         assert!(chats.unshelve("agent", Some("newer")).is_some());
         assert!(chats.take_rest("agent", Some("newer")).is_some());
+    }
+
+    #[tokio::test]
+    async fn startup_compression_skips_woken_or_unshelved_feeds() {
+        let data = tempfile::tempdir().unwrap();
+        let chats = Chats::new(Some(data.path()));
+        let history = data.path().join("chat-history");
+        std::fs::create_dir_all(&history).unwrap();
+        let sample = br#"{"index":0,"seq":1,"startsTurn":true,"point":true,"event":{"kind":"prompt","payload":{"text":"hello"}}}
+"#;
+        std::fs::write(history.join("woken-feed.jsonl"), sample).unwrap();
+        std::fs::write(history.join("sleeping-feed.jsonl"), sample).unwrap();
+
+        let make_shelved = |feed: &str, session: &str| shelf::Shelved {
+            feed: feed.into(),
+            session: session.into(),
+            provider: "antigravity".into(),
+            cwd: data.path().to_path_buf(),
+            account: None,
+            permission_mode: PermissionMode::Bypass,
+            claude: false,
+            start: None,
+            reach: None,
+            transcript: None,
+            running: false,
+            bytes: sample.len() as u64,
+            read_at: 0,
+        };
+        chats
+            .shelf
+            .put("woken", make_shelved("woken-feed", "sess-1"));
+        chats
+            .shelf
+            .put("sleeping", make_shelved("sleeping-feed", "sess-2"));
+
+        assert!(chats.unshelve("woken", Some("sess-1")).is_some());
+        let rested = chats.take_rest("woken", Some("sess-1")).unwrap();
+        assert!(history.join("woken-feed.jsonl").is_file());
+
+        assert!(chats.compress_shelved("woken", "woken-feed").is_none());
+        assert!(history.join("woken-feed.jsonl").is_file());
+        assert!(!history.join("woken-feed.jsonl.zst").exists());
+        drop(rested);
+
+        let compressed = chats.compress_shelved("sleeping", "sleeping-feed");
+        assert!(compressed.is_some());
+        assert!(!history.join("sleeping-feed.jsonl").exists());
+        assert!(history.join("sleeping-feed.jsonl.zst").is_file());
+        assert_eq!(
+            chats.shelf.get("sleeping").unwrap().bytes,
+            compressed.unwrap()
+        );
     }
 }

@@ -10,6 +10,24 @@
       "when": ["**/*.rs"]
     },
     {
+      "label": "swift-format",
+      "command": "scripts/check-swift-format.sh --files \"$@\"",
+      "fix": "scripts/check-swift-format.sh --files --write \"$@\"",
+      "format": "scripts/check-swift-format.sh --stdin \"$1\"",
+      "when": [
+        "mobile/ios/Sikemux/**/*.swift",
+        "mobile/ios/Share/**/*.swift",
+        "mobile/ios/Shared/**/*.swift",
+        "mobile/ios/Notifications/**/*.swift",
+        "mobile/ios/Tests/**/*.swift"
+      ]
+    },
+    {
+      "label": "MCP tool schemas stay lean",
+      "command": "PATH=\"$PWD/scripts/bin:$PATH\" cargo test -p sikemux-host --bin sikemux-host tools_mcp::tests::schemas_stay_lean",
+      "when": ["tools/**", "crates/sikemux-host/src/tools_mcp/**"]
+    },
+    {
       "label": "the phone's Rust never links the core",
       "command": "PATH=\"$PWD/scripts/bin:$PATH\" node scripts/check-phone-deps.mjs",
       "when": ["Cargo.lock", "**/Cargo.toml", "scripts/check-phone-deps.mjs"]
@@ -60,17 +78,6 @@
       ]
     },
     {
-      "label": "the phone's eslint",
-      "command": "cd mobile/app && for f; do set -- \"$@\" \"${f#mobile/app/}\"; shift; done && node_modules/.bin/eslint --no-warn-ignored --cache --cache-location node_modules/.cache/eslint-land/ \"$@\"",
-      "when": ["mobile/app/**/*.{ts,tsx,js,mjs,cjs}"]
-    },
-    {
-      "label": "the phone's Prettier",
-      "command": "cd mobile/app && for f; do set -- \"$@\" \"${f#mobile/app/}\"; shift; done && node_modules/.bin/prettier --check \"$@\"",
-      "fix": "cd mobile/app && for f; do set -- \"$@\" \"${f#mobile/app/}\"; shift; done && node_modules/.bin/prettier --write \"$@\"",
-      "when": ["mobile/app/**/*.{ts,tsx,mts,js,mjs}"]
-    },
-    {
       "label": "ESLint",
       "command": "node_modules/.bin/eslint --max-warnings=0 --no-warn-ignored --cache --cache-location node_modules/.cache/eslint-land/ \"$@\"",
       "when": ["shared/**/*.{ts,tsx}", "scripts/**/*.mjs"]
@@ -86,15 +93,36 @@
       ]
     },
     {
+      "label": "Kotlin and Swift wire symbols still fit the phone apps",
+      "command": "node scripts/check-wire-uses.mjs",
+      "when": [
+        "crates/sikemux-view/**",
+        "crates/sikemux-calls/**",
+        "crates/sikemux-wire/**",
+        "crates/sikemux-markdown/**",
+        "crates/sikemux-plugin-api/src/codehost/mod.rs",
+        "crates/sikemux-plugin-api/src/error.rs",
+        "crates/sikemux-corekit/src/fuzzy.rs",
+        "crates/sikemux-agents/src/agent_accounts/usage.rs",
+        "crates/sikemux-agents/src/launch/providers.rs",
+        "crates/sikemux-agents/src/sessions/recent.rs",
+        "crates/sikemux-agents/src/sessions/said.rs",
+        "crates/sikemux-agents/src/sessions/search.rs",
+        "crates/sikemux-agents/src/skills.rs",
+        "helpers/notch/wire.json",
+        "scripts/generate-wire-types.mjs",
+        "scripts/check-wire-uses.mjs"
+      ]
+    },
+    {
       "label": "the notch island builds, and the Swift the wire types generate fits the apps",
-      "command": "command -v swift >/dev/null || exit 0; node scripts/check-swift-wire-uses.mjs && node scripts/generate-notch-icons.mjs >/dev/null && node scripts/generate-notch-sources.mjs >/dev/null && swift build --package-path helpers/notch -q && for f in mobile/ios/Sikemux/Core/Wire.generated.swift mobile/ios/Shared/Notify/Card.generated.swift mobile/ios/Shared/Glance/Glance.generated.swift; do swiftc -parse \"$f\" || exit 1; done",
+      "command": "command -v swift >/dev/null || exit 0; node scripts/generate-wire-types.mjs && node scripts/generate-notch-icons.mjs >/dev/null && node scripts/generate-notch-sources.mjs >/dev/null && swift build --package-path helpers/notch -q && for f in mobile/ios/Sikemux/Core/Wire.generated.swift mobile/ios/Shared/Notify/Card.generated.swift mobile/ios/Shared/Glance/Glance.generated.swift; do swiftc -parse \"$f\" || exit 1; done",
       "when": [
         "crates/**/*.rs",
         "helpers/notch/**",
         "mobile/ios/**/*.swift",
         "scripts/generate-wire-types.mjs",
-        "scripts/generate-notch-*.mjs",
-        "scripts/check-swift-wire-uses.mjs"
+        "scripts/generate-notch-*.mjs"
       ]
     },
     {

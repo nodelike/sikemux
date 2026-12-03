@@ -12,6 +12,9 @@ use sikemux_wire::protocol::ChatContext;
 
 use crate::slice::SliceState;
 
+/// What every client titles a project's chief, never its session's own title.
+pub const CHIEF_ROLE: &str = "Chief of staff";
+
 /// A chat as a client opening it is sent: how it stands, its latest rows, and
 /// the rows of the subagents those name.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -79,7 +82,8 @@ pub enum ChatChange {
         #[serde(default, rename = "in", skip_serializing_if = "Option::is_none")]
         within: Option<String>,
     },
-    /// These fields of the row change; its parts stay.
+    /// These fields of the row change. Its parts stay, unless `parts` is one of them, as when one
+    /// left the row.
     Set {
         row: String,
         set: Value,
@@ -127,11 +131,25 @@ pub enum ChatActivity {
     Call {
         row: Box<ToolRow>,
     },
+    /// Waiting on one or more running subagents after emitting output.
+    Subagent {
+        name: String,
+        #[serde(default = "one_u32", skip_serializing_if = "is_one_u32")]
+        count: u32,
+    },
     Thinking,
     /// The agent's program is starting, with something sent to it.
     Starting,
     /// Its session is being reached, with something sent to it.
     Connecting,
+}
+
+fn one_u32() -> u32 {
+    1
+}
+
+fn is_one_u32(value: &u32) -> bool {
+    *value == 1
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,6 +319,9 @@ pub struct ChatHead {
     pub running_subagents: Vec<SubagentCard>,
     /// What the person sent mid-turn, waiting to go out once the turn ends.
     pub queued: Vec<QueuedMessage>,
+    /// What other agents sent, waiting for the agent to start a turn on it.
+    #[serde(default)]
+    pub mail: Vec<AgentLetter>,
     /// What viewers of the chat's share link wrote, waiting for the person to send or dismiss.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guests: Vec<GuestMessage>,
@@ -442,6 +463,14 @@ pub const CHAT_DRAFT: &str = "chat:";
 /// The composer at the bottom of the goals' Home, which keeps its draft as a chat's does but
 /// belongs to no agent.
 pub const START_COMPOSER: &str = "goals-start";
+
+/// Starts the composer id of a project room, which keeps its draft and attachments on the core
+/// without belonging to one agent.
+pub const ROOM_COMPOSER: &str = "room:";
+
+pub fn is_room_composer(agent: &str) -> bool {
+    agent.starts_with(ROOM_COMPOSER)
+}
 
 pub fn chat_draft_key(agent: &str) -> String {
     format!("{CHAT_DRAFT}{agent}")
@@ -786,6 +815,10 @@ pub struct ChatMessage {
     /// of these shows nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chips: Vec<WhyChip>,
+    /// Agents named by `@name` in an assistant reply, open or closed, so clients draw every
+    /// pill and open its chat even after the agent closes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named: Vec<NamedAgent>,
     /// The sentences of an answer that rested on none of its `why` links, taken out of its text;
     /// clients count the sentences, not the entries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -797,6 +830,19 @@ pub struct ChatMessage {
     /// The person's ask, by number, that the turn it is in answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask: Option<u64>,
+}
+
+/// An agent named with `@name` in an assistant reply, kept on the row so its pill still draws
+/// and opens its chat even once the agent has closed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NamedAgent {
+    pub agent_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face: Option<crate::workspace::AgentFace>,
 }
 
 /// The line under the last message of an answer.
@@ -869,9 +915,6 @@ pub struct TeamLine {
     /// The latest message in it, on one line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest: Option<TeamSaid>,
-    /// What someone in it needs of the person, which takes over from `latest` until it is settled.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub need: Option<TeamNeed>,
     /// How long it lasted, from its first row to its last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub took: Option<u64>,
@@ -894,38 +937,18 @@ pub struct TeamSaid {
     pub text: String,
 }
 
-/// What an agent in a run needs of the person, as the core knows it: never read from what it wrote.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TeamNeed {
-    pub kind: TeamNeedKind,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub agent_id: String,
-    pub name: String,
-    /// What it asks or what went wrong, in a line, when it says.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum TeamNeedKind {
-    /// It asked the person something and has no answer yet.
-    Asks,
-    /// It waits on the person for something else, such as a permission.
-    Waits,
-    /// Its last turn failed.
-    Failed,
-    /// It ended or never started.
-    Stopped,
-}
-
 /// Where an `@` mention of another agent points.
 pub const AGENT_URI: &str = "sikemux://agent/";
 /// An earlier chat of the project, as `<cli>/<session id>`.
 pub const EARLIER_URI: &str = "sikemux://earlier/";
 /// An agent a message woke up.
 pub const WOKEN_URI: &str = "sikemux://woken/";
+/// An artifact the person wrote under, by its id.
+pub const ARTIFACT_URI: &str = "sikemux://artifact/";
+/// A DOM element picked from an artifact or page and attached to a message.
+pub const ELEMENT_URI: &str = "sikemux://element/";
+/// An open call the person wrote about without answering, by its id.
+pub const CALL_URI: &str = "sikemux://call/";
 /// Something from the person's stash, by its id.
 pub const STASH_URI: &str = "sikemux://stash/";
 /// An earlier answer the person replies to, by its message id, with `#` and a part for one
@@ -933,8 +956,19 @@ pub const STASH_URI: &str = "sikemux://stash/";
 pub const REPLY_URI: &str = "sikemux://reply/";
 /// What a side chat is told about the chat it was opened beside, by that chat's agent id.
 pub const SIDE_URI: &str = "sikemux://side/";
+/// A Sikemux skill invoked in a message, by its name.
+pub const SKILL_URI: &str = "sikemux://skill/";
 /// The most of an answer a reply quotes.
 pub const QUOTE_MAX: usize = 1_200;
+
+/// As much of `quote` as a reply carries.
+pub fn quote_cut(quote: &str) -> String {
+    match quote.char_indices().nth(QUOTE_MAX) {
+        Some((cut, _)) => format!("{}…", quote.get(..cut).unwrap_or(quote).trim_end()),
+        None => quote.to_owned(),
+    }
+}
+
 /// What a claim in an agent's answer rests on, as `why` gave it: a commit, the person's words in
 /// a chat, a call or a rule.
 pub const WHY_URI: &str = "sikemux://why/";
@@ -1070,6 +1104,37 @@ pub fn tracked_at(uri: &str) -> Option<(TrackedKind, &str)> {
     })
 }
 
+/// The first words of `quote`, without its markdown, as a reply's chip shows them: a few, then
+/// more, for a message whose replies open with the same few.
+pub fn openings(quote: &str) -> impl DoubleEndedIterator<Item = String> + '_ {
+    [28, 56, 112, 224]
+        .into_iter()
+        .map(|most| opening_words(quote, most))
+}
+
+/// What a reply whose quote opens with `opening` writes in its message's text.
+pub fn reply_written(opening: &str) -> String {
+    format!("“{opening}”")
+}
+
+fn opening_words(quote: &str, most: usize) -> String {
+    let plain: String = quote
+        .chars()
+        .filter(|letter| !matches!(letter, '*' | '_' | '`' | '#' | '>' | '[' | ']'))
+        .collect();
+    let mut opening = String::new();
+    for word in plain.split_whitespace().filter(|word| *word != "-") {
+        if !opening.is_empty() && opening.chars().count() + 1 + word.chars().count() > most {
+            return format!("{opening}…");
+        }
+        if !opening.is_empty() {
+            opening.push(' ');
+        }
+        opening.push_str(word);
+    }
+    opening
+}
+
 /// An issue's or pull request's title without the kind and number its context names it by.
 pub fn tracked_title<'a>(title: &'a str, number: &str) -> &'a str {
     let bare = title.trim_start_matches("Issue ");
@@ -1111,6 +1176,9 @@ pub enum SentChipKind {
     Image,
     Issue,
     Pull,
+    /// The answer a reply quotes, by its opening words.
+    Reply,
+    Skill,
     /// A kind from a newer core, which a client draws as plain words.
     #[serde(other)]
     Other,
@@ -1189,6 +1257,9 @@ pub struct AgentLetter {
     /// The tree of a message's `text`, for a client that cannot read markdown itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree: Option<PartTree>,
+    /// The tree of an answer's `question`, for a client that cannot read markdown itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_tree: Option<PartTree>,
     /// For a trigger's prompt, what the trigger is called and the request that fired it;
     /// `text` then holds the prompt alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1345,6 +1416,9 @@ pub enum ChatPart {
         /// A GIF the agent sent, which shows in place of the call.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gif: Option<GifRef>,
+        /// The message the call sent another agent, once it went.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sent: Option<PartTree>,
         /// What a failed call left behind, short enough to sit under it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         failure: Option<String>,
@@ -1804,12 +1878,113 @@ pub struct AgentNotice {
     /// A decision the agent recorded itself, which Overrule (`overruleDecision`) retires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided: Option<DecidedLine>,
-    /// A page one of the agent's workers showed, as a row that opens it on that worker's desk.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worker_page: Option<WorkerPage>,
     /// A card the board closed by itself, with Undo (`boardUpdate` back to progress).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_card: Option<Box<ClosedCard>>,
+    /// Connectors an agent needs signed in again, each signed in from the card itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<Box<SignInCard>>,
+}
+
+/// The connectors and harnesses an agent asked the person to sign in to with `sign_in`, in its
+/// own chat and its lead's. Shown again by id, it takes its old row's place.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignInCard {
+    pub id: String,
+    /// The agent that asked, by id and by name.
+    pub agent_id: String,
+    pub name: String,
+    /// What the agent needs them for, in its words.
+    pub why: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connectors: Vec<SignInConnector>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub harnesses: Vec<SignInHarness>,
+    /// The person dismissed it, or wrote to the agent about something else instead.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skipped: bool,
+}
+
+impl SignInCard {
+    pub fn done(&self) -> bool {
+        self.left().next().is_none() && self.left_harnesses().next().is_none()
+    }
+
+    /// Whether it still waits on the person.
+    pub fn open(&self) -> bool {
+        !self.skipped && !self.done()
+    }
+
+    /// The connectors not signed in to yet.
+    pub fn left(&self) -> impl Iterator<Item = &SignInConnector> {
+        (self.connectors.iter()).filter(|connector| connector.state != SignInState::SignedIn)
+    }
+
+    /// The harnesses not signed in to yet.
+    pub fn left_harnesses(&self) -> impl Iterator<Item = &SignInHarness> {
+        (self.harnesses.iter()).filter(|harness| harness.state != SignInState::SignedIn)
+    }
+
+    /// Readable labels for every item not signed in yet.
+    pub fn left_labels(&self) -> Vec<String> {
+        self.left()
+            .map(|connector| connector.name.clone())
+            .chain(self.left_harnesses().map(SignInHarness::label))
+            .collect()
+    }
+
+    /// Readable labels for every item on the card.
+    pub fn all_labels(&self) -> Vec<String> {
+        self.connectors
+            .iter()
+            .map(|connector| connector.name.clone())
+            .chain(self.harnesses.iter().map(SignInHarness::label))
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignInHarness {
+    pub kind: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_name: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing: bool,
+    pub state: SignInState,
+}
+
+impl SignInHarness {
+    pub fn label(&self) -> String {
+        match &self.host_name {
+            Some(host) if !host.is_empty() => format!("{} on {host}", self.name),
+            _ => self.name.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignInConnector {
+    /// The plugin, by id.
+    pub id: String,
+    pub name: String,
+    pub state: SignInState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum SignInState {
+    Waiting,
+    SignedIn,
+    /// The last try failed, in the service's words.
+    Failed {
+        reason: String,
+    },
 }
 
 /// A card the board closed once the project's check passed on its owner's landed commit, and
@@ -1825,18 +2000,6 @@ pub struct ClosedCard {
     /// The person reopened it: the line offers no Undo.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reopened: bool,
-}
-
-/// A page a worker showed with `page_show`, in its lead's chat. Shown again under the same
-/// title, it takes its old row's place.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkerPage {
-    pub id: String,
-    pub title: String,
-    /// The worker, by id and by name.
-    pub agent_id: String,
-    pub name: String,
 }
 
 /// A decision an agent recorded itself, shown under its reply in its own chat until the person
@@ -1959,6 +2122,15 @@ pub struct KeptRule {
     /// It waits on the org's list for an owner or admin to keep it there.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub waiting: bool,
+    /// Which store keeps it: the project's or the person's own (`personal`).
+    #[serde(default, skip_serializing_if = "crate::memory::Store::is_project")]
+    pub store: crate::memory::Store,
+    /// Holds PII or secrets; UI chips keep the raw words masked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sensitive: bool,
+    /// Knowledge of how things are, rather than a rule.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub knowledge: bool,
 }
 
 /// Where a goal began, passed a step or ended in a chat, and how it stood then.

@@ -72,10 +72,24 @@ impl World {
             .iter()
             .map(|(id, name)| json!({ "value": id, "name": name }))
             .collect::<Vec<_>>());
+        let agy_usage = bin.join("agy-usage.json");
+        std::fs::write(
+            &agy_usage,
+            antigravity_usage(
+                args.world
+                    .pointer("/antigravity/usage")
+                    .unwrap_or(&Value::Null),
+            )
+            .to_string(),
+        )?;
+        let slow = bin.join(SLOW);
         stand_in(
             "agy",
             format!(
-                "#!/bin/sh\n[ \"$1\" = models ] && exec printf '{listed}'\nFAKE_ACP_MODELS='{offered}' exec '{}' \"$@\"\n",
+                "#!/bin/sh\n[ \"$1\" = models ] && exec printf '{listed}'\n[ \"$2\" = /usage ] && exec cat '{}'\n[ -e '{}' ] && sleep \"$(cat '{}')\"\nFAKE_ACP_MODELS='{offered}' exec '{}' \"$@\"\n",
+                agy_usage.display(),
+                slow.display(),
+                slow.display(),
                 fake("sikemux-fake-acp-agent")
             ),
         )?;
@@ -557,6 +571,18 @@ impl World {
         )
     }
 
+    fn sign_out_antigravity(&self) -> anyhow::Result<()> {
+        let bin = self.work.join("bin");
+        std::fs::rename(bin.join("agy"), bin.join("agy-signed-in"))?;
+        stand_in(
+            &bin,
+            "agy",
+            &format!("#!/bin/sh\nbin='{}'\n{SIGNED_OUT}", bin.display()),
+        )?;
+        self.call("forgetAgentStatus", json!({}))?;
+        Ok(())
+    }
+
     /// Does `step` when it is the core's to do.
     pub(super) fn chat_named(&self, name: &str) -> anyhow::Result<String> {
         (self.named.get(name).cloned()).ok_or_else(|| anyhow!("no chat named {name}"))
@@ -575,7 +601,23 @@ impl World {
                 self.project = Some((name, path));
             }
             "signed-in" => self.sign_in()?,
+            "slow" => std::fs::write(self.work.join("bin").join(SLOW), step.text(0)?)?,
+            "pick" => {
+                let agent_id = self.chat.clone();
+                self.runtime.block_on(self.client.ask(ask::AcpSetConfig {
+                    agent_id: agent_id.ok_or_else(|| anyhow!("open a chat first"))?,
+                    config_id: step.text(0)?.to_owned(),
+                    value: step.text(1)?.to_owned(),
+                }))?;
+            }
+            "signed-out" => self.sign_out_antigravity()?,
             "host" => self.link_host(step.text(0)?, step.text(1).ok())?,
+            "joins" => self.join_device(
+                step.text(0)?,
+                step.text(1)?,
+                step.text(2)?,
+                step.text(3).is_ok(),
+            )?,
             "saved" => self.save_chat_on(step.text(0)?, step.text(1)?)?,
             "asleep" => self.freeze(step.text(0)?)?,
             "orgrole" => self.org_change("role", step.text(0)?, step.text(1)?)?,
@@ -764,6 +806,7 @@ impl World {
             }
             "core" => {
                 let (_, path) = self.project()?.clone();
+                let path = sikemux_process::files::real_path(&path).unwrap_or(path);
                 let params = match step.text(1)? {
                     file if file.ends_with(".json") => {
                         std::fs::read_to_string(self.scenes.join(file))?
@@ -893,6 +936,50 @@ pub(super) fn usage(world: &Value) -> Value {
     usage
 }
 
+/// What `agy -p /usage` prints, with each bucket's `resetsInMinutes` turned into when it resets.
+fn antigravity_usage(world: &Value) -> Value {
+    let mut usage = world.clone();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let groups = usage
+        .pointer_mut("/command/data/groups")
+        .and_then(Value::as_array_mut);
+    for group in groups.into_iter().flatten() {
+        let buckets = group.get_mut("buckets").and_then(Value::as_array_mut);
+        for bucket in buckets.into_iter().flatten() {
+            if let Some(minutes) = bucket["resetsInMinutes"].as_u64() {
+                bucket["reset_time"] = json!(utc(now + minutes * 60));
+            }
+        }
+    }
+    usage
+}
+
+/// `seconds` since 1970 as an RFC 3339 time in UTC, by Howard Hinnant's days-to-civil.
+fn utc(seconds: u64) -> String {
+    let (days, of_day) = (seconds / 86_400, seconds % 86_400);
+    let shifted = days + 719_468;
+    let era = shifted / 146_097;
+    let of_era = shifted % 146_097;
+    let year_of_era = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * of_year + 2) / 153;
+    let day = of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    let year = year_of_era + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        of_day / 3600,
+        of_day % 3600 / 60,
+        of_day % 60
+    )
+}
+
 /// `value` with a leading `~/` in a string taken as the home folder. A world names files in
 /// one person's home, so a run elsewhere is told when one is not there.
 pub(super) fn expand_home(value: &Value) -> Value {
@@ -945,6 +1032,23 @@ fn signed_in(account: &str) -> String {
 
 /// A signed-out agent CLI, such as agy, opens its sign-in page with `open`, which would land
 /// in the person's own browser: the world's `open` goes nowhere.
+const SIGNED_OUT: &str = r#"
+if [ "$1 $2" = 'acp --login' ]; then
+  printf 'Open this page to sign in to your Google account:\n\n  https://accounts.example.com/o/oauth2/v2/auth?response_type=code&client_id=stand-in&redirect_uri=https%%3A%%2F%%2Fexample.com%%2Fcallback&scope=openid+email+profile\n\nPaste the code it gives you: '
+  read -r code
+  [ "$code" = 0000 ] && echo 'Login closed.' && exit 0
+  [ "$code" = 4821 ] || { echo 'That code was not accepted.'; exit 1; }
+  : > "$bin/agy-account"
+  echo 'Signed in.'
+  exit 0
+fi
+[ "$1" = models ] && [ ! -e "$bin/agy-account" ] && exit 1
+exec "$bin/agy-signed-in" "$@"
+"#;
+
+/// Holds how many seconds the stand-in Antigravity takes to start.
+const SLOW: &str = "agy-slow";
+
 const OPEN: &str = "#!/bin/sh\nexit 0\n";
 
 fn stand_in(bin: &Path, name: &str, script: &str) -> anyhow::Result<()> {
@@ -956,6 +1060,8 @@ fn stand_in(bin: &Path, name: &str, script: &str) -> anyhow::Result<()> {
 }
 
 /// The command that starts one of the world's cores, which finds the stand-ins in `bin` first.
+/// Folders in the person's own home leave its PATH, so the agents they installed for
+/// themselves do not show up in the world as installed.
 pub(super) fn core_command(program: &Path, bin: &Path) -> sikemux_process::command::Command {
     let mut command = sikemux_process::user_environment::command(program);
     let path = command
@@ -965,7 +1071,19 @@ pub(super) fn core_command(program: &Path, bin: &Path) -> sikemux_process::comma
         .map(|value| value.to_string_lossy().into_owned())
         .or_else(|| std::env::var("PATH").ok())
         .unwrap_or_default();
-    command.env("PATH", format!("{}:{path}", bin.display()));
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let shared = std::env::split_paths(&path)
+        .filter(|folder| !home.as_ref().is_some_and(|home| folder.starts_with(home)));
+    if let Ok(path) = std::env::join_paths(std::iter::once(bin.to_path_buf()).chain(shared)) {
+        command.env("PATH", path);
+    }
+    // Set by a Sikemux agent's own shell, they point past the world's .zshrc.
+    command.env_remove("ZDOTDIR");
+    command.env_remove(sikemux_process::vars::USER_ZDOTDIR);
+    // The GitHub connector signs in with them, and the pictures would show the person's account.
+    for token in ["GH_TOKEN", "GITHUB_TOKEN"] {
+        command.env_remove(token);
+    }
     command
 }
 

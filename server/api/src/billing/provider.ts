@@ -19,9 +19,6 @@ export interface HeldSubscription {
   cancelAtPeriodEnd: boolean;
 }
 
-/** How the provider holds a subscription it was asked to keep paused. */
-export type HeldAs = "paused" | "active" | "lapsed" | "ended";
-
 /** A subscription row as a provider acts on it. */
 export function heldSubscription(
   row: {
@@ -122,12 +119,6 @@ export type ProviderEvent = {
   /** The provider turned down a refund asked for, and the payment stays as it was. */
   | { type: "payment.refund_refused"; providerPaymentId: string }
 );
-
-export type PauseOutcome =
-  | { paidUntil: Date; pausedAt: Date; wasCancelling: boolean }
-  | { askAgainAt: Date }
-  | { cancelScheduled: true }
-  | { refused: "paused_elsewhere" | "not_active" };
 
 export interface CheckoutRequest {
   /** The person paying, as `customerFor` answered; their checkout cannot be moved to another. */
@@ -244,32 +235,10 @@ export interface BillingProvider {
   /** Takes back a cancellation at the end of the period. */
   resume(subscription: HeldSubscription): Promise<void>;
   /**
-   * Pauses the subscription at once, with no end, and answers when the period it had paid for
-   * would have ended, when the provider paused it, and whether it was set to cancel, which the pause
-   * drops. A cancel the provider holds that `subscription` does not is answered with
-   * `cancelScheduled`, to be recorded before it is dropped. A subscription already paused is taken
-   * as this pause only when `asked`, as a pause asked before whose answer was lost; otherwise it is
-   * someone else's and refused, as is a subscription that is not active. Inside the half hour
-   * before a renewal or a scheduled cancel the provider takes no pause, so it answers when to ask
-   * again instead, by which time the renewal or the cancel has gone through.
-   */
-  pause(subscription: HeldSubscription, asked: boolean): Promise<PauseOutcome>;
-  /**
-   * Resumes a paused subscription on `at`, when the provider charges a new period; at once when
-   * `at` has passed. Asking again moves the day. Answers "paused" when the resume is set, or the
-   * status the provider holds it in when it was no longer paused.
-   */
-  resumeOn(subscription: HeldSubscription, at: Date): Promise<HeldAs>;
-  /**
-   * Drops the resume `resumeOn` set, so the subscription stays paused. Answers "paused", or the
-   * status the provider holds it in when it is no longer paused.
-   */
-  keepPaused(subscription: HeldSubscription): Promise<HeldAs>;
-  /**
-   * Asks for a payment to be refunded, in full or `amount` of it; payment.refunded says when it is.
+   * Asks for a payment to be refunded in full; payment.refunded says when it is.
    * Asking twice for one payment refunds it once.
    */
-  refund(providerPaymentId: string, amount?: number): Promise<void>;
+  refund(providerPaymentId: string): Promise<void>;
   /**
    * The provider's own page for one subscription's payment method, where it has one, and only
    * while the subscription is under the customer the API holds for it.

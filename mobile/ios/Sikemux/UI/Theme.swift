@@ -3,18 +3,18 @@ import SwiftUI
 /// The core's colour tokens a phone draws with: Aura Noir, the Mac's default theme, until a host publishes its own
 /// (DESIGN.md §3).
 struct Palette: Equatable, Sendable {
-    var sunken = Color(hex: "#09090b")
-    var ground = Color(hex: "#0f0f13")
-    var raised = Color(hex: "#18181c")
-    var overlay = Color(hex: "#1e1e22")
+    var sunken = Color(hex: "#060607")
+    var ground = Color(hex: "#0b0b0d")
+    var raised = Color(hex: "#171719")
+    var overlay = Color(hex: "#121214")
     /// The Mac's composer sits on its darkest surface; this keeps that step above the phone's ground.
-    var composer = Color(hex: "#17171b")
-    var border = Color(hex: "#27272b")
-    var borderStrong = Color(hex: "#3f3f43")
-    var rest = Color(hex: "#6a6a6f")
+    var composer = Color(hex: "#131316")
+    var border = Color(hex: "#1e1e21")
+    var borderStrong = Color(hex: "#333336")
+    var rest = Color(hex: "#47474b")
 
     var ink = Color(hex: "#e7e5ef")
-    var secondary = Color(hex: "#b3b2ba")
+    var secondary = Color(hex: "#abaab1")
     var tertiary = Color(hex: "#86858c")
     var inkDim = Color(hex: "#8b8898")
     var inkFaint = Color(hex: "#736f80")
@@ -30,7 +30,8 @@ struct Palette: Equatable, Sendable {
     var danger = Color(hex: "#ff6767")
     var cmd = Color(hex: "#ff6ac1")
     var host = Color(hex: "#9d7ceb")
-    var treeSpine = Color(hex: "#5f4a8a")
+    var ssh = Color(hex: "#d966ae")
+    var treeSpine = Color(hex: "#634c94")
     var treeTick = Color(hex: "rgba(162, 119, 255, 0.72)")
     var gitAdded = Color(hex: "#81b88b")
     var gitModified = Color(hex: "#e2c08d")
@@ -42,7 +43,7 @@ struct Palette: Equatable, Sendable {
     var toolRun = Color(hex: "#d966ae")
     var toolMcp = Color(hex: "#6fd6b9")
     /// The pane grain's dots: the raised surface on a dark theme.
-    var shaderDot = Color(hex: "#19191e")
+    var shaderDot = Color(hex: "#151517")
 
     /// Whether the ground is light, so the status bar and keyboard turn dark on it.
     var isLight = false
@@ -54,7 +55,8 @@ struct Palette: Equatable, Sendable {
         "border": \.border, "borderStrong": \.borderStrong, "rest": \.rest, "ink": \.ink, "secondary": \.secondary,
         "tertiary": \.tertiary, "inkDim": \.inkDim, "inkFaint": \.inkFaint, "active": \.active,
         "selected": \.selected, "borderSelected": \.borderSelected, "accent": \.accent, "accentSoft": \.accentSoft,
-        "live": \.live, "warn": \.warn, "danger": \.danger, "cmd": \.cmd, "host": \.host, "treeSpine": \.treeSpine,
+        "live": \.live, "warn": \.warn, "danger": \.danger, "cmd": \.cmd, "host": \.host, "ssh": \.ssh,
+        "treeSpine": \.treeSpine,
         "treeTick": \.treeTick, "gitAdded": \.gitAdded, "gitModified": \.gitModified, "gitDeleted": \.gitDeleted,
         "gitRenamed": \.gitRenamed, "toolRead": \.toolRead, "toolEdit": \.toolEdit, "toolDelete": \.toolDelete,
         "toolRun": \.toolRun, "toolMcp": \.toolMcp, "shaderDot": \.shaderDot,

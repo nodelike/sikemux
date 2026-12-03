@@ -4,8 +4,11 @@
 //! agrees. `sikemux://slice/<card>?repo=<owner/name>`, which a pull request's description
 //! holds, opens that slice in the project whose code host repository it names.
 //! `sikemux://hosts/<host>` opens the Hosts page on that host, as the notch's alerts do.
+//! `sikemux://artifact/<page>` opens an artifact, as its row in Artifacts does, and with
+//! `?ask=<ask>` the one that ask links, as its card does.
 //! `sikemux://ask/<number>` opens one of the person's asks, as its card on the board does.
 //! `sikemux://install-mod?repo=<owner>/<name>` asks the person to install a mod from GitHub.
+//! `sikemux://theme?data=<base64url>` asks the person to save and wear a theme from the web editor.
 
 use std::path::PathBuf;
 
@@ -74,6 +77,17 @@ fn hosts_link(link: &str) -> Option<String> {
     Some(host.unwrap_or_default())
 }
 
+/// The artifact a `sikemux://artifact/<page>` link names, and the ask it says links it.
+fn artifact_link(link: &str) -> Option<(String, Option<String>)> {
+    let url = Url::parse(link).ok()?;
+    if url.scheme() != "sikemux" || url.host_str() != Some("artifact") {
+        return None;
+    }
+    let page = url.path_segments()?.find(|part| !part.is_empty())?;
+    let ask = url.query_pairs().find(|(key, _)| key == "ask");
+    Some((page.to_owned(), ask.map(|(_, ask)| ask.into_owned())))
+}
+
 /// Takes what the system hands this app to open: each `sikemux://` link, such as one clicked
 /// in another app, brings the window to the front for it, and files and folders, such as
 /// from Finder's Open With, open as `sikemux open` would; a start with nothing to open, as
@@ -107,17 +121,39 @@ pub fn follow_opened(
     .detach();
 }
 
-/// Follows a `sikemux://` link. A link this app does not understand goes nowhere, rather
-/// than to whichever app the system would pick, and the window says so.
+/// Follows a `sikemux://` link. One with nothing after it only brings Sikemux forward. A link
+/// this app does not understand goes nowhere, rather than to whichever app the system would
+/// pick, and the window says so.
 pub fn follow(bench: &mut Workbench, link: &str, cx: &mut Context<Workbench>) {
+    if link.trim_end_matches('/') == "sikemux:" {
+        return;
+    }
     if let Some(id) = crate::opened_task::link(link) {
         return bench.open_task(id, cx);
     }
     if let Some(host) = hosts_link(link) {
         return bench.open_hosts(Some(host).filter(|host| !host.is_empty()));
     }
+    if let Some((page, ask)) = artifact_link(link) {
+        return match ask.filter(|ask| bench.call_at(ask).is_some()) {
+            Some(ask) => bench.open_call_page_on_its_desk(&ask, &page, cx),
+            None => bench.open_page(&page, None, bench.target(), cx),
+        };
+    }
     if let Some(repo) = crate::mod_install::link(link) {
         return bench.offer_repo_mod(repo, cx);
+    }
+    if let Some(theme) = crate::theme_install::link(link) {
+        return match theme {
+            Ok(theme) => bench.offer_theme(theme, cx),
+            Err(error) => bench.notify(
+                toast::error(t!(
+                    "This theme link couldn't be opened: {error}",
+                    error = error
+                )),
+                cx,
+            ),
+        };
     }
     let resume = parse(link).filter(|resume| {
         bench
@@ -155,7 +191,7 @@ pub fn follow(bench: &mut Workbench, link: &str, cx: &mut Context<Workbench>) {
         return;
     }
     let body = t!(
-        "A link asks to resume a {agent} chat in {folder}, which is not one of your projects.\nThe agent starts there at once and follows the folder's own settings and hooks. Go ahead only if you trust it.",
+        "A link asks to resume a chat with {agent} in {folder}, which is not one of your projects.\nThe agent starts there at once and follows the folder's own settings and hooks. Go ahead only if you trust it.",
         agent = bench.agent_name(&resume.provider),
         folder = resume.project.display(),
     );

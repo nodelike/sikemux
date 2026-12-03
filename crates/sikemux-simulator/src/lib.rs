@@ -159,9 +159,28 @@ struct SavedAttachment {
     screen: Option<(f64, f64)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DetachReason {
+    IdleLease,
+    TurnEnded,
+    Asleep,
+    StoppedByPerson,
+    Explicit,
+}
+
+#[derive(Clone, Debug)]
+struct Detached {
+    name: String,
+    udid: String,
+    reason: DetachReason,
+    idle_mins: Option<u64>,
+}
+
 #[derive(Default)]
 struct Shared {
     attachments: HashMap<String, Attachment>,
+    /// Why each agent's last simulator attachment was dropped involuntarily, until it reattaches or leaves.
+    detached: HashMap<String, Detached>,
     /// The device the person picked on each agent's desk.
     desk: HashMap<String, String>,
     /// The device each project last used.
@@ -182,6 +201,7 @@ pub struct SimulatorManager {
     host: Arc<dyn Host>,
     /// The helper tests run in place of the app's own, which is downloaded if it must be.
     helper: Option<PathBuf>,
+    steps: tools::Steps,
     claims: Claims,
     enabled: AtomicBool,
     shared: Mutex<Shared>,
@@ -190,6 +210,8 @@ pub struct SimulatorManager {
     /// Counts each agent's cancellations; a call started before the latest one stops.
     cancels: Mutex<HashMap<String, Arc<AtomicU64>>>,
     me: Weak<SimulatorManager>,
+    #[cfg(all(test, unix))]
+    test_machine: Mutex<Option<(load::Machine, bool)>>,
 }
 
 /// The tool call the current task is running.
@@ -236,33 +258,74 @@ pub(crate) async fn pause(duration: Duration) -> Result<(), String> {
 
 impl SimulatorManager {
     pub fn new(host: Arc<dyn Host>) -> Arc<Self> {
-        Self::made(host, None, Claims::shared())
+        let android = android::Android::new(host.data_dir());
+        Self::made(host, None, android, tools::Steps::DEVICE, Claims::shared())
     }
 
     #[cfg(test)]
     #[cfg(unix)]
-    pub(crate) fn with_helper(path: PathBuf) -> Arc<Self> {
+    pub(crate) fn with_helper(path: PathBuf, steps: tools::Steps) -> Arc<Self> {
         let claims = tempfile::tempdir().expect("a claims folder").keep();
         Self::made(
             Arc::new(NoHost),
             Some(path),
+            android::Android::isolated(),
+            steps,
             Claims::at(claims, std::process::id()),
         )
     }
 
-    fn made(host: Arc<dyn Host>, helper: Option<PathBuf>, claims: Claims) -> Arc<Self> {
+    #[cfg(test)]
+    #[cfg(unix)]
+    pub(crate) fn with_android(
+        helper: PathBuf,
+        android: android::Android,
+        steps: tools::Steps,
+    ) -> Arc<Self> {
+        let claims = tempfile::tempdir().expect("a claims folder").keep();
+        Self::made(
+            Arc::new(NoHost),
+            Some(helper),
+            android,
+            steps,
+            Claims::at(claims, std::process::id()),
+        )
+    }
+
+    fn made(
+        host: Arc<dyn Host>,
+        helper: Option<PathBuf>,
+        android: android::Android,
+        steps: tools::Steps,
+        claims: Claims,
+    ) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
             sim: SimManager::default(),
-            android: android::Android::new(host.data_dir()),
+            android,
             host,
             helper,
+            steps,
             claims,
             enabled: AtomicBool::new(true),
             shared: Mutex::default(),
             turns: Mutex::default(),
             cancels: Mutex::default(),
             me: me.clone(),
+            #[cfg(all(test, unix))]
+            test_machine: Mutex::default(),
         })
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn set_test_machine(&self, machine: load::Machine, external_ui: bool) {
+        *self.test_machine.locked() = Some((machine, external_ui));
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn age_attachment(&self, agent_id: &str, by: Duration) {
+        if let Some(attachment) = self.shared.locked().attachments.get_mut(agent_id) {
+            attachment.used = Instant::now().checked_sub(by).unwrap_or(attachment.used);
+        }
     }
 
     /// The helper's own requests, as a window's device view sends them.
@@ -272,6 +335,10 @@ impl SimulatorManager {
 
     pub fn host(&self) -> &Arc<dyn Host> {
         &self.host
+    }
+
+    pub(crate) fn steps(&self) -> tools::Steps {
+        self.steps
     }
 
     /// The person turned the simulator tools on or off in Settings; the app says so as it starts too.
@@ -440,11 +507,29 @@ impl SimulatorManager {
         self.shared.locked().booted.clone()
     }
 
-    pub(crate) fn held_by_others(&self, agent_id: &str) -> HashMap<String, Claim> {
+    pub(crate) fn is_expired_lease(&self, claim: &Claim, requester: &str) -> bool {
+        if claim.pid != std::process::id() || claim.agent_id == requester {
+            return false;
+        }
+        self.shared
+            .locked()
+            .attachments
+            .get(&claim.agent_id)
+            .is_some_and(|attachment| lapsed(attachment.used, LEASE))
+    }
+
+    pub(crate) fn all_held_by_others(&self, agent_id: &str) -> HashMap<String, Claim> {
         self.claims
             .all()
             .into_iter()
             .filter(|(_, claim)| !self.is_mine(claim, agent_id))
+            .collect()
+    }
+
+    pub(crate) fn held_by_others(&self, agent_id: &str) -> HashMap<String, Claim> {
+        self.all_held_by_others(agent_id)
+            .into_iter()
+            .filter(|(_, claim)| !self.is_expired_lease(claim, agent_id))
             .collect()
     }
 
@@ -455,11 +540,19 @@ impl SimulatorManager {
         project: &str,
         device: &Device,
     ) -> Result<(), String> {
-        self.claims
-            .claim(&device.udid, agent_id, project)
-            .map_err(|holder| tools::in_use(device, &holder))?;
+        if let Err(holder) = self.claims.claim(&device.udid, agent_id, project) {
+            if self.is_expired_lease(&holder, agent_id) {
+                self.release_for(&holder.agent_id, DetachReason::IdleLease);
+                self.claims
+                    .claim(&device.udid, agent_id, project)
+                    .map_err(|holder| tools::in_use(device, &holder))?;
+            } else {
+                return Err(tools::in_use(device, &holder));
+            }
+        }
         let previous = {
             let mut shared = self.shared.locked();
+            shared.detached.remove(agent_id);
             shared
                 .projects
                 .insert(project.to_owned(), device.udid.clone());
@@ -490,13 +583,64 @@ impl SimulatorManager {
         }
     }
 
-    /// Lets go of the agent's device, and tells the desk.
-    pub(crate) fn release(&self, agent_id: &str) -> Option<Device> {
-        let attachment = self.shared.locked().attachments.remove(agent_id)?;
+    /// Lets go of the agent's device, recording `reason` when dropped involuntarily, and tells the desk.
+    pub(crate) fn release_for(&self, agent_id: &str, reason: DetachReason) -> Option<Device> {
+        let attachment = {
+            let mut shared = self.shared.locked();
+            let attachment = shared.attachments.remove(agent_id)?;
+            if reason == DetachReason::Explicit {
+                shared.detached.remove(agent_id);
+            } else {
+                let idle_mins = (reason == DetachReason::IdleLease)
+                    .then(|| (attachment.used.elapsed().as_secs() / 60).max(LEASE.as_secs() / 60));
+                shared.detached.insert(
+                    agent_id.to_owned(),
+                    Detached {
+                        name: attachment.device.name.clone(),
+                        udid: attachment.device.udid.clone(),
+                        reason,
+                        idle_mins,
+                    },
+                );
+            }
+            attachment
+        };
         self.claims.release(&attachment.device.udid, agent_id);
         self.emit(tools::DETACHED_EVENT, json!({ "agentId": agent_id }));
         self.let_go(attachment.device.clone());
         Some(attachment.device)
+    }
+
+    /// Lets go of the agent's device, and tells the desk.
+    pub(crate) fn release(&self, agent_id: &str) -> Option<Device> {
+        self.release_for(agent_id, DetachReason::Explicit)
+    }
+
+    /// Why this agent's previous simulator was involuntarily detached, if any.
+    pub(crate) fn detach_reason_error(&self, agent_id: &str) -> Option<String> {
+        let detached = self.shared.locked().detached.get(agent_id)?.clone();
+        let device = format!("{} ({})", detached.name, detached.udid);
+        match detached.reason {
+            DetachReason::IdleLease => Some(format!(
+                "{device} was detached after {} min idle (reclaimed by another agent); call sim attach to reattach",
+                detached.idle_mins.unwrap_or(LEASE.as_secs() / 60)
+            )),
+            DetachReason::TurnEnded => Some(format!(
+                "{device} was detached when your previous turn ended; call sim attach to reattach"
+            )),
+            DetachReason::Asleep => Some(format!(
+                "{device} was detached while this chat was asleep; call sim attach to reattach"
+            )),
+            DetachReason::StoppedByPerson => Some(format!(
+                "{device} was stopped by the person; call sim attach to reattach"
+            )),
+            DetachReason::Explicit => None,
+        }
+    }
+
+    pub(crate) fn no_attachment_error(&self, agent_id: &str) -> String {
+        self.detach_reason_error(agent_id)
+            .unwrap_or_else(|| "no simulator is attached; call sim attach first".into())
     }
 
     /// The agent's turn ended, so the device it attached is free for another agent. It keeps
@@ -504,7 +648,14 @@ impl SimulatorManager {
     pub fn end_turn(&self, agent_id: &str) {
         self.cancel(agent_id);
         self.leave_line(agent_id);
-        self.release(agent_id);
+        self.release_for(agent_id, DetachReason::TurnEnded);
+    }
+
+    /// The agent went to sleep, so the device it attached is free for another agent.
+    pub fn sleep_agent(&self, agent_id: &str) {
+        self.cancel(agent_id);
+        self.leave_line(agent_id);
+        self.release_for(agent_id, DetachReason::Asleep);
     }
 
     /// The agent is gone: it stopped, crashed or was closed.
@@ -512,6 +663,7 @@ impl SimulatorManager {
         self.cancel(agent_id);
         self.release(agent_id);
         let mut shared = self.shared.locked();
+        shared.detached.remove(agent_id);
         shared.desk.remove(agent_id);
         shared.offered.remove(agent_id);
         shared.line.leave(agent_id);
@@ -528,7 +680,7 @@ impl SimulatorManager {
             return;
         };
         sikemux_base::runtime::spawn(async move {
-            if stop_logs {
+            if stop_logs && !manager.is_held(&udid) {
                 let _ = manager.request("stopLogs", json!({ "udid": udid })).await;
             }
             tokio::time::sleep(SHUTDOWN_GRACE).await;
@@ -537,6 +689,15 @@ impl SimulatorManager {
                 manager.shared.locked().booted.remove(&udid);
             }
         });
+    }
+
+    fn is_held(&self, udid: &str) -> bool {
+        self.shared
+            .locked()
+            .attachments
+            .values()
+            .any(|attachment| attachment.device.udid == udid)
+            || self.claims.holder(udid).is_some()
     }
 
     /// Sikemux booted the device and no agent anywhere holds it now.
@@ -625,6 +786,7 @@ impl SimulatorManager {
             }
             let device = Device {
                 udid: held.udid,
+                serial: None,
                 name: held.name,
                 os: held.os,
                 booted: true,
@@ -703,6 +865,109 @@ impl SimulatorManager {
         self.shared.locked().booted.insert(udid.to_owned());
     }
 
+    pub(crate) fn forget_booted(&self, udid: &str) {
+        self.shared.locked().booted.remove(udid);
+    }
+
+    fn machine_and_external_ui(&self) -> (load::Machine, bool, bool) {
+        #[cfg(all(test, unix))]
+        if let Some((machine, external_ui)) = *self.test_machine.locked() {
+            return (machine, external_ui, false);
+        }
+        (
+            load::Machine::now(),
+            load::external_simulator_ui_running(),
+            self.helper.is_none(),
+        )
+    }
+
+    /// Picks one idle booted simulator that can be shut down immediately to free a slot for
+    /// `target_udid`: first the calling agent's own previous device when switching, then an
+    /// unheld simulator Sikemux booted, then an orphaned unheld simulator when Simulator.app
+    /// / DeviceHub is not running. Returns `(device, held_by_caller)`.
+    pub(crate) fn reclaim_candidate(
+        &self,
+        agent_id: &str,
+        target_udid: Option<&str>,
+        devices: &[Device],
+        skip: &HashSet<String>,
+    ) -> Option<(Device, bool)> {
+        let (_, external_ui, _) = self.machine_and_external_ui();
+        let claims = self.claims.all();
+        let shared = self.shared.locked();
+        let eligible = |device: &&Device| {
+            device.booted
+                && !device.busy
+                && !android::is_phone(&device.udid)
+                && target_udid != Some(device.udid.as_str())
+                && !skip.contains(&device.udid)
+        };
+        if let Some(mine) = devices.iter().filter(eligible).find(|device| {
+            claims
+                .get(&device.udid)
+                .is_some_and(|claim| self.is_mine(claim, agent_id))
+                && (shared.booted.contains(&device.udid) || !external_ui)
+        }) {
+            return Some((mine.clone(), true));
+        }
+        let unheld = |device: &&Device| eligible(device) && !claims.contains_key(&device.udid);
+        let on_desk = |udid: &str| shared.desk.values().any(|shown| shown == udid);
+        if let Some(ours) = devices
+            .iter()
+            .filter(unheld)
+            .filter(|device| shared.booted.contains(&device.udid))
+            .min_by_key(|device| on_desk(&device.udid))
+        {
+            return Some((ours.clone(), false));
+        }
+        if !external_ui {
+            if let Some(orphan) = devices
+                .iter()
+                .filter(unheld)
+                .min_by_key(|device| on_desk(&device.udid))
+            {
+                return Some((orphan.clone(), false));
+            }
+        }
+        None
+    }
+
+    fn describe_slots(
+        &self,
+        agent_id: &str,
+        devices: &[Device],
+        running: &HashSet<String>,
+        claims: &HashMap<String, Claim>,
+        shared: &Shared,
+    ) -> Vec<String> {
+        let mut items: Vec<String> = running
+            .iter()
+            .map(|udid| {
+                if let Some(who) = udid.strip_prefix("reserved-by-") {
+                    return format!("slot reserved by {who}");
+                }
+                let device = devices.iter().find(|device| &device.udid == udid);
+                let name = device.map_or(udid.as_str(), |device| device.name.as_str());
+                let status = if let Some(claim) = claims.get(udid) {
+                    if self.is_mine(claim, agent_id) {
+                        "attached to you".to_owned()
+                    } else {
+                        format!("held by {} in {}", claim.agent_id, claim.project_name())
+                    }
+                } else if shared.starting.contains(udid) || device.is_some_and(|d| d.busy) {
+                    "starting".to_owned()
+                } else if shared.booted.contains(udid) {
+                    "unattached".to_owned()
+                } else {
+                    "booted outside Sikemux, unattached".to_owned()
+                };
+                format!("{name} ({status})")
+            })
+            .collect();
+        items.sort();
+        items
+    }
+
     /// Whether the agent may start a simulator now, `cold` for one never booted: it
     /// must be first in line, and the Mac must have room beside every simulator
     /// running or reserved, whoever started it. A yes reserves the room until the
@@ -713,23 +978,28 @@ impl SimulatorManager {
         agent_id: &str,
         devices: &[Device],
         cold: bool,
+        target_udid: Option<&str>,
     ) -> Result<Starting<'_>, Queued> {
-        let mut running = load::running();
+        let (machine, _, scan_host) = self.machine_and_external_ui();
+        let mut running = if scan_host {
+            load::running()
+        } else {
+            HashSet::new()
+        };
         running.extend(
             devices
                 .iter()
-                .filter(|device| device.booted || device.busy)
+                .filter(|device| (device.booted || device.busy) && !android::is_phone(&device.udid))
                 .map(|device| device.udid.clone()),
         );
         let (place, joined) = self.take_place(agent_id);
-        if joined.elapsed() >= MOST_WAIT {
-            self.leave_line(agent_id);
-            return Err(Queued::TooLong);
-        }
-        let machine = load::Machine::now();
         let mut shared = self.shared.locked();
         running.extend(shared.starting.iter().cloned());
-        let starting = devices.iter().filter(|device| device.busy).count() + shared.starting.len();
+        let starting = devices
+            .iter()
+            .filter(|device| device.busy && !android::is_phone(&device.udid))
+            .count()
+            + shared.starting.len();
         let limit = machine.limit(running.len());
         let wait = load::room(running.len(), starting, cold, limit).err();
         if place == 0 && wait.is_none() {
@@ -744,10 +1014,43 @@ impl SimulatorManager {
         if matches!(wait, Some(load::Wait::Full { .. })) {
             self.expire_leases(agent_id);
         }
+        let claims = self.claims.all();
+        let slots = {
+            let shared = self.shared.locked();
+            self.describe_slots(agent_id, devices, &running, &claims, &shared)
+        };
+        if joined.elapsed() >= MOST_WAIT {
+            self.leave_line(agent_id);
+            return Err(Queued::TooLong {
+                wait,
+                machine,
+                slots,
+            });
+        }
+        let hard_full = running.len() >= machine.hard_limit(running.len());
+        let any_held = running.iter().any(|udid| claims.contains_key(udid));
+        let reclaimable = self
+            .reclaim_candidate(agent_id, target_udid, devices, &HashSet::new())
+            .is_some();
+        if place == 0
+            && matches!(wait, Some(load::Wait::Full { .. }))
+            && hard_full
+            && starting == 0
+            && !any_held
+            && !reclaimable
+        {
+            self.leave_line(agent_id);
+            return Err(Queued::Blocked {
+                wait,
+                machine,
+                slots,
+            });
+        }
         Err(Queued::Waiting {
             place,
             wait,
             machine,
+            slots,
         })
     }
 
@@ -793,7 +1096,7 @@ impl SimulatorManager {
     pub fn stop(&self, agent_id: &str) {
         self.cancel(agent_id);
         self.leave_line(agent_id);
-        let Some(device) = self.release(agent_id) else {
+        let Some(device) = self.release_for(agent_id, DetachReason::StoppedByPerson) else {
             return;
         };
         let Some(manager) = self.me.upgrade().filter(|_| self.helper.is_none()) else {
@@ -811,7 +1114,7 @@ impl SimulatorManager {
     }
 
     /// Lets go of the devices of agents other than `waiting` that have not used them for a while.
-    fn expire_leases(&self, waiting: &str) {
+    pub(crate) fn expire_leases(&self, waiting: &str) {
         let expired: Vec<String> = self
             .shared
             .locked()
@@ -823,7 +1126,7 @@ impl SimulatorManager {
             .map(|(agent_id, _)| agent_id.clone())
             .collect();
         for agent_id in expired {
-            self.release(&agent_id);
+            self.release_for(&agent_id, DetachReason::IdleLease);
         }
     }
 
@@ -931,8 +1234,18 @@ pub(crate) enum Queued {
         place: usize,
         wait: Option<load::Wait>,
         machine: load::Machine,
+        slots: Vec<String>,
     },
-    TooLong,
+    TooLong {
+        wait: Option<load::Wait>,
+        machine: load::Machine,
+        slots: Vec<String>,
+    },
+    Blocked {
+        wait: Option<load::Wait>,
+        machine: load::Machine,
+        slots: Vec<String>,
+    },
 }
 
 /// Room reserved for one simulator to start, held until it has booted.
@@ -1103,7 +1416,7 @@ impl SimulatorManager {
     }
 
     /// What setting up the Android Emulator would download here, or nothing when it is set up.
-    pub async fn android_plan(&self) -> SimResult<Option<android::install::Plan>> {
+    async fn android_plan(&self) -> SimResult<Option<android::install::Plan>> {
         let data_dir = self.host.data_dir();
         let root = android::sdk::root(data_dir.as_deref())
             .or_else(|| {
@@ -1118,7 +1431,7 @@ impl SimulatorManager {
     }
 
     /// What Settings shows about Android: the SDK in use, its emulator's version and the
-    /// virtual devices, or what setting it up would download.
+    /// virtual devices, and whether it is still to be set up.
     pub async fn android_info(&self) -> Value {
         let root = self.android.sdk();
         let (emulator, devices) = tokio::task::spawn_blocking({
@@ -1139,15 +1452,7 @@ impl SimulatorManager {
         })
         .await
         .unwrap_or_default();
-        let offer = match root.is_none() || emulator.is_none() || devices.is_empty() {
-            true => self
-                .android_plan()
-                .await
-                .ok()
-                .flatten()
-                .map(|plan| plan.size()),
-            false => None,
-        };
+        let offer = root.is_none() || emulator.is_none() || devices.is_empty();
         json!({ "sdk": root, "emulator": emulator, "devices": devices, "offer": offer })
     }
 

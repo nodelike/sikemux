@@ -5,8 +5,9 @@
 #   ssh sikemux-deploy@citadel publish-update < update.tar.gz     publishes a phone update
 #   ssh sikemux-deploy@citadel promote-update <update id>         offers an update on stable too
 #   ssh sikemux-deploy@citadel withdraw-update <update id>        stops offering an update
-#   ssh sikemux-deploy@citadel roll-back-update <update id> < directive.json
-#                                                                 rolls phones back from an update
+#   ssh sikemux-deploy@citadel team-audience <staff|nightly|everyone>
+#                                                                 sets who Team is open to
+#   ssh sikemux-deploy@citadel team-vaults <shut|open>            sets whether orgs' vaults are open
 set -euo pipefail
 # shellcheck source=lib.sh
 . "$(dirname "$0")/lib.sh"
@@ -17,7 +18,6 @@ UPDATES="$ROOT/updates"
 KEEP=5
 MAX_BYTES=$((200 * 1024 * 1024))
 MAX_UPDATE_BYTES=$((100 * 1024 * 1024))
-MAX_DIRECTIVE_BYTES=$((16 * 1024))
 HEALTH=http://127.0.0.1:4000/v1/health
 export DATABASE_URL="$SIKEMUX_DATABASE_URL"
 
@@ -32,7 +32,8 @@ usage() {
          ssh sikemux-deploy@citadel publish-update < update.tar.gz
          ssh sikemux-deploy@citadel promote-update <update id>
          ssh sikemux-deploy@citadel withdraw-update <update id>
-         ssh sikemux-deploy@citadel roll-back-update <update id> < directive.json"
+         ssh sikemux-deploy@citadel team-audience <staff|nightly|everyone>
+         ssh sikemux-deploy@citadel team-vaults <shut|open>"
 }
 
 api() {
@@ -73,13 +74,19 @@ publish_update() {
     fail "the update holds something other than files and folders"
 
   say "publishing the update"
+  if [ -r /etc/sikemux/updates-r2.env ]; then
+    set -a
+    # shellcheck disable=SC1091
+    . /etc/sikemux/updates-r2.env
+    set +a
+  fi
   api publish-update "$incoming/bundle" "$UPDATES/assets" || fail "the update was refused"
   say "the update is published"
   exit 0
 }
 
-# Runs one update command under the deploy lock: what it is doing, what is true after, and the command.
-update_command() {
+# Runs one command under the deploy lock: what it is doing, what is true after, and the command.
+locked_command() {
   local doing="$1" done="$2"
   shift 2
 
@@ -92,24 +99,6 @@ update_command() {
   exit 0
 }
 
-roll_back_update() {
-  local id="$1"
-
-  exec 9>"$ROOT/deploy.lock"
-  flock 9
-
-  incoming="$(mktemp "$UPDATES/.directive.XXXXXX")"
-  trap 'rm -f "$incoming"' EXIT
-  head -c "$((MAX_DIRECTIVE_BYTES + 1))" >"$incoming"
-  [ "$(stat -c %s "$incoming")" -le "$MAX_DIRECTIVE_BYTES" ] ||
-    fail "the directive is larger than $((MAX_DIRECTIVE_BYTES / 1024)) KB"
-
-  say "rolling phones back from $id"
-  api roll-back-update "$id" "$incoming" || fail "rolling back $id was refused"
-  say "phones are told to roll back from $id"
-  exit 0
-}
-
 read -r -a words <<<"${SSH_ORIGINAL_COMMAND:-}"
 case "${words[0]:-}" in
   publish-update)
@@ -118,15 +107,19 @@ case "${words[0]:-}" in
     ;;
   promote-update)
     [ "${#words[@]}" -eq 2 ] || usage
-    update_command "promoting ${words[1]} to stable" "${words[1]} is on stable" promote-update "${words[1]}"
+    locked_command "promoting ${words[1]} to stable" "${words[1]} is on stable" promote-update "${words[1]}"
     ;;
   withdraw-update)
     [ "${#words[@]}" -eq 2 ] || usage
-    update_command "withdrawing ${words[1]}" "${words[1]} is withdrawn" withdraw-update "${words[1]}"
+    locked_command "withdrawing ${words[1]}" "${words[1]} is withdrawn" withdraw-update "${words[1]}"
     ;;
-  roll-back-update)
+  team-audience)
     [ "${#words[@]}" -eq 2 ] || usage
-    roll_back_update "${words[1]}"
+    locked_command "opening Team to ${words[1]}" "Team is open to ${words[1]}" team-audience "${words[1]}"
+    ;;
+  team-vaults)
+    [ "${#words[@]}" -eq 2 ] || usage
+    locked_command "setting orgs' vaults ${words[1]}" "orgs' vaults are ${words[1]}" team-vaults "${words[1]}"
     ;;
 esac
 

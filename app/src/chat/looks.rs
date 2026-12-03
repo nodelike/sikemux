@@ -1,6 +1,50 @@
 //! How a chat's rows look: its markdown styles at the chat's text size, and the theme's tints.
 
+use std::collections::{HashMap, HashSet, VecDeque};
+
 use super::*;
+
+const MAX_CHAT_PICTURES: usize = 64;
+
+#[derive(Default)]
+pub(super) struct PictureCache {
+    entries: HashMap<SharedString, Option<Picture>>,
+    order: VecDeque<SharedString>,
+    loading: HashSet<SharedString>,
+}
+
+impl PictureCache {
+    pub(super) fn get(&mut self, id: &SharedString) -> Option<Option<Picture>> {
+        let value = self.entries.get(id)?.clone();
+        self.order.retain(|kept| kept != id);
+        self.order.push_back(id.clone());
+        Some(value)
+    }
+
+    pub(super) fn start_loading(&mut self, id: SharedString) -> bool {
+        self.loading.insert(id)
+    }
+
+    pub(super) fn insert(&mut self, id: SharedString, value: Option<Picture>) {
+        self.loading.remove(&id);
+        self.order.retain(|kept| kept != &id);
+        while self.entries.len() >= MAX_CHAT_PICTURES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(id.clone());
+        self.entries.insert(id, value);
+    }
+
+    pub(super) fn retain_rows(&mut self, held: &HashSet<&str>) {
+        let keep = |id: &SharedString| id.split(':').next().is_some_and(|row| held.contains(row));
+        self.entries.retain(|id, _| keep(id));
+        self.order.retain(|id| keep(id));
+        self.loading.retain(|id| keep(id));
+    }
+}
 
 /// How the chat's markdown looks: an answer, a thought, and what the person wrote.
 pub(super) struct Looks {
@@ -26,8 +70,8 @@ pub(super) struct Looks {
     pub(super) tints: Tints,
     pub(super) bench: WeakEntity<Workbench>,
     pub(super) agent: String,
-    /// The pictures in the chat's replies, read from their bytes once, by part.
-    pub(super) pictures: RefCell<HashMap<SharedString, Option<Picture>>>,
+    /// The pictures in the chat's replies, decoded once off the UI thread, bounded by LRU.
+    pub(super) pictures: Rc<RefCell<PictureCache>>,
     /// What the chat's host holds of the names its messages write.
     pub(super) files: Rc<RefCell<files::Files>>,
 }
@@ -42,10 +86,9 @@ pub(super) struct Styles {
 impl Looks {
     /// The agent's mark as the rail draws it, its face when it wears one, else its CLI's.
     pub(super) fn mark_of(&self, agent: &str, cli: &str, size: f32, cx: &App) -> AnyElement {
-        let row = (self.bench.upgrade()).and_then(|bench| bench.read(cx).agent_by_id(agent));
-        match row {
-            Some(row) => row.mark(size, cx),
-            None => ui::mark(cli, size),
+        match self.bench.upgrade() {
+            Some(bench) => bench.read(cx).agent_mark(agent, cli, size, cx),
+            None => ui::mark(cli, size, cx),
         }
     }
 
@@ -80,8 +123,9 @@ pub(super) struct Tints {
     pub(super) deleted_mark: Hsla,
     pub(super) spine: Hsla,
     pub(super) tick: Hsla,
-    /// The ground under a diff or what a command printed, and the printed text.
+    /// The ground and border under a diff or what a command printed, and the printed text.
     pub(super) sunken: Hsla,
+    pub(super) well_border: Hsla,
     pub(super) printed: Hsla,
     /// A diff's changed text and line numbers, and the numbers of the lines around them.
     pub(super) added_ink: Hsla,
@@ -125,6 +169,7 @@ impl Tints {
             spine: t.tree_spine,
             tick: t.tree_tick,
             sunken: t.surface_sunken,
+            well_border: t.border,
             printed: t.text_secondary,
             added_ink: theme::mix(t.git_added, t.text_primary, 0.22),
             deleted_ink: theme::mix(t.git_deleted, t.text_primary, 0.25),
@@ -194,10 +239,7 @@ impl Looks {
             },
             found_current: t.accent,
             table_head: t.surface_hover,
-            table_ground: Hsla {
-                a: 0.72,
-                ..t.line_soft
-            },
+            table_ground: crate::see_through::table_ground(t),
             card: crate::reading::code_card(t),
             code: Some(code_colours(reader.clone())),
             fences: Some(schema::fences(
@@ -248,8 +290,12 @@ impl Looks {
                 }
             })),
             image: Some(Rc::new({
-                let (bench, quiet) = (bench.clone(), t.text_tertiary);
-                move |src: &str, _: &str, _: &mut Window, cx: &mut App| {
+                let (bench, quiet, dark) = (bench.clone(), t.text_tertiary, t.dark);
+                move |pic: &gpui_transcript::Picture, _: &mut Window, cx: &mut App| {
+                    let src = match dark {
+                        true => pic.dark.as_deref().unwrap_or(pic.src.as_ref()),
+                        false => pic.light.as_deref().unwrap_or(pic.src.as_ref()),
+                    };
                     content::image(src, &bench, &asks, quiet, cx)
                 }
             })),
@@ -281,13 +327,16 @@ impl Looks {
             designed,
             scale,
             line: Hsla { a: 0.8, ..t.line },
-            bubble: theme::over(
-                Hsla {
-                    a: 0.1,
-                    ..theme::mix(t.accent, t.text_primary, 0.25)
-                },
-                t.surface_sunken,
-            ),
+            bubble: Hsla {
+                a: t.surface_composer.a,
+                ..theme::over(
+                    Hsla {
+                        a: 0.1,
+                        ..theme::mix(t.accent, t.text_primary, 0.25)
+                    },
+                    t.surface,
+                )
+            },
             asked: t.surface_composer,
             quiet: t.text_tertiary,
             faint: t.text_disabled,
@@ -304,7 +353,7 @@ impl Looks {
             tints: Tints::new(t),
             bench,
             agent,
-            pictures: RefCell::default(),
+            pictures: Rc::default(),
             files,
         }
     }

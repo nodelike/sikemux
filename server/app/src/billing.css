@@ -1,0 +1,423 @@
+.staff-only {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.staff-only > svg {
+  flex: none;
+}
+
+.price-cols {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 40px;
+}
+
+.plan-col h2 {
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  line-height: 1.2;
+}
+
+.plan-price {
+  margin: 4px 0 16px;
+  color: var(--two);
+  font-size: 13.5px;
+}
+
+.plan-price strong {
+  color: var(--ink);
+  font-size: 20px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.plan-plus {
+  margin: -6px 0 8px;
+  color: var(--meta);
+  font-size: var(--t2);
+}
+
+.plan-feats li {
+  display: flex;
+  gap: 11px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 13.5px;
+  line-height: 1.45;
+}
+
+.plan-feats svg,
+.price-leg svg {
+  flex: none;
+  margin-top: 3px;
+}
+
+.built svg {
+  color: var(--ok);
+}
+
+.partly svg {
+  color: var(--warn);
+}
+
+.no svg {
+  color: var(--meta);
+}
+
+.plan-feats .no span {
+  color: var(--two);
+}
+
+.plan-foot {
+  margin-top: 10px;
+  color: var(--meta);
+  font-size: var(--t2);
+}
+
+.price-leg {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 22px;
+  margin-top: 16px;
+  font-size: 12.5px;
+  color: var(--two);
+}
+
+.price-leg span {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.price-leg svg {
+  margin-top: 0;
+}
+
+.dlg-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dlg-field > span {
+  font-size: var(--t2);
+  font-weight: 500;
+  color: var(--ink);
+}
+
+@media (max-width: 860px) {
+  .price-cols {
+    grid-template-columns: 1fr;
+    gap: 28px;
+  }
+}
+
+.bill-hero {
+  padding: 6px 0 10px;
+}
+
+.bill-hero h2 {
+  font-size: 38px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  line-height: 1.15;
+  text-wrap: balance;
+}
+
+.bill-hero.bad h2 {
+  color: var(--bad-ink);
+}
+
+.bill-hero > p {
+  margin-top: 10px;
+  font-size: 15px;
+  line-height: 1.55;
+  color: var(--two);
+  max-width: 560px;
+  text-wrap: pretty;
+}
+
+.bill-hero > .why {
+  margin-top: 14px;
+  max-width: 560px;
+}
+
+.bill-buy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 18px;
+  margin-top: 22px;
+}
+
+.bill-buy .btn {
+  height: 38px;
+  padding: 0 16px;
+  font-size: 14px;
+}
+
+.bill-price-note b {
+  display: block;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.bill-price-note small {
+  display: block;
+  font-size: 12.5px;
+  color: var(--two);
+}
+
+.bill-cols {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 64px;
+  align-items: start;
+}
+
+.bill-side {
+  display: flex;
+  flex-direction: column;
+  gap: 34px;
+  min-width: 0;
+}
+
+.bill-adds li {
+  display: flex;
+  gap: 14px;
+  padding: 13px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 14px;
+  align-items: flex-start;
+}
+
+.bill-adds svg {
+  color: var(--acc);
+  margin-top: 2px;
+  flex: none;
+}
+
+.bill-adds small {
+  display: block;
+  color: var(--two);
+  font-size: 12.5px;
+  margin-top: 2px;
+}
+
+.bill-bad {
+  color: var(--bad-ink);
+}
+
+.bill-amt {
+  color: var(--ink);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.bill-ph-amt {
+  display: none;
+}
+
+.bill-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.bill-step button {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--r);
+  background: var(--on);
+  font-size: 16px;
+  line-height: 1;
+  color: var(--ink);
+}
+
+.bill-step button:hover:not(:disabled) {
+  background: var(--raise2);
+}
+
+.bill-step button:disabled {
+  opacity: 0.35;
+}
+
+.bill-step input {
+  width: 38px;
+  height: 28px;
+  border: 0;
+  background: none;
+  color: var(--lit);
+  font-weight: 600;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.bill-step.large {
+  gap: 10px;
+}
+
+.bill-step.large button {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  font-size: 19px;
+}
+
+.bill-step.large input {
+  width: 56px;
+  height: 36px;
+  font-size: 34px;
+  letter-spacing: -0.03em;
+}
+
+@media (max-width: 860px) {
+  .bill-hero h2 {
+    font-size: 28px;
+  }
+
+  .bill-buy {
+    gap: 14px;
+  }
+
+  .bill-buy .btn {
+    width: 100%;
+    height: 44px;
+  }
+
+  .bill-cols {
+    grid-template-columns: 1fr;
+    gap: 32px;
+  }
+
+  .bill-ph-amt {
+    display: inline;
+    margin-right: 10px;
+  }
+}
+
+.bill-card-fig {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.bill-card-fig svg {
+  color: var(--two);
+}
+
+.bill-card-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.seat-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.seat-dots {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.seat-inv,
+.seat-free {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+
+.seat-inv {
+  background: var(--acc-bg);
+  color: var(--acc);
+}
+
+.seat-free {
+  box-shadow: inset 0 0 0 1.5px var(--line2);
+}
+
+.seat-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 22px;
+  font-size: var(--t);
+  color: var(--two);
+}
+
+.seat-counts b {
+  color: var(--ink);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.seat-save {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 18px;
+  border-radius: 12px;
+  background: var(--acc-bg);
+}
+
+.seat-save > span {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--t);
+}
+
+.step-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.soft {
+  color: var(--two);
+  font-size: var(--t2);
+}
+
+.amount {
+  color: var(--lit);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.save {
+  margin-left: 6px;
+  color: var(--ok-ink);
+  font-style: normal;
+  font-size: var(--t3);
+}
+
+@media (max-width: 860px) {
+  .seat-save {
+    flex-wrap: wrap;
+  }
+
+  .seat-save > span {
+    flex-basis: 100%;
+  }
+
+  .seat-save .btn {
+    flex: 1;
+  }
+
+  .shed-boxes .row.wrap > .end {
+    grid-column: 2 / -1;
+    justify-content: space-between;
+    margin-top: 8px;
+  }
+}

@@ -4,7 +4,7 @@
 //! Scripts and pictures go through the page's DevTools methods, which await a script's promise,
 //! run it in a world of its own and picture any part of the page.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::Engine;
 use serde_json::{json, Value};
@@ -15,7 +15,7 @@ use windows::core::{Interface, HSTRING};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
 
 use super::{devtools, Page};
-use crate::BrowserShortcut;
+use crate::{BrowserShortcut, TabEvents};
 
 /// The world the agents' helpers run in: it shares the page's DOM but none of its
 /// JavaScript, so the page cannot tamper with what runs there.
@@ -41,8 +41,9 @@ pub(super) fn listen_for_shortcuts(
     page: &Page,
     agent_id: &str,
     tab_id: &str,
+    events: Arc<dyn TabEvents>,
 ) -> Result<(), String> {
-    let (agent_id, tab_id) = (agent_id.to_owned(), tab_id.to_owned());
+    let (owner_agent_id, tab_id) = (agent_id.to_owned(), tab_id.to_owned());
     let mut token = 0;
     // SAFETY: registers a handler on the live controller, on the window's thread.
     unsafe {
@@ -63,8 +64,11 @@ pub(super) fn listen_for_shortcuts(
                 };
                 if let Some(send) = SHORTCUT.get() {
                     args.SetHandled(true)?;
+                    let agent_id = events
+                        .display_desk()
+                        .unwrap_or_else(|| owner_agent_id.clone());
                     send(BrowserShortcut {
-                        agent_id: agent_id.clone(),
+                        agent_id,
                         tab_id: tab_id.clone(),
                         ..shortcut
                     });
@@ -119,6 +123,31 @@ fn chord_of(key: u32) -> Option<BrowserShortcut> {
     })
 }
 
+type EvalDone = Box<dyn FnOnce(Result<String, String>) + Send>;
+type EvalSlot = Arc<Mutex<Option<EvalDone>>>;
+
+#[derive(Default)]
+pub(crate) struct PendingEvals(Mutex<Vec<EvalSlot>>);
+
+impl PendingEvals {
+    fn register(&self, done: EvalDone) -> EvalSlot {
+        let slot = Arc::new(Mutex::new(Some(done)));
+        let mut list = self.0.locked();
+        list.retain(|entry| entry.locked().is_some());
+        list.push(Arc::clone(&slot));
+        slot
+    }
+
+    pub(crate) fn abort(&self, reason: &str) {
+        let entries = std::mem::take(&mut *self.0.locked());
+        for slot in entries {
+            if let Some(done) = slot.locked().take() {
+                done(Err(reason.to_owned()));
+            }
+        }
+    }
+}
+
 /// Runs `body` as the body of an async function in the page, awaiting any promise it
 /// returns. The body must return a string.
 pub fn call_async(
@@ -127,6 +156,12 @@ pub fn call_async(
     world: World,
     done: Box<dyn FnOnce(Result<String, String>) + Send>,
 ) {
+    let slot = page.pending_evals.register(done);
+    let done: EvalDone = Box::new(move |result| {
+        if let Some(finish) = slot.locked().take() {
+            finish(result);
+        }
+    });
     let expression = format!("(async () => {{\n{body}\n}})()");
     match world {
         World::Page => evaluate(page, expression, None, done),
@@ -196,19 +231,32 @@ fn helper_world(page: &Page, then: impl FnOnce(Result<i64, String>) + 'static) {
             return then(Ok(context));
         }
         let helper = page_now.helper.clone();
+        let page_inject = page_now.clone();
         devtools(
             &page_now,
             "Page.createIsolatedWorld",
             &json!({ "frameId": frame, "worldName": HELPER_WORLD }),
-            move |world| {
-                then(world.and_then(|world| {
-                    let context = world
-                        .get("executionContextId")
-                        .and_then(Value::as_i64)
-                        .ok_or("the page gave the helpers no world")?;
-                    *helper.locked() = Some((document, context));
-                    Ok(context)
-                }))
+            move |world| match world.and_then(|world| {
+                world
+                    .get("executionContextId")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| "the page gave the helpers no world".to_owned())
+            }) {
+                Ok(context) => {
+                    devtools(
+                        &page_inject,
+                        "Runtime.evaluate",
+                        &json!({
+                            "expression": crate::PAGE_SCRIPT,
+                            "contextId": context,
+                        }),
+                        move |_| {
+                            *helper.locked() = Some((document, context));
+                            then(Ok(context));
+                        },
+                    );
+                }
+                Err(why) => then(Err(why)),
             },
         );
     });
@@ -261,6 +309,59 @@ pub fn full_page_jpeg(
             move |picture| done(picture.and_then(decoded)),
         );
     });
+}
+
+pub fn snapshot_png(
+    page: &Page,
+    full_page: bool,
+    height: f64,
+    most: f64,
+    done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>,
+) {
+    if !full_page {
+        devtools(
+            page,
+            "Page.captureScreenshot",
+            &json!({ "format": "png" }),
+            move |picture| done(picture.and_then(decoded)),
+        );
+        return;
+    }
+    let page_now = page.clone();
+    devtools(page, "Page.getLayoutMetrics", &json!({}), move |metrics| {
+        let width = match metrics {
+            Ok(metrics) => metrics
+                .pointer("/cssLayoutViewport/clientWidth")
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0),
+            Err(why) => return done(Err(why)),
+        };
+        let params = json!({
+            "format": "png",
+            "captureBeyondViewport": true,
+            "clip": { "x": 0, "y": 0, "width": width, "height": height.min(most), "scale": 1 },
+        });
+        devtools(
+            &page_now,
+            "Page.captureScreenshot",
+            &params,
+            move |picture| done(picture.and_then(decoded)),
+        );
+    });
+}
+
+pub fn export_pdf(
+    page: &Page,
+    _height: f64,
+    _most: f64,
+    done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>,
+) {
+    devtools(
+        page,
+        "Page.printToPDF",
+        &json!({ "printBackground": true }),
+        move |pdf| done(pdf.and_then(decoded)),
+    );
 }
 
 fn decoded(picture: Value) -> Result<Vec<u8>, String> {

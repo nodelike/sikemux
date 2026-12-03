@@ -89,6 +89,11 @@ enum ChatWords {
                 : retrying.attempt.map { String(localized: "Retrying, attempt \($0)") } ?? String(localized: "Retrying")
             return Doing(verb, retrying.reason)
         case .call(let call): return doing(call.row)
+        case .subagent(let subagent):
+            let count = subagent.count ?? 1
+            return count > 1
+                ? Doing(String(localized: "Waiting for \(count) subagents"))
+                : Doing(String(localized: "Waiting for"), subagent.name)
         case .thinking: return Doing(String(localized: "Thinking"))
         case .starting: return Doing(String(localized: "Starting agent"))
         case .connecting: return Doing(String(localized: "Connecting to agent session"))

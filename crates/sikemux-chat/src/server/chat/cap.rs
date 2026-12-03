@@ -28,22 +28,60 @@ pub const LONGEST_OPEN: usize = 300;
 /// What is open takes at most this much of the keep-list, so the person's words always keep
 /// the rest, however many workers are blocked.
 const OPEN_SHARE: usize = 3_000;
+/// Active rules and policy notes keep at most this much of the keep-list.
+const RULES_SHARE: usize = 2_500;
 /// A compaction Claude never answered stops holding the chat awake after this.
 const COMPACTING_MS: u64 = 10 * 60_000;
 /// Claude Code keeps the prompt cache an hour; idle this long, a compaction still reads it warm.
 const IDLE_COMPACT_MS: u64 = 50 * 60_000;
+const SLEEP_COMPACT_MS: u64 = 40 * 60_000;
 const CACHE_MS: u64 = 60 * 60_000;
+/// Gemini implicit prompt cache expires near 5 minutes; compact at 4 minutes while still warm.
+const ANTIGRAVITY_IDLE_COMPACT_MS: u64 = 4 * 60_000;
+const ANTIGRAVITY_SLEEP_COMPACT_MS: u64 = 3 * 60_000;
+const ANTIGRAVITY_CACHE_MS: u64 = 5 * 60_000;
+const ANTIGRAVITY_IDLE_COMPACT_TOKENS: u64 = 100_000;
+
+/// Providers whose calls the core does not see drop an idle cache as early as this.
+const UNSEEN_CACHE_MS: u64 = 5 * 60_000;
+
+fn debug_cache_ms() -> Option<u64> {
+    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        cfg!(debug_assertions)
+            .then(|| std::env::var("SIKEMUX_CACHE_MS").ok()?.parse().ok())
+            .flatten()
+    })
+}
 
 /// How long the prompt cache lives: an hour, or in a debug build whatever `SIKEMUX_CACHE_MS`
 /// says, so a throwaway core can watch a cache expire in a minute.
 fn cache_ms() -> u64 {
-    static LIFE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *LIFE.get_or_init(|| {
-        cfg!(debug_assertions)
-            .then(|| std::env::var("SIKEMUX_CACHE_MS").ok()?.parse().ok())
-            .flatten()
-            .unwrap_or(CACHE_MS)
-    })
+    debug_cache_ms().unwrap_or(CACHE_MS)
+}
+
+fn cache_ms_for(provider: &str) -> Option<u64> {
+    match provider {
+        "claude" => Some(cache_ms()),
+        "antigravity" => Some(debug_cache_ms().unwrap_or(ANTIGRAVITY_CACHE_MS)),
+        _ => None,
+    }
+}
+
+fn idle_compact_ms_for(provider: &str) -> Option<u64> {
+    match provider {
+        "claude" => Some(IDLE_COMPACT_MS),
+        "antigravity" => Some(ANTIGRAVITY_IDLE_COMPACT_MS),
+        _ => None,
+    }
+}
+
+fn sleep_compact_ms_for(provider: &str) -> Option<u64> {
+    match provider {
+        "claude" => Some(SLEEP_COMPACT_MS),
+        "antigravity" => Some(ANTIGRAVITY_SLEEP_COMPACT_MS),
+        _ => None,
+    }
 }
 /// Below this a cold start costs a chief less than a compaction would save.
 const IDLE_COMPACT_CHIEF_TOKENS: u64 = 100_000;
@@ -55,16 +93,21 @@ const IDLE_COMPACT_TOKENS: u64 = 150_000;
 pub struct Meter {
     last_call_ms: AtomicU64,
     context: AtomicU64,
+    first_context: AtomicU64,
     /// The session was compacted since its last call, so its idle stretch needs no other.
     compacted: AtomicBool,
     /// When the session last lost what it was told: it was compacted or started fresh.
     forgot_at: AtomicU64,
+    /// A compaction happened and the next turn has not yet received the post-compaction brief.
+    needs_after_compaction: AtomicBool,
     /// When the core asked for the compaction still running, or 0.
     compacting_since: AtomicU64,
     /// The person chose to keep the full history for the next message after the cache expired.
     keeps_history: AtomicBool,
     /// The person stopped the turn while the chat was summarised ahead of its message.
     summarise_stopped: AtomicBool,
+    /// When the last turn finished, or 0 once its suggestion was asked for or cannot be.
+    unsuggested_since: AtomicU64,
 }
 
 /// What a meter keeps while its chat sleeps or its core starts again.
@@ -73,11 +116,15 @@ pub struct Meter {
 pub struct KeptMeter {
     last_call_ms: u64,
     context: u64,
+    #[serde(default)]
+    first_context: u64,
     compacted: bool,
     #[serde(default)]
     keeps_history: bool,
     #[serde(default)]
     forgot_at: u64,
+    #[serde(default)]
+    needs_after_compaction: bool,
 }
 
 impl KeptMeter {
@@ -91,9 +138,11 @@ impl Meter {
         KeptMeter {
             last_call_ms: self.last_call_ms.load(Ordering::Acquire),
             context: self.context.load(Ordering::Acquire),
+            first_context: self.first_context.load(Ordering::Acquire),
             compacted: self.compacted.load(Ordering::Acquire),
             keeps_history: self.keeps_history.load(Ordering::Acquire),
             forgot_at: self.forgot_at.load(Ordering::Acquire),
+            needs_after_compaction: self.needs_after_compaction.load(Ordering::Acquire),
         }
     }
 
@@ -101,15 +150,27 @@ impl Meter {
         self.last_call_ms
             .store(kept.last_call_ms, Ordering::Release);
         self.context.store(kept.context, Ordering::Release);
+        self.first_context
+            .store(kept.first_context, Ordering::Release);
         self.compacted.store(kept.compacted, Ordering::Release);
         self.keeps_history
             .store(kept.keeps_history, Ordering::Release);
         self.forgot_at.store(kept.forgot_at, Ordering::Release);
+        self.needs_after_compaction
+            .store(kept.needs_after_compaction, Ordering::Release);
     }
 
     pub fn called(&self, context: u64) {
         self.last_call_ms.store(epoch_ms(), Ordering::Release);
         self.context.store(context, Ordering::Release);
+        if context > 0 {
+            let _ = self.first_context.compare_exchange(
+                0,
+                context,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
         self.compacted.store(false, Ordering::Release);
         self.keeps_history.store(false, Ordering::Release);
     }
@@ -117,7 +178,17 @@ impl Meter {
     pub fn compacted(&self, context: u64) {
         self.context.store(context, Ordering::Release);
         self.compacted.store(true, Ordering::Release);
+        self.needs_after_compaction.store(true, Ordering::Release);
+        self.suggests_nothing();
         self.forgot_at.store(epoch_ms(), Ordering::Release);
+    }
+
+    pub fn take_after_compaction(&self) -> bool {
+        self.needs_after_compaction.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn mark_after_compaction_delivered(&self) {
+        self.needs_after_compaction.store(false, Ordering::Release);
     }
 
     pub fn forgot_at(&self) -> u64 {
@@ -134,15 +205,26 @@ impl Meter {
         self.context.load(Ordering::Acquire)
     }
 
+    pub fn first_context(&self) -> u64 {
+        self.first_context.load(Ordering::Acquire)
+    }
+
     pub fn last_call_ms(&self) -> u64 {
         self.last_call_ms.load(Ordering::Acquire)
+    }
+
+    pub fn is_compacted(&self) -> bool {
+        self.compacted.load(Ordering::Acquire)
     }
 
     /// A fresh session starts with nothing in it, and no call yet.
     pub fn started_fresh(&self) {
         self.last_call_ms.store(0, Ordering::Release);
         self.context.store(0, Ordering::Release);
+        self.first_context.store(0, Ordering::Release);
         self.compacted.store(false, Ordering::Release);
+        self.needs_after_compaction.store(false, Ordering::Release);
+        self.suggests_nothing();
         self.forgot_at.store(epoch_ms(), Ordering::Release);
     }
 
@@ -150,26 +232,53 @@ impl Meter {
         self.compacting_since.store(0, Ordering::Release);
     }
 
+    pub fn turn_ended(&self, finished: bool) {
+        let since = if finished { epoch_ms() } else { 0 };
+        self.unsuggested_since.store(since, Ordering::Release);
+    }
+
+    pub fn suggests_nothing(&self) {
+        self.unsuggested_since.store(0, Ordering::Release);
+    }
+
+    /// Takes the one suggestion a finished turn may be asked for. On a cold cache the ask would
+    /// write the whole context again, so there is none.
+    pub fn take_suggestion(&self, calls_seen: bool) -> bool {
+        let finished = self.unsuggested_since.swap(0, Ordering::AcqRel);
+        let (used, life) = if calls_seen {
+            (self.last_call_ms(), cache_ms())
+        } else {
+            (finished, UNSEEN_CACHE_MS)
+        };
+        let cleared = calls_seen && self.compacted.load(Ordering::Acquire);
+        finished > 0 && !cleared && epoch_ms().saturating_sub(used) < life
+    }
+
     /// The session has sat idle since a call whose cache is still warm, big enough that a
     /// compaction pays, and none has run since.
-    fn worth_compacting(&self, now: u64, big_from: u64) -> Option<u64> {
+    fn worth_compacting(&self, now: u64, big_from: u64, cache_life: u64) -> Option<u64> {
         let last = self.last_call_ms.load(Ordering::Acquire);
         let idle = now.saturating_sub(last);
-        let warm = last > 0 && idle < cache_ms();
+        let warm = last > 0 && idle < cache_life;
         let big = self.context.load(Ordering::Acquire) >= big_from;
         (warm && big && !self.compacted.load(Ordering::Acquire)).then_some(idle)
     }
 }
 
-/// What a compaction must keep: what is still open, and the person's own words as the core's
-/// record holds them.
+/// What a compaction must keep: active rules, what is still open, and the person's own words as
+/// the core's record holds them.
 pub fn keep_list(core: &Core, chat: &Chat) -> String {
     let mut text = "Sikemux keeps the record of this chat. In the summary, keep under their own \
-                    heading, word for word: every message of the person's below, every call still \
-                    open to the person, and what you and your workers are waiting on, with what \
-                    each waits for. A message ending in [cut] was longer: only its start is here, \
-                    so keep that start and say it was cut."
+                    heading, word for word: active project/routing rules, every message of the \
+                    person's below, every call still open to the person, and what you and your \
+                    workers are waiting on, with what each waits for. A message ending in [cut] \
+                    was longer: only its start is here, so keep that start and say it was cut."
         .to_owned();
+    if let Some(rules) = (core.chat_above().memory_after_compaction)(core, chat.agent_id()) {
+        let kept: String = rules.chars().take(RULES_SHARE).collect();
+        text.push_str("\n\n");
+        text.push_str(&kept);
+    }
     let open = (core.chat_above().open_work)(core, chat.agent_id());
     if !open.is_empty() {
         text.push_str("\n\nStill open, as Sikemux has it now:");
@@ -197,14 +306,19 @@ pub fn keep_list(core: &Core, chat: &Chat) -> String {
     text
 }
 
-/// What a session is handed back after its compaction: what Sikemux keeps for the project,
-/// unless its system prompt holds that already, and for a chief what is open now.
-pub fn after_compaction(core: &Core, chat: &Chat) -> Option<String> {
+/// What a session is handed back after its compaction: active project/goal rules and notes,
+/// and what is open now. When `always_include_rules` is false (Claude's native hook where the
+/// system prompt already holds the pinned brief), rules are included only when no brief is pinned.
+pub fn after_compaction_text(
+    core: &Core,
+    chat: &Chat,
+    always_include_rules: bool,
+) -> Option<String> {
     let agent_id = chat.agent_id();
-    let brief = (chat.brief().is_none())
-        .then(|| (core.chat_above().memory_brief)(core, agent_id, chat.given_task().as_deref()))
+    let brief = (always_include_rules || chat.brief().is_none())
+        .then(|| (core.chat_above().memory_after_compaction)(core, agent_id))
         .flatten();
-    let open = if chat.chief() {
+    let open = if chat.chief() || always_include_rules {
         (core.chat_above().open_work)(core, agent_id)
     } else {
         Vec::new()
@@ -220,6 +334,25 @@ pub fn after_compaction(core: &Core, chat: &Chat) -> Option<String> {
         return None;
     }
     Some(text.join("\n\n").chars().take(HOOK_CHARS).collect())
+}
+
+/// What a Claude session's native `SessionStart:compact` hook hands back after compaction.
+pub fn after_compaction(core: &Core, chat: &Chat) -> Option<String> {
+    after_compaction_text(core, chat, true)
+}
+
+/// Universal post-compaction memory and open-work context injected on the first turn after
+/// compaction for any harness.
+pub fn after_compaction_context(
+    core: &Core,
+    chat: &Chat,
+) -> Option<sikemux_wire::protocol::ChatContext> {
+    let text = after_compaction_text(core, chat, true)?;
+    Some(crate::sessions::for_agent::sikemux_context(
+        "after-compaction",
+        "Project rules and work after compaction",
+        &text,
+    ))
 }
 
 pub fn standing(turn: &TurnState, now: u64) -> String {
@@ -284,30 +417,42 @@ pub fn ago(now: u64, at: u64) -> String {
 }
 
 fn big_from(chat: &Chat) -> u64 {
-    if chat.chief() {
+    if chat.provider() == "antigravity" {
+        ANTIGRAVITY_IDLE_COMPACT_TOKENS
+    } else if chat.chief() {
         IDLE_COMPACT_CHIEF_TOKENS
     } else {
         IDLE_COMPACT_TOKENS
     }
 }
 
-/// A big Claude chat whose prompt cache has expired since its last call, uncompacted: its next
+fn expired_big_from(provider: &str) -> u64 {
+    if provider == "antigravity" {
+        ANTIGRAVITY_IDLE_COMPACT_TOKENS
+    } else {
+        IDLE_COMPACT_TOKENS
+    }
+}
+
+/// A big chat whose prompt cache has expired since its last call, uncompacted: its next
 /// message reads its whole history again unless the chat is summarised first, which it is
 /// unless the person keeps the full history.
 fn expired_cache(chat: &Chat, now: u64) -> Option<ExpiredCache> {
-    let busy = chat.meter.compacting();
-    expired_from(chat.provider() == "claude" && !busy, chat.meter.kept(), now)
+    if chat.meter.compacting() {
+        return None;
+    }
+    expired_from(chat.provider(), chat.meter.kept(), now)
 }
 
-fn expired_from(claude: bool, meter: KeptMeter, now: u64) -> Option<ExpiredCache> {
-    let expired = claude
-        && meter.last_call_ms > 0
-        && now.saturating_sub(meter.last_call_ms) >= cache_ms()
-        && meter.context >= IDLE_COMPACT_TOKENS
+fn expired_from(provider: &str, meter: KeptMeter, now: u64) -> Option<ExpiredCache> {
+    let life = cache_ms_for(provider)?;
+    let expired = meter.last_call_ms > 0
+        && now.saturating_sub(meter.last_call_ms) >= life
+        && meter.context >= expired_big_from(provider)
         && !meter.compacted;
     expired.then_some(ExpiredCache {
         tokens: meter.context,
-        at: meter.last_call_ms + cache_ms(),
+        at: meter.last_call_ms + life,
         summarise: !meter.keeps_history,
     })
 }
@@ -319,8 +464,8 @@ pub fn tell_expired(core: &Core, now: u64) {
             chat.feed.set_expired_cache(expired_cache(&chat, now));
         }
     }
-    for (feed, meter, claude) in core.chats().resting_meters() {
-        feed.set_expired_cache(expired_from(claude, meter, now));
+    for (feed, meter, provider) in core.chats().resting_meters() {
+        feed.set_expired_cache(expired_from(&provider, meter, now));
     }
 }
 
@@ -362,12 +507,43 @@ pub fn keep_history(core: &Core, params: KeepHistoryParams) -> CoreResult<()> {
             .set_expired_cache(expired_cache(&chat, epoch_ms()));
         return Ok(());
     }
-    let (feed, meter, claude) = core
+    let (feed, meter, provider) = core
         .chats()
         .resting_keeps_history(&params.agent_id, params.keep)
         .ok_or("no such chat")?;
-    feed.set_expired_cache(expired_from(claude, meter, epoch_ms()));
+    feed.set_expired_cache(expired_from(&provider, meter, epoch_ms()));
     Ok(())
+}
+
+fn waiting_on_process(core: &Core, chat: &Chat) -> bool {
+    chat.feed.running_tasks() > 0
+        || chat.feed.running_subagents() > 0
+        || (core.chat_above().turn_state_now)(core, chat.agent_id()).is_some_and(|turn| {
+            turn.state == TurnPhase::Working
+                || turn
+                    .wait
+                    .as_ref()
+                    .is_some_and(|wait| wait.kind == TurnWaitKind::Process)
+        })
+}
+
+/// Compacts an idle Antigravity chat whose context crossed the 150K cap right after its turn
+/// finishes, while its prompt cache is still hot.
+pub fn compact_over_cap(core: &Core, chat: &Chat, now: u64) -> bool {
+    let due = chat.provider() == "antigravity"
+        && chat.is_ready()
+        && !chat.prompted()
+        && chat.state_now() == AgentState::Idle
+        && !chat.feed.has_queued()
+        && !chat.meter.compacting()
+        && !chat.meter.is_compacted()
+        && chat.meter.context() >= sikemux_drivers::server::chat::cap::ANTIGRAVITY_AUTO_COMPACT
+        && !waiting_on_process(core, chat);
+    if due {
+        chat.meter.compacted.store(true, Ordering::Release);
+        chat.meter.compacting_since.store(now, Ordering::Release);
+    }
+    due
 }
 
 /// Asks each big chat that has sat idle long enough to compact before its cache dies.
@@ -376,29 +552,49 @@ pub fn compact_idle(core: &Core, now: u64) {
         let Some(chat) = core.chats().get(&agent_id) else {
             continue;
         };
+        let (Some(cache_life), Some(idle_after)) = (
+            cache_ms_for(chat.provider()),
+            idle_compact_ms_for(chat.provider()),
+        ) else {
+            continue;
+        };
         let due = chat.is_ready()
             && !chat.prompted()
             && chat.state_now() == AgentState::Idle
+            && !chat.feed.has_queued()
+            && !chat.meter.compacting()
+            && !waiting_on_process(core, &chat)
             && chat
                 .meter
-                .worth_compacting(now, big_from(&chat))
-                .is_some_and(|idle| idle >= IDLE_COMPACT_MS);
+                .worth_compacting(now, big_from(&chat), cache_life)
+                .is_some_and(|idle| idle >= idle_after);
         if due {
             compact(core, &chat, now);
         }
     }
 }
 
-/// Compacts a big chat about to sleep while its cache is still warm, as it may sleep past the
-/// cache's life. Answers whether it is compacting, to sleep once it is done.
+/// Compacts a big chat about to sleep only once it has already sat idle long enough that its
+/// cache is nearing expiry, so brief tab switches never trigger compaction.
 pub fn compact_before_sleep(core: &Core, agent_id: &str, now: u64) -> bool {
     let Some(chat) = core.chats().get(agent_id) else {
         return false;
     };
+    let (Some(cache_life), Some(min_idle)) = (
+        cache_ms_for(chat.provider()),
+        sleep_compact_ms_for(chat.provider()),
+    ) else {
+        return false;
+    };
     let due = !chat.chief()
+        && !chat.prompted()
+        && chat.state_now() == AgentState::Idle
+        && !chat.feed.has_queued()
+        && !chat.meter.compacting()
+        && !waiting_on_process(core, &chat)
         && (chat.meter)
-            .worth_compacting(now, IDLE_COMPACT_TOKENS)
-            .is_some();
+            .worth_compacting(now, big_from(&chat), cache_life)
+            .is_some_and(|idle| idle >= min_idle);
     if due {
         compact(core, &chat, now);
     }
@@ -413,7 +609,9 @@ fn compact(core: &Core, chat: &Chat, now: u64) {
     } else {
         ChatCommand::Compact
     };
-    let _ = chat.send(command);
+    if chat.send(command).is_err() {
+        chat.meter.compaction_over();
+    }
 }
 
 /// A chat stays awake while it compacts, and a chief's until its idle stretch has been
@@ -422,6 +620,84 @@ pub fn holds_awake(core: &Core, agent_id: &str, now: u64) -> bool {
     core.chats().get(agent_id).is_some_and(|chat| {
         chat.meter.compacting()
             || (chat.chief()
-                && (chat.meter.worth_compacting(now, IDLE_COMPACT_CHIEF_TOKENS)).is_some())
+                && cache_ms_for(chat.provider()).is_some_and(|life| {
+                    chat.meter
+                        .worth_compacting(now, IDLE_COMPACT_CHIEF_TOKENS, life)
+                        .is_some()
+                }))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sleep_compact_skips_brief_tab_switches_and_fires_near_cache_expiry() {
+        let meter = Meter::default();
+        meter.take_up(KeptMeter {
+            last_call_ms: 1_000_000,
+            context: 180_000,
+            first_context: 0,
+            compacted: false,
+            keeps_history: false,
+            forgot_at: 0,
+            needs_after_compaction: false,
+        });
+        let claude_life = cache_ms_for("claude").unwrap();
+        let claude_min = sleep_compact_ms_for("claude").unwrap();
+        // 30s and 2m idle must not compact before sleep
+        assert!(meter
+            .worth_compacting(1_000_000 + 30_000, IDLE_COMPACT_TOKENS, claude_life)
+            .is_some_and(|idle| idle < claude_min));
+        assert!(meter
+            .worth_compacting(1_000_000 + 2 * 60_000, IDLE_COMPACT_TOKENS, claude_life)
+            .is_some_and(|idle| idle < claude_min));
+        // 40m idle is eligible to compact before sleep while cache is still warm
+        assert!(meter
+            .worth_compacting(1_000_000 + 40 * 60_000, IDLE_COMPACT_TOKENS, claude_life)
+            .is_some_and(|idle| idle >= claude_min));
+
+        let agy_life = cache_ms_for("antigravity").unwrap();
+        let agy_min = sleep_compact_ms_for("antigravity").unwrap();
+        assert!(meter
+            .worth_compacting(
+                1_000_000 + 2 * 60_000,
+                ANTIGRAVITY_IDLE_COMPACT_TOKENS,
+                agy_life
+            )
+            .is_some_and(|idle| idle < agy_min));
+        assert!(meter
+            .worth_compacting(
+                1_000_000 + 3 * 60_000,
+                ANTIGRAVITY_IDLE_COMPACT_TOKENS,
+                agy_life
+            )
+            .is_some_and(|idle| idle >= agy_min));
+    }
+
+    #[test]
+    fn compaction_over_clears_compacting_wake_lock_immediately() {
+        let meter = Meter::default();
+        meter.compacting_since.store(epoch_ms(), Ordering::Release);
+        assert!(meter.compacting());
+        meter.compaction_over();
+        assert!(!meter.compacting());
+    }
+
+    #[test]
+    fn compacted_marks_after_compaction_pending_across_sleep_and_clears_once_taken() {
+        let meter = Meter::default();
+        assert!(!meter.take_after_compaction());
+        meter.compacted(20_000);
+        let kept = meter.kept();
+        let restored = Meter::default();
+        restored.take_up(kept);
+        assert!(restored.take_after_compaction());
+        assert!(!restored.take_after_compaction());
+
+        restored.compacted(15_000);
+        restored.mark_after_compaction_delivered();
+        assert!(!restored.take_after_compaction());
+    }
 }

@@ -1,70 +1,105 @@
-import { clerkImageUrl } from "@shared/lib/format";
 import { useUser } from "@clerk/react";
-import { initials } from "@shared/lib/initials";
-import { useState } from "react";
+import type { Org } from "@sikemux/protocol";
+import { avatarSeed } from "@sikemux/protocol/avatar";
+import { clerkImageUrl } from "@shared/lib/format";
+import { useId, useMemo, useState, type CSSProperties } from "react";
 
-/** The account's picture, or its initials on a neutral circle when it has none. */
-export function Avatar({ size = 26 }: { size?: number }) {
-  const { user } = useUser();
-  return (
-    <Face
-      size={size}
-      picture={user?.hasImage ? user.imageUrl : undefined}
-      letters={
-        user
-          ? initials(user.fullName, user.primaryEmailAddress?.emailAddress)
-          : ""
-      }
-    />
-  );
+import { memberSvg, orgSvg, personSvg } from "./avatarSvg.ts";
+import type { Picture } from "./dots.ts";
+import { logoFailed, useLogo } from "./logos.ts";
+
+const MARK_SIZE = 512;
+
+const sized = (size: number | undefined) =>
+  size ? ({ "--z": `${size}px` } as CSSProperties) : undefined;
+
+function userAvatar(user: ReturnType<typeof useUser>["user"]) {
+  return {
+    id: user?.id ?? "",
+    imageUrl: user?.hasImage ? user.imageUrl : null,
+  };
 }
 
-/** Someone else's picture, or their initials. */
+/** The signed-in person's own picture, or one drawn from their account's id. */
+export function Avatar({ size }: { size?: number }) {
+  const { id, imageUrl } = userAvatar(useUser().user);
+  return <PersonAvatar seed={avatarSeed(id)} imageUrl={imageUrl} size={size} />;
+}
+
+/** What the dots draw for the signed-in person: their profile picture, or their marble when they have none. */
+export function usePersonMark(): Picture {
+  const { id, imageUrl } = userAvatar(useUser().user);
+  const fallback = personSvg(id, "mark");
+  if (imageUrl)
+    return {
+      image: clerkImageUrl(imageUrl, MARK_SIZE),
+      round: true,
+      fallback,
+    };
+  return { svg: fallback };
+}
+
 export function PersonAvatar({
-  name,
+  seed,
   imageUrl,
-  size = 26,
+  size,
 }: {
-  name: string | null;
+  seed: string;
   imageUrl: string | null;
   size?: number;
 }) {
+  const [failed, setFailed] = useState<string>();
+  const key = useId();
+  const svg = useMemo(() => memberSvg(seed, key), [seed, key]);
+  if (imageUrl && imageUrl !== failed)
+    return (
+      <span className="av" aria-hidden="true" style={sized(size)}>
+        <img
+          src={clerkImageUrl(imageUrl, (size ?? 64) * 2)}
+          alt=""
+          onError={() => setFailed(imageUrl)}
+        />
+      </span>
+    );
   return (
-    <Face
-      size={size}
-      picture={imageUrl ?? undefined}
-      letters={initials(name, undefined)}
+    <span
+      className="av"
+      aria-hidden="true"
+      style={sized(size)}
+      dangerouslySetInnerHTML={{ __html: svg }}
     />
   );
 }
 
-function Face({
+/** An org's logo, or a picture drawn from its id when it has none. */
+export function OrgAvatar({
+  org,
   size,
-  picture,
-  letters,
 }: {
-  size: number;
-  picture: string | undefined;
-  letters: string;
+  org: Pick<Org, "id" | "logo">;
+  size?: number;
 }) {
-  const [failed, setFailed] = useState<string>();
+  const key = useId();
+  const svg = useMemo(() => orgSvg(org.id, key), [org.id, key]);
+  const logo = useLogo(org);
+  if (logo?.state === "ready")
+    return (
+      <span className="orgm" aria-hidden="true" style={sized(size)}>
+        <img
+          src={logo.url}
+          alt=""
+          onError={() => org.logo && logoFailed(org.logo)}
+        />
+      </span>
+    );
   return (
     <span
-      className="avatar"
+      className="orgm"
       aria-hidden="true"
-      style={size === 26 ? undefined : { width: size, height: size }}
-    >
-      {picture && picture !== failed ? (
-        <img
-          src={clerkImageUrl(picture, size * 2)}
-          alt=""
-          width={size}
-          height={size}
-          onError={() => setFailed(picture)}
-        />
-      ) : (
-        letters
-      )}
-    </span>
+      style={sized(size)}
+      dangerouslySetInnerHTML={{
+        __html: logo?.state === "loading" ? "" : svg,
+      }}
+    />
   );
 }

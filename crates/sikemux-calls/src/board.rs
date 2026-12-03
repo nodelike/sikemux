@@ -1,5 +1,4 @@
 use crate::params::given;
-use crate::places::Place;
 use serde::{Deserialize, Serialize};
 pub use sikemux_plugin_api::codehost::PullState;
 use sikemux_view::chat::TriggerWhen;
@@ -216,9 +215,6 @@ pub struct ProjectBoard {
     pub project: String,
     pub cards: Vec<BoardCard>,
     pub settings: BoardSettings,
-    /// Places an agent proposed, waiting for the person's answer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub places_proposal: Option<PlacesProposal>,
     /// What could not be done of what the person asked, a line each.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub problems: Vec<String>,
@@ -358,15 +354,6 @@ pub struct BoardCardParams {
     pub id: u64,
 }
 
-/// The folder environment a released client removes, from a project under it.
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ForgetInheritedParams {
-    pub project: String,
-    pub folder: String,
-    pub name: String,
-}
-
 /// Work that arrived again for a card that already held it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -439,12 +426,6 @@ pub struct BoardSettings {
     /// Who reviews each change before it merges; none for any signed-in
     /// agent on another CLI than its builder's.
     pub reviewer: Option<ReviewerChoice>,
-    /// The project's places, as its place file keeps them, in the order its slices reach
-    /// those that give them a step.
-    #[serde(skip)]
-    pub places: Vec<Place>,
-    #[serde(skip)]
-    pub places_confirmed: Option<u64>,
     /// Whole dollars a chat spends in the project between each notice to the person.
     pub spend_ceiling: Option<u32>,
     /// The linked hosts cards go to past this host's places, by key, the first with room first.
@@ -453,17 +434,6 @@ pub struct BoardSettings {
     /// The org whose members read the board, by its id; none while only its owner does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_with: Option<String>,
-}
-
-impl BoardSettings {
-    pub fn place(&self, name: &str) -> Option<&Place> {
-        self.places.iter().find(|known| known.shown.name == name)
-    }
-
-    /// Where a deploy's health is read after it, for the place called `name`.
-    pub fn health(&self, name: &str) -> Option<String> {
-        self.place(name)?.health.clone()
-    }
 }
 
 impl Default for BoardSettings {
@@ -477,8 +447,6 @@ impl Default for BoardSettings {
             landing: Landing::Core,
             landed: None,
             reviewer: None,
-            places: Vec::new(),
-            places_confirmed: None,
             spend_ceiling: None,
             hosts: Vec::new(),
             shared_with: None,
@@ -567,6 +535,10 @@ pub struct DecideParams {
     pub why: Option<String>,
     #[serde(default)]
     pub retire: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -696,22 +668,4 @@ pub struct BoardNoteParams {
     pub spot: Option<Spot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reopens: Option<u64>,
-}
-
-/// Places an agent proposed, for the person to accept or turn down.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PlacesProposal {
-    pub places: Vec<Place>,
-    pub why: String,
-    /// The agent that proposed them, by name.
-    pub by: String,
-    pub at: u64,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BoardProposalParams {
-    pub project: String,
-    pub accept: bool,
 }

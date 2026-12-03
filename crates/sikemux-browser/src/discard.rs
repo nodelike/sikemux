@@ -13,6 +13,8 @@ use crate::manager::{BrowserManager, TabStrip};
 /// How long a tab must have been out of sight before it may be unloaded.
 const WARNING_HIDDEN: Duration = Duration::from_secs(30 * 60);
 const CRITICAL_HIDDEN: Duration = Duration::from_secs(5 * 60);
+const ARTIFACT_IDLE_HIDDEN: Duration = Duration::from_secs(90);
+const ARTIFACT_SWEEP_EVERY: Duration = Duration::from_secs(30);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// True while the page plays sound or holds something typed into a form.
@@ -28,6 +30,20 @@ const edited = [...document.querySelectorAll("input, textarea")].some((field) =>
         : field.type !== "hidden" && field.value !== field.defaultValue,
 );
 return String(audible || typing || edited);
+"#;
+
+const ARTIFACT_SCROLL_OR_BUSY_SCRIPT: &str = r#"
+const audible = [...document.querySelectorAll("video, audio")].some(
+    (media) => !media.paused && !media.ended && !media.muted && media.volume > 0,
+);
+const focused = document.activeElement;
+const typing = !!focused && (focused.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(focused.tagName));
+const edited = [...document.querySelectorAll("input, textarea")].some((field) =>
+    field.type === "checkbox" || field.type === "radio"
+        ? field.checked !== field.defaultChecked
+        : field.type !== "hidden" && field.value !== field.defaultValue,
+);
+return (audible || typing || edited) ? "busy" : String(Math.round(window.scrollY || 0));
 "#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +90,16 @@ impl TabStrip {
             .filter(|id| self.may_unload(id, now, pressure))
             .cloned()
             .collect()
+    }
+
+    pub fn may_unload_idle_artifact(&self, id: &str, is_artifact: bool, now: Instant) -> bool {
+        is_artifact
+            && !self.unloaded.contains(id)
+            && !self.awake(id)
+            && self
+                .hidden_since
+                .get(id)
+                .is_some_and(|since| now.saturating_duration_since(*since) >= ARTIFACT_IDLE_HIDDEN)
     }
 }
 
@@ -126,13 +152,15 @@ impl BrowserManager {
             .collect()
     }
 
-    /// A page with a dialog open, files waiting for its chooser, or a download
-    /// under way would lose them along with the page.
+    /// A page with a dialog open, files waiting for its chooser, a download
+    /// under way, or an active takeover pin would lose state along with the page.
     fn held(&self, tab_id: &str) -> bool {
-        self.tabs
-            .locked()
-            .get(tab_id)
-            .is_some_and(|facts| facts.dialog.is_some() || facts.upload.is_some())
+        self.is_takeover_pinned(tab_id)
+            || self
+                .tabs
+                .locked()
+                .get(tab_id)
+                .is_some_and(|facts| facts.dialog.is_some() || facts.upload.is_some())
             || self.downloads.locked().keys().any(|(tab, _)| tab == tab_id)
     }
 
@@ -141,6 +169,9 @@ impl BrowserManager {
     }
 
     fn unload(&self, agent_id: &str, tab_id: &str, now: Instant, pressure: Pressure) {
+        if self.is_takeover_pinned(tab_id) {
+            return;
+        }
         let view = {
             let mut agents = self.agents.locked();
             let Some(agent) = agents.get_mut(agent_id) else {
@@ -160,12 +191,124 @@ impl BrowserManager {
             }
             view
         };
-        if let Some(facts) = self.tabs.locked().get_mut(tab_id) {
-            facts.stall = None;
-        }
+        let cleared_uploads = self
+            .tabs
+            .locked()
+            .get_mut(tab_id)
+            .map(|facts| {
+                facts.stall = None;
+                std::mem::take(&mut facts.staged_uploads)
+            })
+            .unwrap_or_default();
+        drop(cleared_uploads);
         view.close();
         self.announce();
     }
+
+    pub async fn unload_idle_artifacts(&self) {
+        let now = Instant::now();
+        let candidates: Vec<(String, String, crate::Tab)> = {
+            let agents = self.agents.locked();
+            agents
+                .iter()
+                .filter(|(agent_id, _)| !self.recording(agent_id))
+                .flat_map(|(agent_id, agent)| {
+                    agent
+                        .strip
+                        .order
+                        .iter()
+                        .filter(|tab_id| {
+                            let is_artifact = agent.strip.is_artifact(tab_id)
+                                || agent
+                                    .strip
+                                    .pages
+                                    .get(*tab_id)
+                                    .is_some_and(|page| self.shows_page(&page.url));
+                            agent
+                                .strip
+                                .may_unload_idle_artifact(tab_id, is_artifact, now)
+                                && !self.held(tab_id)
+                        })
+                        .filter_map(|tab_id| {
+                            let view = agent.views.get(tab_id)?.clone();
+                            Some((agent_id.clone(), tab_id.clone(), view))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        for (agent_id, tab_id, view) in candidates {
+            let probe = tokio::time::timeout(
+                PROBE_TIMEOUT,
+                crate::native::run_helper(&view, ARTIFACT_SCROLL_OR_BUSY_SCRIPT),
+            )
+            .await;
+            let scroll_y = match probe {
+                Ok(Ok(answer)) if answer.trim() == "busy" => continue,
+                Ok(Ok(answer)) => answer.trim().parse::<f64>().ok().filter(|y| *y > 0.0),
+                _ => None,
+            };
+            self.unload_artifact(&agent_id, &tab_id, now, scroll_y);
+        }
+    }
+
+    fn unload_artifact(&self, agent_id: &str, tab_id: &str, now: Instant, scroll_y: Option<f64>) {
+        let view = {
+            let mut agents = self.agents.locked();
+            let Some(agent) = agents.get_mut(agent_id) else {
+                return;
+            };
+            let is_artifact = agent.strip.is_artifact(tab_id)
+                || agent
+                    .strip
+                    .pages
+                    .get(tab_id)
+                    .is_some_and(|page| self.shows_page(&page.url));
+            if !agent
+                .strip
+                .may_unload_idle_artifact(tab_id, is_artifact, now)
+            {
+                return;
+            }
+            let Some(view) = agent.views.remove(tab_id) else {
+                return;
+            };
+            agent.applied.remove(tab_id);
+            agent.strip.unloaded.insert(tab_id.to_owned());
+            if let Some(y) = scroll_y {
+                agent.scroll_y.insert(tab_id.to_owned(), y);
+            }
+            if let Some(page) = agent.strip.pages.get_mut(tab_id) {
+                page.can_go_back = false;
+                page.can_go_forward = false;
+            }
+            view
+        };
+        let cleared_uploads = self
+            .tabs
+            .locked()
+            .get_mut(tab_id)
+            .map(|facts| {
+                facts.stall = None;
+                std::mem::take(&mut facts.staged_uploads)
+            })
+            .unwrap_or_default();
+        drop(cleared_uploads);
+        view.close();
+        self.announce();
+    }
+}
+
+pub fn watch_idle_artifacts(manager: Weak<BrowserManager>) {
+    crate::try_spawn(async move {
+        loop {
+            tokio::time::sleep(ARTIFACT_SWEEP_EVERY).await;
+            let Some(manager) = manager.upgrade() else {
+                return;
+            };
+            manager.unload_idle_artifacts().await;
+        }
+    });
 }
 
 /// Listens for the system running short of memory, for as long as the app runs.

@@ -18,13 +18,13 @@ use crate::theme::{
 /// How far an agent pane's contents sit inside its frame, as on the Mac.
 pub const AGENT_INSET: f32 = 6.;
 
-/// A pane's frame over the pane field. Panes paint no ground of their own: the shell's shows
-/// through.
+/// A pane's frame over the pane field.
 pub fn pane(cx: &App) -> Div {
     pane_frame(cx).children(super::grain::field(cx))
 }
 
-/// A pane's frame with nothing behind what it shows.
+/// A pane's frame, filled with the theme's surface on the ground layer behind any backdrop,
+/// clearing when the window is see-through.
 pub fn pane_frame(cx: &App) -> Div {
     div()
         .relative()
@@ -33,6 +33,7 @@ pub fn pane_frame(cx: &App) -> Div {
         .border(crate::theme::border())
         .border_color(Tokens::get(cx).border)
         .rounded(radius_3())
+        .children(super::grain::pane_fill(cx))
 }
 
 /// A bar across the top of a pane saying something about what it shows, in `tone`, with the
@@ -83,8 +84,18 @@ pub fn floating_panel(id: impl Into<ElementId>, cx: &App) -> Stateful<Div> {
         .rounded(radius_4())
         .border(crate::theme::border())
         .border_color(t.border_strong)
-        .bg(t.surface_sunken)
+        .bg(crate::see_through::overlay(t.surface_sunken, t))
         .shadow(t.shadow_float())
+}
+
+/// What a pane's header says the pane is: one line, cut with an ellipsis where room runs out.
+pub fn pane_title(title: impl Into<SharedString>, color: Hsla) -> Stateful<Div> {
+    text(title, TEXT_SM, FontWeight::MEDIUM)
+        .id("pane-title")
+        .min_w_0()
+        .overflow_hidden()
+        .text_ellipsis()
+        .text_color(color)
 }
 
 /// An agent pane's header: a bar across the top of the frame, what the pane is on the left
@@ -201,12 +212,7 @@ impl RenderOnce for PaneHeader {
             .children(self.title_view.or_else(|| {
                 let double_click = self.on_title_double_click;
                 (!self.title.is_empty()).then(|| {
-                    text(self.title, TEXT_SM, FontWeight::MEDIUM)
-                        .id("pane-title")
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .text_color(primary)
+                    pane_title(self.title, primary)
                         .when_some(double_click, |title, handler| {
                             title.clicks_keep_cursor(move |event, window, cx| {
                                 if event.click_count() == 2 {
@@ -218,10 +224,15 @@ impl RenderOnce for PaneHeader {
                 })
             }))
             .children(self.name)
-            .children(
-                self.fact
-                    .map(|fact| div().min_w_0().ml(crate::theme::SPACE_1).child(fact)),
-            )
+            .children(self.fact.map(|fact| {
+                div()
+                    .min_w_0()
+                    .ml(crate::theme::SPACE_1)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(fact)
+            }))
             .child(div().flex_1())
             .when_some(self.controls, |bar, controls| {
                 bar.child(div().flex_none().child(controls))

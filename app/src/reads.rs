@@ -18,6 +18,7 @@ use sikemux_calls::hosts::HostRow;
 use sikemux_calls::outside::OutsideView;
 use sikemux_calls::plugins::PluginOutcome;
 use sikemux_calls::project_roots::RootEntry;
+use sikemux_calls::remote::Admission;
 use sikemux_calls::share::ShareView;
 use sikemux_calls::ssh::SshHost;
 use sikemux_calls::stash::ShownStash;
@@ -33,7 +34,7 @@ use sikemux_view::updates::UpdateStatus;
 use crate::chat::Question;
 use crate::hosts::Place;
 use crate::theme;
-use crate::workbench::Workbench;
+use crate::workbench::{PartSet, Workbench};
 use sikemux_calls::call;
 use sikemux_calls::git::call as git_call;
 use sikemux_calls::Call;
@@ -52,6 +53,7 @@ pub enum Read {
     Stash,
     Catalog,
     Usage,
+    Skills,
     SkillsAdded,
     Preferences,
     WhatsNew,
@@ -69,12 +71,13 @@ pub enum Read {
     TaskList,
     /// Who the project in front's board is shared with.
     Sharing,
+    /// The project in front's rooms.
+    Rooms,
     Runs,
     ProjectConfig,
     Ports,
     GitProjectRepo,
-    GitOverview,
-    GitDraft,
+    GitStatus,
     /// The composer drafts kept on a core.
     Drafts,
     /// The worktree in front's pull requests.
@@ -89,11 +92,17 @@ pub enum Read {
     HostStats,
     /// The programs outside Sikemux this host lets in, and those waiting to be.
     Outside,
+    /// Everyone this host and its linked hosts let in.
+    Admissions,
+    /// Pending Agentic Vault first-entry card requests waiting on the person.
+    VaultRequests,
+    /// Pending Agentic Vault blind-fill approvals waiting on the person.
+    VaultApprovals,
 }
 
 impl Read {
     /// What the window watches from the moment it opens.
-    pub const FROM_THE_START: [Read; 14] = [
+    pub const FROM_THE_START: [Read; 18] = [
         Read::Theme,
         Read::Plugins,
         Read::Hosts,
@@ -104,10 +113,14 @@ impl Read {
         Read::Stash,
         Read::Catalog,
         Read::Usage,
+        Read::Skills,
         Read::SkillsAdded,
         Read::Preferences,
         Read::WhatsNew,
         Read::Outside,
+        Read::Admissions,
+        Read::VaultRequests,
+        Read::VaultApprovals,
     ];
 
     /// What the core in front is watched for while its project is in front. A feed's `leave`
@@ -118,17 +131,24 @@ impl Read {
         Read::Tasks,
         Read::TaskList,
         Read::Sharing,
+        Read::Rooms,
         Read::Runs,
         Read::Ports,
         Read::ProjectConfig,
         Read::GitProjectRepo,
-        Read::GitOverview,
-        Read::GitDraft,
+        Read::GitStatus,
         Read::WorktreePulls,
     ];
 
     /// What an account host is watched for only while it is in front; this host's are always.
-    pub const OF_THE_HOST_IN_FRONT: [Read; 3] = [Read::Trust, Read::Questions, Read::Drafts];
+    pub const OF_THE_HOST_IN_FRONT: [Read; 6] = [
+        Read::Trust,
+        Read::Questions,
+        Read::Drafts,
+        Read::VaultRequests,
+        Read::VaultApprovals,
+        Read::Skills,
+    ];
 
     /// The core's method that answers it, and the topics whose changing reads it again.
     const fn source(self) -> (&'static str, &'static [Topic]) {
@@ -136,13 +156,15 @@ impl Read {
             Read::Theme => (call::Theme::METHOD, &[Topic::Preferences]),
             Read::Plugins => (call::Plugins::METHOD, &[Topic::Plugins]),
             Read::Hosts => (call::Hosts::METHOD, &[Topic::Hosts]),
+            Read::Admissions => (call::Admissions::METHOD, &[Topic::Hosts]),
             Read::Update => (call::UpdateStatus::METHOD, &[Topic::Update]),
             Read::Trust => (call::TrustAsks::METHOD, &[Topic::Trust]),
             Read::Questions => (call::Questions::METHOD, &[Topic::Questions]),
             Read::Shares => (call::Shares::METHOD, &[Topic::Shares]),
             Read::Stash => (call::Stash::METHOD, &[Topic::Stash, Topic::Account]),
-            Read::Catalog => (call::AgentCatalog::METHOD, &[]),
+            Read::Catalog => (call::AgentCatalog::METHOD, &[Topic::Catalog]),
             Read::Usage => (call::AgentUsages::METHOD, &[Topic::Usage]),
+            Read::Skills => (call::SkillsOverview::METHOD, &[Topic::Skills]),
             Read::SkillsAdded => (call::SkillsAdded::METHOD, &[Topic::Skills]),
             Read::Preferences => (call::Preferences::METHOD, &[Topic::Preferences]),
             Read::WhatsNew => (call::WhatsNew::METHOD, &[Topic::Preferences]),
@@ -153,11 +175,12 @@ impl Read {
             }
             Read::Mods => (call::Mods::METHOD, &[Topic::Mods]),
             Read::Tasks => (call::Tasks::METHOD, &[Topic::Tasks, Topic::Runs]),
-            Read::TaskList => (call::ProjectTasks::METHOD, &[Topic::Boards]),
+            Read::TaskList => (call::ProjectTasks::METHOD, &[Topic::Boards, Topic::Account]),
             Read::Sharing => (
                 call::ProjectSharing::METHOD,
                 &[Topic::Boards, Topic::Account],
             ),
+            Read::Rooms => (call::RoomList::METHOD, &[Topic::Rooms]),
             Read::Runs => (call::TaskRuns::METHOD, &[Topic::Runs]),
             Read::ProjectConfig => (call::ProjectConfig::METHOD, &[Topic::Tasks]),
             Read::Ports => (call::Ports::METHOD, &[Topic::Ports]),
@@ -165,8 +188,8 @@ impl Read {
                 git_call::ProjectRepo::METHOD,
                 &[Topic::Git, Topic::Preferences],
             ),
-            Read::GitOverview => (git_call::Overview::METHOD, &[Topic::Git]),
-            Read::GitDraft | Read::Drafts => (call::Drafts::METHOD, &[Topic::Drafts]),
+            Read::GitStatus => (git_call::Status::METHOD, &[Topic::Git]),
+            Read::Drafts => (call::Drafts::METHOD, &[Topic::Drafts]),
             Read::WorktreePulls => (call::CodeHostPulls::METHOD, &[Topic::CodeHost]),
             Read::SignIn => (call::AccountSignIn::METHOD, &[]),
             Read::SignInFinished => (call::AccountSignInFinish::METHOD, &[]),
@@ -176,6 +199,8 @@ impl Read {
             Read::SshHosts => (call::SshHosts::METHOD, &[]),
             Read::HostStats => (call::HostStats::METHOD, &[Topic::HostStats]),
             Read::Outside => (call::OutsideAccess::METHOD, &[Topic::Outside]),
+            Read::VaultRequests => (call::VaultRequests::METHOD, &[Topic::Vault]),
+            Read::VaultApprovals => (call::VaultApprovals::METHOD, &[Topic::Vault]),
         }
     }
 
@@ -189,10 +214,19 @@ impl Read {
 }
 
 /// The agents the core can run, as its catalog lists them.
-#[derive(Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Catalog(Vec<CatalogAgent>);
 
+impl gpui_kit::Global for Catalog {}
+
+static EMPTY_CATALOG: Catalog = Catalog(Vec::new());
+
 impl Catalog {
+    /// The catalog last sent by the core, or empty before it arrives.
+    pub fn global(cx: &gpui_kit::App) -> &Self {
+        cx.try_global::<Self>().unwrap_or(&EMPTY_CATALOG)
+    }
+
     pub fn agents(&self) -> impl Iterator<Item = &CatalogAgent> {
         self.0.iter()
     }
@@ -202,9 +236,31 @@ impl Catalog {
         self.0.iter().find(|agent| agent.kind == provider)
     }
 
+    /// The catalog's entry whose maker matches `maker` (case-insensitively).
+    pub fn by_maker(&self, maker: &str) -> Option<&CatalogAgent> {
+        self.0.iter().find(|agent| {
+            agent
+                .maker
+                .as_deref()
+                .is_some_and(|made| made.eq_ignore_ascii_case(maker))
+        })
+    }
+
     /// What the agent kind is called, such as "Claude", or its id until the catalog is read.
     pub fn label<'a>(&'a self, provider: &'a str) -> &'a str {
         self.kind(provider).map_or(provider, |agent| &agent.label)
+    }
+
+    /// Whether only the person ever moves `provider`'s chats between its accounts.
+    pub fn by_hand(&self, provider: &str) -> bool {
+        self.kind(provider)
+            .is_some_and(|agent| agent.accounts_by_hand)
+    }
+
+    /// The environment variable naming `provider`'s account folder, when it keeps accounts.
+    pub fn account_variable(&self, provider: &str) -> Option<&str> {
+        self.kind(provider)
+            .and_then(|agent| agent.account_variable.as_deref())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -272,6 +328,8 @@ pub struct Reads {
     pub ssh_hosts: Vec<SshHost>,
     /// The programs outside Sikemux this host lets in, and those waiting to be.
     pub outside: Option<OutsideView>,
+    /// Everyone this host and its linked hosts let in, newest first.
+    pub admissions: Vec<Admission>,
 }
 
 impl Reads {
@@ -309,34 +367,52 @@ impl Workbench {
                 if self.feeds.this.approval.is_none() {
                     self.read_approval(None, cx);
                 }
+                let linked = &self.reads.hosts;
+                self.desks.update(cx, |desks, _| {
+                    desks.stop_awaiting(|host| {
+                        !linked.iter().any(|row| row.id.as_deref() == Some(host))
+                    });
+                });
                 if !changed {
                     return;
                 }
                 self.feeds.keep_linked(&self.reads.hosts);
                 self.follow_folded(cx);
                 self.watch_hosts_page();
+                let mut dirty = PartSet::BAR | PartSet::SIDE | PartSet::STAGE;
+                if self.overlays.in_layer(crate::overlays::Layer::Finder) {
+                    dirty |= PartSet::FINDER;
+                }
+                self.redraw(dirty, cx);
+            }
+            Read::Skills => {
+                let Some(overview) =
+                    decoded::<sikemux_calls::skill_library::SkillsOverview>(value, "skills")
+                else {
+                    return;
+                };
+                if keep(&mut self.feeds.at_mut(&place).skills, overview.skills) {
+                    self.skills_listed(cx);
+                }
             }
             Read::SkillsAdded => {
                 if let Some(added) = decoded(value, "skills added") {
                     self.offer_skills(added, cx);
                 }
-                return;
             }
             Read::Plugins => {
                 crate::settings::providers_changed(self, cx);
+                crate::settings::vault_changed(self, cx);
                 if !keep_decoded(&mut self.reads.plugins.0, value, "plugins") {
                     return;
                 }
                 crate::settings::plugins_changed(self, cx);
+                self.redraw(PartSet::STAGE | PartSet::SHELL, cx);
             }
             Read::Update => {
                 let ready = |status: &UpdateStatus| {
                     status.state == UpdateState::Ready
-                        && status
-                            .available
-                            .as_ref()
-                            .map(|release| release.version.as_str())
-                            != Some(env!("CARGO_PKG_VERSION"))
+                        && crate::updates::is_pending_for(status, env!("CARGO_PKG_VERSION"))
                 };
                 let already = self.reads.update.as_ref().is_some_and(ready);
                 let was_put_back =
@@ -358,9 +434,9 @@ impl Workbench {
                 crate::updates::tell_put_back(self, cx);
                 if now && !already {
                     // The core put the update in place of this app; opening the app again starts it.
-                    // An AppImage runs from a mount that goes with this process, and an unpacked one
-                    // from a folder the update replaced, so each starts again from its own launcher.
-                    if let Some(launcher) = appimage_launcher() {
+                    // An AppImage runs from a mount that goes with this process, and a Linux
+                    // package or overlay from a versioned folder, so each restarts via its launcher.
+                    if let Some(launcher) = crate::updates::restart_launcher() {
                         cx.set_restart_path(launcher);
                     }
                     if self
@@ -378,15 +454,22 @@ impl Workbench {
                         let asks = self.asks.clone();
                         cx.defer(move |cx| crate::updates::restart_when_keys_rest(asks, cx));
                     }
+                } else {
+                    crate::updates::check_stale_window(self, cx);
                 }
+                self.redraw(PartSet::SIDE | PartSet::STAGE | PartSet::SHELL, cx);
             }
             Read::Questions => {
                 let Some(asked) = decoded::<Vec<AgentQuestion>>(value, "questions") else {
-                    return cx.notify();
+                    return;
                 };
-                self.feeds.at_mut(&place).questions = (asked.into_iter())
+                let questions: Vec<Question> = (asked.into_iter())
                     .map(|asked| Question { asked })
                     .collect();
+                if keep(&mut self.feeds.at_mut(&place).questions, questions) {
+                    self.redraw_composers(cx);
+                    self.redraw(PartSet::STAGE | PartSet::SHELL, cx);
+                }
             }
             Read::Theme => {
                 if let Some(palette) = decoded(value, "theme") {
@@ -396,51 +479,57 @@ impl Workbench {
                         pane.update(cx, |pane, cx| pane.retheme(cx));
                     }
                     cx.refresh_windows();
+                    self.redraw_all(cx);
                 }
             }
-            Read::Picture => self
-                .picture
-                .read(decoded(value, "account picture").flatten()),
+            Read::Picture => {
+                self.picture
+                    .read(decoded(value, "account picture").flatten());
+                self.parts.redraw_set(PartSet::SIDE | PartSet::STAGE, cx);
+            }
             Read::SignIn => match decoded::<SignInPage>(value, "sign-in page") {
                 Some(page) => {
                     cx.open_url(&page.url);
                     Target::here(&self.asks)
                         .answer::<call::AccountSignInFinish>(Read::SignInFinished, NoParams {});
                 }
-                None => self.signing_in = false,
+                None => {
+                    self.signing_in = false;
+                    self.redraw(PartSet::SIDE | PartSet::STAGE | PartSet::SHELL, cx);
+                }
             },
             Read::SignInFinished => {
                 self.signing_in = false;
                 crate::pairing::offer_account_phones(self, cx);
+                self.redraw(PartSet::SIDE | PartSet::STAGE | PartSet::SHELL, cx);
             }
             Read::FilesList => {
                 self.files_retry.answered();
                 let listed = decoded(value, "file list").unwrap_or_default();
                 self.files.listed(listed, &self.target());
-                return self.parts.redraw(&self.parts.agents, cx);
+                self.parts.redraw(&self.parts.agents, cx);
             }
             Read::GitProjectRepo => {
                 let was = self.git_repo();
                 if let Some(found) = decoded(value, "project repository") {
                     self.feeds.at_mut(&place).git_project_repo = Some(found);
                 }
-                return self.follow_git_repo(was, cx);
+                self.follow_git_repo(was, cx);
             }
-            Read::GitOverview => {
-                // An overview that does not read is kept too, which the Git pane says.
+            Read::GitStatus => {
                 let in_front = self.git_in_front();
                 let feed = self.feeds.at_mut(&place);
-                feed.git_overview =
+                feed.git_status =
                     Some(serde_json::from_value(value).map_err(|error| error.to_string()));
-                let overview = feed.git_overview.as_ref();
-                if let Some(Ok(overview)) = overview {
-                    self.files.mark(overview);
+                let status = feed.git_status.as_ref();
+                if let Some(Ok(status)) = status {
+                    self.files.mark(status);
                 }
-                if let Some(overview) = overview {
-                    self.git.overview(overview, in_front, cx);
+                if let Some(status) = status {
+                    self.git.status(status, in_front, cx);
                 }
-                self.parts.redraw(&self.parts.bar, cx);
-                return self.parts.redraw(&self.parts.agents, cx);
+                self.parts
+                    .redraw_set(PartSet::SIDE | PartSet::BAR | PartSet::AGENTS, cx);
             }
             Read::ProjectFiles => {
                 let answered = decoded(value, "project files")
@@ -449,7 +538,6 @@ impl Workbench {
                     self.rank(cx);
                     self.files_listed(cx);
                 }
-                return;
             }
             Read::Preferences => {
                 if let Some(preferences) = decoded::<Preferences>(value, "preferences") {
@@ -484,20 +572,14 @@ impl Workbench {
                     crate::see_through::set(&preferences, cx);
                     crate::screens::experience::preferences_read(self, &preferences, cx);
                     self.preferences = Some(preferences);
-                    self.parts.redraw(&self.parts.finder, cx);
+                    self.sync_chat_views(cx);
+                    self.read_usage_at_start();
+                    self.redraw_composers(cx);
                 }
                 self.terminals.redraw_all(cx);
                 crate::notifications::introduce(self, cx);
                 crate::notifications::kept_running(self, cx);
-            }
-            Read::GitDraft => {
-                let feed = self.feeds.at_mut(&place);
-                if !keep_decoded(&mut feed.git_draft, value, "drafts") {
-                    return;
-                }
-                if let Some(drafts) = &feed.git_draft {
-                    self.git.drafts(drafts, cx);
-                }
+                self.redraw_all(cx);
             }
             Read::Stash => {
                 if !self.reads.keep_stash(value) {
@@ -507,6 +589,8 @@ impl Workbench {
                 if unseen && self.stash_in_front() {
                     self.see_stash();
                 }
+                self.redraw_composers(cx);
+                self.parts.redraw(&self.parts.stage, cx);
             }
             Read::Drafts => {
                 let elsewhere = place != Place::This;
@@ -515,7 +599,15 @@ impl Workbench {
                     return;
                 }
                 if let Some(drafts) = &feed.drafts {
-                    crate::chat::draft::take(&mut self.chats, drafts, elsewhere, cx);
+                    if crate::chat::draft::take(
+                        &mut self.chats,
+                        &mut self.rooms,
+                        drafts,
+                        elsewhere,
+                        cx,
+                    ) {
+                        self.parts.redraw(&self.parts.stage, cx);
+                    }
                 }
             }
             Read::Usage => {
@@ -524,11 +616,17 @@ impl Workbench {
                     return;
                 }
                 self.accounts.forget_takers();
+                let mut dirty = PartSet::AGENTS;
+                if self.settings.read(cx).is_open() {
+                    dirty |= PartSet::STAGE;
+                }
+                self.parts.redraw_set(dirty, cx);
             }
             Read::Shares => {
                 if !keep_decoded(&mut self.reads.shares, value, "shares") {
                     return;
                 }
+                self.redraw(PartSet::STAGE | PartSet::SHELL, cx);
             }
             Read::Mods => {
                 let read = decoded(value, "mods");
@@ -536,18 +634,30 @@ impl Workbench {
                 if !read.is_some_and(|read| keep(kept, Some(read))) {
                     return;
                 }
-                self.parts.redraw(&self.parts.side, cx);
+                self.parts
+                    .redraw_set(PartSet::SIDE | PartSet::AGENTS | PartSet::STAGE, cx);
             }
             Read::Themes => {
                 if !keep_decoded(&mut self.reads.themes, value, "themes") {
                     return;
                 }
+                let mut dirty = PartSet::STAGE;
+                if self.overlays.in_layer(crate::overlays::Layer::Finder) {
+                    dirty |= PartSet::FINDER;
+                }
+                self.parts.redraw_set(dirty, cx);
             }
             Read::Catalog => {
                 if !keep_decoded(&mut self.reads.catalog.0, value, "agent catalog") {
                     return;
                 }
-                self.git.catalog(&self.reads.catalog, cx);
+                cx.set_global(self.reads.catalog.clone());
+                self.redraw_composers(cx);
+                let mut dirty = PartSet::AGENTS | PartSet::STAGE;
+                if self.overlays.in_layer(crate::overlays::Layer::Finder) {
+                    dirty |= PartSet::FINDER;
+                }
+                self.parts.redraw_set(dirty, cx);
             }
             Read::Trust => {
                 let kept = &mut self.feeds.at_mut(&place).trust;
@@ -555,11 +665,13 @@ impl Workbench {
                     return;
                 }
                 self.ask_trust(cx);
+                cx.notify();
             }
             Read::Tasks => {
                 if !keep_decoded(&mut self.feeds.at_mut(&place).tasks, value, "tasks") {
                     return;
                 }
+                self.parts.redraw_set(PartSet::BAR | PartSet::STAGE, cx);
             }
             Read::TaskList => {
                 if !keep_decoded(&mut self.feeds.at_mut(&place).task_list, value, "task list") {
@@ -579,9 +691,21 @@ impl Workbench {
                 }
                 self.parts.redraw_stage(cx);
             }
+            Read::Rooms => {
+                if !keep_decoded(&mut self.feeds.at_mut(&place).rooms, value, "rooms") {
+                    return;
+                }
+                self.rooms_listed(&place, cx);
+                self.parts.redraw_set(PartSet::SIDE | PartSet::STAGE, cx);
+            }
             Read::ProjectConfig => {
                 if let Some(config) = decoded(value, "project config") {
                     crate::keymap::bind_project_actions(&crate::commands::action_keys(&config), cx);
+                    let mut dirty = PartSet::STAGE;
+                    if self.overlays.in_layer(crate::overlays::Layer::Finder) {
+                        dirty |= PartSet::FINDER;
+                    }
+                    self.parts.redraw_set(dirty, cx);
                 }
             }
             Read::Runs => {
@@ -590,6 +714,7 @@ impl Workbench {
                 }
                 self.place_agent_runs(cx);
                 self.show_started_runs();
+                self.parts.redraw_set(PartSet::BAR | PartSet::STAGE, cx);
             }
             Read::Activity => {
                 let Some(summary) = decoded(value, "activity") else {
@@ -598,6 +723,7 @@ impl Workbench {
                 if !keep(&mut self.feeds.at_mut(&place).activity, Some(summary)) {
                     return;
                 }
+                self.parts.redraw(&self.parts.stage, cx);
             }
             Read::ActivityEverywhere => {
                 let Some(summary) = decoded(value, "activity") else {
@@ -606,33 +732,34 @@ impl Workbench {
                 if !keep(&mut self.reads.activity_everywhere, Some(Some(summary))) {
                     return;
                 }
+                self.parts.redraw(&self.parts.stage, cx);
             }
             Read::ActivityWeek => {
                 let summary = decoded(value, "the week's activity");
                 crate::settings::week_read(self, summary, cx);
-                return;
             }
             Read::Ports => {
-                if !keep_decoded(&mut self.feeds.at_mut(&place).ports, value, "ports") {
-                    return;
-                }
+                keep_decoded(&mut self.feeds.at_mut(&place).ports, value, "ports");
             }
             Read::WhatsNew => {
                 let news = decoded::<WhatsNew>(value, "release notes");
                 let unseen = news.as_ref().is_some_and(|news| news.unseen);
                 let since = news.and_then(|news| news.since);
                 if keep(&mut self.reads.news_since, since) {
-                    cx.notify();
+                    self.parts.redraw_set(PartSet::SIDE | PartSet::OVER, cx);
                 }
                 crate::screens::experience::whats_new_read(self, unseen, cx);
             }
             Read::PickerFolders => {
-                keep_decoded(&mut self.reads.picker_folders, value, "project folders");
-                self.picker_answered(cx);
+                if keep_decoded(&mut self.reads.picker_folders, value, "project folders") {
+                    self.picker_answered(cx);
+                    cx.notify();
+                }
             }
             Read::SshHosts => {
-                keep_decoded(&mut self.reads.ssh_hosts, value, "SSH hosts");
-                self.picker_answered(cx);
+                if keep_decoded(&mut self.reads.ssh_hosts, value, "SSH hosts") {
+                    self.picker_answered(cx);
+                }
             }
             Read::WorktreePulls => {
                 self.feeds.at_mut(&place).worktree_pulls =
@@ -643,21 +770,48 @@ impl Workbench {
                             })
                             .ok()
                     });
+                self.redraw_composers(cx);
+                self.parts.redraw(&self.parts.stage, cx);
             }
             Read::Outside => {
                 if !keep_decoded(&mut self.reads.outside, value, "outside access") {
                     return;
                 }
                 self.outside_read(cx);
+                self.parts.redraw_stage(cx);
+            }
+            Read::Admissions => {
+                if !keep_decoded(&mut self.reads.admissions, value, "admissions") {
+                    return;
+                }
+                self.parts.redraw(&self.parts.stage, cx);
             }
             Read::HostStats => {
                 if let Some(stats) = decoded(value, "host stats") {
                     self.host_stats_read(place, stats, cx);
                 }
-                return;
+            }
+            Read::VaultRequests => {
+                if keep_decoded(
+                    &mut self.feeds.at_mut(&place).vault_requests,
+                    value,
+                    "vault requests",
+                ) {
+                    self.vault_cards.notify(cx);
+                    self.redraw(PartSet::STAGE | PartSet::SHELL, cx);
+                }
+            }
+            Read::VaultApprovals => {
+                if keep_decoded(
+                    &mut self.feeds.at_mut(&place).vault_approvals,
+                    value,
+                    "vault approvals",
+                ) {
+                    self.vault_cards.notify(cx);
+                    self.redraw(PartSet::STAGE | PartSet::SHELL, cx);
+                }
             }
         }
-        cx.notify();
     }
 
     pub(crate) fn read_refused(
@@ -679,6 +833,7 @@ impl Workbench {
                         .autohide(false),
                         cx,
                     );
+                    self.redraw(PartSet::SIDE | PartSet::STAGE | PartSet::SHELL, cx);
                 }
             }
             Read::FilesList => self.files_retry.refused(
@@ -693,6 +848,7 @@ impl Workbench {
             // Both draw empty rather than waiting on an answer that won't come.
             Read::Activity => {
                 self.feeds.at_mut(&place).activity = Some(ActivitySummary::default());
+                self.parts.redraw(&self.parts.stage, cx);
             }
             Read::ActivityEverywhere => {
                 self.reads.activity_everywhere = Some(None);
@@ -702,13 +858,6 @@ impl Workbench {
             _ => {}
         }
     }
-}
-
-fn appimage_launcher() -> Option<std::path::PathBuf> {
-    if let Some(appimage) = std::env::var_os("APPIMAGE") {
-        return Some(appimage.into());
-    }
-    std::env::var_os("APPDIR").map(|folder| std::path::Path::new(&folder).join("AppRun"))
 }
 
 /// Keeps `value` decoded in `slot`, and says whether it differs from what was kept. An answer

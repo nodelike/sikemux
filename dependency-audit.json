@@ -1,5 +1,5 @@
 {
-  "reviewBy": "2026-12-06",
+  "reviewBy": "2027-03-06",
   "allowedRustWarnings": {
     "RUSTSEC-2024-0370": "proc-macro-error, a build-time macro dependency of glib-macros, reached only through the GTK3 graph of the Linux build (sikemux-browser and the GPUI app's WebKitGTK browser); neither the macOS nor the Windows build compiles it.",
     "RUSTSEC-2024-0384": "instant, behind GPUI Kit (gpui-base, gpui-component); no release replaces it with web-time yet, so it goes when GPUI Kit moves.",

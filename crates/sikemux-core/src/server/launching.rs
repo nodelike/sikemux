@@ -7,7 +7,7 @@ use crate::server::changed::ChangedCore;
 use crate::server::changed::What;
 use crate::server::chat_state::ChatParts;
 use crate::server::parts::Parts;
-use crate::server::serving::ServeCore;
+use crate::server::serving::{ServeCore, ServeParts};
 use crate::server::workspace_state::WorkspaceCore;
 use crate::server::workspace_state::WorkspaceParts;
 use crate::server::ServerCore;
@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::agent_accounts::{by_hand, BUILT_IN};
 use crate::agent_catalog::AgentKind;
 use crate::launch::homes;
 use crate::launch::terminal::{self, TerminalRun};
@@ -86,6 +87,9 @@ pub(crate) fn clear_temp(core: &Core, agent_id: &str) {
     }
 }
 
+const TERMINAL_FIRST_ONLY: &str =
+    "Antigravity's own terminal runs only on its first account. Start a chat to use another.";
+
 /// Gives a terminal agent its tools, its account and the connected model providers, and
 /// answers with what keeps its token for them good. A launch that cannot be told about the
 /// tools still runs.
@@ -102,8 +106,20 @@ pub(crate) async fn terminal_agent(
         spawn.env.extend(own_temp(core, agent_id));
     }
     if let (Some(agent_id), Some(tools)) = (context.agent_id.as_deref(), tools(core)) {
+        let instructions = if AgentKind::from_name(&agent_type) == Some(AgentKind::Hermes) {
+            let cwd = PathBuf::from(spawn.cwd.clone().unwrap_or_default());
+            let simulator = simulator_offered(core, agent_id, &cwd).await;
+            Some(crate::cli::manifest::instructions(simulator))
+        } else {
+            None
+        };
         match tools
-            .terminal(agent_id, &agent_type, &command.program)
+            .terminal(
+                agent_id,
+                &agent_type,
+                &command.program,
+                instructions.as_deref(),
+            )
             .await
         {
             Ok(given) => spawn.env.extend(given.apply(&mut command.args)),
@@ -209,6 +225,7 @@ async fn launch_terminal(
     (cols, rows): (u16, u16),
     continues: Option<Continuation>,
 ) -> CoreResult<SessionId> {
+    let _waking = super::worktree::agent::waking(core, agent_id).await?;
     super::worktree::agent::restore(core, agent_id).await?;
     let agent = core.workspaces().agent_or_gone(agent_id)?;
     if agent.resume_id.is_none() {
@@ -217,6 +234,11 @@ async fn launch_terminal(
     let project = core.workspaces().project_info(&agent.project);
     let book = core.workspaces().accounts().unwrap_or_default();
     let profile = agent.profile_id.as_deref().and_then(|id| book.profile(id));
+    let first = profile.is_some_and(|profile| profile.config_path.is_none())
+        || (agent.profile_id.as_deref()).is_none_or(|id| id.starts_with(BUILT_IN));
+    if by_hand(&agent.provider) && !first {
+        return Err(TERMINAL_FIRST_ONLY.into());
+    }
     let run = TerminalRun {
         resume_id: agent.resume_id.as_deref(),
         permission_mode: agent.permission_mode,
@@ -234,15 +256,19 @@ async fn launch_terminal(
         }
         _ => Default::default(),
     };
+    let program = terminal_program(
+        &agent.provider,
+        profile.and_then(|profile| profile.executable_path.as_deref()),
+    )
+    .await;
+    let replace_stale = continues.is_none();
     let spawn = TerminalSpawn {
         cols,
         rows,
         cwd: Some(cwd.clone()),
         startup: None,
         direct_command: Some(PtyDirectCommand {
-            program: profile
-                .and_then(|profile| profile.executable_path.clone())
-                .unwrap_or_else(|| agent.provider.clone()),
+            program,
             args: terminal::args(&agent.provider, &run),
             profile: profile.map(|profile| PtyAgentProfile {
                 config_path: profile.config_path.clone(),
@@ -268,11 +294,22 @@ async fn launch_terminal(
     let pending = self::spawn(core.clone(), core.launch_identity(), target, None).await?;
     let id = pending.id();
     pending.start(core);
+    let mut previous_pty = None;
     core.workspaces().edit_agent(agent_id, |agent| {
+        previous_pty = agent.pty_id;
         agent.pty_id = Some(id);
         agent.terminal = true;
         agent.asleep = false;
     })?;
+    if replace_stale {
+        if let Some(stale) = previous_pty
+            .filter(|previous| *previous != id)
+            .and_then(|previous| core.session(previous))
+            .filter(|session| !session.is_running())
+        {
+            core.remove_session(&stale);
+        }
+    }
     core.workspaces().woke(agent_id);
     Ok(id)
 }
@@ -298,7 +335,8 @@ pub(crate) fn own_tools(core: &Core, launch: &mut ChatLaunch) {
             Err(error) => eprintln!("sikemux core: {error}"),
         }
     }
-    match tools.chat_server(&launch.agent_id) {
+    let antigravity = AgentKind::from_name(&launch.provider) == Some(AgentKind::Antigravity);
+    match tools.chat_server(&launch.agent_id, antigravity, antigravity) {
         Ok(server) => launch.mcp_servers = vec![server],
         Err(error) => {
             eprintln!("sikemux core: Sikemux tools are unavailable to this chat: {error}")
@@ -306,8 +344,54 @@ pub(crate) fn own_tools(core: &Core, launch: &mut ChatLaunch) {
     }
 }
 
-/// Gives a Hermes or Grok chat its own home with the skills library, unless
-/// it has one. Answers whether the launch changed.
+pub(crate) async fn tool_instructions(
+    core: &Core,
+    provider: &str,
+    agent_id: &str,
+    cwd: &Path,
+) -> String {
+    let simulator = simulator_offered(core, agent_id, cwd).await;
+    if AgentKind::from_name(provider) == Some(AgentKind::Antigravity) {
+        let resources = crate::tasks::config::names_resources_near(cwd);
+        let plugins = super::plugins::agent_tools(core, &cwd.to_string_lossy())
+            .await
+            .ok()
+            .and_then(|value| value.as_array().cloned())
+            .unwrap_or_default();
+        return sikemux_corekit::cli::manifest::gateway_instructions(
+            simulator, resources, &plugins,
+        );
+    }
+    sikemux_corekit::cli::manifest::instructions(simulator)
+}
+
+/// Whether `agent_id` is offered the simulator tools on its desk.
+pub(crate) async fn simulator_offered(core: &Core, agent_id: &str, cwd: &Path) -> bool {
+    let request = crate::cli::protocol::HarnessRequest {
+        id: String::new(),
+        project: cwd.to_string_lossy().into_owned(),
+        method: crate::cli::protocol::SIM_OFFERED_METHOD.to_owned(),
+        params: json!({}),
+        agent_id: Some(agent_id.to_owned()),
+    };
+    let Ok(request) = serde_json::to_value(&request) else {
+        return false;
+    };
+    let Ok(call) = core.window().call(
+        sikemux_wire::protocol::WindowCall::Harness { request },
+        "drive the iOS Simulator",
+        false,
+        Some(agent_id),
+    ) else {
+        return false;
+    };
+    super::harness::answer_of(core, call, std::time::Duration::from_secs(2), String::new())
+        .await
+        .is_ok_and(|answer| answer.get("offered") == Some(&Value::Bool(true)))
+}
+
+/// Gives a Hermes or Grok chat its own home with the skills library and tool
+/// instructions, unless it has one. Answers whether the launch changed.
 pub(crate) async fn own_home(core: &Core, launch: &mut ChatLaunch) -> bool {
     let private = AgentKind::from_name(&launch.provider).and_then(homes::private);
     if private.is_none_or(|(home, _)| launch.env.contains_key(home.variable)) {
@@ -316,11 +400,21 @@ pub(crate) async fn own_home(core: &Core, launch: &mut ChatLaunch) -> bool {
     let Some(tools) = tools(core) else {
         return false;
     };
+    let instructions = if AgentKind::from_name(&launch.provider) == Some(AgentKind::Hermes)
+        && launch.mcp_servers.iter().any(|server| {
+            server.get("name").and_then(Value::as_str) == Some(crate::launch::tools::TOOLS_SERVER)
+        }) {
+        let simulator = simulator_offered(core, &launch.agent_id, &launch.cwd).await;
+        Some(crate::cli::manifest::instructions(simulator))
+    } else {
+        None
+    };
     tools
         .chat_home(
             &launch.agent_id,
             &launch.provider,
             &launch.program,
+            instructions.as_deref(),
             &mut launch.env,
         )
         .await;
@@ -463,20 +557,35 @@ async fn place(core: &Arc<Core>, chosen: &mut Launch) -> Option<Value> {
     let accounts = (book.clone().with_built_ins().profiles.iter())
         .filter(|profile| profile.provider == kind)
         .count();
-    if !book.smart || accounts < 2 {
+    if accounts < 2 {
         return None;
     }
-    let freshening = super::agent_accounts::freshen(core.clone(), book.clone(), kind.clone());
-    match chosen.waits_for_person {
-        true => drop(tokio::spawn(freshening)),
-        false => freshening.await,
-    }
+    let model = model_of(core, &book, &kind, chosen.model.clone());
     let chat = super::agent_accounts::Placing {
-        model: model_of(core, &book, &kind, chosen.model.clone()),
+        model: model.clone(),
         person: false,
         cwd: Some(chosen.cwd.clone()),
     };
-    let placed = super::agent_accounts::placement(&book, &kind, &chat, |_| true)?;
+    let placed = if book.smart {
+        let freshening = super::agent_accounts::freshen(core.clone(), book.clone(), kind.clone());
+        match chosen.waits_for_person {
+            true => drop(tokio::spawn(freshening)),
+            false => freshening.await,
+        }
+        super::agent_accounts::placement(&book, &kind, &chat, |_| true).or_else(|| {
+            let chosen_id = book.chosen(&kind);
+            super::agent_accounts::is_full(&book, &kind, &chosen_id, model.as_deref())
+                .then(|| super::agent_accounts::with_quota(&book, &kind, &chat))
+                .flatten()
+        })
+    } else if by_hand(&kind) {
+        None
+    } else {
+        let chosen_id = book.chosen(&kind);
+        super::agent_accounts::is_full(&book, &kind, &chosen_id, model.as_deref())
+            .then(|| super::agent_accounts::with_quota(&book, &kind, &chat))
+            .flatten()
+    }?;
     let id = LauncherId::on(&kind, &placed.id).to_string();
     let launcher = core
         .workspaces()
@@ -513,10 +622,10 @@ pub(super) fn model_of(
             crate::agent_accounts::defaults::configured_default_model(kind, config_path.as_deref())
         })
         .or_else(|| {
-            let options = core.workspaces().agent_options(kind)?;
+            let options = core.workspaces().launcher_options(kind)?;
             crate::acp::pickers::current_choice(&json!({ "configOptions": options }), "model")
         })
-        .filter(|model| !model.eq_ignore_ascii_case("default"))
+        .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("default"))
 }
 
 /// Starts an agent of the workspace as its record says, on its saved
@@ -528,6 +637,7 @@ pub(crate) async fn start_agent(
     agent_id: &str,
     waits_for_person: bool,
 ) -> CoreResult<Arc<chat::Chat>> {
+    let _waking = super::worktree::agent::waking(core, agent_id).await?;
     super::worktree::agent::restore(core, agent_id).await?;
     let kept = core
         .workspaces()
@@ -910,6 +1020,18 @@ pub(crate) async fn start_terminal_at(
     Ok(json!({ "ptyId": pty }))
 }
 
+/// Whether the terminal would run an agent on an account its terminal cannot be held to.
+fn on_added_account(spawn: &TerminalSpawn) -> bool {
+    let agent = spawn
+        .context
+        .as_ref()
+        .and_then(|context| context.agent_type.as_deref());
+    agent.is_some_and(by_hand)
+        && (spawn.direct_command.as_ref())
+            .and_then(|command| command.profile.as_ref())
+            .is_some_and(|profile| profile.config_path.is_some())
+}
+
 pub(crate) async fn spawn(
     core: Arc<Core>,
     launch: LaunchIdentity,
@@ -919,6 +1041,9 @@ pub(crate) async fn spawn(
     let mut model_grant = None;
     if let SpawnTarget::Terminal(spawn) = target.as_mut() {
         core.spares().note_size(spawn.cols, spawn.rows);
+        if on_added_account(spawn) {
+            return Err(TERMINAL_FIRST_ONLY.into());
+        }
         model_grant = terminal_agent(&core, spawn).await;
     }
     blocking(move || {
@@ -974,4 +1099,27 @@ fn give_agent_environment(
     for (key, value) in given {
         env.entry(key).or_insert(value);
     }
+}
+
+async fn terminal_program(provider: &str, explicit: Option<&str>) -> String {
+    let explicit = explicit.map(str::trim).filter(|path| !path.is_empty());
+    if let Ok(resolved) = crate::launch::discovery::resolve(provider, explicit).await {
+        return resolved.to_string_lossy().into_owned();
+    }
+    terminal_program_fallback(provider, explicit)
+}
+
+fn terminal_program_fallback(provider: &str, explicit: Option<&str>) -> String {
+    if let Some(path) = explicit.map(str::trim).filter(|path| !path.is_empty()) {
+        return sikemux_process::paths::expand_home(path)
+            .to_string_lossy()
+            .into_owned();
+    }
+    crate::agent_catalog::agent(provider)
+        .map(|entry| {
+            sikemux_process::paths::expand_home(entry.command)
+                .to_string_lossy()
+                .into_owned()
+        })
+        .unwrap_or_else(|| provider.to_owned())
 }

@@ -6,16 +6,18 @@ cd "$(dirname "$0")/.."
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-bash -n scripts/build-mac.sh scripts/release.sh scripts/sign-helper.sh scripts/sign-mac.sh scripts/mac-entitlements.sh scripts/verify-release.sh scripts/publish-release.sh scripts/ship-release.sh scripts/ship-gate.sh scripts/sign-host.sh scripts/icons.sh scripts/check-release.sh scripts/check-rust.sh scripts/sentry-release.sh scripts/keep-linux-symbols.sh
+bash -n scripts/build-mac.sh scripts/release.sh scripts/sign-helper.sh scripts/sign-mac.sh scripts/mac-entitlements.sh scripts/verify-release.sh scripts/publish-release.sh scripts/publish-windows.sh scripts/ship-release.sh scripts/ship-gate.sh scripts/sign-host.sh scripts/icons.sh scripts/check-release.sh scripts/check-rust.sh scripts/sentry-release.sh scripts/keep-linux-symbols.sh scripts/is-runner-shortage.sh
 bash -n packaging/arch/PKGBUILD packaging/arch/prepare.sh packaging/arch/build-release.sh packaging/homebrew/push-cask.sh
 node --check scripts/verify-updater-signature.mjs
 node --check scripts/app-metadata.mjs
 node --check scripts/release-credits.mjs
+node --check scripts/release-notes.mjs
 node --check scripts/build-core.mjs
 node --check scripts/smoke-core.mjs
 node --check scripts/build-voice-helper.mjs
 node --check scripts/build-notch-helper.mjs
 node --check scripts/build-sim-helper.mjs
+node --check scripts/build-desktop-helper.mjs
 python3 -c 'import plistlib, sys; plistlib.load(open(sys.argv[1], "rb"))' packaging/Info.plist
 
 if scripts/release.sh 0.2.0 fixture --nightly >/dev/null 2>&1; then
@@ -78,6 +80,10 @@ if (app.name !== "Sikemux" || app.identifier !== "com.nodelike.sikemux") fail("t
 if (app["dev-name"] !== "Sikemux Dev" || app["dev-identifier"] !== "com.nodelike.sikemux.dev") fail("the dev app's name or identifier changed");
 if (!macBuild.includes("cargo build --release --locked --bin sikemux")) fail("macOS build does not build the GPUI app");
 if (!macBuild.includes('/usr/bin/hdiutil convert "$LAYOUT.rw.dmg" -format ULMO')) fail("macOS build does not pack the DMG");
+if (!macBuild.includes('"$ROOT/packaging/dmg/DS_Store" "$LAYOUT/.DS_Store"')) fail("macOS build does not copy packaging/dmg/DS_Store into the DMG");
+if (!fs.existsSync("packaging/dmg/DS_Store")) fail("packaging/dmg/DS_Store is missing");
+const macSign = fs.readFileSync("scripts/sign-mac.sh", "utf8");
+if (!macSign.includes('"$MOUNT/.DS_Store" "$ROOT/packaging/dmg/DS_Store"')) fail("macOS signing does not verify the DMG's .DS_Store layout");
 if (!macBuild.includes("_aarch64.dmg")) fail("the DMG's name lost the _aarch64.dmg suffix sikemux.com finds its Download button by");
 if (!macBuild.includes('"$ROOT/packaging/icons/build/Assets.car" "$APP_PATH/Contents/Resources/Assets.car"')) fail("Assets.car is not bundled");
 if (!macBuild.includes('-c "Merge $ROOT/packaging/Info.plist"')) fail("pre-signing Info.plist merge is not configured");
@@ -100,7 +106,8 @@ if (!linuxBuild.includes('"$BUNDLE/tar/Sikemux_${VERSION}_${DEB_ARCH}.tar.gz"'))
 if (!pkgbuild.includes("/Sikemux_${_version}_amd64.tar.gz")) fail("the PKGBUILD does not download the tarball the Linux build makes");
 if (!installer.includes("pacman -U --noconfirm") || !installer.includes("-1-x86_64.pkg.tar.zst")) fail("the installer does not install the Arch package with pacman");
 if (!releaseWorkflow.includes("packaging/arch/build-release.sh")) fail("the Release workflow does not build and install the Arch package");
-if (!publish.includes('"${SYMBOLS[@]}" "${TARBALLS[@]}" "$PACMAN_PACKAGE")')) fail("releases do not publish the Linux tarball and the Arch package");
+if (!publish.includes('"${SYMBOLS[@]}" "${TARBALLS[@]}" "${TARBALL_SIGS[@]}" "$PACMAN_PACKAGE" "${PACMAN_REPOSITORY[@]}")')) fail("releases do not publish the Linux tarball, its signature, the Arch package and its repository");
+if (!installer.includes("[sikemux]") || !installer.includes("Server = %s/releases/latest/download")) fail("the installer does not point pacman at the latest stable release");
 if (/TAURI_SIGNING|signer sign/.test(linuxBuild)) fail("Linux builds must not require updater credentials");
 if (!releaseWorkflow.includes("run: pnpm build:linux")) fail("the Release workflow does not build the Linux packages");
 if (!publish.includes('"${DEBS[@]}" "${APPIMAGES[@]}"')) fail("releases do not publish the Linux packages");
@@ -117,16 +124,17 @@ const shipWorkflow = fs.readFileSync(".github/workflows/ship.yml", "utf8");
 if (!/ship:[\s\S]*?needs: \[find, gate\]\n\s*if: needs\.gate\.outputs\.ready == 'true'/.test(shipWorkflow)) fail("Ship publishes without its gate passing");
 if (!moveFeed.includes("gh workflow run packages.yml -f suite=nightly")) fail("moving the nightly feed does not move the nightly package suite");
 if (!/promote:[\s\S]*?actions: write/.test(soakWorkflow)) fail("the soak's promote job cannot start the package suite move");
-if (!signHost.includes('"${HOSTS[@]}" "${APPIMAGES[@]}"')) fail("releases do not sign the AppImages with the updater key");
+if (!signHost.includes('"${HOSTS[@]}" "${APPIMAGES[@]}" "${TARBALLS[@]}"')) fail("releases do not sign the AppImages and Linux tarballs with the updater key");
 if (!publish.includes('"$INSTALLER" "${APPIMAGE_SIGS[@]}"')) fail("releases do not publish the AppImage's update signature");
 if (!publish.includes('"${APPIMAGE_SIGS[@]}" "${SYMBOLS[@]}"')) fail("releases do not publish the Mac dSYMs that name a crash's frames");
 if (!releaseWorkflow.includes('run: scripts/sentry-release.sh "$VERSION" target/symbols')) fail("the Release workflow does not send Sentry the symbols that name a crash's frames");
 if ((releaseWorkflow.match(/scripts\/keep-linux-symbols\.sh/g) ?? []).length !== 3) fail("the Release workflow does not keep the symbols of each Linux binary it builds");
 if (!publish.includes('manifest["platforms"][f"linux-{arch}"]')) fail("the update feed does not offer the AppImages");
+if (!publish.includes('manifest["platforms"][f"linux-tar-{arch}"]')) fail("the update feed does not offer the Linux tarballs");
 if (!publish.includes('manifest["platforms"][f"host-linux-{arch}"]')) fail("the update feed does not offer the host cores");
 if (!releaseWorkflow.includes("scripts/smoke-host-install.sh")) fail("the Release workflow does not install the host core with its own installer");
 const helpers = fs.readFileSync("scripts/release-shape.sh", "utf8").match(/^PUBLISHED_HELPERS=\((.*)\)$/m)?.[1].split(" ") ?? [];
-if (helpers.join(" ") !== "sikemux-voice sikemux-sim") fail("a release no longer publishes the voice and simulator helpers the app downloads");
+if (helpers.join(" ") !== "sikemux-voice sikemux-sim sikemux-desktop") fail("a release no longer publishes the voice, simulator and desktop helpers the app downloads");
 for (const helper of helpers) {
   if (!fs.existsSync(`scripts/build-${helper.replace("sikemux-", "")}-helper.mjs`)) fail(`no build script for ${helper}`);
 }
@@ -158,6 +166,92 @@ const publicLines = publicKeyText.split("\n");
 if (publicLines.length !== 2 || !publicLines[0].startsWith("untrusted comment:")) fail("invalid updater public-key envelope");
 const packet = Buffer.from(publicLines[1], "base64");
 if (packet.length !== 42 || packet.subarray(0, 2).toString("ascii") !== "Ed") fail("invalid updater Ed25519 public key");
+
+const winIco = fs.readFileSync("brand/windows/sikemux.ico");
+if (winIco.length < 6 || winIco.readUInt16LE(0) !== 0 || winIco.readUInt16LE(2) !== 1) fail("brand/windows/sikemux.ico has an invalid ICO header");
+const winIcoCount = winIco.readUInt16LE(4);
+const requiredWinSizes = [16, 24, 32, 48, 64, 128, 256];
+const foundWinSizes = new Set();
+for (let i = 0; i < winIcoCount; i++) {
+  const off = 6 + i * 16;
+  const w = winIco[off] || 256;
+  const h = winIco[off + 1] || 256;
+  const bpp = winIco.readUInt16LE(off + 6);
+  const size = winIco.readUInt32LE(off + 8);
+  const dataOff = winIco.readUInt32LE(off + 12);
+  if (w !== h || bpp !== 32 || dataOff + size > winIco.length) fail(`brand/windows/sikemux.ico has invalid entry ${i}`);
+  const frame = winIco.subarray(dataOff, dataOff + size);
+  if (w === 256) {
+    const pngSig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+    if (!frame.subarray(0, 8).equals(pngSig) || frame.readUInt32BE(16) !== 256 || frame.readUInt32BE(20) !== 256) {
+      fail("brand/windows/sikemux.ico 256x256 frame is not a valid 256x256 PNG");
+    }
+  } else {
+    const andStride = ((w + 31) >> 5) * 4;
+    const expected = 40 + w * w * 4 + andStride * w;
+    if (
+      frame.readUInt32LE(0) !== 40 ||
+      frame.readInt32LE(4) !== w ||
+      frame.readInt32LE(8) !== w * 2 ||
+      frame.readUInt16LE(12) !== 1 ||
+      frame.readUInt16LE(14) !== 32 ||
+      frame.readUInt32LE(16) !== 0 ||
+      frame.length !== expected
+    ) {
+      fail(`brand/windows/sikemux.ico ${w}x${w} frame has an invalid DIB header or size`);
+    }
+    let hasAlpha = false;
+    for (let p = 3; p < w * w * 4; p += 4) {
+      if (frame[40 + p] !== 0) { hasAlpha = true; break; }
+    }
+    if (!hasAlpha) fail(`brand/windows/sikemux.ico ${w}x${w} frame is completely transparent`);
+    let hasMask = false;
+    for (let m = 40 + w * w * 4; m < expected; m++) {
+      if (frame[m] !== 0) { hasMask = true; break; }
+    }
+    if (!hasMask) fail(`brand/windows/sikemux.ico ${w}x${w} frame has an empty AND mask`);
+  }
+  foundWinSizes.add(w);
+}
+for (const size of requiredWinSizes) {
+  if (!foundWinSizes.has(size)) fail(`brand/windows/sikemux.ico is missing the ${size}x${size} frame`);
+}
+const iss = fs.readFileSync("packaging/windows/sikemux.iss", "utf8");
+if (!iss.includes("SetupIconFile=sikemux.ico") || !iss.includes("UninstallDisplayIcon={app}\\{#Exe},0") || !iss.includes('IconFilename: "{app}\\{#Exe}"; IconIndex: 0')) {
+  fail("packaging/windows/sikemux.iss lost its installer, uninstall or Start Menu icon wiring");
+}
+if (!iss.includes("WizardImageFile=wizard-banner.bmp") || !iss.includes("WizardSmallImageFile=wizard-small.bmp")) {
+  fail("packaging/windows/sikemux.iss lost its branded wizard images");
+}
+if (!iss.includes("CreateOutputMsgPage(wpSelectDir,")) {
+  fail("packaging/windows/sikemux.iss Privacy page must immediately precede the tasks page (after wpSelectDir)");
+}
+for (const [bmpPath, expW, expH] of [["brand/windows/wizard-small.bmp", 110, 110], ["brand/windows/wizard-banner.bmp", 328, 628]]) {
+  const bmp = fs.readFileSync(bmpPath);
+  if (bmp.length < 54 || bmp.subarray(0, 2).toString("ascii") !== "BM" || bmp.readInt32LE(18) !== expW || bmp.readInt32LE(22) !== expH || bmp.readUInt16LE(28) !== 24) {
+    fail(`${bmpPath} is not a valid ${expW}x${expH} 24-bit BMP`);
+  }
+}
+const cargoConfig = fs.readFileSync(".cargo/config.toml", "utf8");
+for (const target of ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]) {
+  const re = new RegExp(`\\[target\\.${target}\\][\\s\\S]*?target-feature=\\+crt-static`);
+  if (!re.test(cargoConfig)) fail(`.cargo/config.toml does not enable +crt-static for ${target}`);
+}
+for (const buildRs of ["app/build.rs", "crates/sikemux-host/build.rs"]) {
+  if (!fs.readFileSync(buildRs, "utf8").includes("brand/windows/sikemux.ico")) {
+    fail(`${buildRs} no longer embeds brand/windows/sikemux.ico`);
+  }
+}
+const winReleaseWorkflow = fs.readFileSync(".github/workflows/windows-release.yml", "utf8");
+if (!winReleaseWorkflow.includes("packaging\\windows\\check-icon.ps1")) fail("Windows download workflow no longer checks embedded binary icons");
+if (!winReleaseWorkflow.includes("packaging\\windows\\check-runtime.ps1")) fail("Windows download workflow no longer checks static CRT linkage");
+for (const secret of ["BITBUCKET_OAUTH_SECRET", "JIRA_OAUTH_SECRET", "VERCEL_OAUTH_SECRET", "KLIPY_API_KEY"]) {
+  if (!winReleaseWorkflow.includes(`secrets.${secret}`)) fail(`Windows download workflow does not pass ${secret}`);
+}
+if (!fs.readFileSync("packaging/windows/build.ps1", "utf8").includes("check-icon.ps1")) fail("Windows installer build no longer checks the setup exe icon");
+if (!fs.readFileSync("packaging/windows/build.ps1", "utf8").includes("check-runtime.ps1")) fail("Windows installer build no longer checks static CRT linkage");
+if (!fs.readFileSync("packaging/windows/prove.ps1", "utf8").includes("check-icon.ps1")) fail("Windows installer proof no longer checks installed icons");
+if (!fs.readFileSync("packaging/windows/prove.ps1", "utf8").includes("check-runtime.ps1")) fail("Windows installer proof no longer checks static CRT linkage");
 NODE
 
 # Shipped clients resolve this exact URL, so the endpoint is a fixed contract.
@@ -222,8 +316,8 @@ if ! grep -Fxq "OLDEST_GLIBC=2.34" scripts/install.sh || ! grep -Fq "container: 
   exit 1
 fi
 
-if ! grep -Fxq "OLDEST_APP_GLIBC=2.39" scripts/install.sh || ! grep -Fxq "            runner: ubuntu-24.04" .github/workflows/release.yml; then
-  echo "the Linux packages are built on Ubuntu 24.04 for glibc 2.39; change the installer's OLDEST_APP_GLIBC and the linux machines' runners together" >&2
+if ! grep -Fxq "OLDEST_APP_GLIBC=2.35" scripts/install.sh || ! grep -Fq "container: ubuntu:22.04" .github/workflows/release.yml; then
+  echo "the Linux packages are built on Ubuntu 22.04 for glibc 2.35; change the installer's OLDEST_APP_GLIBC and the packages' container together" >&2
   exit 1
 fi
 
@@ -240,6 +334,19 @@ CARGO_VERSION="$(node -e '
   exit 1
 }
 
+# 0.6.4-nightly.239 was published with an empty list of changes.
+NOTES_REPO="$TMP/notes-repo"
+mkdir -p "$NOTES_REPO/crates/sikemux-repo/src/server"
+git -C "$NOTES_REPO" init --quiet
+git -C "$NOTES_REPO" -c user.name=check -c user.email=check@localhost commit --quiet --allow-empty -m "base"
+printf '// fixture\n' >"$NOTES_REPO/crates/sikemux-repo/src/server/who_wrote.rs"
+git -C "$NOTES_REPO" add crates/sikemux-repo/src/server/who_wrote.rs
+git -C "$NOTES_REPO" -c user.name=check -c user.email=check@localhost commit --quiet -m "who_wrote: a file's path in a checkout uses slashes on Windows"
+if [[ -z "$(cd "$NOTES_REPO" && node "$OLDPWD/scripts/release-notes.mjs" app HEAD~1 HEAD)" ]]; then
+  echo "0.6.4-nightly.239's notes list nothing" >&2
+  exit 1
+fi
+
 # Exercise the verifier against a fresh ephemeral key and prove that changing
 # the signed bytes, or signing with another key, is rejected. The fixture signs
 # as minisign does for the updater: Ed25519 over the file's BLAKE2b-512, then
@@ -255,7 +362,7 @@ const minisign = (name) => {
   const id = crypto.randomBytes(8);
   const raw = Buffer.from(publicKey.export({ format: "jwk" }).x, "base64url");
   const signature = crypto.sign(null, crypto.createHash("blake2b512").update(artifact).digest(), privateKey);
-  const trusted = "timestamp:0\tfile:artifact.tar.gz";
+  const trusted = "timestamp:0\tfile:artifact.tar.gz\tversion:1.0.0";
   const global = crypto.sign(null, Buffer.concat([signature, Buffer.from(trusted)]), privateKey);
   const pub = `untrusted comment: minisign public key\n${Buffer.concat([Buffer.from("Ed"), id, raw]).toString("base64")}\n`;
   const sig = `untrusted comment: signature\n${Buffer.concat([Buffer.from("ED"), id, signature]).toString("base64")}\ntrusted comment: ${trusted}\n${global.toString("base64")}\n`;
@@ -265,13 +372,17 @@ const minisign = (name) => {
 minisign("test");
 minisign("other");
 NODE
-node scripts/verify-updater-signature.mjs "$TMP/artifact.tar.gz" "$TMP/test.sig" "$(cat "$TMP/test.pub")" >/dev/null
-if node scripts/verify-updater-signature.mjs "$TMP/artifact.tar.gz" "$TMP/other.sig" "$(cat "$TMP/test.pub")" >"$TMP/other.out" 2>&1; then
+node scripts/verify-updater-signature.mjs "$TMP/artifact.tar.gz" "$TMP/test.sig" 1.0.0 "$(cat "$TMP/test.pub")" >/dev/null
+if node scripts/verify-updater-signature.mjs "$TMP/artifact.tar.gz" "$TMP/other.sig" 1.0.0 "$(cat "$TMP/test.pub")" >"$TMP/other.out" 2>&1; then
   echo "updater verifier accepted an artifact signed with another key" >&2
   exit 1
 fi
+if node scripts/verify-updater-signature.mjs "$TMP/artifact.tar.gz" "$TMP/test.sig" 1.0.1 "$(cat "$TMP/test.pub")" >"$TMP/version.out" 2>&1; then
+  echo "updater verifier accepted a signature made for another version" >&2
+  exit 1
+fi
 printf 'tampered\n' >>"$TMP/artifact.tar.gz"
-if node scripts/verify-updater-signature.mjs "$TMP/artifact.tar.gz" "$TMP/test.sig" "$(cat "$TMP/test.pub")" >"$TMP/tamper.out" 2>&1; then
+if node scripts/verify-updater-signature.mjs "$TMP/artifact.tar.gz" "$TMP/test.sig" 1.0.0 "$(cat "$TMP/test.pub")" >"$TMP/tamper.out" 2>&1; then
   echo "updater verifier accepted a modified artifact" >&2
   exit 1
 fi

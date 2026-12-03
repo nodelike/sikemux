@@ -51,24 +51,33 @@ const ROW_COMPACT: f32 = 28.;
 const ROW_GAP: f32 = 2.;
 
 const HEADER: f32 = 24.;
-const AGENT_HEAD: f32 = 34.;
+const FLOAT_TOP: f32 = 4.;
+const FLOAT_BOTTOM: f32 = 6.;
+const GROUP_GAP: f32 = 4.;
+const GROUP_HEAD: f32 = 26.;
+const GROUP_MARK: f32 = 18.;
 const ACCOUNT_LINE: f32 = 24.;
 const NAME_LINE: f32 = 20.;
-const NAME_GAP: f32 = 5.;
+const NAME_GAP: f32 = 3.;
 const WINDOW_LINE: f32 = 17.;
+const LABEL_WIDTH: f32 = 112.;
+const PERCENT_WIDTH: f32 = 32.;
+const WHEN_WIDTH: f32 = 48.;
+const RESETTING_SPINNER: f32 = 11.;
+const ACCOUNT_TOP: f32 = 4.;
+const ACCOUNT_BOTTOM: f32 = 6.;
 const ACCOUNT_PAD: f32 = 8.;
 const RESETS_HEAD: f32 = 22.;
 const RESET_ROW: f32 = 24.;
 const RESET_ASKING: f32 = 84.;
 const KEPT_LINE: f32 = 16.;
-const LABEL_WIDTH: f32 = 44.;
-const AVATAR: f32 = 18.;
+const AVATAR: f32 = 16.;
 const FLOAT_GAP: f32 = 6.;
 /// The smallest float worth scrolling, and what it leaves of the rail above it.
 const FLOAT_LEAST: f32 = 120.;
 const RAIL_HEAD: f32 = 41.;
 const FLOAT_MARGIN: f32 = 52.;
-const FLOAT_WIDTH: f32 = 300.;
+const FLOAT_WIDTH: f32 = 312.;
 
 /// What the Limits float holds while it is on screen.
 #[derive(Default)]
@@ -135,8 +144,15 @@ impl Shown<'_> {
         let plan = [(t!("Session"), usage.session()), (t!("Week"), usage.week())]
             .into_iter()
             .filter_map(|(label, window)| Some((label.to_owned(), window?)));
-        let models =
-            (usage.windows.iter()).filter_map(|window| Some((window.scope.clone()?, window)));
+        let models = (usage.windows.iter()).filter_map(|window| {
+            let scope = window.scope.as_deref()?;
+            let label = match window.window_minutes {
+                Some(300) => t!("{scope} · 5h", scope = scope),
+                Some(10_080) => t!("{scope} · week", scope = scope),
+                _ => scope.to_owned(),
+            };
+            Some((label, window))
+        });
         plan.chain(models).collect()
     }
 
@@ -250,7 +266,7 @@ impl<'a> Agent<'a> {
 /// Whether the agent has limits to show. One without accounts shows them only once the core
 /// has read some, as only some of its sign-ins have any.
 fn reports_limits(bench: &Workbench, provider: &str) -> bool {
-    let Some(agent) = sikemux_agents::agent_catalog::agent(provider) else {
+    let Some(agent) = bench.reads.catalog.kind(provider) else {
         return false;
     };
     let read = || (bench.reads.usage.iter()).any(|account| account.provider == provider);
@@ -361,7 +377,7 @@ pub(crate) fn limits(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<i
             .when(open, |panel| {
                 let float = div()
                     .id("limits-float")
-                    .w(px(FLOAT_WIDTH))
+                    .w(px(scaled(FLOAT_WIDTH, cx)))
                     .pb(px(FLOAT_GAP))
                     .occlude()
                     .on_hover(hovered(view.this.clone(), |reveal| &mut reveal.over_float))
@@ -421,6 +437,7 @@ fn floating(cx: &App) -> Div {
     let t = Tokens::get(cx);
     div()
         .bg(t.surface_overlay)
+        .backdrop_blur(px(20.))
         .border(crate::theme::border())
         .border_color(t.border)
         .rounded(radius_4())
@@ -436,7 +453,6 @@ fn small_button(id: impl Into<gpui_kit::ElementId>, icon: Icon, label: String) -
 }
 
 fn header(view: &View, agents: &[Agent], cx: &App) -> Div {
-    let t = Tokens::get(cx);
     let add = (agents.first())
         .filter(|_| view.solo)
         .map(|agent| add_button(view, agent));
@@ -447,15 +463,19 @@ fn header(view: &View, agents: &[Agent], cx: &App) -> Div {
         .flex()
         .items_center()
         .gap(SPACE_2)
-        .child(
-            ui::text(t!("LIMITS"), TEXT_2XS, FontWeight::MEDIUM)
-                .letter_spacing(0.08)
-                .text_color(t.text_tertiary),
-        )
-        .child(div().flex_1().h(px(1.)).bg(t.border))
+        .child(spaced(t!("LIMITS"), TEXT_2XS, cx))
+        .child(div().flex_1().h(px(1.)).bg(Tokens::get(cx).border))
         .children(resets_badge(view, agents, cx))
         .child(refresh_button(view, agents, cx))
         .children(add)
+}
+
+/// A section's spaced capitals, ahead of the hairline that runs to the section's buttons.
+fn spaced(text: impl Into<SharedString>, size: f32, cx: &App) -> Div {
+    ui::text(text.into(), size, FontWeight::MEDIUM)
+        .flex_none()
+        .letter_spacing(0.08)
+        .text_color(Tokens::get(cx).text_tertiary)
 }
 
 /// How many limit resets the accounts shown hold between them, when any.
@@ -494,7 +514,7 @@ fn add_button(view: &View, agent: &Agent) -> IconButton {
     small_button(
         SharedString::from(format!("add-account-{provider}")),
         Icon::Plus,
-        t!("Add a {name} account", name = agent.name),
+        t!("Add an account for {agent}", agent = agent.name),
     )
     .on_click(view.on(move |bench, window, cx| {
         crate::accounts::open_sign_in(bench, &provider, None, window, cx);
@@ -706,41 +726,79 @@ fn row_height(view: &View) -> f32 {
     }
 }
 
-/// A window's short name, such as Week, at the start of its line.
-fn window_label(label: impl Into<SharedString>, width: f32, cx: &App) -> Div {
-    ui::text(label.into(), TEXT_3XS, FontWeight::MEDIUM)
-        .flex_none()
-        .w(px(width))
-        .text_color(Tokens::get(cx).text_tertiary)
+fn scaled(width: f32, cx: &App) -> f32 {
+    (width * theme::text_scale(cx)).round()
 }
 
-fn percent_cell(window: &UsageWindow, now: u64, cx: &App) -> Div {
+/// A window's short name, such as Week, at the start of its line.
+fn window_label(label: impl Into<SharedString>, cx: &App) -> Div {
+    ui::text(label.into(), TEXT_3XS, FontWeight::NORMAL)
+        .flex_none()
+        .truncate()
+        .text_color(Tokens::get(cx).text_secondary)
+}
+
+fn percent_cell(window: &UsageWindow, now: u64, width: f32, cx: &App) -> Div {
     let t = Tokens::get(cx);
     let used = window.used_at(now);
-    ui::text(used_label(used), TEXT_2XS, FontWeight::NORMAL)
+    div()
         .flex_none()
-        .text_color(match used {
-            used if used < 70. => t.text_primary,
-            used => signal(used, t),
-        })
-}
-
-/// How much of a window is used, as every limit says it.
-fn used_label(used: f64) -> String {
-    t!("{percent}% used", percent = used.round().min(100.))
+        .w(px(width))
+        .flex()
+        .justify_end()
+        .overflow_hidden()
+        .child(
+            ui::text(
+                format!("{}%", used.round().min(100.)),
+                TEXT_2XS,
+                FontWeight::NORMAL,
+            )
+            .text_color(match used {
+                used if used < 70. => t.text_primary,
+                used => signal(used, t),
+            }),
+        )
 }
 
 /// When the window is back. Past its reset with reads failing it says how old the reading is,
-/// as "resetting now" would stay true for as long as the reads keep failing.
-fn when_cell(window: &UsageWindow, now: u64, age: Option<&str>, cx: &App) -> Div {
+/// as the spinner would keep turning for as long as the reads keep failing.
+fn when_cell(
+    id: SharedString,
+    window: &UsageWindow,
+    now: u64,
+    age: Option<&str>,
+    width: f32,
+    cx: &App,
+) -> AnyElement {
+    let t = Tokens::get(cx);
+    let cell = div()
+        .flex_none()
+        .w(px(width))
+        .flex()
+        .items_center()
+        .justify_end()
+        .overflow_hidden();
     let text = match (reset_at(window), age.filter(|_| window.is_past_reset(now))) {
         (_, Some(age)) => t!("read {age}", age = age),
         (None, _) => String::new(),
+        (Some(reset), None)
+            if window.is_past_reset(now) || (reset - chrono::Utc::now()).num_seconds() <= 0 =>
+        {
+            return cell
+                .id(id)
+                .tooltip(ui::tooltip(t!("Resetting…")))
+                .child(ui::working(RESETTING_SPINNER, t.text_tertiary))
+                .into_any_element();
+        }
         (reset, None) => ui::time::countdown(reset),
     };
-    ui::text(text, TEXT_3XS, FontWeight::NORMAL)
-        .flex_none()
-        .text_color(Tokens::get(cx).text_tertiary)
+    cell.child(
+        ui::text(text, TEXT_3XS, FontWeight::NORMAL)
+            .min_w_0()
+            .truncate()
+            .text_color(t.text_tertiary),
+    )
+    .into_any_element()
 }
 
 fn note(text: String, cx: &App) -> Div {
@@ -765,35 +823,25 @@ fn sign_in(
     let provider = provider.to_owned();
     let id = shown.id().map(str::to_owned);
     view.on(move |bench, window, cx| {
-        crate::accounts::open_sign_in(bench, &provider, id.as_deref(), window, cx);
+        crate::accounts::sign_in_agent(bench, &provider, id.as_deref(), window, cx);
     })
 }
 
-/// Every account of every agent, each across the float's full width between hairlines, the one
-/// in use lifted.
+/// Every account of every agent under its agent's spaced name. Every limit shares one set of
+/// columns, so all the rulers start and end together.
 fn every_account(view: &View, agents: &[Agent], cx: &App) -> Stateful<Div> {
-    let t = Tokens::get(cx);
-    let hairline = || div().h(px(1.)).flex_none().bg(t.border);
-    let mut heights = Vec::new();
+    let mut heights = vec![FLOAT_TOP];
     let mut items: Vec<AnyElement> = Vec::new();
-    for (at, agent) in agents.iter().enumerate() {
-        if at > 0 {
-            heights.push(1.);
-            items.push(hairline().into_any_element());
-        }
-        heights.push(AGENT_HEAD + 1.);
-        items.push(agent_head(view, agent, cx).into_any_element());
-        items.push(hairline().into_any_element());
+    for agent in agents {
+        let folded = agent.accounts.len() == 1;
+        heights.push(GROUP_GAP + GROUP_HEAD);
+        items.push(group_head(view, agent, folded, cx).into_any_element());
         for (index, shown) in agent.accounts.iter().enumerate() {
-            if index > 0 {
-                heights.push(1.);
-                items.push(hairline().into_any_element());
-            }
-            let last = at + 1 == agents.len() && index + 1 == agent.accounts.len();
-            heights.push(account_height(view, shown));
-            items.push(account_line(view, agent, shown, index, last, cx));
+            heights.push(account_height(view, shown, folded));
+            items.push(account_line(view, agent, shown, index, folded, cx));
         }
     }
+    heights.push(FLOAT_BOTTOM);
     let total: f32 = heights.iter().sum();
     let mut fits = 0.;
     let mut down = 0.;
@@ -810,6 +858,8 @@ fn every_account(view: &View, agents: &[Agent], cx: &App) -> Stateful<Div> {
     };
     div()
         .id("limits-accounts")
+        .pt(px(FLOAT_TOP))
+        .pb(px(FLOAT_BOTTOM))
         .flex()
         .flex_col()
         .overflow_y_scroll()
@@ -817,20 +867,30 @@ fn every_account(view: &View, agents: &[Agent], cx: &App) -> Stateful<Div> {
         .children(items)
 }
 
-fn agent_head(view: &View, agent: &Agent, cx: &App) -> Div {
+/// An agent's mark and spaced name over a hairline, with its +. An agent with one account takes
+/// that account's plan, and its name when it has its own, into this line.
+fn group_head(view: &View, agent: &Agent, folded: bool, cx: &App) -> Div {
     let t = Tokens::get(cx);
+    let only = agent.accounts.first().filter(|_| folded);
+    let own_name = only.filter(|shown| !agent.unnamed(shown)).map(|shown| {
+        ui::text(shown.name.clone(), TEXT_2XS, FontWeight::MEDIUM)
+            .min_w_0()
+            .truncate()
+            .text_color(t.text_secondary)
+    });
     div()
-        .h(px(AGENT_HEAD))
-        .px(SPACE_2H)
+        .mt(px(GROUP_GAP))
+        .h(px(GROUP_HEAD))
+        .pl(SPACE_2H)
+        .pr(SPACE_1H)
         .flex()
         .items_center()
         .gap(SPACE_1H)
-        .child(ui::mark(agent.provider, 13.))
-        .child(
-            ui::text(agent.name.to_owned(), TEXT_2XS, FontWeight::MEDIUM)
-                .flex_1()
-                .text_color(t.text_primary),
-        )
+        .child(ui::mark(agent.provider, GROUP_MARK, cx))
+        .child(spaced(agent.name.to_uppercase(), TEXT_3XS, cx))
+        .children(own_name)
+        .children(only.and_then(Shown::tier).map(|tier| tier_pill(tier, cx)))
+        .child(div().flex_1().min_w(px(8.)).h(px(1.)).bg(t.border))
         .child(add_button(view, agent))
 }
 
@@ -839,7 +899,7 @@ fn one_line(view: &View, shown: &Shown) -> bool {
     shown.signed_out || (shown.id().is_some() && view.undo.as_deref() == shown.id())
 }
 
-fn account_height(view: &View, shown: &Shown) -> f32 {
+fn account_height(view: &View, shown: &Shown, folded: bool) -> f32 {
     if one_line(view, shown) {
         return ACCOUNT_LINE + ACCOUNT_PAD;
     }
@@ -858,22 +918,22 @@ fn account_height(view: &View, shown: &Shown) -> f32 {
                 + if asking { RESET_ASKING - RESET_ROW } else { 0. }
         }
     };
-    NAME_LINE
-        + NAME_GAP
-        + shown.windows().len().max(1) as f32 * WINDOW_LINE
-        + resets_height
-        + ACCOUNT_PAD * 2.
+    let names = match folded {
+        true => 0.,
+        false => ACCOUNT_TOP + NAME_LINE + NAME_GAP,
+    };
+    names + shown.windows().len().max(1) as f32 * WINDOW_LINE + resets_height + ACCOUNT_BOTTOM
 }
 
-/// An account: its avatar, name and plan, a ruler for each of its limits, then the limit resets
-/// it holds. Clicking one not in use moves the agent's chats onto it; while smart accounts is on,
+/// An account: its avatar, name and plan, unless its agent's line already says them, a ruler
+/// for each of its limits, then the limit resets it holds. Clicking one not in use moves the agent's chats onto it; while smart accounts is on,
 /// clicking one pins new chats to it, or unpins it.
 fn account_line(
     view: &View,
     agent: &Agent,
     shown: &Shown,
     place: usize,
-    last: bool,
+    folded: bool,
     cx: &App,
 ) -> AnyElement {
     let t = Tokens::get(cx);
@@ -897,15 +957,15 @@ fn account_line(
         div()
             .id(id.clone())
             .px(SPACE_2H)
-            .py(px(ACCOUNT_PAD))
+            .pt(px(if folded { 0. } else { ACCOUNT_TOP }))
+            .pb(px(ACCOUNT_BOTTOM))
             .flex()
             .flex_col()
-            .when(last, |account| account.rounded_b(radius_4()))
     };
     if one_line(view, shown) {
         let short = line(ACCOUNT_LINE);
         if shown.signed_out {
-            let names = match agent.unnamed(shown) && in_use {
+            let names = match (folded || agent.unnamed(shown)) && in_use {
                 true => short.child(name(t!("Signed out").into()).flex_1()),
                 false => short
                     .child(name(shown.name.clone()))
@@ -932,38 +992,36 @@ fn account_line(
     }
     let windows = shown.windows();
     let age = shown.age(view.now);
-    let window_line = |label: Option<&str>, window: Option<&UsageWindow>| {
-        line(WINDOW_LINE)
+    let label_width = scaled(LABEL_WIDTH, cx);
+    let percent_width = scaled(PERCENT_WIDTH, cx);
+    let when_width = scaled(WHEN_WIDTH, cx);
+    let lines = match windows.is_empty() {
+        true => line(WINDOW_LINE).child(note(shown.nothing(), cx)),
+        false => div()
+            .flex()
+            .flex_col()
             .font_features(theme::tabular())
-            .when_some(label, |line, label| {
-                line.child(window_label(label.to_owned(), LABEL_WIDTH, cx))
-            })
-            .child(
-                ruler(window.map(|window| window.used_at(view.now)), t)
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(8.)),
-            )
-            .map(|line| match window {
-                Some(window) => line
+            .children(windows.iter().enumerate().map(|(index, (label, window))| {
+                let when_id =
+                    SharedString::from(format!("limits-when-{}-{key}-{index}", agent.provider));
+                line(WINDOW_LINE)
+                    .child(window_label(label.clone(), cx).w(px(label_width)))
                     .child(
-                        percent_cell(window, view.now, cx)
-                            .min_w(px(50.))
-                            .text_right(),
+                        ruler(Some(window.used_at(view.now)), t)
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(8.)),
                     )
-                    .child(
-                        when_cell(window, view.now, age.as_deref(), cx)
-                            .min_w(px(40.))
-                            .text_right(),
-                    ),
-                None => line.child(note(shown.nothing(), cx)),
-            })
-    };
-    let lines: Vec<Div> = match windows.is_empty() {
-        true => vec![window_line(None, None)],
-        false => (windows.iter())
-            .map(|(label, window)| window_line(Some(label.as_str()), Some(*window)))
-            .collect(),
+                    .child(percent_cell(window, view.now, percent_width, cx))
+                    .child(when_cell(
+                        when_id,
+                        window,
+                        view.now,
+                        age.as_deref(),
+                        when_width,
+                        cx,
+                    ))
+            })),
     };
     let smart = view.smart && agent.accounts.len() > 1;
     let target = shown.profile.filter(|_| !smart && !in_use).cloned();
@@ -997,8 +1055,8 @@ fn account_line(
                 .hover(|account| account.bg(t.surface_hover))
                 .clicks(view.on(move |bench, _, cx| pick(bench, &target, cx)))
         })
-        .child(names)
-        .children(lines)
+        .when(!folded, |account| account.child(names))
+        .child(lines)
         .children(resets_list(view, shown, &windows, cx))
         .into_any_element()
 }
@@ -1038,11 +1096,7 @@ fn resets_list(
         .flex()
         .items_center()
         .gap(SPACE_2)
-        .child(
-            ui::text(t!("RESETS"), TEXT_3XS, FontWeight::MEDIUM)
-                .letter_spacing(0.08)
-                .text_color(t.text_tertiary),
-        )
+        .child(spaced(t!("RESETS"), TEXT_3XS, cx))
         .child(div().flex_1().h(px(1.)).bg(t.border))
         .child(
             ui::text(t!("{left} left", left = left), TEXT_3XS, FontWeight::NORMAL)
@@ -1179,7 +1233,12 @@ fn reset_says(
         left => t!("{count} will be left.", count = left - 1),
     };
     let (does, button) = match refilled {
-        Some((name, window)) if window.scope.is_some() => (
+        Some((
+            _,
+            UsageWindow {
+                scope: Some(name), ..
+            },
+        )) => (
             t!(
                 "Refills your {name} allowance and gives back what {name} used of your week.",
                 name = name
@@ -1593,10 +1652,22 @@ impl Workbench {
         }
     }
 
+    /// Reads the limits as the app starts, once the core has listed its agents.
+    pub(crate) fn read_usage_at_start(&mut self) {
+        let ready = self.preferences().onboarding_complete && !self.launchers().is_empty();
+        if self.usage_wanted && ready {
+            self.usage_wanted = false;
+            self.read_usage();
+        }
+    }
+
     /// Reads the plan limits again: each lookup reaches the agent's service on the person's
     /// sign-in, so it runs as the app starts, every few minutes while they show, and when the
-    /// person asks.
+    /// person asks, and never before the first-run setup has said so.
     pub fn read_usage(&self) {
+        if !self.preferences().onboarding_complete {
+            return;
+        }
         Target::here(&self.asks).call_typed::<call::ReadAgentUsages>(NoParams {});
     }
 }

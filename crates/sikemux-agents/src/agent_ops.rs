@@ -117,7 +117,9 @@ pub trait AgentOps: Sync {
 
     /// When what was said in `found` last changed.
     fn prose_stamp(&self, found: &Found) -> Option<FileStamp> {
-        Some(sessions::file_stamp(found.place.as_deref()?))
+        found
+            .stamp
+            .or_else(|| Some(sessions::file_stamp(found.place.as_deref()?)))
     }
 
     /// What one line of its transcript says, for agents that write a line per entry.
@@ -178,14 +180,15 @@ pub trait AgentOps: Sync {
         setup: &'a mut TerminalSetup<'_>,
     ) -> Pending<'a, Result<Vec<String>, String>>;
 
-    /// A private home holding the skills `library` for a chat, as the variables that
-    /// start the agent in it, for agents that read skills only from their home.
+    /// A private home holding the skills `library` and tool `instructions` for a chat, as
+    /// the variables that start the agent in it, for agents that read them from their home.
     fn chat_home<'a>(
         &self,
         _tools: &'a Tools,
         _agent_id: &'a str,
         _program: &'a str,
-        _library: &'a Path,
+        _library: Option<&'a Path>,
+        _instructions: Option<&'a str>,
     ) -> Option<Pending<'a, Result<EnvironmentVariables, String>>> {
         None
     }
@@ -303,6 +306,12 @@ pub trait AgentOps: Sync {
         None
     }
 
+    /// Model and speed active just before byte `before` in `path`, for agents
+    /// whose transcripts state them on earlier lines rather than on each token report.
+    fn transcript_state_before(&self, _path: &Path, _before: u64) -> Option<ReadState> {
+        None
+    }
+
     fn transcript_said(&self) -> Option<SaidReader> {
         None
     }
@@ -313,8 +322,9 @@ pub trait AgentOps: Sync {
         true
     }
 
-    /// The arguments its CLI signs an account in with, for agents that keep separate accounts.
-    fn account_sign_in(&self) -> Option<&'static [&'static str]> {
+    /// The arguments its CLI signs the account in `config_path` in with, when Sikemux runs that
+    /// sign-in itself; its own command in a terminal does otherwise.
+    fn account_sign_in(&self, _config_path: Option<&str>, _remote: bool) -> Option<Vec<String>> {
         None
     }
 

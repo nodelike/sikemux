@@ -6,7 +6,7 @@ import type { AgentBuddy, BuddyPack, BuddyShape, BuddyState } from "./shared";
 import type { AgentGroup, TurnState } from "../wire.generated";
 import { EVERY_PACK, EVERY_SHAPE, type BuddyStyle } from "./style";
 
-export { DEFAULT_BUDDY_STYLE, EVERY_PACK, EVERY_SHAPE, type BuddyStyle } from "./style";
+export { EVERY_PACK, EVERY_SHAPE, type BuddyStyle } from "./style";
 
 export type { BuddyPack, BuddyShape, BuddyState } from "./shared";
 

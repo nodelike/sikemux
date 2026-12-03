@@ -56,8 +56,9 @@ fn muse_sessions_in(conn: &Connection, projects: Option<&[&str]>) -> Vec<Found> 
     };
     let sql = format!(
         "SELECT session_id, \
-         COALESCE(NULLIF(TRIM(session_name), ''), NULLIF(TRIM(effective_long_title), ''), \
-                  NULLIF(TRIM(title), ''), substr(session_id, 1, 13)) AS title, \
+         COALESCE(session_name, ''), \
+         COALESCE(effective_long_title, ''), \
+         COALESCE(title, ''), \
          CAST(COALESCE(updated_at_us, created_at_us, 0) / 1000000 AS INTEGER) AS mtime, \
          workspace_root \
          FROM sessions \
@@ -70,13 +71,21 @@ fn muse_sessions_in(conn: &Connection, projects: Option<&[&str]>) -> Vec<Found> 
     };
     let keys: Vec<&String> = folders.iter().flat_map(|folders| folders.keys()).collect();
     let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(keys), |row| {
-        let folder = row.get::<_, String>(3)?;
+        let id = row.get::<_, String>(0)?;
+        let session_name = row.get::<_, String>(1)?;
+        let long_title = row.get::<_, String>(2)?;
+        let title = row.get::<_, String>(3)?;
+        let title = super::condense(&session_name)
+            .or_else(|| super::condense(&long_title))
+            .or_else(|| super::condense(&title))
+            .unwrap_or_else(|| id.chars().take(13).collect());
+        let folder = row.get::<_, String>(5)?;
         Ok((
             folder,
             AgentSession {
-                id: row.get::<_, String>(0)?,
-                title: row.get::<_, String>(1)?,
-                mtime: row.get::<_, i64>(2).unwrap_or(0).max(0) as u64,
+                id,
+                title,
+                mtime: row.get::<_, i64>(4).unwrap_or(0).max(0) as u64,
             },
         ))
     }) else {
@@ -92,6 +101,7 @@ fn muse_sessions_in(conn: &Connection, projects: Option<&[&str]>) -> Vec<Found> 
                 project,
                 session,
                 place: None,
+                stamp: None,
             })
         })
         .collect()

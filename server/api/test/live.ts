@@ -17,6 +17,7 @@ import { sessionToken, verifier } from "./tokens.ts";
 export interface Running {
   url: string;
   live: Live;
+  pusher: Pusher;
   app: ReturnType<typeof testApp>;
   limiter: RateLimiter;
   stop(): Promise<void>;
@@ -37,6 +38,13 @@ export async function runApi(
       () => resolve(started as Server),
     ) as Server;
   });
+  const pusher = new Pusher({
+    db: database.db,
+    log,
+    limiter,
+    providers: {},
+    ...push,
+  });
   const live = attachLive(server, {
     database,
     databaseUrl: String(database.pool.options.connectionString),
@@ -44,13 +52,7 @@ export async function runApi(
     limiter,
     log,
     appOrigin: APP_ORIGIN,
-    pusher: new Pusher({
-      db: database.db,
-      log,
-      limiter,
-      providers: {},
-      ...push,
-    }),
+    pusher,
     presence,
     options: { coalesceMs: 10, ...options },
   });
@@ -59,10 +61,12 @@ export async function runApi(
   return {
     url: `ws://127.0.0.1:${port}/v1/live`,
     live,
+    pusher,
     app,
     limiter,
     async stop() {
       await live.stop();
+      await pusher.stop();
       server.closeAllConnections();
       await new Promise((resolve) => server.close(resolve));
     },

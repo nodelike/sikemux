@@ -10,10 +10,19 @@ fn main() {
     let binaries = packaging.join("binaries");
     // Cargo runs a script again on every build while a path it watches is missing, so until
     // the helpers are built the folder they go in is watched.
-    let watched = if binaries.exists() { &binaries } else { &packaging };
+    let watched = if binaries.exists() {
+        &binaries
+    } else {
+        &packaging
+    };
     println!("cargo:rerun-if-changed={}", watched.display());
     let target = std::env::var("TARGET").unwrap_or_default();
-    let asset = format!("{HELPER}-{target}");
+    let suffix = if target.contains("windows") {
+        ".exe"
+    } else {
+        ""
+    };
+    let asset = format!("{HELPER}-{target}{suffix}");
     let Ok(bytes) = std::fs::read(binaries.join(&asset)) else {
         return;
     };

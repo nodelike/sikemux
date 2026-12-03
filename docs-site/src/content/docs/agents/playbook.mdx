@@ -1,31 +1,37 @@
 ---
-title: The Playbook
-description: "What you decided once for a project, which every later agent goes by, and what runs there with nobody asking."
+title: Project Home
+description: "A project at a glance, what you decided once that every later agent goes by, and what runs there with nobody asking."
 ---
 
-Each project has a Playbook: open it from **Playbook** at the end of the project's tree in the side rail, or with `⌘⌥6`. It holds what you decided once that every later agent goes by. Nothing on it has to be set before work starts: agents fill it in as you talk to them, and Sikemux reads the rest from the repository.
+Each project has a Home: open it from **Home** at the end of the project's tree in the side rail, **Project Home** in the project's menu, or `⌘⌥6`. It shows how the project stands and holds what you decided once that every later agent goes by. Nothing on it has to be set before work starts: agents fill it in as you talk to them, and Sikemux reads the rest from the repository.
 
 Every line says who said it and where. **Open** jumps to that moment in the chat, opening the chat again if it has closed, and **Undo** takes it back. A rule or note that changed after the line was written stays as it is, and Undo says **That has changed since, so nothing was undone**.
 
-Its pages sit above the project's settings, which a hairline parts from them.
+A strip at the top holds the project's name, its branch and five tabs: **Overview**, **Memory**, **Decisions**, **Places** and **Settings**, with a dot on **Overview** while an ask waits. **Filter…** narrows the open tab, and **Also in** jumps to the other tabs that match.
 
-## Rules
+## Overview
 
-The Rules page has two groups of your rules, then what agents noted. **Yours** are the rules you keep for how you like to work everywhere; every project follows them. Under the project's name are the rules for this project alone, which Sikemux keeps and never puts in the repository.
+Four tiles sum the project up: what needs you, with the oldest ask's age; its agents at work; its memory, with how many entries are stale and when it last dreamed; and its decisions, with how many are open and yours. Under them come the asks waiting on you, the agents open in the project, and the project's processes, each of which you can start, stop, restart, edit or remove, with **Add a process**.
+
+## Memory
+
+**Project**, **Yours** and **All** pick whose memory the tab shows: this project's, the rules you keep everywhere, or both. **Pinned** and **Stale** narrow the list. It holds two sheets, **Rules** and **Knowledge**. Click an entry to open it in a panel beside the list, which stays open while you move on: its kind, scope, whether it is private, where it was learned and, once it changed, what it was. **Make it a rule** turns knowledge into a rule every agent follows, and **Add to memory** adds an entry in your own words.
+
+The Rules sheet has two groups of your rules. **Yours** are the rules you keep for how you like to work everywhere; every project follows them. Under the project's name are the rules for this project alone, which Sikemux keeps and never puts in the repository.
 
 Both are kept from your own words. When you tell an agent how agents should always or never work, here or everywhere, it keeps that as your rule without asking, and the chat shows one quiet line, **Kept as a rule · Undo**. Removing it, there or here, turns that line into **Kept as a rule, then undone**, on your phone too, and the agent hears with its next turn that you removed it. Only you change these. An agent may remove or reword one only in a turn your own words started, and never the rule an Overrule kept. A line then says **Rule removed** or **Rule changed** with **Undo**, in the project's @Chief chat, or in that agent's chat when the project has no chief. A reword stays your rule only when the new words are yours; otherwise your rule is set aside and the new words are the agent's note. When you repeat a correction one of your rules already makes, the @Chief may have a worker land a check that catches it, such as a lint or a CI step, and take the rule off the list; its chat shows **Now a check · Undo**. Undo brings the rule back as it was, and so does asking an agent to. Your phone shows the same lines in the chat (**Now a check**, **Rule changed**, **Rule removed** and **Rule back**) without Undo; ask an agent to bring a rule back from there. A rule an Overrule kept never becomes a check, and none of this moves a level or a gate.
 
 Point at a rule for its actions, which float over the row; a long line of tags under a rule wraps. **Move to** and the project's name moves one of yours that names this checkout or a path in it to the project, and **Move to yours** moves a project rule you keep in other projects too into yours. The @Chief offers the same move in its chat, under a **Rule moved** line with **Undo**; **Not now** hides the offer for good. A rule moved or added says who and when, with **Undo** in the project it moved between, and a sensitive rule is marked. The **…** menu of the project's group holds **Write into AGENTS.md**, which writes the project's rules that can go there into the repository.
 
-In a project shared with an org, the project's group says that teammates at the org get its rules, except those marked **Only you**; see [projects shared with an org](/agents/memory/#projects-shared-with-an-org).
+**Knowledge** lists what agents noticed while working, and the knowledge Sikemux keeps of how things are. It guides agents, and never widens what they may do. **Remove** drops a note. [What Sikemux remembers](/agents/memory/) says how agents are handed both.
 
-**Noted by agents** lists what agents noticed while working, and the knowledge Sikemux keeps of how things are. It guides agents, and never widens what they may do. **Remove** drops a note. [What Sikemux remembers](/agents/memory/) says how agents are handed both.
+Agents' notes are tidied by themselves. A thin **Dreaming** strip at the top of the page says when that last ran: it merges notes that overlap, drops ones that are out of date or name files that are gone, and points out notes that contradict each other. It runs quietly when things are idle and overnight, and **Dream now** runs it at once. Click the strip to open its log, which shows each change before and after with **Undo** and **Redo**. A note tied to code gets a **Stale** pill once that code has changed since it was written; **Check now** looks again and **Still stands** clears it. Your own rules are never touched.
 
 ## Places
 
 Where agents' actions can change something outside your Mac, and which of those wait for you. [Permissions](/agents/permissions/#what-leaves-this-machine) says how Sikemux reads what an action touches.
 
-**Production places** lists the ones Sikemux found in the project's deploy config, its workflows and what agents ran, each with its provider's mark, where it was found and how its calls went, such as "Found in vercel.json · 5 calls, all 5 answered as picked". Where the release workflow tells nightly tags from the rest, nightly and stable releases are two places. Until you look, the list reads **found by Sikemux, not confirmed yet** and a change to any of them waits for your yes. Check it, add what is missing with **Add a place** (a website, a command, a Kubernetes context, an AWS profile, a Terraform workspace, a Rundeck job or a package registry), and press **Looks right**.
+**Production places** lists the ones Sikemux found in the project's deploy config, its workflows and what agents ran, each with its provider's mark, where it was found and how its asks went, such as "Found in vercel.json · 5 asks, all 5 answered as picked". Where the release workflow tells nightly tags from the rest, nightly and stable releases are two places. Until you look, the list reads **found by Sikemux, not confirmed yet** and a change to any of them waits for your yes. Check it, add what is missing with **Add a place** (a website, a command, a Kubernetes context, an AWS profile, a Terraform workspace, a Rundeck job or a package registry), and press **Looks right**.
 
 Each production place has a level, a word with a menu:
 
@@ -33,20 +39,41 @@ Each production place has a level, a word with a menu:
 | --- | --- |
 | **Yours** | They ship there and report after |
 | **Tell me** | They ship, and you're told the moment they do |
-| **Mine** | They prepare it, and you say yes on a call |
+| **Mine** | They prepare it, and you say yes on an ask |
 
 Only your own tap changes a level, and only once the list is confirmed. A level you set says so under the place, with when and where, and **Undo** puts back the one before.
+
+An ask about a production change, a plain push or merge that deploys included, also offers **Change it, and always allow deploys there**, whether or not you've confirmed the list. Agents then deploy to that place without asking, and you're told of each. It covers that one place and ordinary deploys only: a release, a tag, a forced push, a database write or any other change there still waits for your yes, and so does every other place on an unconfirmed list. A place you set this way shows its level on Places, even before the list is confirmed; set it back to **Mine** there to undo it. Setting the level on Places yourself covers every change.
+
+A change an agent makes to another project's production waits as that project's own Home says, not this one's. When other projects' places hold an action, one ask names every such place and offers only to run it or **Not now**; its yes changes no place's level. Where those places are on Vercel, the ask also says which Vercel project the folder says it is linked to.
+
+An ask about a deploy to one workflow, job, stage, profile, context or workspace also offers **Always allow** and its name. Agents then change that target without asking; other targets and releases still ask. **Always allowed** on Places lists these targets, and **Revoke** takes one back.
+
+**Trust all places in this project** lets agents change any production place in it without asking, so YOLO never asks there. It is off until you turn it on.
 
 **Other places** are the ones that aren't production, such as staging, where agents deploy without asking.
 
 **Seen, not gated** lists what agents sent out that nothing could place, once each however often it ran, with how often and which agent sent it last. **Count as production** makes it a production place at **Mine**. Past 64 the list says how many more there were rather than dropping what you haven't looked at.
 
-## Landing
+## Decisions
+
+Every decision made in the project, grouped by day, with who made it. **All**, **Agents decided**, **You picked** and **Overruled** narrow the list. **Overrule** opens under a decision to say what should happen instead, and **Undo overrule** takes that back. A decision whose code has changed since is marked **Stale** and stays in force until someone reviews it.
+
+## Settings
+
+Settings come in four groups, with **Remove from Sikemux** at the foot, which forgets the project's chats, memory and settings on this host and leaves the folder:
+
+- **General**: the folder, its Space, the browser profile it pins, whether it may start language servers and, when its folder holds several, its default Git repository.
+- **Work & landing**: whether new chats start in a worktree, who lands and what counts as landed, and the check run when a turn ends.
+- **Checkouts & setup**: what a new checkout runs, what runs when one is removed, its ports, heavy commands and what agents use one at a time, and whether that was verified on a fresh checkout.
+- **Automation**: the project's triggers.
+
+### Landing
 
 **Who lands** says who puts work on the project's branch: agents, once their checks pass, or you. The line under each chat ends a turn with these words, such as **Done · landed · checks pass**.
 
-## Automation
+### Automation
 
 What runs in the project with nobody asking, one line each: the triggers agents set up when you asked, such as "when main's checks fail, find the commit that broke them". A trigger can wake its agent at a time, when a CI run ends in any of the project's repositories, or when a Rundeck run ends; one that adds a card to the board starts an agent on that card. Each line says when it next runs and who set it up. **Pause** stops it until you **Resume** it; a trigger that came due while paused runs once when you resume it, and a repeating one skips the times it missed. The bin removes a trigger.
 
-**New trigger** sets one up yourself. Its form opens with the prompt ready to type: **When** is a schedule (every so often, daily at a time on the weekdays you tick, or once) or a webhook; **Sends** is the prompt; **Wakes** is an open chat of the project or a new chat in it. A trigger you made reads **You set this up**, and a webhook's row shows its address with a copy button. Your own triggers are part of Pro, free for now; on a plan without them the button shows **PRO** and opens your account.
+**New trigger** sets one up yourself. Its form opens with the prompt ready to type: **When** is a schedule (every so often, daily at a time on the weekdays you tick, or once) or a webhook; **Sends** is the prompt; **Wakes** is an open chat of the project or a new chat in it. A trigger you made reads **You set this up**, and a webhook's row shows its address with a copy button. A GitHub webhook that starts new chats gives each pull request one agent, which hears each later event on it; events from bots, CI and edits start nothing.

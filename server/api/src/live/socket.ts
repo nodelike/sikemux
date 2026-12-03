@@ -6,14 +6,16 @@ import type {
   RevokeReason,
 } from "@sikemux/protocol";
 import { LiveCloseCode } from "@sikemux/protocol";
-import { sql } from "kysely";
+import { sql, type Kysely } from "kysely";
 import type { WebSocket } from "ws";
 
 import { checkStanding, isSession, isWeb, type Identity } from "../auth.ts";
+import type { Tables } from "../db.ts";
 import { removeDevice } from "../devices/removal.ts";
 import { liveMessage, signedBy } from "../devices/signature.ts";
 import { backlog } from "../events/backlog.ts";
 import { latestEventId } from "../events/log.ts";
+import type { Logger } from "../log.ts";
 import type { Pusher } from "../push/send.ts";
 import {
   ChallengedSocket,
@@ -24,10 +26,71 @@ import {
 import type { Hub, Member } from "./hub.ts";
 import type { LiveOptions } from "./options.ts";
 
+const LAST_SEEN_MAX = 50_000;
+
+export class LastSeenBatcher {
+  private pending = new Map<string, Date>();
+  private timer: NodeJS.Timeout | undefined;
+  private flushing: Promise<void> = Promise.resolve();
+  private readonly db: Kysely<Tables>;
+  private readonly log: Logger;
+
+  constructor(db: Kysely<Tables>, log: Logger, intervalMs: number) {
+    this.db = db;
+    this.log = log;
+    if (intervalMs > 0) {
+      this.timer = setInterval(() => void this.flush(), intervalMs);
+      this.timer.unref();
+    }
+  }
+
+  touch(key: string, at = new Date()) {
+    if (this.pending.size >= LAST_SEEN_MAX && !this.pending.has(key)) return;
+    this.pending.set(key, at);
+  }
+
+  flush(): Promise<void> {
+    this.flushing = this.flushing.then(() => this.write());
+    return this.flushing;
+  }
+
+  async stop(): Promise<void> {
+    clearInterval(this.timer);
+    this.timer = undefined;
+    await this.flush();
+  }
+
+  private async write() {
+    if (this.pending.size === 0) return;
+    const batch = this.pending;
+    this.pending = new Map();
+    const keys = [...batch.keys()];
+    const times = [...batch.values()];
+    try {
+      await sql`
+        update devices
+        set last_seen_at = greatest(coalesce(devices.last_seen_at, v.seen_at), v.seen_at)
+        from unnest(${keys}::text[], ${times}::timestamptz[]) as v(key, seen_at)
+        where devices.key = v.key`.execute(this.db);
+    } catch (error) {
+      for (const [key, at] of batch) {
+        const newer = this.pending.get(key);
+        if (
+          (!newer || newer < at) &&
+          (this.pending.has(key) || this.pending.size < LAST_SEEN_MAX)
+        )
+          this.pending.set(key, at);
+      }
+      this.log.warn({ err: error }, "could not flush devices.last_seen_at");
+    }
+  }
+}
+
 interface LiveContext extends SocketContext {
   hub: Hub;
   options: LiveOptions;
   pusher: Pusher;
+  lastSeen: LastSeenBatcher;
 }
 
 export const LIVE_SOCKET: SocketKind = {
@@ -201,11 +264,7 @@ export class LiveSocket extends ChallengedSocket<
         authExpiresAt: who.expiresAt.toISOString(),
       });
     } else {
-      await db
-        .updateTable("devices")
-        .set({ last_seen_at: sql<Date>`now()` })
-        .where("key", "=", who.key)
-        .execute();
+      this.context.lastSeen.touch(who.key);
       this.send({ type: "ready", latest, heartbeatMs: options.heartbeatMs });
       const user = await db
         .selectFrom("users")
@@ -425,19 +484,14 @@ export class LiveSocket extends ChallengedSocket<
 
   protected async closed(code: number, who: Who | undefined) {
     clearTimeout(this.cursorTimer);
-    const { hub, db } = this.context;
+    const { hub, lastSeen } = this.context;
     hub.closed(this);
     if (this.member) hub.remove(this.member);
     try {
       await this.settled();
       if (who && who.role !== "web") {
         await this.writeCursor(who);
-        await db
-          .updateTable("devices")
-          .set({ last_seen_at: sql<Date>`now()` })
-          .where("key", "=", who.key)
-          .where("user_id", "=", who.userId)
-          .execute();
+        lastSeen.touch(who.key);
       }
     } catch (error) {
       this.log.warn(

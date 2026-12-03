@@ -2,7 +2,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
@@ -159,6 +159,8 @@ startNode(
     BILLING_PROVIDER: "stand-in",
     PRESENCE_LIVE_ONLY: "1",
     ADDRESS_PROOF_KEY: "0".repeat(64),
+    STASH_DIR: join(resolve(folder), "stash"),
+    STASH_KEY: "0".repeat(64),
     GOOGLE_WORK_ADDRESS_CLIENT_ID: "stand-in-work-address",
     GOOGLE_WORK_ADDRESS_CLIENT_SECRET: "stand-in",
     LOG_LEVEL: "warn",
@@ -256,11 +258,7 @@ for (const org of account.orgs ?? []) {
   await db.query(
     "alter table orgs alter column id set default gen_random_uuid()",
   );
-  if (org.plan === "lapsed")
-    await db.query(
-      "update subscriptions set status = 'ended', ended_at = now() where customer_id = $1",
-      [rows[0].id],
-    );
+  if (org.plan === "lapsed") await setPlan(org.name, "lapsed");
 }
 
 console.log(JSON.stringify({ api }));
@@ -282,6 +280,9 @@ async function setRole(name: string, role: string) {
 async function setPlan(name: string, plan: string) {
   const org = seeded.get(name);
   if (!org) throw new Error(`no org named ${name}`);
+  await db.query("update orgs set preview_seats = null where id = $1", [
+    org.id,
+  ]);
   await db.query(
     plan === "lapsed"
       ? "update subscriptions set status = 'ended', ended_at = now() where customer_id = $1"

@@ -14,6 +14,7 @@
             "deletableChats": true,
             "efforts": ["low", "medium", "high", "xhigh", "max"],
             "install": "curl -fsSL https://claude.ai/install.sh | bash",
+            "installWindows": "irm https://claude.ai/install.ps1 | iex",
             "login": ["auth", "login"],
             "update": ["update"],
             "latest": { "npm": "@anthropic-ai/claude-code" },
@@ -69,6 +70,7 @@
             "resumesByPath": false,
             "relocatableSessions": true,
             "historyBeforeStart": true,
+            "accountsByHand": false,
             "commitMessages": {
                 "models": ["haiku", "sonnet", "opus", "opusplan", "sonnet[1m]", "default"],
                 "careful": "opus"
@@ -88,6 +90,7 @@
             "deletableChats": true,
             "efforts": ["minimal", "low", "medium", "high", "xhigh", "max"],
             "install": "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+            "installWindows": "irm https://chatgpt.com/codex/install.ps1 | iex",
             "login": ["login"],
             "update": null,
             "latest": { "npm": "@openai/codex" },
@@ -125,8 +128,9 @@
             "resumesByPath": false,
             "relocatableSessions": true,
             "historyBeforeStart": false,
+            "accountsByHand": false,
             "commitMessages": {
-                "models": ["gpt-5.5", "gpt-5.1-codex-max", "gpt-5.1-codex", "gpt-5.1-codex-mini", "gpt-5.1", "gpt-5"]
+                "models": ["gpt-6-luna", "gpt-6-sol", "gpt-6-astra", "gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6"]
             }
         },
         {
@@ -143,6 +147,7 @@
             "deletableChats": false,
             "efforts": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
             "install": "curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash",
+            "installWindows": "irm https://hermes-agent.nousresearch.com/install.ps1 | iex",
             "login": ["model"],
             "update": ["update"],
             "latest": null,
@@ -177,13 +182,15 @@
                     "normal": "accept_edits",
                     "bypass": "dont_ask"
                 },
-                "compact": "compress"
+                "compact": "compress",
+                "asksBeforeTools": false
             },
             "providers": null,
             "routed": null,
             "resumesByPath": false,
             "relocatableSessions": false,
             "historyBeforeStart": false,
+            "accountsByHand": false,
             "commitMessages": {
                 "models": ["openai/gpt-5.5", "openai/gpt-5.1", "anthropic/claude-sonnet-4.6", "anthropic/claude-opus-4.1", "google/gemini-2.5-pro"]
             }
@@ -202,6 +209,7 @@
             "deletableChats": false,
             "efforts": ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
             "install": "curl -fsSL https://pi.dev/install.sh | sh",
+            "installWindows": "irm https://pi.dev/install.ps1 | iex",
             "login": null,
             "update": ["update", "self"],
             "latest": { "npm": "@earendil-works/pi-coding-agent" },
@@ -229,6 +237,7 @@
             "resumesByPath": true,
             "relocatableSessions": false,
             "historyBeforeStart": false,
+            "accountsByHand": false,
             "commitMessages": null
         },
         {
@@ -244,10 +253,11 @@
             "freeModels": true,
             "deletableChats": true,
             "efforts": [],
-            "install": "curl -fsSL https://opencode.ai/install | bash",
+            "install": "curl -fsSL https://opencode.ai/v2/install | bash",
+            "installWindows": "$d=\"$env:USERPROFILE\\.opencode\\bin\"; New-Item -ItemType Directory -Force -Path $d | Out-Null; $a=if($env:PROCESSOR_ARCHITECTURE -eq 'ARM64'){'arm64'}else{'x64'}; $z=\"$env:TEMP\\opencode-$a.zip\"; Write-Host \"Downloading OpenCode ($a)...\"; irm -Uri \"https://opencode.ai/update/api/latest/cli/opencode/opencode-windows-$a.zip\" -OutFile $z; Write-Host \"Extracting OpenCode to $d...\"; Import-Module Microsoft.PowerShell.Archive -ErrorAction SilentlyContinue; Expand-Archive -Force $z $d; Remove-Item -Force $z; $p=[Environment]::GetEnvironmentVariable('Path','User'); if(($p -split ';') -notcontains $d){[Environment]::SetEnvironmentVariable('Path',$(if($p){\"$d;$p\"}else{$d}),'User')}; Write-Host \"Installed OpenCode to $d.\"",
             "login": ["auth", "login"],
             "update": ["upgrade"],
-            "latest": { "npm": "opencode-ai" },
+            "latest": { "npm": "@opencode/cli" },
             "modelsSince": [],
             "probe": ["--version"],
             "installPaths": ["~/.opencode/bin/opencode"],
@@ -269,6 +279,7 @@
             "resumesByPath": false,
             "relocatableSessions": false,
             "historyBeforeStart": true,
+            "accountsByHand": false,
             "commitMessages": null
         },
         {
@@ -285,6 +296,7 @@
             "deletableChats": false,
             "efforts": ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
             "install": "curl -fsSL https://omp.sh/install | sh",
+            "installWindows": "irm https://omp.sh/install.ps1 | iex",
             "login": ["login"],
             "update": ["update"],
             "latest": { "npm": "@oh-my-pi/pi-coding-agent" },
@@ -305,13 +317,15 @@
             },
             "chat": {
                 "driver": "acp",
-                "args": ["acp"]
+                "args": ["acp"],
+                "asksBeforeTools": false
             },
             "providers": "reads",
             "routed": { "api": "chat", "rank": 3 },
             "resumesByPath": true,
             "relocatableSessions": false,
             "historyBeforeStart": true,
+            "accountsByHand": false,
             "commitMessages": null
         },
         {
@@ -328,6 +342,7 @@
             "deletableChats": false,
             "efforts": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
             "install": "curl -fsSL https://x.ai/cli/install.sh | bash",
+            "installWindows": "irm https://x.ai/cli/install.ps1 | iex",
             "login": ["login"],
             "update": ["update"],
             "latest": { "command": ["update", "--check", "--json"] },
@@ -361,13 +376,15 @@
             },
             "chat": {
                 "driver": "acp",
-                "args": ["agent", "--no-leader", "stdio"]
+                "args": ["agent", "--no-leader", "stdio"],
+                "asksBeforeTools": true
             },
             "providers": null,
             "routed": null,
             "resumesByPath": false,
             "relocatableSessions": false,
             "historyBeforeStart": false,
+            "accountsByHand": false,
             "commitMessages": null
         },
         {
@@ -378,12 +395,13 @@
             "brand": "#4285f4",
             "maker": "Google",
             "featured": false,
-            "accounts": false,
+            "accounts": true,
             "usage": true,
             "freeModels": false,
             "deletableChats": false,
-            "efforts": [],
+            "efforts": ["low", "medium", "high", "xhigh"],
             "install": "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+            "installWindows": "irm https://antigravity.google/cli/install.ps1 | iex",
             "login": ["acp", "--login"],
             "update": ["update"],
             "latest": null,
@@ -391,7 +409,25 @@
             "probe": ["--version"],
             "installPaths": ["~/.local/bin/agy"],
             "gitShimArgs": [],
-            "home": null,
+            "home": {
+                "variable": "SIKEMUX_ANTIGRAVITY_HOME",
+                "dir": ".gemini",
+                "sessions": "antigravity-cli/conversations",
+                "accountLinks": {
+                    "only": [
+                        "settings.json",
+                        "config",
+                        "GEMINI.md",
+                        "AGENTS.md",
+                        "skills",
+                        "antigravity-cli/conversations",
+                        "antigravity-cli/brain",
+                        "antigravity-cli/conversation_summaries.db",
+                        "antigravity-cli/annotations",
+                        "antigravity-cli/implicit"
+                    ]
+                }
+            },
             "terminal": {
                 "normal": ["--mode", "accept-edits"],
                 "bypass": ["--dangerously-skip-permissions"],
@@ -404,13 +440,15 @@
             },
             "chat": {
                 "driver": "acp",
-                "args": ["acp"]
+                "args": ["acp"],
+                "asksBeforeTools": false
             },
             "providers": "routed",
             "routed": { "api": "gemini", "rank": 5 },
             "resumesByPath": false,
             "relocatableSessions": false,
             "historyBeforeStart": false,
+            "accountsByHand": true,
             "commitMessages": null
         },
         {
@@ -427,6 +465,7 @@
             "deletableChats": false,
             "efforts": ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
             "install": null,
+            "installWindows": null,
             "login": null,
             "update": null,
             "latest": null,
@@ -457,6 +496,7 @@
             "resumesByPath": false,
             "relocatableSessions": false,
             "historyBeforeStart": false,
+            "accountsByHand": false,
             "commitMessages": null
         }
     ]

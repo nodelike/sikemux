@@ -43,7 +43,7 @@ const FLAGS = [
   "relocatableSessions",
 ];
 /** Yes-or-no facts only the core reads, which clients are never sent. */
-const CORE_FLAGS = ["historyBeforeStart"];
+const CORE_FLAGS = ["historyBeforeStart", "accountsByHand"];
 const DRIVERS = ["claude", "codex", "muse", "pi", "opencode", "acp"];
 const PROVIDERS = ["routed", "reads"];
 const ROUTED_APIS = ["anthropic", "responses", "chat", "gemini"];
@@ -90,6 +90,19 @@ for (const agent of agents) {
   )
     throw new Error(
       `${agent.type} install must be null or "curl -fsSL https://… | sh"`,
+    );
+  if (
+    agent.installWindows !== null &&
+    !(
+      typeof agent.installWindows === "string" &&
+      (/^irm https:\/\/\S+\.ps1 \| iex$/.test(agent.installWindows) ||
+        agent.installWindows.includes(
+          "https://opencode.ai/update/api/latest/cli/opencode/",
+        ))
+    )
+  )
+    throw new Error(
+      `${agent.type} installWindows must be null or an official PowerShell install command`,
     );
   if (
     agent.login !== null &&
@@ -202,14 +215,16 @@ for (const agent of agents) {
         ? isArgs(chat.args) &&
           (chat.modes === undefined ||
             (isName(chat.modes.normal) && isName(chat.modes.bypass))) &&
-          (chat.compact === undefined || isName(chat.compact))
+          (chat.compact === undefined || isName(chat.compact)) &&
+          typeof chat.asksBeforeTools === "boolean"
         : chat.args === undefined &&
           chat.modes === undefined &&
-          chat.compact === undefined)
+          chat.compact === undefined &&
+          chat.asksBeforeTools === undefined)
     )
   )
     fail(
-      `chat must be null or { driver: ${DRIVERS.join(" | ")} }, with args and optional modes and compact for acp`,
+      `chat must be null or { driver: ${DRIVERS.join(" | ")} }, with args, asksBeforeTools and optional modes and compact for acp`,
     );
   const privateHome = home?.private;
   if (
@@ -369,6 +384,7 @@ function rustEntry(agent) {
 ${rustList(12, "args", chat.args)}
 ${modes}
             compact: ${rustString(chat.compact ?? "compact")},
+            asks_before_tools: ${chat.asksBeforeTools},
         }),`
       : `        chat: Some(ChatDriver::${pascal(chat.driver)}),`;
   const privateField = privateHome
@@ -430,6 +446,7 @@ ${rustList(8, "commit_models", agent.commitMessages?.models ?? [])}
         careful_model: ${rustOption(agent.commitMessages?.careful, rustString)},
 ${rustList(8, "efforts", agent.efforts)}
         install: ${rustOption(agent.install, rustString)},
+        install_windows: ${rustOption(agent.installWindows, rustString)},
         login: ${rustOption(agent.login, (login) => `&[${login.map(rustString).join(", ")}]`)},
         update: ${rustOption(agent.update, (update) => `&[${update.map(rustString).join(", ")}]`)},
 ${rustModelsSince(agent.modelsSince)}
@@ -539,6 +556,8 @@ pub enum ChatDriver {
         modes: Option<AcpModes>,
         /// The agent's own name for the command that compacts its session.
         compact: &'static str,
+        /// Whether it is known to ask the person before a tool server's tool runs.
+        asks_before_tools: bool,
     },
 }
 
@@ -546,6 +565,17 @@ impl ChatDriver {
     /// Whether a chat of it picks a reasoning effort, even on a model that names none.
     pub fn offers_effort(&self) -> bool {
         !matches!(self, Self::Acp { .. } | Self::Opencode)
+    }
+
+    /// Whether the agent itself asks the person before a tool of Sikemux's runs a command, in
+    /// a mode where it asks before its own.
+    pub fn asks_before_tools(&self) -> bool {
+        match self {
+            Self::Acp {
+                asks_before_tools, ..
+            } => *asks_before_tools,
+            _ => true,
+        }
     }
 }
 
@@ -643,6 +673,9 @@ pub struct AgentEntry {
 ${FLAGS.map((flag) => `    pub ${snake(flag)}: bool,`).join("\n")}
     /// Whether a resumed chat shows its saved history before its agent starts.
     pub history_before_start: bool,
+    /// Whether the person alone chooses its accounts, as its maker does not support software
+    /// that switches between them.
+    pub accounts_by_hand: bool,
     pub bypass: bool,
     /// Whether it has Auto: its own reviewer approves what is safe and asks the person the rest.
     pub auto: bool,
@@ -653,8 +686,10 @@ ${FLAGS.map((flag) => `    pub ${snake(flag)}: bool,`).join("\n")}
     pub careful_model: Option<&'static str>,
     /// The reasoning efforts the CLI's own flag takes.
     pub efforts: &'static [&'static str],
-    /// Its official install command, which puts it where its own updater expects.
+    /// Its official install command on Unix, which puts it where its own updater expects.
     pub install: Option<&'static str>,
+    /// Its official PowerShell install command on Windows.
+    pub install_windows: Option<&'static str>,
     /// The arguments that start its own sign-in.
     pub login: Option<&'static [&'static str]>,
     /// The arguments of its own updater; without one, its installer updates it.
@@ -680,6 +715,20 @@ pub const AGENTS: &[AgentEntry] = &[
 ${agents.map(rustEntry).join("\n")}
 ];
 
+impl AgentEntry {
+    /// Its official install command for the host's operating system.
+    pub const fn install_command(&self) -> Option<&'static str> {
+        #[cfg(windows)]
+        {
+            self.install_windows
+        }
+        #[cfg(not(windows))]
+        {
+            self.install
+        }
+    }
+}
+
 impl AgentKind {
     pub const ALL: [AgentKind; ${agents.length}] = [
 ${agents.map((agent) => `        AgentKind::${pascal(agent.type)},`).join("\n")}
@@ -703,7 +752,18 @@ ${agents.map((agent) => `        AgentKind::${pascal(agent.type)},`).join("\n")}
 }
 
 pub fn agent(name: &str) -> Option<&'static AgentEntry> {
-    AGENTS.iter().find(|entry| entry.kind == name)
+    AGENTS
+        .iter()
+        .find(|entry| entry.kind == name)
+        .or_else(|| crate::custom_agents::agent(name))
+}
+
+/// The built-in agents, then the ones the person added.
+pub fn all() -> Vec<&'static AgentEntry> {
+    AGENTS
+        .iter()
+        .chain(crate::custom_agents::entries())
+        .collect()
 }
 `),
 );

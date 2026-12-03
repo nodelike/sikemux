@@ -4,6 +4,7 @@
 //! core already keeps; only how each agent's latest turn went is kept here.
 
 pub(crate) use super::chat::Fault;
+use crate::server::changed::{ChangedCore, What};
 use crate::server::chat_state::ChatParts;
 use crate::server::device_view::DeviceViewCore;
 use crate::server::parts::Parts;
@@ -24,11 +25,11 @@ use crate::git::Git;
 use crate::text::{clipped, clipped_line};
 use sikemux_view::inbox::{
     AgentRollup, AgentShown, Inbox, InboxCard, InboxDigest, InboxHandoff, InboxItem, InboxKind,
-    InboxNeed, InboxRecording, InboxTier, RemoteAgent, ShipHold, ShipKind,
+    InboxNeed, InboxRecording, InboxTier, RemoteAgent,
 };
 use sikemux_view::workspace::WorkspaceAgent;
 use sikemux_wire::protocol::{
-    AgentGroup, AgentState, AgentStatus, ChatInfo, ChatState, SessionId, SessionInfo,
+    AgentGroup, AgentState, AgentStatus, ChatInfo, SessionId, SessionInfo,
 };
 
 use super::board::{self, Summary};
@@ -40,13 +41,12 @@ use super::notify::{provider_name, Feat};
 use super::roster;
 use super::turn_state;
 use super::{Core, CoreResult};
-use sikemux_fold::AgentNeed;
 use sikemux_view::backdrop::Moments;
-use sikemux_view::chat::{FailureKind, TeamNeedKind};
+use sikemux_view::chat::FailureKind;
 use sikemux_view::host_stats::HostAlertKind;
 use sikemux_view::inbox::Celebration;
 use sikemux_view::push::ActivityGlance;
-use sikemux_view::turn::{TurnState, WorkAt};
+use sikemux_view::turn::{TurnPhase, TurnState, WorkAt};
 
 /// How each agent's turn stands, by agent, as one view worked it out.
 type Turned = HashMap<String, TurnState>;
@@ -72,10 +72,8 @@ enum Case {
         secret: bool,
     },
     Input,
-    /// An agent's action that leaves this machine waits for the person to allow it.
-    Ship(ShipHold),
-    /// An agent proposed the project's environments, for the person to accept.
-    ProposedEnvironments,
+    /// Its chat holds a card with the connectors the person signs in to.
+    SignIn,
     /// Something about a host needs the person.
     HostAlert,
     /// The account vault needs the person.
@@ -120,13 +118,12 @@ impl Case {
             Case::Question { secret: false } => (InboxKind::Question, Wants::Person(Decide)),
             Case::Question { secret: true } => (InboxKind::Question, Wants::Person(Unblock)),
             Case::Input => (InboxKind::Input, Wants::Person(Unblock)),
-            Case::Ship(_) => (InboxKind::Ship, Wants::Person(Decide)),
+            Case::SignIn => (InboxKind::SignIn, Wants::Person(Unblock)),
             Case::Stopped | Case::NoProgress => (InboxKind::Held, Wants::Person(Unblock)),
             Case::Looping | Case::CheckFailing | Case::StaleMemory => {
                 (InboxKind::Held, Wants::Person(Fix))
             }
             Case::Colliding => (InboxKind::Held, Wants::Person(Decide)),
-            Case::ProposedEnvironments => (InboxKind::ProposedEnvironments, Wants::Person(Decide)),
             Case::HostAlert => (InboxKind::HostAlert, Wants::Person(Fix)),
             Case::Vault => (InboxKind::Vault, Wants::Person(Unblock)),
             Case::Failed(Some(Fault::Account)) => (InboxKind::Failed, Wants::Person(Unblock)),
@@ -142,12 +139,16 @@ impl Case {
 }
 
 /// Kinds whose own signal tells the person as they happen, with what answers them: a
-/// permission, a question, a terminal waiting for input, a turn's problem. The inbox tells
-/// of every other item when it first needs the person.
+/// permission, a question, a terminal waiting for input, a turn's problem. A sign-in card shows
+/// in its chat alone. The inbox tells of every other item when it first needs the person.
 fn signalled(kind: InboxKind) -> bool {
     matches!(
         kind,
-        InboxKind::Permission | InboxKind::Question | InboxKind::Input | InboxKind::Failed
+        InboxKind::Permission
+            | InboxKind::Question
+            | InboxKind::Input
+            | InboxKind::SignIn
+            | InboxKind::Failed
     )
 }
 
@@ -155,7 +156,7 @@ fn signalled(kind: InboxKind) -> bool {
 fn pressing(kind: InboxKind) -> bool {
     matches!(
         kind,
-        InboxKind::Permission | InboxKind::Question | InboxKind::Input
+        InboxKind::Permission | InboxKind::Question | InboxKind::Input | InboxKind::SignIn
     )
 }
 
@@ -203,9 +204,12 @@ fn rollup<'a>(agents: impl IntoIterator<Item = &'a AgentShown>) -> Option<AgentR
             let group = rolled
                 .as_ref()
                 .map_or(agent.group, |rolled| rolled.group.min(agent.group));
+            let working = rolled.as_ref().is_some_and(|rolled| rolled.working)
+                || agent.group == AgentGroup::Working;
             Some(AgentRollup {
                 group,
                 label: display::group_label(group).to_owned(),
+                working,
                 subagents: rolled.as_ref().map_or(0, |rolled| rolled.subagents) + agent.subagents,
                 tasks: rolled.as_ref().map_or(0, |rolled| rolled.tasks) + agent.tasks,
             })
@@ -256,11 +260,24 @@ fn remote_agents(core: &Core) -> Vec<RemoteAgent> {
         .all()
         .into_iter()
         .filter(|foreign| foreign.role == Role::Worker)
-        .map(|foreign| RemoteAgent {
-            shown: foreign_shown(core, &foreign),
-            host: super::hosts::name_of(core, &foreign.host),
-            reachable: core.hosts().reachable(&foreign.host),
-            host_id: foreign.host,
+        .map(|foreign| {
+            let last_heard = foreign
+                .last_heard
+                .or(foreign.active_at)
+                .or_else(|| core.hosts().last_heard(&foreign.host));
+            let pressure_hint = core
+                .hosts()
+                .machines
+                .get(&foreign.host)
+                .and_then(|status| status.pressure_hint());
+            RemoteAgent {
+                shown: foreign_shown(core, &foreign),
+                host: super::hosts::name_of(core, &foreign.host),
+                reachable: core.hosts().reachable(&foreign.host),
+                last_heard,
+                pressure_hint,
+                host_id: foreign.host,
+            }
         })
         .collect()
 }
@@ -291,9 +308,6 @@ struct Turn {
     committed: bool,
     /// What it left open, from the agent's plan as it ended.
     left: Option<String>,
-    /// The commit a deploy of the agent's to a place before production passed at, whichever
-    /// turn deployed it.
-    staged: Option<String>,
     /// Where git said the chat's work was, read when this turn ended and on each commit since.
     work: Option<turn_state::Work>,
     /// When the ask it works on began: its latest turn the person or its own lead started, which
@@ -309,11 +323,15 @@ struct Turn {
     /// Whoever hears of the agent was told of the work this turn left behind.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     told_left: bool,
+    /// The agent that stopped it, until the next turn begins or one that may start it writes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop_by: Option<String>,
 }
 
 pub(crate) struct Turns {
     kept: Kept,
     turns: Mutex<HashMap<String, Turn>>,
+    handoff_refreshing: Mutex<HashSet<String>>,
 }
 
 /// The agent's latest turn, making room for it among the kept ones.
@@ -330,11 +348,21 @@ fn turn<'a>(turns: &'a mut HashMap<String, Turn>, agent_id: &str) -> &'a mut Tur
     turns.entry(agent_id.to_owned()).or_default()
 }
 
+impl super::part::Part for Turns {
+    fn flush(&self) {
+        self.flush();
+    }
+}
+
 impl Turns {
     pub(crate) fn new(data_dir: Option<&Path>) -> Self {
         let kept = Kept::new(data_dir, TURNS_FILE);
         let turns = Mutex::new(kept.load());
-        Self { kept, turns }
+        Self {
+            kept,
+            turns,
+            handoff_refreshing: Mutex::default(),
+        }
     }
 
     /// Changes the turns kept, saving them.
@@ -350,7 +378,6 @@ impl Turns {
             let earlier = turns.remove(agent_id).unwrap_or_default();
             *turn(turns, agent_id) = Turn {
                 started_at: epoch_ms(),
-                staged: earlier.staged,
                 asked_at: earlier.asked_at,
                 ..Turn::default()
             };
@@ -389,7 +416,6 @@ impl Turns {
         });
     }
 
-    #[cfg(test)]
     pub(crate) fn flush(&self) {
         self.kept.flush();
     }
@@ -400,6 +426,9 @@ impl Turns {
             let turn = turn(turns, agent_id);
             turn.ended_at = Some(epoch_ms());
             turn.left = left;
+            if problem.is_none() {
+                turn.stop_by = None;
+            }
             if let Some(said) = problem {
                 match &mut turn.problem {
                     Some(problem) => said.clone_into(&mut problem.said),
@@ -444,14 +473,6 @@ impl Turns {
                 kind,
             });
         });
-    }
-
-    /// What went wrong in the agent's latest turn, while that waits on the person.
-    fn failure(&self, agent_id: &str) -> Option<String> {
-        (self.turns.locked().get(agent_id))
-            .and_then(|turn| turn.problem.as_ref())
-            .filter(|problem| matches!(problem.fault, Some(Fault::Account | Fault::Broke)))
-            .map(|problem| problem.said.clone())
     }
 
     /// The agent committed, so what its last turn left is worked out again.
@@ -504,23 +525,14 @@ impl Turns {
             started_at: turn.started_at,
             asked_at: turn.asked_at,
             left: turn.left.clone(),
-            staged: turn.staged.clone(),
             problem: (turn.problem.as_ref()).map(|problem| turn_state::Problem {
                 said: problem.said.clone(),
                 fault: problem.fault,
                 kind: problem.kind,
             }),
             work: turn.work.clone(),
+            stop_by: turn.stop_by.clone(),
         })
-    }
-
-    /// A deploy of the agent's work at `head` went to a place before production, and passed.
-    pub(crate) fn staged(&self, agent_id: &str, head: String) {
-        self.change(|turns| {
-            if let Some(turn) = turns.get_mut(agent_id) {
-                turn.staged = Some(head);
-            }
-        });
     }
 
     /// The agents whose latest turn changed a page of `project` and whose work is at one of
@@ -591,6 +603,25 @@ impl Turns {
         });
     }
 
+    /// The agent `by` stops the agent, which then waits until one that may start it writes.
+    pub(crate) fn stop_by(&self, agent_id: &str, by: &str) {
+        self.change(|turns| turn(turns, agent_id).stop_by = Some(by.to_owned()));
+    }
+
+    /// The agent that stopped the agent, which waits since.
+    pub(crate) fn stopped_by(&self, agent_id: &str) -> Option<String> {
+        (self.turns.locked().get(agent_id)).and_then(|turn| turn.stop_by.clone())
+    }
+
+    /// The agent may start again. Answers whether an agent had stopped it.
+    pub(crate) fn may_start(&self, agent_id: &str) -> bool {
+        let held = self.stopped_by(agent_id).is_some();
+        if held {
+            self.change(|turns| turn(turns, agent_id).stop_by = None);
+        }
+        held
+    }
+
     fn snapshot(
         &self,
         agent_id: &str,
@@ -640,16 +671,28 @@ pub(crate) fn recorded(core: &Arc<Core>, agent_id: &str, answer: &Value) {
 
 /// What the agent left when its last turn ended, worked out once.
 pub(crate) fn handoff(core: &Core, agent_id: &str) -> InboxHandoff {
+    handoff_with(core, agent_id, false)
+}
+
+pub(crate) fn handoff_sync(core: &Core, agent_id: &str) -> InboxHandoff {
+    handoff_with(core, agent_id, true)
+}
+
+fn handoff_with(core: &Core, agent_id: &str, sync: bool) -> InboxHandoff {
     let kept = |turn: Option<&Turn>| turn.map(|turn| (turn.ended_at, turn.let_go));
     let before = {
         let turns = core.inbox().turns.locked();
         let turn = turns.get(agent_id);
-        if let Some(handoff) = turn.and_then(|turn| turn.handoff.clone()) {
-            return handoff;
+        let refreshing = sync && core.inbox().handoff_refreshing.locked().contains(agent_id);
+        if !refreshing {
+            if let Some(handoff) = turn.and_then(|turn| turn.handoff.clone()) {
+                return handoff;
+            }
         }
         kept(turn)
     };
     let mut handoff = InboxHandoff::default();
+    let mut check_git: Option<(String, PathBuf)> = None;
     if let Some(chat) = core.chats().get(agent_id) {
         let reply = chat.feed.last_answer();
         handoff.offer = reply.as_deref().and_then(super::questions::offer_in);
@@ -669,8 +712,65 @@ pub(crate) fn handoff(core: &Core, agent_id: &str) -> InboxHandoff {
                 }
             }
             handoff.edited = seen.len();
-            handoff.uncommitted = uncommitted(core, &project, agent_id, &chat.launch.cwd);
+            if ever_edited(core, &project, agent_id) {
+                check_git = Some((project, chat.launch.cwd.clone()));
+            }
         }
+    }
+    if let Some((project, cwd)) = check_git {
+        if !sync {
+            if let (Some(arc), Ok(handle)) = (core.arc(), tokio::runtime::Handle::try_current()) {
+                {
+                    let mut turns = core.inbox().turns.locked();
+                    if kept(turns.get(agent_id)) == before {
+                        turn(&mut turns, agent_id).handoff = Some(handoff.clone());
+                    }
+                }
+                if core
+                    .inbox()
+                    .handoff_refreshing
+                    .locked()
+                    .insert(agent_id.to_owned())
+                {
+                    let agent = agent_id.to_owned();
+                    handle.spawn(async move {
+                        let is_uncommitted = {
+                            let (arc, agent, project, cwd) =
+                                (arc.clone(), agent.clone(), project.clone(), cwd.clone());
+                            tokio::task::spawn_blocking(move || {
+                                uncommitted(&arc, &project, &agent, &cwd)
+                            })
+                            .await
+                            .unwrap_or(false)
+                        };
+                        let changed = {
+                            let mut turns = arc.inbox().turns.locked();
+                            let updated = if kept(turns.get(&agent)) == before {
+                                if let Some(cached) =
+                                    turns.get_mut(&agent).and_then(|t| t.handoff.as_mut())
+                                {
+                                    let prev = cached.uncommitted;
+                                    cached.uncommitted = is_uncommitted;
+                                    prev != is_uncommitted
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            arc.inbox().handoff_refreshing.locked().remove(&agent);
+                            updated
+                        };
+                        if changed {
+                            arc.changed(What::View);
+                            super::turn_state::read_work(&arc, &agent);
+                        }
+                    });
+                }
+                return handoff;
+            }
+        }
+        handoff.uncommitted = uncommitted(core, &project, agent_id, &cwd);
     }
     let mut turns = core.inbox().turns.locked();
     if kept(turns.get(agent_id)) == before {
@@ -726,6 +826,29 @@ pub(crate) fn edited_checkouts(
         .collect()
 }
 
+pub(crate) fn handoff_files(core: &Core, project: &str, agent_id: &str, cwd: &Path) -> Vec<String> {
+    let uncommitted: HashSet<String> = uncommitted_files(core, project, agent_id, cwd)
+        .into_iter()
+        .collect();
+    let mut files: Vec<String> = edited_files(core, project, agent_id)
+        .into_iter()
+        .map(|file| {
+            let path = Path::new(&file);
+            let rel = (path.strip_prefix(cwd).unwrap_or(path))
+                .to_string_lossy()
+                .into_owned();
+            if uncommitted.contains(&rel) {
+                format!("{rel} (uncommitted)")
+            } else {
+                rel
+            }
+        })
+        .collect();
+    files.sort_unstable();
+    files.dedup();
+    files
+}
+
 fn edited_files(core: &Core, project: &str, agent_id: &str) -> Vec<String> {
     let filter = serde_json::from_value(json!({ "project": project, "agentId": agent_id }));
     let Ok(filter) = filter else {
@@ -742,15 +865,24 @@ fn edited_files(core: &Core, project: &str, agent_id: &str) -> Vec<String> {
 /// Which of `files` git at `checkout` lists as changed, relative to the checkout; None when
 /// git there cannot say.
 fn uncommitted_in(checkout: &Path, files: &[String]) -> Option<Vec<String>> {
-    let mut status = vec!["status", "--porcelain", "--"];
+    let mut status = vec!["status", "--porcelain", "-z", "--"];
     status.extend(files.iter().map(String::as_str));
     let listed = Git::at(checkout).text(&status).ok()?;
-    Some(
-        (listed.lines())
-            .filter_map(|line| line.get(3..))
-            .map(str::to_owned)
-            .collect(),
-    )
+    let mut out = Vec::new();
+    let mut entries = listed.split('\0');
+    while let Some(entry) = entries.next() {
+        let Some(path) = entry.get(3..) else {
+            continue;
+        };
+        let bytes = entry.as_bytes();
+        let renamed_or_copied =
+            matches!(bytes.first(), Some(b'R' | b'C')) || matches!(bytes.get(1), Some(b'R' | b'C'));
+        if renamed_or_copied {
+            let _ = entries.next();
+        }
+        out.push(path.to_owned());
+    }
+    Some(out)
 }
 
 /// `files` by the git checkout each is in, keeping the checkouts around or under `cwd`: a file
@@ -921,15 +1053,9 @@ fn item(id: String, case: Case, what: String, at: u64) -> InboxItem {
         turn: None,
         card: None,
         gate: None,
-        environment: match &case {
-            Case::Ship(hold) => hold.environment.clone(),
-            _ => None,
-        },
+        environment: None,
         evidence: None,
-        hold: match case {
-            Case::Ship(hold) => Some(hold),
-            _ => None,
-        },
+        hold: None,
         request_id: None,
         choices: None,
         question_id: None,
@@ -1084,7 +1210,17 @@ fn needs(core: &Core, agents: &[Agent], sessions: &[SessionInfo]) -> Vec<InboxIt
         item.choices = Some(attention.choices);
         items.push(item);
     }
-    let questions = core.harness().questions.for_person();
+    let questions: Vec<_> = core
+        .harness()
+        .questions
+        .for_person()
+        .into_iter()
+        .filter(|question| {
+            core.person_calls()
+                .question_snoozed_until(&question.id)
+                .is_none()
+        })
+        .collect();
     for question in &questions {
         let case = Case::Question {
             secret: question.secret,
@@ -1104,49 +1240,23 @@ fn needs(core: &Core, agents: &[Agent], sessions: &[SessionInfo]) -> Vec<InboxIt
         item.pictures.clone_from(&question.pictures);
         items.push(item);
     }
-    for waiting in core.ship().waiting() {
-        let what = match waiting.hold.kind {
-            _ if waiting.writes_to.is_some() => "Wants to write",
-            ShipKind::Push => "Wants to push",
-            ShipKind::Merge => "Wants to merge",
-            ShipKind::Deploy => "Wants to deploy",
-            ShipKind::Publish => "Wants to publish",
-            ShipKind::ProductionWrite => "Wants to write to a production database",
-        };
-        let what = match (&waiting.writes_to, &waiting.hold.environment) {
-            (Some(place), _) | (None, Some(place)) => format!("{what} to {place}"),
-            (None, None) => what.to_owned(),
-        };
-        let detail = match &waiting.hold.why {
-            Some(why) => clipped_line(&format!("{why} `{}`", waiting.hold.what), MAX_LINE_CHARS),
-            None => clipped_line(&waiting.hold.what, MAX_LINE_CHARS),
+    for agent in agents {
+        let Some((card, at)) = super::sign_in_asks::waiting(core, &agent.id) else {
+            continue;
         };
         let mut item = item(
-            format!("ship:{}", waiting.hold.id),
-            Case::Ship(waiting.hold),
-            what,
-            waiting.at,
+            format!("sign-in:{}", card.id),
+            Case::SignIn,
+            super::sign_in_asks::words(&card),
+            at,
         )
-        .by(&waiting.agent_id, find(&waiting.agent_id));
-        item.project.get_or_insert(waiting.project);
-        item.detail = Some(detail);
+        .by(&agent.id, Some(agent));
+        item.detail = Some(card.why);
         items.push(item);
     }
-    for (project, proposal) in board::proposals(core) {
-        let mut item = item(
-            format!("environments:{project}"),
-            Case::ProposedEnvironments,
-            format!("{} proposes places for this project", proposal.by),
-            proposal.at,
-        );
-        let steps: Vec<String> = (proposal.places.iter())
-            .map(super::places::proposed_words)
-            .collect();
-        item.project = Some(project);
-        item.detail = Some(clipped_line(
-            &format!("{} {}.", proposal.why, steps.join("; ")),
-            MAX_LINE_CHARS,
-        ));
+    for (id, agent_id, what, detail, at) in core.agent_vault().all_waiting() {
+        let mut item = item(id, Case::Vault, what, at).by(&agent_id, find(&agent_id));
+        item.detail = detail.map(|text| clipped_line(&text, MAX_LINE_CHARS));
         items.push(item);
     }
     for looped in core.harness().mailbox.loops() {
@@ -1183,20 +1293,30 @@ fn needs(core: &Core, agents: &[Agent], sessions: &[SessionInfo]) -> Vec<InboxIt
     }
     for stall in core.stalls().for_person() {
         let agent = &stall.agent_id;
+        let (title, detail) = match stall.kind {
+            super::stalls::StallKind::NoTool => (
+                format!(
+                    "Working, but no tool call for {}",
+                    super::stalls::quiet_for(stall.since)
+                ),
+                "It may be stuck, such as on a queued build. Open it to see where, or stop it.",
+            ),
+            super::stalls::StallKind::Silent => (
+                format!(
+                    "Working, but no output for {}",
+                    super::stalls::quiet_for(stall.since)
+                ),
+                "It has streamed no output or tool calls and may be stuck waiting on the model. Open it to check, or stop it.",
+            ),
+        };
         let mut item = item(
             format!("no-progress:{agent}"),
             Case::NoProgress,
-            format!(
-                "Working, but no tool call for {}",
-                super::stalls::quiet_for(stall.since)
-            ),
+            title,
             stall.since,
         )
         .by(agent, find(agent));
-        item.detail = Some(
-            "It may be stuck, such as on a queued build. Open it to see where, or stop it."
-                .to_owned(),
-        );
+        item.detail = Some(detail.to_owned());
         items.push(item);
     }
     for pair in core.collisions().pairs() {
@@ -1248,10 +1368,13 @@ fn needs(core: &Core, agents: &[Agent], sessions: &[SessionInfo]) -> Vec<InboxIt
         let mut item = item(
             format!("check:{}", failing.project),
             Case::CheckFailing,
-            format!(
-                "The project's check keeps failing after {}'s commits",
-                names.join(", ")
-            ),
+            match names.is_empty() {
+                true => "The project's check keeps failing".to_owned(),
+                false => format!(
+                    "The project's check keeps failing after {}'s commits",
+                    names.join(", ")
+                ),
+            },
             failing.since,
         );
         if let Some(agent) = failing.agents.last() {
@@ -1316,6 +1439,10 @@ pub(crate) fn view(core: &Core, chats: &[ChatInfo], sessions: &[SessionInfo]) ->
     let chiefs = super::chief::all(core);
     for agent in &mut shown {
         agent.chief = chiefs.contains(&agent.agent_id);
+        if agent.chief {
+            agent.title = sikemux_view::chat::CHIEF_ROLE.to_owned();
+            agent.titled = true;
+        }
         agent.turn = turn_state::of(core, &gathered, &agent.agent_id, agent.status);
     }
     for agent in shown.iter_mut().filter(|agent| !agent.chief) {
@@ -1332,8 +1459,18 @@ pub(crate) fn view(core: &Core, chats: &[ChatInfo], sessions: &[SessionInfo]) ->
     let turns: Turned = (shown.iter())
         .filter_map(|agent| Some((agent.agent_id.clone(), agent.turn.clone()?)))
         .collect();
+    let records: HashMap<&str, &WorkspaceAgent> = (workspace_agents.iter())
+        .map(|agent| (agent.id.as_str(), agent))
+        .collect();
+    for agent in &mut shown {
+        if let Some(record) = records.get(agent.agent_id.as_str()) {
+            agent.face = record.face.clone();
+            agent.tags = record.tags.clone();
+            agent.started_at = Some(record.created_at).filter(|&at| at > 0);
+        }
+    }
     let (main, snoozed, settled) = super::settling::sections(shown);
-    let mut listed = in_teams(main, &leads);
+    let mut listed = in_teams_ranked(main, &leads);
     listed.extend(in_teams(snoozed, &leads));
     listed.extend(in_teams(settled, &leads));
     let project_names = core.workspaces().project_names();
@@ -1343,27 +1480,19 @@ pub(crate) fn view(core: &Core, chats: &[ChatInfo], sessions: &[SessionInfo]) ->
             Some(folder.to_string_lossy().into_owned())
         })
     };
-    let records: HashMap<&str, &WorkspaceAgent> = (workspace_agents.iter())
-        .map(|agent| (agent.id.as_str(), agent))
-        .collect();
-    for agent in &mut listed {
-        if let Some(record) = records.get(agent.agent_id.as_str()) {
-            agent.face = record.face.clone();
-            agent.tags = record.tags.clone();
-            agent.started_at = Some(record.created_at).filter(|&at| at > 0);
-        }
-    }
     let mut kept = kept_agents(core, &workspace_agents, &listed, called);
     for agent in listed.iter_mut().chain(kept.iter_mut()) {
         agent.lead = leads.get(&agent.agent_id).cloned();
     }
-    for agent in kept
-        .iter_mut()
-        .filter(|agent| !chiefs.contains(&agent.agent_id))
-    {
-        if let Some((place, _)) = places.get(&agent.agent_id) {
+    for agent in &mut kept {
+        agent.chief = chiefs.contains(&agent.agent_id);
+        if agent.chief {
+            agent.title = sikemux_view::chat::CHIEF_ROLE.to_owned();
+            agent.titled = true;
+        } else if let Some((place, _)) = places.get(&agent.agent_id) {
             super::settling::show(agent, place, now);
         }
+        agent.turn = turn_state::of(core, &gathered, &agent.agent_id, agent.status);
     }
     let mut by_project: BTreeMap<String, Vec<&AgentShown>> = BTreeMap::new();
     let project_of = core.workspaces().agent_projects();
@@ -1383,6 +1512,15 @@ pub(crate) fn view(core: &Core, chats: &[ChatInfo], sessions: &[SessionInfo]) ->
         }
     }
     let rolled = rollup(listed.iter().filter(in_main).chain(in_reach));
+    let team_needs_you: Vec<String> = by_project
+        .iter()
+        .filter(|(_, agents)| {
+            agents
+                .iter()
+                .any(|agent| !agent.chief && agent.group == AgentGroup::Blocked)
+        })
+        .map(|(project, _)| project.clone())
+        .collect();
     let projects = by_project
         .into_iter()
         .filter_map(|(project, agents)| Some((project, rollup(agents)?)))
@@ -1433,6 +1571,7 @@ pub(crate) fn view(core: &Core, chats: &[ChatInfo], sessions: &[SessionInfo]) ->
         needed,
         agents: listed,
         kept,
+        team_needs_you,
         ..view
     };
     inbox.glance = ActivityGlance::of(&inbox);
@@ -1463,10 +1602,172 @@ fn kept_agents(
             shown.titled = agent.titled;
             shown.face = agent.face.clone();
             shown.tags = agent.tags.clone();
+            shown.started_at = Some(agent.created_at).filter(|&at| at > 0);
             shown.project = Some(agent.project.clone());
             shown.project_name = called(&agent.project);
+            shown.next_trigger = core.triggers().next_at(&agent.id);
+            shown.triggers = core.triggers().count(&agent.id);
+            shown.line = core.line().waiting(core, &agent.id);
             shown
         })
+        .collect()
+}
+
+fn urgency_rank(agent: &AgentShown) -> u8 {
+    if agent.group == AgentGroup::Blocked
+        || matches!(
+            agent.turn.as_ref().map(|turn| turn.state),
+            Some(TurnPhase::NeedsYou)
+        )
+    {
+        0
+    } else if agent.group == AgentGroup::Working
+        || matches!(
+            agent.turn.as_ref().map(|turn| turn.state),
+            Some(TurnPhase::Working | TurnPhase::Waiting)
+        )
+    {
+        1
+    } else if agent.group == AgentGroup::Done
+        || agent.unread
+        || agent.failed
+        || matches!(
+            agent.turn.as_ref(),
+            Some(turn)
+                if (turn.state == TurnPhase::Done && !turn.seen)
+                    || turn.state == TurnPhase::Failed
+        )
+    {
+        2
+    } else {
+        3
+    }
+}
+
+fn activity_at(agent: &AgentShown) -> u64 {
+    let turn_since = agent.turn.as_ref().map_or(0, |turn| turn.since);
+    agent
+        .active_at
+        .unwrap_or(0)
+        .max(turn_since)
+        .max(agent.started_at.unwrap_or(0))
+}
+
+fn in_teams_ranked(agents: Vec<AgentShown>, leads: &HashMap<String, String>) -> Vec<AgentShown> {
+    let lead_of: Vec<Option<usize>> = {
+        let at: HashMap<&str, usize> = agents
+            .iter()
+            .enumerate()
+            .map(|(ix, agent)| (agent.agent_id.as_str(), ix))
+            .collect();
+        agents
+            .iter()
+            .enumerate()
+            .map(|(ix, agent)| {
+                let lead = leads.get(&agent.agent_id)?;
+                at.get(lead.as_str()).copied().filter(|&lead| lead != ix)
+            })
+            .collect()
+    };
+    let mut workers = vec![Vec::new(); agents.len()];
+    for (ix, lead) in lead_of.iter().enumerate() {
+        if let Some(team) = lead.and_then(|lead| workers.get_mut(lead)) {
+            team.push(ix);
+        }
+    }
+    let mut rollups: Vec<Option<(u8, u64)>> = vec![None; agents.len()];
+    let mut active = vec![false; agents.len()];
+    fn compute_rollup(
+        ix: usize,
+        agents: &[AgentShown],
+        workers: &[Vec<usize>],
+        rollups: &mut [Option<(u8, u64)>],
+        active: &mut [bool],
+    ) -> (u8, u64) {
+        if let Some(cached) = rollups.get(ix).copied().flatten() {
+            return cached;
+        }
+        let Some(agent) = agents.get(ix) else {
+            return (3, 0);
+        };
+        let own = (urgency_rank(agent), activity_at(agent));
+        if active.get(ix) == Some(&true) {
+            return own;
+        }
+        if let Some(flag) = active.get_mut(ix) {
+            *flag = true;
+        }
+        let mut best = own;
+        if let Some(subs) = workers.get(ix) {
+            for &child in subs {
+                let sub = compute_rollup(child, agents, workers, rollups, active);
+                best.0 = best.0.min(sub.0);
+                best.1 = best.1.max(sub.1);
+            }
+        }
+        if let Some(flag) = active.get_mut(ix) {
+            *flag = false;
+        }
+        if let Some(slot) = rollups.get_mut(ix) {
+            *slot = Some(best);
+        }
+        best
+    }
+    for ix in 0..agents.len() {
+        compute_rollup(ix, &agents, &workers, &mut rollups, &mut active);
+    }
+    let sort_key = |ix: usize| {
+        let (urgency, latest) = rollups.get(ix).copied().flatten().unwrap_or((3, 0));
+        let (own_activity, id) = agents.get(ix).map_or((0, ""), |agent| {
+            (activity_at(agent), agent.agent_id.as_str())
+        });
+        (
+            std::cmp::Reverse(latest),
+            urgency,
+            std::cmp::Reverse(own_activity),
+            id,
+        )
+    };
+    let child_sort_key = |ix: usize| {
+        agents.get(ix).map_or((std::cmp::Reverse(0), ""), |agent| {
+            (
+                std::cmp::Reverse(agent.started_at.unwrap_or(0)),
+                agent.agent_id.as_str(),
+            )
+        })
+    };
+    for team in &mut workers {
+        team.sort_by(|&a, &b| child_sort_key(a).cmp(&child_sort_key(b)));
+    }
+    let mut roots: Vec<usize> = lead_of
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, lead)| lead.is_none().then_some(ix))
+        .collect();
+    roots.sort_by(|&a, &b| sort_key(a).cmp(&sort_key(b)));
+    fn gather(lead: usize, workers: &[Vec<usize>], placed: &mut [bool], team: &mut Vec<usize>) {
+        if let Some(seen) = placed.get_mut(lead) {
+            *seen = true;
+        }
+        team.push(lead);
+        for &worker in workers.get(lead).into_iter().flatten() {
+            if placed.get(worker) == Some(&false) {
+                gather(worker, workers, placed, team);
+            }
+        }
+    }
+    let mut placed = vec![false; agents.len()];
+    let mut order = Vec::with_capacity(agents.len());
+    for root in roots {
+        if placed.get(root) == Some(&false) {
+            gather(root, &workers, &mut placed, &mut order);
+        }
+    }
+    order.extend((placed.iter().enumerate()).filter_map(|(ix, &placed)| (!placed).then_some(ix)));
+    let mut agents: Vec<Option<AgentShown>> = agents.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .filter_map(|ix| agents.get_mut(ix).and_then(Option::take))
         .collect()
 }
 
@@ -1620,57 +1921,6 @@ pub(crate) fn told(core: &Core) -> Vec<InboxItem> {
         .collect()
 }
 
-/// What each agent needs of the person, for the runs of its messages in other chats to say:
-/// the same questions, holds and failures the inbox lists, and an agent that ended. A failure
-/// is only a turn its driver saw fail; what an agent says went wrong in its work is not read.
-pub(crate) fn agent_needs(core: &Core) -> Vec<AgentNeed> {
-    let (chats, sessions) = core.ranked_infos();
-    let agents = agents(core, &chats, &sessions);
-    let mut needs: Vec<AgentNeed> = Vec::new();
-    let mut add = |agent_id: &str, kind, text: Option<String>| {
-        if !needs.iter().any(|need| need.agent_id == agent_id) {
-            needs.push(AgentNeed {
-                agent_id: agent_id.to_owned(),
-                kind,
-                text,
-            });
-        }
-    };
-    let waits = waiting(core, &agents, &sessions);
-    let held = (waits.iter()).filter(|item| item.need.is_some());
-    let (asked, others): (Vec<_>, Vec<_>) = held.partition(|item| item.kind == InboxKind::Question);
-    for item in asked {
-        if let Some(agent_id) = &item.agent_id {
-            add(agent_id, TeamNeedKind::Asks, item.detail.clone());
-        }
-    }
-    for item in others {
-        if let Some(agent_id) = &item.agent_id {
-            add(agent_id, TeamNeedKind::Waits, Some(item.what.clone()));
-        }
-    }
-    for agent in &agents {
-        if let Some(said) = core.inbox().failure(&agent.id) {
-            let said = clipped_line(&said, MAX_LINE_CHARS);
-            add(&agent.id, TeamNeedKind::Failed, Some(said));
-        }
-    }
-    for chat in chats.iter().filter(|chat| chat.state == ChatState::Stopped) {
-        add(&chat.agent_id, TeamNeedKind::Stopped, None);
-    }
-    for session in &sessions {
-        if let Some(agent_id) = session
-            .agent_id
-            .as_ref()
-            .filter(|_| session.status == Some(AgentStatus::Stopped))
-        {
-            add(agent_id, TeamNeedKind::Stopped, None);
-        }
-    }
-    needs.sort_by(|one, other| one.agent_id.cmp(&other.agent_id));
-    needs
-}
-
 /// Everything that waits on the person besides how agents' turns went.
 fn waiting(core: &Core, agents: &[Agent], sessions: &[SessionInfo]) -> Vec<InboxItem> {
     let mut items = needs(core, agents, sessions);
@@ -1769,6 +2019,7 @@ fn view_of(core: &Core, agents: &[Agent], sessions: &[SessionInfo], turns: &Turn
         working,
         away: core.notify().absence().2,
         agent_messages: core.harness().mailbox.log.latest(),
+        rooms: core.rooms().latest(),
         remote_agents: remote_agents(core),
         agents: Vec::new(),
         projects: BTreeMap::new(),
@@ -1777,6 +2028,7 @@ fn view_of(core: &Core, agents: &[Agent], sessions: &[SessionInfo], turns: &Turn
         rollup: None,
         glance: ActivityGlance::default(),
         moment: moment(core),
+        team_needs_you: Vec::new(),
     }
 }
 
@@ -1888,4 +2140,242 @@ pub(crate) async fn read_digest(
         .transpose()?;
     let core = core.clone();
     blocking(move || Ok(digest(&core, params.since, project.as_deref()))).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::ServerCore;
+    use serde_json::{json, Value};
+    use sikemux_remote::server::workspace::AddProjectParamsExt;
+    use sikemux_view::turn::TurnPhase;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn asleep_agent_with_armed_trigger_keeps_triggers_and_waiting_turn() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let project = crate::server::workspace::add_project(
+            &core,
+            crate::server::workspace::AddProjectParams::at(dir.path().to_owned()),
+        )
+        .await
+        .expect("the project");
+        let agent: serde_json::Map<String, Value> = serde_json::from_value(json!({
+            "id": "agent-tooru",
+            "provider": "claude",
+            "project": project.id,
+            "cwd": dir.path(),
+            "title": "Tooru",
+            "permissionMode": "auto",
+        }))
+        .expect("agent draft");
+        core.workspaces()
+            .put_agent_draft(agent)
+            .expect("register agent");
+        core.workspaces().set_asleep("agent-tooru", true);
+        let request = crate::cli::protocol::HarnessRequest {
+            id: "1".to_owned(),
+            project: dir.path().to_string_lossy().into_owned(),
+            agent_id: Some("agent-tooru".to_owned()),
+            method: "trigger_add".to_owned(),
+            params: json!({
+                "title": "wait for build",
+                "prompt": "Continue after build.",
+                "in": 600,
+            }),
+        };
+        super::super::triggers::add(&core, &request)
+            .await
+            .expect("trigger added");
+
+        let inbox = view(&core, &[], &[]);
+        let kept = inbox
+            .kept
+            .iter()
+            .find(|row| row.agent_id == "agent-tooru")
+            .expect("asleep agent in inbox.kept");
+        assert_eq!(kept.status, AgentStatus::Asleep);
+        assert_eq!(kept.triggers, 1);
+        assert_eq!(
+            kept.turn.as_ref().map(|turn| turn.state),
+            Some(TurnPhase::Waiting)
+        );
+    }
+
+    #[test]
+    fn in_teams_ranked_sorts_globally_by_tree_recency_with_urgency_tiebreak() {
+        let mut idle_old = agent_shown(
+            "a-idle-sike".into(),
+            "claude".into(),
+            "Idle sikemux".into(),
+            AgentStatus::Idle,
+        );
+        idle_old.project = Some("sikemux".into());
+        idle_old.active_at = Some(500);
+
+        let mut blocked_stale = agent_shown(
+            "a-blocked-miq".into(),
+            "claude".into(),
+            "Blocked marketingiq".into(),
+            AgentStatus::Blocked,
+        );
+        blocked_stale.project = Some("marketingiq".into());
+        blocked_stale.active_at = Some(100);
+
+        let mut parent_idle = agent_shown(
+            "a-parent".into(),
+            "claude".into(),
+            "Idle parent".into(),
+            AgentStatus::Idle,
+        );
+        parent_idle.project = Some("other".into());
+        parent_idle.active_at = Some(50);
+
+        let mut child_working = agent_shown(
+            "a-child-working".into(),
+            "claude".into(),
+            "Working child".into(),
+            AgentStatus::Working,
+        );
+        child_working.project = Some("other".into());
+        child_working.started_at = Some(300);
+        child_working.active_at = Some(900);
+
+        let mut child_idle = agent_shown(
+            "a-child-idle".into(),
+            "claude".into(),
+            "Idle child".into(),
+            AgentStatus::Idle,
+        );
+        child_idle.project = Some("other".into());
+        child_idle.started_at = Some(200);
+        child_idle.active_at = Some(400);
+
+        let leads = HashMap::from([
+            ("a-child-working".into(), "a-parent".into()),
+            ("a-child-idle".into(), "a-parent".into()),
+        ]);
+        let ordered = in_teams_ranked(
+            vec![
+                idle_old,
+                parent_idle,
+                child_idle,
+                child_working,
+                blocked_stale,
+            ],
+            &leads,
+        );
+        let ids: Vec<&str> = ordered
+            .iter()
+            .map(|agent| agent.agent_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "a-parent",
+                "a-child-working",
+                "a-child-idle",
+                "a-idle-sike",
+                "a-blocked-miq",
+            ]
+        );
+    }
+
+    #[test]
+    fn in_teams_ranked_puts_just_messaged_working_chat_above_stale_open_asks() {
+        let mut chief_miq = agent_shown(
+            "c-miq".into(),
+            "claude".into(),
+            "@Chief marketingiq".into(),
+            AgentStatus::Blocked,
+        );
+        chief_miq.project = Some("marketingiq".into());
+        chief_miq.active_at = Some(2_000);
+
+        let mut bakugo = agent_shown(
+            "a-bakugo".into(),
+            "claude".into(),
+            "Storage cleanup".into(),
+            AgentStatus::Blocked,
+        );
+        bakugo.project = Some("sikemux".into());
+        bakugo.active_at = Some(1_000);
+
+        let mut chief_sikemux = agent_shown(
+            "c-sikemux".into(),
+            "claude".into(),
+            "@Chief sikemux".into(),
+            AgentStatus::Working,
+        );
+        chief_sikemux.project = Some("sikemux".into());
+        chief_sikemux.active_at = Some(10_000);
+
+        let ordered = in_teams_ranked(vec![chief_miq, bakugo, chief_sikemux], &HashMap::new());
+        let ids: Vec<&str> = ordered
+            .iter()
+            .map(|agent| agent.agent_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["c-sikemux", "c-miq", "a-bakugo"]);
+    }
+
+    #[test]
+    fn in_teams_ranked_keeps_child_teammates_stable_on_activity_ticks() {
+        let leads = HashMap::from([
+            ("w-older".into(), "c-sikemux".into()),
+            ("w-newer".into(), "c-sikemux".into()),
+        ]);
+        let run = |older_active: u64, newer_active: u64, older_status: AgentStatus| {
+            let mut chief_miq = agent_shown(
+                "c-miq".into(),
+                "claude".into(),
+                "@Chief marketingiq".into(),
+                AgentStatus::Blocked,
+            );
+            chief_miq.active_at = Some(1_000);
+
+            let mut chief_sikemux = agent_shown(
+                "c-sikemux".into(),
+                "claude".into(),
+                "@Chief sikemux".into(),
+                AgentStatus::Working,
+            );
+            chief_sikemux.active_at = Some(10_000);
+
+            let mut older = agent_shown(
+                "w-older".into(),
+                "claude".into(),
+                "Older worker".into(),
+                older_status,
+            );
+            older.started_at = Some(2_000);
+            older.active_at = Some(older_active);
+
+            let mut newer = agent_shown(
+                "w-newer".into(),
+                "claude".into(),
+                "Newer worker".into(),
+                AgentStatus::Working,
+            );
+            newer.started_at = Some(3_000);
+            newer.active_at = Some(newer_active);
+
+            in_teams_ranked(vec![chief_miq, older, chief_sikemux, newer], &leads)
+                .into_iter()
+                .map(|agent| agent.agent_id)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            run(50_000, 10_000, AgentStatus::Blocked),
+            vec!["c-sikemux", "w-newer", "w-older", "c-miq"]
+        );
+        assert_eq!(
+            run(50_000, 60_000, AgentStatus::Working),
+            vec!["c-sikemux", "w-newer", "w-older", "c-miq"]
+        );
+        assert_eq!(
+            run(70_000, 60_000, AgentStatus::Working),
+            vec!["c-sikemux", "w-newer", "w-older", "c-miq"]
+        );
+    }
 }

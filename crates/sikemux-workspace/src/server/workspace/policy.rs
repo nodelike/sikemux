@@ -2,6 +2,7 @@
 //! launcher reviews.
 
 use super::*;
+use crate::agent_accounts::by_hand;
 
 /// Why nothing can start when the core found no agent at all.
 const NO_AGENTS: &str = "Sikemux found no agent it can start on this host; install one first";
@@ -73,6 +74,11 @@ impl Workspaces {
         let private_home = crate::agent_catalog::agent(provider)
             .and_then(|agent| agent.home.as_ref())
             .is_some_and(|home| home.private.is_some());
+        let by_hand = self.chosen_by_hand(provider);
+        let lead_own = lead_own.filter(|own| {
+            let on = own.account.as_ref().map(|account| &account.id);
+            by_hand.as_ref().is_none_or(|chosen| on == Some(chosen))
+        });
         let own = lead_own.filter(|_| as_lead && !private_home);
         if let Some(own) = own {
             let mut launch = own.clone();
@@ -80,6 +86,7 @@ impl Workspaces {
             launch.resume_id = None;
             launch.permission_mode = lead.worker_mode();
             launch.model = model.or(launch.model);
+            launch.effort = None;
             return Ok((launch, lead.launcher.clone()));
         }
         let launcher = {
@@ -89,15 +96,23 @@ impl Workspaces {
                 .iter()
                 .filter(|launcher| launcher.agent.provider == provider)
                 .collect();
-            let lead_own = offered
-                .iter()
-                .find(|launcher| Some(&launcher.id) == lead.launcher.as_ref());
-            if same && lead_own.is_none() && offered.len() > 1 {
+            let by_hand = by_hand.map(|chosen| LauncherId::on(provider, &chosen).to_string());
+            let wanted = by_hand.as_ref().or(lead.launcher.as_ref());
+            let wanted = (offered.iter()).find(|launcher| Some(&launcher.id) == wanted);
+            if by_hand.is_some() && wanted.is_none() && offered.len() > 1 {
+                return Err(format!(
+                    "The {provider} account the person chose cannot start an agent, and only they may start one on another"
+                ));
+            }
+            if same && wanted.is_none() && offered.len() > 1 {
                 return Err(format!(
                     "Sikemux cannot tell which {provider} account you run on, so it will not start one on another; pick another cli or ask the person to start it"
                 ));
             }
-            let launcher = lead_own.or_else(|| offered.first()).ok_or_else(|| {
+            let launcher = wanted
+                .or_else(|| offered.iter().find(|launcher| launcher.refusal().is_none()))
+                .or_else(|| offered.first())
+                .ok_or_else(|| {
                 let mut known: Vec<&str> = launchers
                     .iter()
                     .map(|launcher| launcher.agent.provider.as_str())
@@ -138,6 +153,13 @@ impl Workspaces {
         Ok((launch, Some(launcher.id)))
     }
 
+    /// The account the person chose for `provider`'s agents, when smart accounts is off and
+    /// only they choose among them.
+    fn chosen_by_hand(&self, provider: &str) -> Option<String> {
+        let book = self.accounts().unwrap_or_default();
+        (by_hand(provider) && !book.smart).then(|| book.chosen(provider))
+    }
+
     /// How the board starts an agent of its own in `cwd`: with the launcher
     /// named, else the first the app offers that works, in that launcher's own
     /// permission mode. A launcher gone is to be picked again `picked_in`.
@@ -153,7 +175,14 @@ impl Workspaces {
         let chosen = {
             let published = self.published.locked();
             let launchers = &published.launchers;
-            let usable = |launcher: &&Launcher| launcher.refusal().is_none();
+            let book = published.saved.accounts.clone().unwrap_or_default();
+            let usable = |launcher: &&Launcher| {
+                let kind = &launcher.agent.provider;
+                launcher.refusal().is_none()
+                    && (!by_hand(kind)
+                        || book.smart
+                        || launcher.id == LauncherId::on(kind, &book.chosen(kind)).to_string())
+            };
             match launcher {
                 Some(id) => launchers
                     .iter()
@@ -173,5 +202,48 @@ impl Workspaces {
         }
         let launch = self.chat_launch(&chosen, still_there(&chosen)?, cwd, provider, model)?;
         Ok((launch, chosen.id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_cli_worker_launch_does_not_inherit_leads_effort() {
+        let workspaces = Workspaces::new(None, None);
+        let lead_launch = ChatLaunch {
+            agent_id: "lead-1".into(),
+            provider: "claude".into(),
+            program: PathBuf::from("/usr/bin/true"),
+            cwd: PathBuf::from("/tmp/lead"),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            mcp_servers: Vec::new(),
+            resume_id: None,
+            permission_mode: PermissionMode::Bypass,
+            model: Some("claude-opus-5-5".into()),
+            model_provider: None,
+            effort: Some("max".into()),
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        let lead = Lead {
+            provider: "claude".into(),
+            launch: Some(lead_launch),
+            launcher: Some("claude".into()),
+            permission_mode: Some(PermissionMode::Bypass),
+        };
+        let (worker, _) = workspaces
+            .worker_launch(
+                &lead,
+                "claude",
+                Path::new("/tmp/worker"),
+                Some("claude-opus-4-7".into()),
+                Paid::AsLead,
+            )
+            .expect("worker launch");
+        assert_eq!(worker.model.as_deref(), Some("claude-opus-4-7"));
+        assert_eq!(worker.effort, None);
     }
 }

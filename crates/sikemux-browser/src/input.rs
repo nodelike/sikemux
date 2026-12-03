@@ -484,6 +484,15 @@ pub fn note_person(event: &NSEvent) {
             }
             PERSON_CLICKED.with(|slot| *slot.borrow_mut() = clicked.as_deref().map(Weak::from));
         }
+        NSEventType::ScrollWheel => {
+            note(|last| last.person_pointer = Some(now));
+            if let Some(tab_id) = clicked_view(event)
+                .as_deref()
+                .and_then(crate::macos::tab_id_holding)
+            {
+                crate::person::interacted(&tab_id);
+            }
+        }
         _ => note(|last| last.person_pointer = Some(now)),
     }
 }

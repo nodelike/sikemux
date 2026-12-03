@@ -32,8 +32,14 @@ pub(super) fn open_work(core: &Core, agent_id: &str) -> Vec<String> {
         .into_iter()
         .filter(|call| call.state == CallState::Open && call.project == own.project)
         .map(|call| {
+            let snoozed = call.snoozed_until.map_or_else(String::new, |until| {
+                format!(
+                    " (snoozed until {})",
+                    super::settling::format_until(until, now)
+                )
+            });
             format!(
-                "- A call to the person from @{}, open {}: {}",
+                "- A call to the person from @{}, open {}{snoozed}: {}",
                 call.asker.name,
                 ago(now, call.raised_at),
                 call.question

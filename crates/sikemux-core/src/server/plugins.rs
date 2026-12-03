@@ -10,6 +10,7 @@ use crate::server::changed::ChangedCore;
 use crate::server::changed::What;
 use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
+use crate::server::serving::ServeParts;
 use crate::server::workspace_state::WorkspaceParts;
 pub use sikemux_calls::plugins::{Disabled, PluginCall, StreamCall};
 pub use sikemux_calls::plugins::{PluginFailure, PluginOutcome};
@@ -59,7 +60,7 @@ pub(crate) async fn window_call(core: &Core, call: PluginCall) -> PluginOutcome 
         wrote(&core, &call.plugin, &call.method, &call.params);
     }
     tell_agents_if_theirs(core, &call.plugin);
-    sign_in_moved(core, &call.plugin, &call.method);
+    sign_in_moved(core, &call.plugin, &call.method, outcome.as_ref().err());
     match outcome {
         Ok(value) => PluginOutcome::Value(value),
         Err(failure) => PluginOutcome::Failed(failure),
@@ -141,9 +142,10 @@ pub(crate) fn sign_in_callback(core: &Core, landed: Landed) -> CoreResult<()> {
 }
 
 /// Every plugin built in, each with whether its sign-in works and as whom, asked of its
-/// service now.
+/// service now. Until the app's first-run setup is done no service is asked.
 pub(crate) async fn listed(core: &Core) -> Vec<Listed> {
     let disabled = disabled(core);
+    let setting_up = core.window().is_open() && !core.preferences().get().onboarding_complete;
     let asked = manifests(core).into_iter().map(|manifest| {
         let offers = |method: &str| manifest.account_methods.iter().any(|named| named == method);
         let mut listed = Listed {
@@ -156,10 +158,11 @@ pub(crate) async fn listed(core: &Core) -> Vec<Listed> {
             browser_sign_in: false,
             sign_out: offers("signOut"),
             token_form: manifest.token_form.clone(),
+            remote_mcp: None,
         };
         let browser = offers("signInWithBrowser");
         async move {
-            if !listed.enabled {
+            if !listed.enabled || setting_up {
                 return listed;
             }
             let checking = sikemux_plugin_api::vault::Caller {
@@ -191,21 +194,44 @@ pub(crate) async fn listed(core: &Core) -> Vec<Listed> {
             listed
         }
     });
-    futures_util::future::join_all(asked).await
+    let mut all = futures_util::future::join_all(asked).await;
+    if let Some(Provided(plugins)) = core.config().plugins {
+        all.extend(plugins.remote_listed(setting_up).await);
+    }
+    all
 }
 
 /// A plugin's call may have signed it in or out, or picked another account,
-/// so clients read the plugins again.
-pub(crate) fn sign_in_moved(core: &Core, plugin: &str, method: &str) {
+/// so clients read the plugins again, and a sign-in card waiting on it moves.
+pub(crate) fn sign_in_moved(
+    core: &Core,
+    plugin: &str,
+    method: &str,
+    failure: Option<&PluginFailure>,
+) {
     let account_moved = manifest(core, plugin).is_some_and(|manifest| {
         manifest
             .account_methods
             .iter()
             .any(|account| account == method)
+    }) || core.config().plugins.is_some_and(|Provided(plugins)| {
+        plugins.is_remote_mcp(plugin)
+            && matches!(
+                method,
+                "signInWithBrowser"
+                    | "signInWithToken"
+                    | "signOut"
+                    | "setTrust"
+                    | "refreshTools"
+                    | "approveDrift"
+                    | "addServer"
+                    | "removeServer"
+            )
     });
     if account_moved {
         core.vault().touched();
         core.changed(What::Read(Topic::Plugins));
+        super::sign_in_asks::moved(core, plugin, failure);
     }
 }
 
@@ -245,12 +271,13 @@ pub(crate) fn stream(
             Ok(plugins) => plugins.stream(&plugin, &method, params, sink).await,
             Err(failure) => Err(failure),
         };
-        match ended {
-            Ok(()) => stream.finish(None),
-            Err(failure) => stream.fail(serde_json::to_value(failure).unwrap_or_default()),
+        let failure = ended.err();
+        match &failure {
+            None => stream.finish(None),
+            Some(failure) => stream.fail(serde_json::to_value(failure).unwrap_or_default()),
         }
         tell_agents_if_theirs(&core, &plugin);
-        sign_in_moved(&core, &plugin, &method);
+        sign_in_moved(&core, &plugin, &method, failure.as_ref());
     });
     Ok(json!({ "stream": id }))
 }
@@ -292,11 +319,10 @@ pub(crate) async fn call_agent_tool(
     }
     let caller = caller_of(core, request);
     sikemux_plugin_api::vault::as_caller(caller.clone(), async move {
-        let deploy = super::ship::check_tool(core, request, name, &arguments).await?;
         if let Some(gated) = plugins.gated(name) {
             return super::approvals::propose(core, request, gated, arguments, caller).await;
         }
-        run_agent_tool(core, name, arguments, deploy).await
+        run_agent_tool(core, name, arguments).await
     })
     .await
 }
@@ -373,12 +399,11 @@ async fn with_project_repo(
     Ok(arguments)
 }
 
-/// Runs a tool call that may go, following it to its end when it deploys.
+/// Runs a tool call that may go.
 pub(crate) async fn run_agent_tool(
     core: &Arc<Core>,
     name: &str,
     arguments: Value,
-    deploy: Option<super::ship::Deploy>,
 ) -> Result<Value, String> {
     let Some(Provided(plugins)) = core.config().plugins else {
         return Err("plugins are not loaded".into());
@@ -386,12 +411,7 @@ pub(crate) async fn run_agent_tool(
     let answer = plugins
         .call_agent_tool(name, arguments)
         .await
-        .map_err(|failure| explain(&failure));
-    if let Some(deploy) = deploy {
-        let answered = answer.as_ref().map_err(String::as_str);
-        super::ship::tool_ran(core, deploy, name, answered);
-    }
-    let answer = answer?;
+        .map_err(|failure| explain(&failure))?;
     tool_ran(core, name);
     Ok(answer)
 }
@@ -460,7 +480,7 @@ mod tests {
             failure(FailureCategory::Unconfigured, None),
             failure(FailureCategory::Http, Some(401)),
         ] {
-            assert!(explain(&signed_out).contains("Ask the person to sign in"));
+            assert!(explain(&signed_out).contains("Call sign_in"));
         }
         assert_eq!(
             explain(&failure(FailureCategory::BadParams, None)),

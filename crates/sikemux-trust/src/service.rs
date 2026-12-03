@@ -17,15 +17,16 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::RemoteDesktop::{WTSQueryUserToken, WTSSESSION_NOTIFICATION};
 use windows_sys::Win32::System::Services::{
     ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
-    CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
-    RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
-    SC_ACTION, SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE,
+    CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceConfigW,
+    QueryServiceStatus, RegisterServiceCtrlHandlerExW, SetServiceStatus,
+    StartServiceCtrlDispatcherW, StartServiceW, QUERY_SERVICE_CONFIGW, SC_ACTION,
+    SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE,
     SERVICE_ACCEPT_SESSIONCHANGE, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
     SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_STOP,
-    SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_NO_CHANGE, SERVICE_QUERY_STATUS,
-    SERVICE_RUNNING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE,
-    SERVICE_STOP, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW,
-    SERVICE_WIN32_OWN_PROCESS,
+    SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_NO_CHANGE, SERVICE_QUERY_CONFIG,
+    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE,
+    SERVICE_STATUS_HANDLE, SERVICE_STOP, SERVICE_STOPPED, SERVICE_STOP_PENDING,
+    SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
 };
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, TerminateProcess, WaitForSingleObject, INFINITE,
@@ -141,6 +142,39 @@ pub fn installed() -> bool {
     Manager::open(SC_MANAGER_CONNECT)
         .and_then(|manager| manager.service(SERVICE_QUERY_STATUS))
         .is_ok()
+}
+
+/// Whether the service is installed and configured to start automatically at boot.
+pub fn auto_starts() -> bool {
+    let Ok(manager) = Manager::open(SC_MANAGER_CONNECT) else {
+        return false;
+    };
+    let Ok(service) = manager.service(SERVICE_QUERY_CONFIG) else {
+        return false;
+    };
+    let mut needed: u32 = 0;
+    // SAFETY: a null buffer with size 0 queries the required byte length.
+    unsafe { QueryServiceConfigW(service.0, std::ptr::null_mut(), 0, &mut needed) };
+    if needed == 0 {
+        return false;
+    }
+    let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+    let mut buffer = vec![0usize; words];
+    // SAFETY: `buffer` is pointer-aligned and holds at least `needed` bytes.
+    let ok = unsafe {
+        QueryServiceConfigW(
+            service.0,
+            buffer.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>(),
+            (buffer.len() * std::mem::size_of::<usize>()) as u32,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return false;
+    }
+    // SAFETY: `QueryServiceConfigW` succeeded and populated `QUERY_SERVICE_CONFIGW` at `buffer`.
+    let config = unsafe { &*buffer.as_ptr().cast::<QUERY_SERVICE_CONFIGW>() };
+    config.dwStartType == SERVICE_AUTO_START
 }
 
 /// Installs the service to run `command_line` as SYSTEM at every boot, restarted if it fails,

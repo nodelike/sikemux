@@ -9,7 +9,9 @@ pub use sikemux_workspace::server::activity_log;
 pub mod agent_accounts;
 pub(crate) use sikemux_repo::server::agent_now;
 pub mod agent_sign_in;
+pub(crate) mod agent_stop;
 pub mod agent_updates;
+pub mod agent_vault;
 pub mod agent_view;
 mod approvals;
 pub use sikemux_workspace::server::attachments;
@@ -18,7 +20,9 @@ mod base;
 pub use sikemux_board::server::board;
 pub(crate) use sikemux_board::server::board_above;
 pub(crate) use sikemux_board::server::board_state;
+pub mod browser_profiles;
 pub(crate) use sikemux_workspace::server::caller;
+pub(crate) mod call_desks;
 pub mod calls;
 pub(crate) mod can_start;
 mod chat_search;
@@ -56,6 +60,7 @@ pub use sikemux_workspace::server::faces;
 mod ask_aside;
 mod finished;
 mod follow;
+mod followed_releases;
 mod from_app;
 pub mod git;
 mod goal_summary;
@@ -103,7 +108,6 @@ mod parts;
 pub(crate) use sikemux_repo::server::person_calls;
 pub mod pictures;
 mod pins;
-pub use sikemux_repo::server::places;
 pub mod playbook;
 pub(crate) use sikemux_repo::server::plugged;
 pub mod plugins;
@@ -126,13 +130,13 @@ pub(crate) use sikemux_serve::server::reaper;
 mod requests;
 #[cfg(target_os = "macos")]
 mod rollback;
+pub(crate) mod rooms;
 mod roster;
 pub(crate) use sikemux_remote::server::runtime_file;
 pub mod saved;
 pub(crate) use sikemux_serve::server::serving;
 pub use sikemux_serve::server::session;
 pub use sikemux_workspace::server::saved_sessions;
-pub use sikemux_workspace::server::search;
 pub(crate) use sikemux_workspace::server::seen;
 mod org_routes;
 pub(crate) mod peer;
@@ -140,8 +144,9 @@ mod session_watch;
 pub mod settling;
 pub mod setup_check;
 pub(crate) mod shares;
+mod sign_in_asks;
 pub use sikemux_remote::server::share;
-pub use sikemux_repo::server::ship;
+pub use sikemux_repo::server::desktop_holds;
 pub use sikemux_repo::server::skill_library;
 mod socket;
 pub mod spare;
@@ -170,6 +175,7 @@ mod wait_for;
 mod watched_folder;
 pub(crate) use sikemux_serve::server::waits;
 pub(crate) use sikemux_serve::server::wake;
+pub(crate) use sikemux_serve::server::watch_hub;
 pub mod wallpaper;
 pub(crate) use sikemux_repo::server::who_wrote;
 mod why;
@@ -224,6 +230,7 @@ pub const NEVER_IDLE_EXIT: Duration = Duration::from_millis(u64::MAX);
 const MAX_ACTIVE_SESSIONS: usize = 256;
 const SESSION_POLL: Duration = Duration::from_millis(250);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+const DISK_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const IDLE_TRIM: Duration = Duration::from_secs(10 * 60);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long one step of stopping may take before the core gives up on it and stops anyway.
@@ -417,7 +424,7 @@ impl ServerCore for Core {
 
     #[cfg(test)]
     fn new(build: BuildIdentity, data_dir: Option<&Path>) -> Result<Arc<Self>, ServerError> {
-        sikemux_process::user_environment::search_path_only_from_now();
+        sikemux_process::user_environment::stand_ins_only_from_now();
         let config = ServerConfig {
             build,
             data_dir: data_dir.map(Path::to_owned),
@@ -467,6 +474,8 @@ impl ServerCore for Core {
             vec![
                 Box::new(serving::ServeFields {
                     sessions: Mutex::new(HashMap::new()),
+                    sessions_wake: Notify::new(),
+                    idle_wake: Notify::new(),
                     next_session_id: AtomicU64::new(first_session_id()),
                     capacity: Arc::new(Capacity {
                         active: AtomicUsize::new(0),
@@ -477,6 +486,7 @@ impl ServerCore for Core {
                     detection: RwLock::new(detection),
                     window: window::Window::new(first_session_id()),
                     waits: waits::Waits::new(data_dir),
+                    watch_hub: Arc::new(watch_hub::WatchHub::new()),
                     changes: changed::Changes::default(),
                     updating: upgrade::Updating::default(),
                     rail_numbers: Mutex::default(),
@@ -517,9 +527,8 @@ impl ServerCore for Core {
                 Box::new(repo_state::RepoFields {
                     plugins: config.plugins,
                     repo_above: base::repo_above(),
-                    ship: ship::Ships::default(),
+                    desktop_holds: desktop_holds::DesktopHolds::new(),
                     person_calls,
-                    places: places::store::Store::new(data_dir),
                     landing: landing::Histories::default(),
                     land_queue: Default::default(),
                     code_host_lists: Default::default(),
@@ -571,6 +580,8 @@ impl ServerCore for Core {
                     now: now::Now::new(data_dir),
                     finishing: finished::Finishing::default(),
                     peer: peer::Peer::new(data_dir),
+                    agent_vault: agent_vault::AgentVault::new(data_dir),
+                    rooms: rooms::Rooms::new(data_dir),
                 }) as sikemux_kernel::Parts,
             ]
         });
@@ -804,6 +815,16 @@ async fn poll_sessions(core: Arc<Core>) {
     let mut ticker = tokio::time::interval(SESSION_POLL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        if core.sessions().locked().is_empty() {
+            let notified = core.sessions_wake().notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if core.sessions().locked().is_empty() {
+                notified.await;
+                ticker.reset();
+                continue;
+            }
+        }
         ticker.tick().await;
         let now = core.uptime_ms();
         for session in core.all_sessions() {
@@ -829,13 +850,26 @@ async fn poll_sessions(core: Arc<Core>) {
 async fn sweep(core: Arc<Core>) {
     let mut ticker = tokio::time::interval(SWEEP_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    ticker.tick().await;
+    let mut last_disk_sweep: Option<Instant> = None;
     loop {
         ticker.tick().await;
         let now = core.uptime_ms();
         core.reclaim_exited_sessions(now);
         for session in core.all_sessions() {
             session::trim_if_idle(&session, now, IDLE_TRIM);
+        }
+        if last_disk_sweep.is_none_or(|at| at.elapsed() >= DISK_SWEEP_INTERVAL) {
+            last_disk_sweep = Some(Instant::now());
+            let pasted = core.attachment_dir().clone();
+            let preserve = core.drafts().referenced_paths();
+            let activity = core.activity_log().clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(dir) = pasted {
+                    attachments::sweep(&dir, &preserve);
+                }
+                activity.checkpoint();
+            })
+            .await;
         }
     }
 }
@@ -847,7 +881,6 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
     let (listener, lock) = tokio::task::spawn_blocking(move || claim_socket(&socket))
         .await
         .map_err(std::io::Error::other)??;
-    data_format::upgrade(&config);
     let core = Core::open(config, socket::listening(&listener, &lock), 0)?;
     *core.tools().locked() = start_tools(&core).await;
     chat::restore(&core);
@@ -897,6 +930,7 @@ pub(crate) async fn run_core(
     goal_summary::name_unnamed(&core);
     if let Some(data_dir) = config.data_dir.as_deref() {
         crate::agent_accounts::usage::keep_readings_in(data_dir.join("plan-limits.json"));
+        crate::agent_accounts::unpaid::keep_in(data_dir.join("unpaid-accounts.json"));
         let startup = core.clone();
         tokio::spawn(async move {
             workspace::refresh_launchers(startup.clone()).await;
@@ -909,18 +943,21 @@ pub(crate) async fn run_core(
         }
         skill_library::watch_global(&core);
         account::start(&core);
-        tokio::spawn(usage::serve(core.clone(), data_dir.to_owned()));
-        tokio::spawn(harness::page_index::serve(
-            core.clone(),
-            data_dir.to_owned(),
-        ));
     }
     let mut stopping = socket::Stopping::new()?;
     let mut background = core.start_parts();
+    if let Some(data_dir) = config.data_dir.clone() {
+        background.extend([
+            tokio::spawn(usage::serve(core.clone(), data_dir.clone())),
+            tokio::spawn(harness::page_index::serve(core.clone(), data_dir.clone())),
+            tokio::spawn(harness::pages::serve_uploads(core.clone(), data_dir)),
+        ]);
+    }
     background.extend([
         tokio::spawn(poll_sessions(core.clone())),
         tokio::spawn(sweep(core.clone())),
         tokio::spawn(network_watch::run(core.clone())),
+        tokio::spawn(agent_accounts::follow_custom_agents(core.clone())),
     ]);
     #[cfg(unix)]
     if let Some(starter) = config.ends_with {
@@ -929,17 +966,23 @@ pub(crate) async fn run_core(
     let mut shutdown = core.shutdown().subscribe();
     let mut frozen = core.updating().watch();
     crate::waiting::wake(&config.socket);
-    let mut ticker = tokio::time::interval(
-        (config.idle_exit / 10).clamp(Duration::from_millis(10), Duration::from_secs(1)),
-    );
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut idle_since: Option<Instant> = None;
     loop {
         // While the core hands itself over, connections wait in the socket's
         // backlog for its replacement.
         let accepting = !*frozen.borrow_and_update();
+        let idle_deadline = if core.is_idle() && accepting && config.idle_exit != NEVER_IDLE_EXIT {
+            let since = *idle_since.get_or_insert_with(Instant::now);
+            tokio::time::Instant::from_std(since).checked_add(config.idle_exit)
+        } else {
+            idle_since = None;
+            None
+        };
         tokio::select! {
             accepted = listener.accept(), if accepting => match accepted {
+                Ok(stream) if !socket::admits(&stream) => {
+                    eprintln!("sikemux core: turned away another user's connection");
+                }
                 Ok(stream) => {
                     tokio::spawn(connection::serve_local(core.clone(), stream));
                 }
@@ -957,18 +1000,19 @@ pub(crate) async fn run_core(
                 eprintln!("sikemux core: stopping, as something sent it {asked}");
                 break;
             }
-            _ = ticker.tick() => {
+            _ = core.idle_wake().notified() => {}
+            _ = async {
+                match idle_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => {
                 if core.is_idle() && !core.updating().is_frozen() {
-                    let since = *idle_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= config.idle_exit {
-                        eprintln!(
-                            "sikemux core: stopping, as nothing used it for {}s",
-                            config.idle_exit.as_secs()
-                        );
-                        break;
-                    }
-                } else {
-                    idle_since = None;
+                    eprintln!(
+                        "sikemux core: stopping, as nothing used it for {}s",
+                        config.idle_exit.as_secs()
+                    );
+                    break;
                 }
             }
         }
@@ -1034,11 +1078,33 @@ pub fn run(config: ServerConfig) -> Result<(), ServerError> {
     on_runtime(serve(config))
 }
 
+const CORE_BLOCKING_KEEP_ALIVE: Duration = Duration::from_secs(3);
+
+fn core_worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        .clamp(2, 6)
+}
+
+fn core_max_blocking_threads() -> usize {
+    // Windows reaps each live native chat via `spawn_blocking(child.wait)`, so keep higher headroom there.
+    if cfg!(windows) {
+        128
+    } else {
+        24
+    }
+}
+
 /// Runs a core on a runtime of its own until it stops, then ends what outlives its tasks.
 pub(crate) fn on_runtime(
     core: impl std::future::Future<Output = Result<(), ServerError>>,
 ) -> Result<(), ServerError> {
+    sikemux_agents::bound_rayon_pool();
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(core_worker_threads())
+        .max_blocking_threads(core_max_blocking_threads())
+        .thread_keep_alive(CORE_BLOCKING_KEEP_ALIVE)
         .enable_all()
         .thread_name("sikemux-core")
         .build()?;

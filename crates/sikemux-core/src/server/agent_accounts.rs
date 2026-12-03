@@ -4,6 +4,7 @@
 use crate::server::changed::ChangedCore;
 use crate::server::changed::What;
 use crate::server::chat_state::ChatParts;
+use crate::server::serving::ServeParts;
 use crate::server::workspace_state::WorkspaceParts;
 pub use sikemux_calls::agent_accounts::Availability;
 pub use sikemux_calls::agent_accounts::{
@@ -16,8 +17,11 @@ pub use sikemux_calls::agent_accounts::{
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Once};
+use std::time::Duration;
 
+use super::agent_sign_in;
 use super::changed::Topic;
 use super::connection::blocking;
 use super::workspace::refresh_launchers;
@@ -25,12 +29,12 @@ use super::{Core, CoreResult};
 use crate::acp::failure::FailureKind;
 use crate::agent_accounts::allocate::{self, Candidate, Placement};
 use crate::agent_accounts::{
-    chat_account, defaults, folders, status, unpaid, usage, Book, Profile,
+    antigravity, by_hand, chat_account, defaults, folders, status, unpaid, usage, Book, Profile,
 };
-use crate::agent_catalog::{AgentEntry, AGENTS};
+use crate::agent_catalog::{AgentEntry, AgentKind, AGENTS};
 use crate::flights::{shared, Flights};
-use crate::launch::account_environment;
 use crate::launch::discovery;
+use sikemux_agents::custom_agents;
 use sikemux_process::sync::Locked;
 use sikemux_wire::protocol::ChatAccount;
 
@@ -119,6 +123,108 @@ pub(super) async fn set(core: &Arc<Core>, book: Book) -> CoreResult<()> {
     Ok(())
 }
 
+static CUSTOM_AGENTS_APPLIED: AtomicU64 = AtomicU64::new(0);
+const CUSTOM_AGENTS_SETTLE: Duration = Duration::from_millis(150);
+
+/// Tells every client that the agents it can pick from moved, and has the launchers follow.
+async fn custom_agents_moved(core: &Arc<Core>) {
+    refresh_launchers(core.clone()).await;
+    core.changed(What::Read(Topic::Catalog));
+    core.changed(What::Read(Topic::AgentAccounts));
+    core.changed(What::Read(Topic::AgentStatus));
+    core.changed(What::View);
+}
+
+async fn apply_custom_agents_change(core: &Arc<Core>) {
+    let generation = blocking(|| Ok(custom_agents::refresh()))
+        .await
+        .unwrap_or_else(|_| custom_agents::generation());
+    let previous = CUSTOM_AGENTS_APPLIED.swap(generation, Ordering::AcqRel);
+    if generation != previous {
+        custom_agents_moved(core).await;
+    }
+}
+
+/// Watches `custom-agents.json` on disk so edits outside the Settings UI refresh launchers
+/// and every connected client.
+pub(super) async fn follow_custom_agents(core: Arc<Core>) {
+    let Some(path) = custom_agents::file_path() else {
+        return;
+    };
+    let Some(folder) = path.parent().map(Path::to_path_buf) else {
+        return;
+    };
+    let _ = blocking(|| {
+        let _ = custom_agents::entries();
+        Ok(())
+    })
+    .await;
+    CUSTOM_AGENTS_APPLIED.store(custom_agents::generation(), Ordering::Release);
+    loop {
+        let watch_dir = if folder.is_dir() {
+            folder.clone()
+        } else {
+            let Some(ancestor) = folder.ancestors().find(|dir| dir.is_dir()) else {
+                return;
+            };
+            ancestor.to_path_buf()
+        };
+        let watching_target = watch_dir == folder;
+        let (sender, mut changes) = tokio::sync::mpsc::unbounded_channel();
+        let Ok(_watcher) =
+            core.watch_hub()
+                .watch(&watch_dir, notify::RecursiveMode::NonRecursive, move |_| {
+                    let _ = sender.send(());
+                })
+        else {
+            return;
+        };
+        apply_custom_agents_change(&core).await;
+        if !watching_target && folder.is_dir() {
+            continue;
+        }
+        let mut switch_to_target = false;
+        while changes.recv().await.is_some() {
+            tokio::time::sleep(CUSTOM_AGENTS_SETTLE).await;
+            while changes.try_recv().is_ok() {}
+            apply_custom_agents_change(&core).await;
+            if !watching_target && folder.is_dir() {
+                switch_to_target = true;
+                break;
+            }
+        }
+        if !switch_to_target {
+            return;
+        }
+    }
+}
+
+/// Adds an ACP agent of the person's own to `custom-agents.json`, whether or not its program
+/// is there yet; the agents page lists it either way, so a mistyped command can be removed.
+pub(super) async fn add_custom(
+    core: &Arc<Core>,
+    config: custom_agents::CustomAgentConfig,
+) -> CoreResult<custom_agents::CustomAgentConfig> {
+    let added = blocking(move || custom_agents::add(config).map_err(Into::into)).await?;
+    CUSTOM_AGENTS_APPLIED.store(custom_agents::generation(), Ordering::Release);
+    custom_agents_moved(core).await;
+    Ok(added)
+}
+
+/// Takes a custom agent out of `custom-agents.json`; whether it was listed is the answer.
+pub(super) async fn remove_custom(
+    core: &Arc<Core>,
+    params: sikemux_calls::custom_agents::RemoveParams,
+) -> CoreResult<bool> {
+    let kind = params.kind;
+    let removed = blocking(move || custom_agents::remove(&kind).map_err(Into::into)).await?;
+    if removed {
+        CUSTOM_AGENTS_APPLIED.store(custom_agents::generation(), Ordering::Release);
+        custom_agents_moved(core).await;
+    }
+    Ok(removed)
+}
+
 pub(super) async fn save(core: &Arc<Core>, saving: Saving) -> CoreResult<Book> {
     change(core, |book| {
         book.save(saving.profile);
@@ -127,8 +233,60 @@ pub(super) async fn save(core: &Arc<Core>, saving: Saving) -> CoreResult<Book> {
     .await
 }
 
+/// Takes the account off the list. One signed in by hand goes with the folder that holds its
+/// sign-in, so no chat may be running on it.
 pub(super) async fn remove(core: &Arc<Core>, removing: Removing) -> CoreResult<Book> {
-    change(core, |book| book.remove(&removing.id)).await
+    let book = core.workspaces().accounts().unwrap_or_default();
+    let folder = (book.profile(&removing.id))
+        .filter(|profile| by_hand(&profile.provider))
+        .and_then(|profile| profile.config_path.clone());
+    let (Some(folder), Some(profile)) = (folder, book.profile(&removing.id).cloned()) else {
+        return change(core, |book| book.remove(&removing.id)).await;
+    };
+    let in_use = || {
+        (core.chats().all().iter()).any(|chat| {
+            chat.current_launch()
+                .account
+                .is_some_and(|on| on.id == removing.id)
+        })
+    };
+    const IN_USE: &str = "Close the chats on this account, or move them to another, then remove it";
+    if in_use() {
+        return Err(IN_USE.into());
+    }
+    let account = agent_sign_in::Account {
+        agent: AgentKind::Antigravity,
+        executable_path: None,
+        config_path: Some(folder.clone()),
+    };
+    let before = book;
+    let book = change(core, |book| book.remove(&removing.id)).await?;
+    agent_sign_in::stop(account).await;
+    // A chat that was starting on it as it went.
+    if in_use() {
+        change(core, |book| {
+            book.save(profile);
+            for (agent, id) in before.selected {
+                if id == removing.id {
+                    book.selected.entry(agent).or_insert(id);
+                }
+            }
+            for (project, ids) in before.projects {
+                if ids.contains(&removing.id) {
+                    book.projects
+                        .entry(project)
+                        .or_default()
+                        .push(removing.id.clone());
+                }
+            }
+            Ok(())
+        })
+        .await?;
+        return Err(IN_USE.into());
+    }
+    let removed = tokio::task::spawn_blocking(move || antigravity::remove(&folder)).await;
+    removed.map_err(|error| error.to_string())??;
+    Ok(book)
 }
 
 pub(super) async fn select(core: &Arc<Core>, choosing: Choosing) -> CoreResult<Book> {
@@ -148,7 +306,7 @@ pub(super) async fn pick(core: &Arc<Core>, choosing: Choosing) -> CoreResult<Pic
         Ok(())
     })
     .await?;
-    let (moved, stayed) = match book.smart {
+    let (moved, stayed) = match book.smart || by_hand(&choosing.provider) {
         true => (Vec::new(), Vec::new()),
         false => move_chats(core, &choosing.provider, &choosing.id).await,
     };
@@ -248,7 +406,7 @@ pub(super) async fn set_in_project(core: &Arc<Core>, setting: InProject) -> Core
 /// each with its last reading. Empty while smart is off or fewer than two could, so one account
 /// costs nothing.
 fn candidates(book: &Book, provider: &str) -> Vec<(Profile, Option<usage::Reading>)> {
-    if !book.smart {
+    if !book.smart_for(provider) {
         return Vec::new();
     }
     let signed_in = signed_in(book, provider);
@@ -268,15 +426,61 @@ fn signed_in(book: &Book, provider: &str) -> Vec<Profile> {
     (book.clone().with_built_ins().profiles.into_iter())
         .filter(|profile| profile.provider == provider)
         .filter(|profile| {
-            let env = account_environment(provider, profile.config_path.as_deref())
-                .into_iter()
-                .collect();
-            matches!(
-                crate::agent_accounts::sign_in::signed_in(provider, &env),
-                Some(crate::agent_accounts::sign_in::SignIn::Account(_))
-            ) && !unpaid::is_unpaid(provider, profile.config_path.as_deref())
+            Book::profile_signed_in(provider, profile)
+                && !unpaid::is_unpaid(provider, profile.config_path.as_deref())
         })
         .collect()
+}
+
+/// Whether `id`'s last reading is at 100% for `model`.
+pub(crate) fn is_full(book: &Book, provider: &str, id: &str, model: Option<&str>) -> bool {
+    let book = book.clone().with_built_ins();
+    let Some(profile) = book
+        .profile(id)
+        .filter(|profile| profile.provider == provider)
+    else {
+        return false;
+    };
+    let Some(reading) = usage::last_reading(provider, profile.config_path.as_deref()) else {
+        return false;
+    };
+    let placing = allocate::Chat {
+        model,
+        person: true,
+    };
+    allocate::full(&reading.usage, placing, sikemux_process::clock::epoch_ms())
+}
+
+/// An account of `provider` that still has quota for `chat`, preferring the one with the best
+/// room, else any signed-in account whose reading is not at 100%.
+pub(crate) fn with_quota(book: &Book, provider: &str, chat: &Placing) -> Option<Placement> {
+    let allowed = |profile: &Profile| {
+        (chat.cwd.as_deref()).is_none_or(|cwd| book.allowed_in(cwd, &profile.id))
+    };
+    let readings: Vec<(Profile, Option<usage::Reading>)> = (signed_in(book, provider).into_iter())
+        .filter(allowed)
+        .map(|profile| {
+            let reading = usage::last_reading(provider, profile.config_path.as_deref());
+            (profile, reading)
+        })
+        .collect();
+    let now = sikemux_process::clock::epoch_ms();
+    let placing = allocate::Chat {
+        model: chat.model.as_deref(),
+        person: true,
+    };
+    let offered = offered(provider, &readings);
+    allocate::place(&offered, placing, now).or_else(|| {
+        let open = readings.iter().find(|(_, reading)| {
+            !reading
+                .as_ref()
+                .is_some_and(|reading| allocate::full(&reading.usage, placing, now))
+        })?;
+        Some(Placement {
+            id: open.0.id.clone(),
+            why: "It still has quota left".into(),
+        })
+    })
 }
 
 /// Another chat agent the person is signed in to with room for a chat in `cwd`, for a chat
@@ -292,6 +496,11 @@ pub(crate) fn other_agent_with_room(
         let readings: Vec<(Profile, Option<usage::Reading>)> = (signed_in(book, agent.kind)
             .into_iter())
         .filter(|profile| book.allowed_in(cwd, &profile.id))
+        .filter(|profile| {
+            book.smart_for(agent.kind)
+                || !by_hand(agent.kind)
+                || profile.id == book.chosen(agent.kind)
+        })
         .map(|profile| {
             let reading = usage::last_reading(agent.kind, profile.config_path.as_deref());
             (profile, reading)
@@ -489,6 +698,7 @@ fn follow_late_answers(core: &Arc<Core>) {
     });
 }
 
+/// Asks each agent without an answer, or last heard signed out, whether it is signed in.
 pub(super) async fn check_launchers(core: &Arc<Core>) {
     let checks = core
         .workspaces()
@@ -496,12 +706,11 @@ pub(super) async fn check_launchers(core: &Arc<Core>) {
         .into_iter()
         .filter_map(|launcher| {
             let program = launcher.program?;
-            if status::cached(
+            let cached = status::cached(
                 &launcher.agent.provider,
                 launcher.agent.config_path.as_deref(),
-            )
-            .is_some()
-            {
+            );
+            if cached.is_some_and(|cached| cached != status::AgentStatus::SignedOut) {
                 return None;
             }
             let core = core.clone();
@@ -553,7 +762,7 @@ pub(super) async fn account_status(
     }
     Ok(known
         .account
-        .ok_or("Claude or Codex did not say who is signed in")??)
+        .ok_or("The agent did not say who is signed in")??)
 }
 
 pub(super) async fn usage(core: &Arc<Core>, account: Account) -> CoreResult<usage::Usage> {
@@ -661,6 +870,9 @@ pub(super) fn forget(core: &Arc<Core>, forget: Forget) {
         usage::forget(provider, config_path);
         unpaid::clear(provider, config_path);
     }
+    if cfg!(windows) {
+        sikemux_process::user_environment::reread();
+    }
     discovery::forget_failures();
     tokio::spawn(refresh_launchers(core.clone()));
 }
@@ -677,7 +889,11 @@ pub(crate) fn turn_ended(
     account: Option<&str>,
     refused: Option<FailureKind>,
 ) {
-    let stopped = matches!(refused, Some(FailureKind::SignIn | FailureKind::Payment));
+    let stopped = match refused {
+        Some(FailureKind::SignIn | FailureKind::Payment) => true,
+        Some(FailureKind::Limit) => by_hand(provider),
+        _ => false,
+    };
     super::account_calls::turn_ended(core, stopped);
     if refused.is_none() && !unpaid::any() {
         return;
@@ -732,7 +948,7 @@ pub(super) fn chat_accounts(core: &Core, chat: ChatAccountsParams) -> CoreResult
 fn smart_pick(core: &Core, agent_id: &str) -> Option<String> {
     let agent = core.workspaces().agent(agent_id)?;
     let book = core.workspaces().accounts().unwrap_or_default();
-    if !book.smart || agent.model_provider.is_some() {
+    if !book.smart_for(&agent.provider) || agent.model_provider.is_some() {
         return None;
     }
     let chat = Placing {
@@ -756,7 +972,9 @@ pub(crate) fn stranded(core: &Core) -> Vec<Stranded> {
         let Some(why) = turn.failed.map(|failed| failed.why) else {
             continue;
         };
-        if !matches!(why, Why::Payment | Why::SignIn) {
+        let limited = why == Why::Limit
+            && (core.workspaces().agent(&agent_id)).is_some_and(|agent| by_hand(&agent.provider));
+        if !limited && !matches!(why, Why::Payment | Why::SignIn) {
             continue;
         }
         let Ok(takers) = super::chat::accounts(core, &agent_id) else {
@@ -765,9 +983,12 @@ pub(crate) fn stranded(core: &Core) -> Vec<Stranded> {
         let Some(account) = takers.current.map(named) else {
             continue;
         };
+        if limited && takers.others.is_empty() {
+            continue;
+        }
         match stranded
             .iter_mut()
-            .find(|held| held.account.id == account.id)
+            .find(|held| held.account.id == account.id && held.why == why)
         {
             Some(held) => held.chats.push(agent_id),
             None => stranded.push(Stranded {
@@ -955,11 +1176,13 @@ pub(super) async fn installed(core: &Arc<Core>) -> CoreResult<Vec<Installed>> {
         .accounts()
         .unwrap_or_default()
         .with_built_ins();
-    let listed = AGENTS.iter().filter_map(|def| {
+    let listed = crate::agent_catalog::all().into_iter().filter_map(|def| {
         let profile = book.in_use(def.kind);
         let explicit = profile.and_then(|profile| profile.executable_path.as_deref());
-        (def.accounts || !discovery::candidates(def, explicit).is_empty())
-            .then_some((def, profile, explicit))
+        (def.accounts
+            || custom_agents::is_custom(def.kind)
+            || !discovery::candidates(def, explicit).is_empty())
+        .then_some((def, profile, explicit))
     });
     futures_util::future::try_join_all(listed.map(|(def, profile, explicit)| async move {
         let config_path = profile.and_then(|profile| profile.config_path.clone());
@@ -1023,9 +1246,13 @@ pub(super) async fn setup(core: &Arc<Core>) -> CoreResult<Vec<Installed>> {
 /// `found` with the installable agents it lacks, ready ones first, then the featured,
 /// each in the catalog's order.
 fn setup_list(mut agents: Vec<Installed>) -> Vec<Installed> {
-    let missing: Vec<&AgentEntry> = AGENTS
+    let catalog = crate::agent_catalog::all();
+    let missing: Vec<&AgentEntry> = catalog
         .iter()
-        .filter(|def| def.install.is_some() && !agents.iter().any(|agent| agent.kind == def.kind))
+        .copied()
+        .filter(|def| {
+            def.install_command().is_some() && !agents.iter().any(|agent| agent.kind == def.kind)
+        })
         .collect();
     agents.extend(missing.into_iter().map(|def| Installed {
         kind: def.kind.to_owned(),
@@ -1047,9 +1274,9 @@ fn setup_list(mut agents: Vec<Installed>) -> Vec<Installed> {
     }));
     agents.sort_by_key(|agent| {
         let ready = agent.available && agent.status != status::AgentStatus::SignedOut;
-        let at = AGENTS.iter().position(|def| def.kind == agent.kind);
+        let at = catalog.iter().position(|def| def.kind == agent.kind);
         let featured = at
-            .and_then(|at| AGENTS.get(at))
+            .and_then(|at| catalog.get(at))
             .is_some_and(|def| def.featured);
         (!ready, !featured, at)
     });
@@ -1085,7 +1312,7 @@ mod tests {
     fn setup_adds_every_agent_it_can_install_but_did_not_find() {
         let ready = status::AgentStatus::Ready { account: None };
         let all = setup_list(vec![agent("claude", ready.clone(), true)]);
-        let installable = AGENTS.iter().filter(|def| def.install.is_some());
+        let installable = AGENTS.iter().filter(|def| def.install_command().is_some());
         for def in installable {
             let listed = all
                 .iter()

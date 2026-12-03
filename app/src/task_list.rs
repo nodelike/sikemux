@@ -564,7 +564,10 @@ fn ask_row(
     let question = div()
         .font_weight(FontWeight::MEDIUM)
         .text_color(t.text_primary)
-        .child(asked.question.clone());
+        .child(match open {
+            true => asked.question.clone(),
+            false => asked.headline.clone(),
+        });
     let head = div()
         .id(SharedString::from(id.clone()))
         .min_h(px(30.))
@@ -868,7 +871,7 @@ fn fact_words(row: &TaskRow) -> String {
         }) => {
             let mut parts = Vec::new();
             if *page {
-                parts.push(t!("page").to_owned());
+                parts.push(t!("artifact").to_owned());
             }
             match (pictures, choices) {
                 (0, 0) => {}
@@ -1048,7 +1051,7 @@ pub(crate) fn teammate_pill(
         .child(person.name.clone())
         .when_some(agent, |pill, (name, cli)| {
             pill.child(div().text_color(t.text_disabled).child("·"))
-                .child(ui::mark(cli, size))
+                .child(ui::mark(cli, size, cx))
                 .child(format!("@{name}"))
         })
         .into_any_element()
@@ -1115,14 +1118,7 @@ fn undrop(bench: &mut Workbench, id: u64, cx: &mut Context<Workbench>) {
 /// else the chat of the agent holding it. Finished work counts as opened from then on.
 fn open(bench: &mut Workbench, agent: &str, row: &TaskRow, cx: &mut Context<Workbench>) {
     let id = match &row.of {
-        TaskOf::Call { id } => {
-            let asker = (bench.view_at(&bench.place()))
-                .and_then(|view| view.calls.iter().find(|call| &call.id == id))
-                .filter(|call| !crate::calls::listed_in(call, agent))
-                .map(|call| call.asker.agent_id.clone());
-            bench.calls.update(cx, |cards, cx| cards.open(id, cx));
-            return bench.show_calls(asker.as_deref().unwrap_or(agent), cx);
-        }
+        TaskOf::Call { id } => return bench.open_in_asks(id, agent, cx),
         TaskOf::Task { id } => *id,
     };
     if row.section == TaskSection::Finished {

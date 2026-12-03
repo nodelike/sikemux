@@ -1,81 +1,127 @@
 import { useClerk, useOAuthConsent, useUser } from "@clerk/react";
-import { useState, type ReactNode } from "react";
+import { IconLaptop, IconMail, IconUser } from "@shared/ui/Icons";
+import { useState } from "react";
 
 import { Avatar } from "./Avatar.tsx";
-import { Logo } from "./icons.tsx";
+import { Gate, GateActions, GateFacts, GateWho, Loading } from "./Frame.tsx";
+import { brandMark } from "./marks.ts";
+import { maskEmail } from "./maskEmail.ts";
+import { Btn, btnClass, Problem, Txt } from "./ui.tsx";
 
-export const SIGNED_IN = "/signed-in";
+function scopeIcon(scope: string) {
+  if (scope.includes("email")) return <IconMail size={16} />;
+  if (scope.includes("profile") || scope.includes("openid"))
+    return <IconUser size={16} />;
+  return <IconLaptop size={16} />;
+}
 
 /** Where Clerk sends a sign-in an app started, such as the Mac's, to ask the person first. */
 export function Consent() {
-  const clerk = useClerk();
-  const { user } = useUser();
-  const [answering, setAnswering] = useState<"allow" | "deny">();
   const params = new URLSearchParams(location.search);
   const clientId = params.get("client_id") ?? "";
   const redirectUri = params.get("redirect_uri") ?? "";
+
+  if (!clientId || !redirectUri)
+    return (
+      <Gate
+        title="Nothing to sign in"
+        lede="This page opens when Sikemux on a computer asks to sign in. Start from Settings, Devices in the app."
+        mark={brandMark}
+        scene="sign"
+        tone="waiting"
+      >
+        <GateActions>
+          <a className={btnClass({ quiet: true })} href="/">
+            Go to your account
+          </a>
+        </GateActions>
+      </Gate>
+    );
+
+  return (
+    <ConsentAsk clientId={clientId} redirectUri={redirectUri} params={params} />
+  );
+}
+
+function ConsentAsk({
+  clientId,
+  redirectUri,
+  params,
+}: {
+  clientId: string;
+  redirectUri: string;
+  params: URLSearchParams;
+}) {
+  const clerk = useClerk();
+  const { user } = useUser();
+  const [answering, setAnswering] = useState<"allow" | "deny">();
   const { data, isLoading, error } = useOAuthConsent({
     oauthClientId: clientId,
     scope: params.get("scope") ?? undefined,
     redirectUri,
-    enabled: Boolean(clientId && redirectUri),
   });
 
-  if (!clientId || !redirectUri)
-    return (
-      <Panel>
-        <h1>Nothing to sign in</h1>
-        <p className="lede">
-          This page opens when Sikemux on a computer asks to sign in. Start from
-          Settings, Devices in the app.
-        </p>
-      </Panel>
-    );
-  if (isLoading || (!data && !error))
-    return (
-      <Panel>
-        <p className="quiet">Loading…</p>
-      </Panel>
-    );
+  if (isLoading || (!data && !error)) return <Loading />;
   if (error || !data)
     return (
-      <Panel>
-        <h1>This sign-in can't continue</h1>
-        <p className="problem">
+      <Gate
+        title="This sign-in can't continue"
+        lede="Start again from Sikemux on your computer."
+        mark={brandMark}
+        scene="sign"
+        tone="failed"
+      >
+        <Problem>
           {error?.errors[0]?.longMessage ??
             "The request from the app is no longer valid."}
-        </p>
-        <p className="lede">Start again from Sikemux on your computer.</p>
-      </Panel>
+        </Problem>
+        <GateActions>
+          <a className={btnClass({ quiet: true })} href="/">
+            Go to your account
+          </a>
+        </GateActions>
+      </Gate>
     );
 
   const destination = destinationOf(redirectUri);
   const email = user?.primaryEmailAddress?.emailAddress;
+  const name = user?.fullName || user?.username || "Your account";
+  const scopes = data.scopes.filter((scope) => scope.requiresConsent);
+
   return (
-    <Panel>
-      <h1>Sign in to {data.oauthApplicationName}?</h1>
-      <div className="consent-who">
-        <Avatar size={32} />
-        <span className="ink">{email}</span>
-      </div>
-      <p className="lede">
-        {data.oauthApplicationName} will be signed in to your Sikemux account
-        and can see:
-      </p>
-      <ul className="consent-scopes">
-        {data.scopes
-          .filter((scope) => scope.requiresConsent)
-          .map((scope) => (
-            <li key={scope.scope}>{scope.description ?? scope.scope}</li>
-          ))}
-      </ul>
-      <p className="quiet consent-return">
-        You go back to {destination} afterwards.
-      </p>
+    <Gate
+      title={`Sign in to ${data.oauthApplicationName}?`}
+      lede={`${data.oauthApplicationName} will be signed in to your Sikemux account and can see:`}
+      mark={brandMark}
+      scene="sign"
+      tone="waiting"
+      say={`You go back to ${destination} afterwards.`}
+    >
+      {scopes.length > 0 ? (
+        <GateFacts
+          items={scopes.map((scope) => ({
+            key: scope.scope,
+            icon: scopeIcon(scope.scope),
+            title: scope.description ?? scope.scope,
+          }))}
+        />
+      ) : null}
+      <GateWho
+        lead={<Avatar size={36} />}
+        name={name}
+        detail={email ? maskEmail(email) : undefined}
+        action={
+          <Txt
+            disabled={answering !== undefined}
+            onClick={() => void clerk.signOut({ redirectUrl: location.href })}
+          >
+            Not you?
+          </Txt>
+        }
+      />
       <form
         method="POST"
         action={clerk.oauthApplication.buildConsentActionUrl({ clientId })}
-        className="consent-actions"
         onSubmit={(event) => {
           const submitter = (event.nativeEvent as SubmitEvent)
             .submitter as HTMLButtonElement | null;
@@ -92,54 +138,27 @@ export function Consent() {
               value={value}
             />
           ))}
-        <button
-          type="submit"
-          name="consented"
-          value="false"
-          className="button"
-          data-busy={answering === "deny" || undefined}
-        >
-          Deny
-        </button>
-        <button
-          type="submit"
-          name="consented"
-          value="true"
-          className="button primary"
-          data-busy={answering === "allow" || undefined}
-        >
-          Allow
-        </button>
+        <GateActions>
+          <Btn
+            type="submit"
+            name="consented"
+            value="true"
+            data-busy={answering === "allow" || undefined}
+          >
+            Allow
+          </Btn>
+          <Btn
+            quiet
+            type="submit"
+            name="consented"
+            value="false"
+            data-busy={answering === "deny" || undefined}
+          >
+            Deny
+          </Btn>
+        </GateActions>
       </form>
-    </Panel>
-  );
-}
-
-/** Where Sikemux on the computer sends the browser once it has the answer. */
-export function SignedIn() {
-  const cancelled = new URLSearchParams(location.search).has("cancelled");
-  return (
-    <Panel>
-      <h1>{cancelled ? "Sign-in cancelled" : "You're signed in"}</h1>
-      <p className="lede">
-        {cancelled
-          ? "Sikemux on this computer was not signed in."
-          : "Sikemux on this computer is signed in to your account."}{" "}
-        You can close this tab.
-      </p>
-    </Panel>
-  );
-}
-
-export function Panel({ children }: { children: ReactNode }) {
-  return (
-    <section className="panel">
-      <div className="brand">
-        <Logo size={22} />
-        <span>Sikemux</span>
-      </div>
-      {children}
-    </section>
+    </Gate>
   );
 }
 

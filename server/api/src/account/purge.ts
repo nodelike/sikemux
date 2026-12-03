@@ -198,7 +198,8 @@ export async function pruneHistory(
       with gone as (
         delete from shares where id in (
           select id from shares
-          where coalesce(ended_at, expires_at) < now() - make_interval(days => ${RETENTION_DAYS.shares})
+          where (ended_at is not null and ended_at < now() - make_interval(days => ${RETENTION_DAYS.shares}))
+             or (ended_at is null and expires_at < now() - make_interval(days => ${RETENTION_DAYS.shares}))
           limit ${BATCH}
         )
         returning 1

@@ -9,12 +9,13 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 
+use super::super::remote::Admission;
 use super::super::Core;
 use super::link::{Answer, Kind, Received, Refusal};
 use super::receipts::Stands;
 use super::{
-    answered, chat_move, chief_copy, code, copies, introduction, machine, not_linked, open, peers,
-    record, rehome, reopen, route, search, spawn, transfer,
+    admitted, answered, chat_move, chief_copy, code, copies, introduction, machine, not_linked,
+    open, peers, record, rehome, reopen, route, search, spawn, transfer,
 };
 
 /// One ask between hosts: what it is called and what it carries, shared by the host asking
@@ -47,6 +48,7 @@ host_asks! {
     Forget "forget" route::AboutAgent;
     Read "read" route::ReadParams;
     Close "close" route::CloseParams;
+    Halt "halt" route::CloseParams;
     Permit "permit" route::PermitParams;
     Act "act" route::ActParams;
     Happened "happened" route::HappenedParams;
@@ -63,12 +65,15 @@ host_asks! {
     Receipt "receipt" ReceiptParams;
     Workers "workers" route::WorkersParams;
     Machine "machine" machine::MachineParams;
+    Status "status" machine::StatusParams;
     LeadMoved "leadMoved" rehome::LeadMovedParams;
     ChiefCopy "chiefCopy" chief_copy::ChiefCopy;
     RecordCopy "recordCopy" record::RecordCopy;
     RecordAct "recordAct" record::RecordAct;
     SearchChats "searchChats" search::SearchParams;
     RecordTakeIn "recordTakeIn" record::TakeIn;
+    Admitted "admitted" Admission;
+    RemoveDevice "removeDevice" admitted::Removed;
     Agent "agent" peers::LinkedAgentParams;
 }
 
@@ -127,8 +132,8 @@ pub(super) async fn answer(
     };
     let answer = work(core, host, method, params, body).await;
     match &answer {
-        Ok(value) if value.get("needs").is_none() => doing.done(&Ok(value.clone())),
-        Err(refusal) if refusal.kind == Kind::Final => doing.done(&Err(refusal.why.clone())),
+        Ok(value) if value.get("needs").is_none() => doing.done(&Ok(value.clone())).await,
+        Err(refusal) if refusal.kind == Kind::Final => doing.done(&Err(refusal.why.clone())).await,
         _ => {}
     }
     answer
@@ -186,12 +191,17 @@ async fn dispatch(
         "deliver" => route::deliver_here(core, host, params).await,
         Read::METHOD => route::read_here(core, read::<Read>(params)?).await,
         Close::METHOD => answered(route::close_here(core, host, read::<Close>(params)?)),
+        Halt::METHOD => route::halt_here(core, host, read::<Halt>(params)?).await,
         Permit::METHOD => answered(route::permit_here(core, host, read::<Permit>(params)?)),
         Act::METHOD => answered(route::act_here(core, read::<Act>(params)?).await),
         Workers::METHOD => route::workers_here(core, host, read::<Workers>(params)?),
         Machine::METHOD => {
             read::<Machine>(params)?;
             serde_json::to_value(machine::machine_here()).map_err(|error| error.to_string())
+        }
+        Status::METHOD => {
+            read::<Status>(params)?;
+            machine::status_answer(core).await
         }
         Happened::METHOD => answered(route::happened_here(core, host, read::<Happened>(params)?)),
         Team::METHOD => answered(route::team_here(core, host, read::<Team>(params)?)),
@@ -205,6 +215,8 @@ async fn dispatch(
         }
         PassOn::METHOD => route::pass_on_here(core, host, read::<PassOn>(params)?),
         Copies::METHOD => copies::heard(core, host, read::<Copies>(params)?),
+        Admitted::METHOD => admitted::heard(core, host, read::<Admitted>(params)?),
+        RemoveDevice::METHOD => admitted::heard_removed(core, &read::<RemoveDevice>(params)?),
         ChiefCopy::METHOD => chief_copy::heard(core, read::<ChiefCopy>(params)?),
         RecordCopy::METHOD => record::heard(core, host, read::<RecordCopy>(params)?),
         RecordAct::METHOD => record::act_here(core, read::<RecordAct>(params)?).await,

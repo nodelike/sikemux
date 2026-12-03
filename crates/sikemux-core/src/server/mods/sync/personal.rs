@@ -16,6 +16,7 @@ use sikemux_process::sync::Locked;
 use sikemux_view::prefs::{PreferenceChange, Preferences};
 
 use super::super::data::{host_key, Change, Write};
+use crate::server::changed::{ChangedCore, Topic, What};
 use crate::server::connection::blocking;
 use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
@@ -114,6 +115,17 @@ fn carry(
             .or_default();
         writes.extend(files(core, folder, known)?);
     }
+    let memory_collection = crate::server::memory::PERSONAL_SYNC_COLLECTION;
+    let memory_docs = listed(core, memory_collection)?;
+    writes.extend(
+        crate::server::memory::sync_personal(core, memory_docs)
+            .into_iter()
+            .map(|(id, doc)| Write {
+                collection: memory_collection.to_owned(),
+                id,
+                change: Change::Set(doc),
+            }),
+    );
     if !writes.is_empty() {
         (core.mods().data).write(MODULE, writes, &BTreeMap::new(), (host, "person"))?;
     }
@@ -381,6 +393,9 @@ fn files(
                 remove_up_to(&folder.path, &target);
                 agreed.remove(&path);
             }
+        }
+        if collection == "skills" {
+            core.changed(What::Read(Topic::Skills));
         }
     }
     Ok(writes)

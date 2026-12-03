@@ -212,6 +212,7 @@ describe("a host's live connection", () => {
     const mac = await host("user_a");
     const peer = await hostPeer(api.url, mac);
     await peer.until("ready");
+    await api.live.flush();
     const { rows } = await database.pool.query(
       "select last_seen_at is not null as seen from devices where key = $1",
       [mac.key],
@@ -423,7 +424,7 @@ describe("replay", () => {
     });
     expect(await peer.closed).toBe(LiveCloseCode.unauthenticated);
 
-    const token = await macToken("user_a");
+    const token = await sessionToken("user_a");
     const registerNonce = await challenge(api.app, token);
     const response = await caller(api.app)("/v1/devices", token, {
       method: "POST",
@@ -593,14 +594,15 @@ describe("the web app's connection", () => {
 });
 
 describe("limits", () => {
-  it("refuses the 61st upgrade from one address in a minute", async () => {
-    await start();
+  it("refuses upgrades past the per-address limit, by default 300 a minute", async () => {
+    expect(LIVE_OPTIONS.upgradesPerMinute).toBe(300);
+    await start({ upgradesPerMinute: 20 });
     const headers = { "x-forwarded-for": "203.0.113.1" };
     const statuses: number[] = [];
-    for (let i = 0; i < 61; i++)
+    for (let i = 0; i < 21; i++)
       statuses.push(await upgradeStatus(api.url, headers));
-    expect(statuses.slice(0, 60).every((status) => status === 101)).toBe(true);
-    expect(statuses[60]).toBe(429);
+    expect(statuses.slice(0, 20).every((status) => status === 101)).toBe(true);
+    expect(statuses[20]).toBe(429);
     expect(
       await upgradeStatus(api.url, { "x-forwarded-for": "203.0.113.2" }),
     ).toBe(101);

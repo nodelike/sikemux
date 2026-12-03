@@ -580,7 +580,7 @@ async fn a_decision_an_agent_records_shows_in_its_chat_until_overruled_then_undo
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_chiefs_chat_is_titled_only_from_what_the_person_wrote() {
+async fn a_chiefs_chat_is_always_titled_chief_of_staff() {
     let root = tempfile::Builder::new()
         .prefix("chief")
         .tempdir_in("/tmp")
@@ -603,7 +603,7 @@ async fn a_chiefs_chat_is_titled_only_from_what_the_person_wrote() {
     std::fs::create_dir_all(&sessions).expect("its sessions");
     let socket = root.join("core.sock");
     let _core = start_core(&root, &socket);
-    let (app, _events) = CoreClient::connect(&socket).await.expect("connect");
+    let (app, mut events) = CoreClient::connect(&socket).await.expect("connect");
     let accounts = json!({ "profiles": [{
         "id": "builtin-claude",
         "name": "Claude",
@@ -634,7 +634,7 @@ async fn a_chiefs_chat_is_titled_only_from_what_the_person_wrote() {
         .expect("a worker starts");
     let mut working = Agent::open(&socket, &worker).await;
     working.says("Sort the inbox", "Sort the inbox").await;
-    boss.says("Plan the launch week", "Plan the launch week")
+    boss.says("t3code Antigravity gaps", "t3code Antigravity gaps")
         .await;
 
     let agent = |id: String| {
@@ -665,8 +665,11 @@ async fn a_chiefs_chat_is_titled_only_from_what_the_person_wrote() {
             }
         }
     };
-    until_titled(chief.clone(), "Plan the launch week").await;
-
+    let chief_session = agent(chief.clone()).await["resumeId"]
+        .as_str()
+        .expect("its session")
+        .to_owned();
+    let chief_file = sessions.join(format!("{chief_session}.jsonl"));
     let claude_titles = |id: String, named: &'static str| {
         let (agent, sessions) = (&agent, &sessions);
         async move {
@@ -682,14 +685,47 @@ async fn a_chiefs_chat_is_titled_only_from_what_the_person_wrote() {
             .expect("Claude's title");
         }
     };
-    claude_titles(chief.clone(), "Chief of widget first message").await;
+    claude_titles(chief.clone(), "t3code Antigravity gaps").await;
     claude_titles(worker.clone(), "Inbox sorted by Claude").await;
     until_titled(worker.clone(), "Inbox sorted by Claude").await;
     claude_titles(worker.clone(), "Inbox sorted again").await;
     until_titled(worker.clone(), "Inbox sorted again").await;
+
     assert_eq!(
         titled(&agent(chief.clone()).await).as_deref(),
-        Some("Plan the launch week")
+        Some("Chief of staff")
+    );
+    assert_eq!(boss.chat.head().title.as_deref(), Some("Chief of staff"));
+    app.ask(sikemux_wire::protocol::ask::WatchView)
+        .await
+        .expect("watch view");
+    let view: Value = loop {
+        let event = tokio::time::timeout(WAIT, events.recv())
+            .await
+            .expect("the view arrives")
+            .expect("the core disconnected");
+        if let sikemux_client::client::ClientEvent::DeviceView(view) = event {
+            break serde_json::from_str(&view).expect("device view json");
+        }
+    };
+    let chat_title = view["chats"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|chat| chat["agentId"] == chief.as_str())
+        .and_then(|chat| chat["title"].as_str());
+    assert_eq!(chat_title, Some("Chief of staff"));
+    let inbox_title = view["inbox"]["agents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|shown| shown["agentId"] == chief.as_str())
+        .and_then(|shown| shown["title"].as_str());
+    assert_eq!(inbox_title, Some("Chief of staff"));
+    let cli_session = std::fs::read_to_string(&chief_file).expect("CLI session file");
+    assert!(
+        cli_session.contains("t3code Antigravity gaps"),
+        "CLI session title should stay untouched: {cli_session}"
     );
 }
 
@@ -856,6 +892,110 @@ async fn a_kept_rule_the_person_removes_reads_undone_in_its_chat_and_its_agent_h
     )
     .await;
     assert!(shown.is_ok(), "{:?}", lines(&worker.chat));
+}
+
+/// The person, 2026-11-23: an effort picked in an idle chief's chat went back to high once
+/// another agent's message woke it, as the chat slept on the effort its session opened with.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_effort_picked_in_an_idle_chat_holds_when_an_agents_message_wakes_it() {
+    let picked = picked_then_woken("effort", "low").await;
+    let effort = picked
+        .chat
+        .head()
+        .effort
+        .as_ref()
+        .map(|row| row.current.clone());
+    assert_eq!(effort.as_deref(), Some("low"));
+    assert!(picked.said.contains("at effort low"), "{}", picked.said);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_picked_in_an_idle_chat_holds_when_an_agents_message_wakes_it() {
+    let picked = picked_then_woken("model", "small").await;
+    let model = picked
+        .chat
+        .head()
+        .model
+        .as_ref()
+        .map(|row| row.current.clone());
+    assert_eq!(model.as_deref(), Some("small"));
+}
+
+/// A Claude chat that took a turn, had `config_id` set to `value` while idle, slept, and was
+/// woken by another agent asking which effort it runs at.
+struct Woken {
+    chat: Chat,
+    said: String,
+}
+
+async fn picked_then_woken(config_id: &str, value: &str) -> Woken {
+    let root = tempfile::Builder::new()
+        .prefix("chief")
+        .tempdir_in("/tmp")
+        .expect("temp dir");
+    let root = sikemux_process::files::real_path(root.path()).expect("canonical");
+    let (project, claude) = (root.join("project"), root.join("claude"));
+    for dir in [root.join("home"), project.clone(), claude.clone()] {
+        std::fs::create_dir_all(dir).expect("dir");
+    }
+    std::fs::write(
+        claude.join("fake-account.json"),
+        json!({ "loggedIn": true, "authMethod": "claude.ai", "email": "qa@example.com", "subscriptionType": "max" }).to_string(),
+    )
+    .expect("an account");
+    let socket = root.join("core.sock");
+    let _core = start_core(&root, &socket);
+    let (app, _events) = CoreClient::connect(&socket).await.expect("connect");
+    app.ask(ask::RegisterWindow).await.expect("the window");
+    let accounts = json!({ "profiles": [
+        { "id": "builtin-claude", "name": "Claude", "provider": "claude", "accent": "#d97757", "executablePath": FAKE_CLAUDE, "configPath": claude },
+        { "id": "fake", "name": "Fake", "provider": "omp", "accent": "#a277ff", "executablePath": FAKE_AGENT },
+    ] });
+    app.call("setAgentAccounts", accounts)
+        .await
+        .expect("accounts");
+    app.call(
+        "addProject",
+        json!({ "id": "widget", "name": "widget", "path": project }),
+    )
+    .await
+    .expect("the project");
+    let (picker_id, _) = app
+        .start_chat("claude:builtin-claude".into(), "widget".into(), None)
+        .await
+        .expect("a claude chat starts");
+    let mut picker = Agent::open(&socket, &picker_id).await;
+    picker.says("Sort the inbox", "Sort the inbox").await;
+    picker.chat.until_turns_ended(1).await;
+    picker
+        .client
+        .ask(ask::AcpSetConfig {
+            agent_id: picker_id.clone(),
+            config_id: config_id.to_owned(),
+            value: value.to_owned(),
+        })
+        .await
+        .expect("the person picks");
+    let slept = app
+        .call("stopChatIfIdle", json!({ "agentId": picker_id }))
+        .await
+        .expect("it sleeps");
+    assert_eq!(slept["stopped"], true);
+
+    let (sender_id, _) = app
+        .start_chat("omp:fake".into(), "widget".into(), None)
+        .await
+        .expect("another agent starts");
+    let mut sender = Agent::open(&socket, &sender_id).await;
+    let letter = json!({ "to": picker_id, "text": "which effort do you run at?" });
+    let sent = sender.tool("agent.send", letter).await;
+    assert!(sent.contains("woke it"), "{sent}");
+    let mut woken = Agent::open(&socket, &picker_id).await;
+    let said = woken.chat.until_said("at effort").await;
+    Woken {
+        chat: woken.chat,
+        said,
+    }
 }
 
 const UNWRAP: &str = "Never call unwrap outside tests";

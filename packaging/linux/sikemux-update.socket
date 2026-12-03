@@ -1,0 +1,11 @@
+[Unit]
+Description=Sikemux core updates
+
+[Socket]
+ListenStream=/run/sikemux-update.sock
+SocketMode=0666
+Accept=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target

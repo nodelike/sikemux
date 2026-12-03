@@ -23,6 +23,7 @@ import {
   type Asker,
 } from "./change.ts";
 import { allowPut } from "./projects.ts";
+import { putOrgVouches } from "./vouches.ts";
 import { memberOf, NOT_IN_ORG, orgVaultState, type Member } from "./state.ts";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -34,6 +35,8 @@ const CHANGES = /^(0|[1-9][0-9]{0,14})$/;
 const SEALED_BYTES = 87_400 + 256;
 /** The most one wrapped key takes in a body, with its host's key and the field names. */
 const WRAP_BYTES = 256 + 128;
+/** The most one vouch takes in a body. */
+const VOUCH_BYTES = 180_000 + 512;
 
 type Need = "member" | "paid member" | "manager" | "paid manager";
 
@@ -50,7 +53,7 @@ function allow(member: Member, need: Need) {
     throw forbidden("Only an org's owner or admin may change its vault.");
   if (need !== "manager" && !member.active)
     throw forbidden(
-      "The org's Team plan has lapsed: its vault keeps what it holds and takes nothing new.",
+      "The org's Team plan has lapsed, or isn't open to your account now: its vault keeps what it holds and takes nothing new.",
     );
 }
 
@@ -65,11 +68,7 @@ export function orgVaultRoutes({
   limiter,
   presence,
   clerk,
-  billing: { live },
-}: Pick<
-  Services,
-  "database" | "verifier" | "limiter" | "presence" | "clerk" | "billing"
->) {
+}: Pick<Services, "database" | "verifier" | "limiter" | "presence" | "clerk">) {
   const asHost = requireIdentity(verifier, db, { accept: ["host"] });
   const people = peopleNamer(clerk);
 
@@ -93,7 +92,7 @@ export function orgVaultRoutes({
   ) => {
     const who = asker(c);
     return db.transaction().execute(async (trx) => {
-      const member = await memberOf(trx, live, who.orgId, who.userId);
+      const member = await memberOf(trx, who.orgId, who.userId);
       allow(member, need);
       return change(trx, who, member);
     });
@@ -126,7 +125,7 @@ export function orgVaultRoutes({
   return new Hono<AuthEnv>()
     .get("/", asHost, perUser(limiter, "org-vault-get", 240), async (c) => {
       const { orgId, userId, hostKey } = asker(c);
-      const { role } = await memberOf(db, live, orgId, userId);
+      const { role } = await memberOf(db, orgId, userId);
       const after = c.req.query("after");
       if (after !== undefined && !CHANGES.test(after))
         throw badRequest("after is a count of the vault's changes.");
@@ -158,28 +157,44 @@ export function orgVaultRoutes({
     )
     .put(
       "/keys",
-      limitBody<AuthEnv>(501 * WRAP_BYTES),
+      limitBody<AuthEnv>(501 * WRAP_BYTES + 8 * VOUCH_BYTES),
       asHost,
       perUser(limiter, "org-vault-keys", 60),
       async (c) => {
         const body = await readBody(c, "OrgVaultKeysAdd");
         return c.json(
           await changed(c, "member", (trx, who, member) =>
-            addOrgKeys(trx, who, member.role, body),
+            addOrgKeys(trx, who, member, body),
+          ),
+        );
+      },
+    )
+    .put(
+      "/vouches",
+      limitBody<AuthEnv>(16 * VOUCH_BYTES),
+      asHost,
+      perUser(limiter, "org-vault-vouches", 60),
+      async (c) => {
+        const body = await readBody(c, "OrgVaultVouches");
+        return c.json(
+          await changed(c, "member", (trx, who, member) =>
+            putOrgVouches(trx, who, member, body),
           ),
         );
       },
     )
     .post(
       "/rotate",
-      limitBody<AuthEnv>(501 * WRAP_BYTES + 501 * SEALED_BYTES),
+      limitBody<AuthEnv>(
+        501 * WRAP_BYTES + 501 * SEALED_BYTES + 8 * VOUCH_BYTES,
+      ),
       asHost,
       perUser(limiter, "org-vault-rotate", 10),
       async (c) => {
         const body = await readBody(c, "OrgVaultRotate");
         return c.json(
-          await changed(c, "manager", (trx, who) =>
-            rotateOrgVault(trx, who, body),
+          await changed(c, "manager", (trx, who, member) =>
+            rotateOrgVault(trx, who, member, body),
           ),
         );
       },

@@ -3,7 +3,7 @@
 
 use sikemux_calls::params::NoParams;
 use sikemux_calls::project_roots::ScanParams;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::{
@@ -35,6 +35,7 @@ const FOLDER: &str = "folder:";
 const HOST: &str = "host:";
 const NEW: &str = "new:";
 const CLONE: &str = "clone:";
+const CREATE: &str = "create:";
 
 /// What happens once a place is picked, past bringing it forward.
 #[derive(Clone, Copy, PartialEq)]
@@ -89,8 +90,8 @@ fn host_line(host: &SshHost) -> String {
 
 /// What typing offers past the projects: a folder its path names, a clone of the repository
 /// its address names, or else a new project of that name.
-fn typed(query: &str) -> Option<Row> {
-    if let Some(row) = folder_typed(query) {
+fn typed(query: &str, make: bool) -> Option<Row> {
+    if let Some(row) = folder_typed(query, make) {
         return Some(row);
     }
     if let Some(name) = new_project::repo_name(query) {
@@ -112,14 +113,15 @@ fn typed(query: &str) -> Option<Row> {
             format!("{NEW}{query}"),
             t!("New project “{name}”", name = query),
         )
-        .meta(t!("a new git repository"))
+        .meta(t!("new git repository in your projects folder"))
         .mark(Mark::Place(Icon::FolderPlus))
         .trailing()
     })
 }
 
-/// The folder a typed absolute or `~` path names, to open as a project.
-fn folder_typed(query: &str) -> Option<Row> {
+/// The folder a typed absolute or `~` path names, to open as a project, or to make first
+/// when `make` and nothing is there yet.
+fn folder_typed(query: &str, make: bool) -> Option<Row> {
     let home = this_home();
     let path = match query.strip_prefix('~') {
         Some(rest) if rest.is_empty() || rest.starts_with('/') => {
@@ -131,18 +133,47 @@ fn folder_typed(query: &str) -> Option<Row> {
     };
     let path = path.trim_end_matches('/');
     let path = if path.is_empty() { "/" } else { path };
-    let folder = Path::new(path).is_dir();
-    let shown = tilde(path, home.as_deref());
-    Some(
-        Row::new(format!("{FOLDER}{path}"), shown)
-            .meta(if folder {
-                t!("open as project")
-            } else {
-                t!("no folder here")
-            })
+    let there = Path::new(path);
+    let row = |key: &str| {
+        Row::new(format!("{key}{path}"), tilde(path, home.as_deref()))
             .mark(Mark::Place(Icon::FolderPlus))
-            .disabled(!folder),
-    )
+    };
+    Some(if there.is_dir() {
+        row(FOLDER).meta(if make && query.ends_with('/') {
+            t!("open, or type a new folder's name")
+        } else {
+            t!("open as project")
+        })
+    } else if there.symlink_metadata().is_ok() {
+        row(FOLDER).meta(t!("a file, not a folder")).disabled(true)
+    } else if make && can_make(there) {
+        row(CREATE).meta(t!("create & open folder")).after_whole()
+    } else {
+        row(FOLDER).meta(t!("no folder here")).disabled(true)
+    })
+}
+
+/// Whether the missing folder at `path` can be made: the nearest thing above it that exists is
+/// a folder this person may write in.
+fn can_make(path: &Path) -> bool {
+    !path.components().any(|part| part == Component::ParentDir)
+        && (path.ancestors().skip(1))
+            .find(|above| above.symlink_metadata().is_ok())
+            .is_some_and(|above| above.is_dir() && writable(above))
+}
+
+#[cfg(unix)]
+fn writable(folder: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(folder.as_os_str().as_bytes()).is_ok_and(|folder| {
+        // SAFETY: `folder` is a NUL-terminated string that outlives the call.
+        unsafe { libc::access(folder.as_ptr(), libc::W_OK) == 0 }
+    })
+}
+
+#[cfg(not(unix))]
+fn writable(_: &Path) -> bool {
+    true
 }
 
 impl Workbench {
@@ -316,7 +347,7 @@ impl Workbench {
         if let Some(palette) = self.overlays.palette.as_ref() {
             palette.refocus(window, cx);
         }
-        cx.notify();
+        self.parts.redraw(&self.parts.finder, cx);
     }
 
     /// Makes the folder at `path` a project, answering its id, or tells the person why not.
@@ -396,11 +427,24 @@ impl Workbench {
         } else {
             t!("no projects match")
         });
+        let moving = then == ThenPicked::MoveAgent;
+        let make = !moving && self.picking_place() == crate::hosts::Place::This;
+        let spec = match picking.projects() {
+            true if make => spec.aside(
+                Icon::FolderPlus,
+                t!("New project…"),
+                |bench, window, cx| {
+                    let start = bench.new_folder_start();
+                    bench.type_in_palette(start, window, cx);
+                },
+            ),
+            _ => spec,
+        };
         let spec = match picking.projects() {
             true => spec
-                .typed(match then {
-                    ThenPicked::MoveAgent => folder_typed,
-                    _ => typed as fn(&str) -> Option<Row>,
+                .typed(move |query| match moving {
+                    true => folder_typed(query, false),
+                    false => typed(query, make),
                 })
                 .foot(|row, bench, cx| bench.picker_foot(row, cx))
                 .aside(Icon::Folder, t!("Open folder"), move |bench, window, cx| {
@@ -428,6 +472,14 @@ impl Workbench {
             false => spec,
         };
         self.toggle_palette(spec, window, cx);
+    }
+
+    /// Where the path of a new project folder starts, for the person to type its name after.
+    fn new_folder_start(&self) -> String {
+        let home = this_home();
+        let root = self.preferences().project_roots.first();
+        let parent = root.map(|root| tilde(root.path.trim_end_matches('/'), home.as_deref()));
+        format!("{}/", parent.as_deref().unwrap_or("~"))
     }
 
     /// Lists what the core answered since the picker opened.
@@ -507,7 +559,9 @@ impl Workbench {
                 rows.push(
                     Row::new(format!("{HOST}{alias}"), alias.to_owned())
                         .meta(line.clone())
-                        .mark(Mark::Icon(Icon::Laptop))
+                        .mark(Mark::Icon(crate::hosts::host_icon(
+                            sikemux_view::device::HostKind::Server,
+                        )))
                         .group(t!("SSH hosts"))
                         .also(&line),
                 );
@@ -562,6 +616,8 @@ impl Workbench {
                 });
             })
             .detach();
+        } else if let Some(path) = key.strip_prefix(CREATE) {
+            self.make_folder(path.to_owned(), then, window, cx);
         } else if let Some(name) = key.strip_prefix(NEW) {
             let made = self
                 .target()
@@ -579,6 +635,35 @@ impl Workbench {
         } else if let Some(alias) = key.strip_prefix(HOST) {
             self.show_strip(&Strip::Host(alias.to_owned()), cx);
         }
+    }
+
+    /// Makes the folder at `path` on this host, parents and all, then opens it as a project.
+    fn make_folder(
+        &mut self,
+        path: String,
+        then: ThenPicked,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let folder = path.clone();
+        let made = cx
+            .background_executor()
+            .spawn(async move { std::fs::create_dir_all(folder) });
+        cx.spawn_in(window, async move |bench, cx| {
+            let made = made.await;
+            let _ = bench.update_in(cx, |bench, window, cx| match made {
+                Ok(()) => {
+                    let said = t!("Made {path}", path = tilde(&path, this_home().as_deref()));
+                    bench.notify(toast::success(said), cx);
+                    bench.open_place(&format!("{FOLDER}{path}"), then, window, cx);
+                }
+                Err(error) => bench.notify(
+                    toast::error(t!("No project made: {error}", error = error)),
+                    cx,
+                ),
+            });
+        })
+        .detach();
     }
 
     /// Brings forward the project the core made, saying where, or says why it was not made.

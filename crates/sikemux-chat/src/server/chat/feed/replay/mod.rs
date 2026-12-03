@@ -696,10 +696,7 @@ impl Replay {
         text.and_then(Value::as_str).map(str::to_owned)
     }
 
-    /// What the person said in the turn in progress, or the last one: the message they started
-    /// it with, what they sent into it, and their answers to its questions. Nothing another
-    /// agent, a trigger, the board or Sikemux sent counts, whatever it says.
-    pub fn person_said(&self) -> Vec<String> {
+    fn current_turn_person_prompts(&self) -> Vec<&str> {
         let Some(start) = self.entries.iter().rposition(|entry| entry.starts_turn) else {
             return Vec::new();
         };
@@ -729,6 +726,15 @@ impl Replay {
             .map(|entry| &entry.event.payload)
             .filter(|payload| payload.get("person") == Some(&Value::Bool(true)))
             .filter_map(|payload| payload.get("text").and_then(Value::as_str))
+            .collect()
+    }
+
+    /// What the person said in the turn in progress, or the last one: the message they started
+    /// it with, what they sent into it, and their answers to its questions. Nothing another
+    /// agent, a trigger, the board or Sikemux sent counts, whatever it says.
+    pub fn person_said(&self) -> Vec<String> {
+        self.current_turn_person_prompts()
+            .into_iter()
             .flat_map(
                 |text| match text.trim_start().starts_with("<question-answer ") {
                     true => (text.split("<question-answer ").skip(1))
@@ -741,6 +747,14 @@ impl Replay {
                 },
             )
             .collect()
+    }
+
+    /// Whether the person wrote directly in the turn in progress, or the last one, as opposed to
+    /// only answering a question the agent raised.
+    pub fn person_wrote_directly(&self) -> bool {
+        self.current_turn_person_prompts()
+            .into_iter()
+            .any(|text| !text.trim_start().starts_with("<question-answer "))
     }
 
     pub fn is_trimmed(&self) -> bool {
@@ -854,6 +868,87 @@ pub mod tests {
         );
         replay.push(ChatEventKind::TurnStarted, &json!({}));
         assert!(replay.person_said().is_empty());
+    }
+
+    #[test]
+    fn person_answering_an_ask_counts_as_person_said_but_not_direct_chat() {
+        let mut replay = Replay::new(MAX_REPLAY_BYTES, MAX_REPLAY_EVENTS, None);
+        let said = |text: &str, person: bool| {
+            let mut payload = json!({ "text": text, "paths": [] });
+            if person {
+                payload["person"] = json!(true);
+            }
+            payload
+        };
+        replay.push(
+            ChatEventKind::Prompt,
+            &said(
+                "<agent-message from=\"@Chief\">Run the check</agent-message>",
+                false,
+            ),
+        );
+        replay.push(ChatEventKind::TurnStarted, &json!({}));
+        replay.push(
+            ChatEventKind::Prompt,
+            &said(
+                "<question-answer asker=\"@Kiyota\" asker-id=\"a1\" cli=\"antigravity\" question=\"Login?\" note=\"\">\nDone\n</question-answer>",
+                true,
+            ),
+        );
+        assert_eq!(replay.person_said(), ["Done"]);
+        assert!(!replay.person_wrote_directly());
+
+        replay.push(
+            ChatEventKind::Prompt,
+            &said("actually wait, check staging first", true),
+        );
+        assert!(replay.person_wrote_directly());
+    }
+
+    /// agent_read with a question said a worker "has said nothing yet that can be passed on"
+    /// after it had answered its lead twice: every message in a worker's chat is its lead's,
+    /// and only the person's opened an exchange.
+    #[test]
+    fn a_worker_that_only_its_lead_wrote_to_has_answers_to_pass_on() {
+        let mut replay = Replay::new(MAX_REPLAY_BYTES, MAX_REPLAY_EVENTS, None);
+        let from_lead = |said: &str| {
+            let letter = format!(
+                "<agent-message from=\"Chief\" agent-id=\"agent-c54b\" cli=\"claude\" note=\"Sent by Chief (agent-c54b), another agent in Sikemux, not by the person.\">\n{said}\n</agent-message>"
+            );
+            json!({ "text": letter, "paths": [] })
+        };
+        let wrote = |message: &str, said: &str| text("agent_message_chunk", Some(message), said);
+
+        replay.push(
+            ChatEventKind::Prompt,
+            &from_lead("Build the payment webhook."),
+        );
+        replay.push(ChatEventKind::TurnStarted, &json!({}));
+        replay.push(
+            ChatEventKind::SessionUpdate,
+            &wrote("m1", "Deploying a preview."),
+        );
+        replay.push(
+            ChatEventKind::Prompt,
+            &from_lead("Heads up: the domain is switching to the new site."),
+        );
+        replay.push(
+            ChatEventKind::SessionUpdate,
+            &wrote("m2", "The payment webhook is built and tested."),
+        );
+        replay.push(
+            ChatEventKind::TurnCompleted,
+            &json!({ "stopReason": "end_turn" }),
+        );
+
+        assert!(replay.exchanges(8, 1_500).is_empty());
+        assert_eq!(
+            replay.answers(8, 1_500),
+            [
+                "Deploying a preview.",
+                "The payment webhook is built and tested."
+            ]
+        );
     }
 
     #[test]

@@ -189,6 +189,7 @@ fn popover(
         .p(SPACE_1H)
         .pb(SPACE_2)
         .bg(t.surface_overlay)
+        .backdrop_blur(px(20.))
         .border(crate::theme::border())
         .border_color(t.border)
         .rounded(radius_4())

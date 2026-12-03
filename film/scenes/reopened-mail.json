@@ -1,0 +1,21 @@
+[
+  {
+    "when": "Round the cart totals",
+    "steps": [
+      { "say": "Totals now round once, after the discount.", "perSecond": 60 }
+    ]
+  },
+  {
+    "when": "Check the receipts",
+    "steps": [
+      { "say": "Receipts already round once, after the discount.", "perSecond": 60 }
+    ]
+  },
+  {
+    "when": "Tell Mira",
+    "steps": [
+      { "tool": "mcp__sikemux-tools__agent_send", "call": "agent.send", "input": { "to": "Mira", "text": "Refunds round per line, not once at the end. Keep the cart change away from them." }, "ms": 800 },
+      { "say": "Told Mira.", "perSecond": 60 }
+    ]
+  }
+]

@@ -14,5 +14,57 @@ while read -r _ local_sha _ remote_sha; do
   fi
 done <<<"$refs"
 [ "${#pushed[@]}" -gt 0 ] || exit 0
-"$root/scripts/check-rustfmt.sh" "${pushed[@]}" --not --remotes "${known[@]}" || exit 1
-exec "$root/scripts/commit-credits.sh" "${pushed[@]}" --not --remotes "${known[@]}"
+
+revs=("${pushed[@]}" --not --remotes "${known[@]}")
+"$root/scripts/check-rustfmt.sh" "${revs[@]}" || exit 1
+
+tip="$(git rev-list -1 "${revs[@]}")"
+if [ -n "$tip" ]; then
+  prettier_files=()
+  check_sleeps=0
+  while IFS= read -r file; do
+    git cat-file -e "$tip:$file" 2>/dev/null || continue
+    case "$file" in
+      shared/*.ts|shared/*.tsx|scripts/*.mjs|eslint.config.js|package.json|README.md|CONTRIBUTING.md|.github/workflows/*.yml|.github/workflows/*.yaml)
+        case "$file" in
+          scripts/*/*|shared/*.generated.ts) ;;
+          *) prettier_files+=("$file") ;;
+        esac
+        ;;
+    esac
+    case "$file" in
+      app/src/*.rs|scripts/app-sleeps.json|scripts/check-app-sleeps.mjs)
+        check_sleeps=1
+        ;;
+    esac
+  done < <(git log --format= --name-only --diff-filter=AMR "${revs[@]}" | sort -u)
+
+  if [ "${#prettier_files[@]}" -gt 0 ] && [ -x "$root/node_modules/.bin/prettier" ]; then
+    prettier_configs=()
+    while IFS= read -r cfg; do
+      [ -n "$cfg" ] && prettier_configs+=("$cfg")
+    done < <(git ls-tree -r --name-only "$tip" | grep -E '(^|/)(\.prettierrc(\.[^/]+)?|prettier\.config\.[^/]+|\.prettierignore|\.editorconfig)$' || true)
+    tmp_prettier="$(mktemp -d)"
+    trap 'rm -rf "$tmp_prettier"' EXIT
+    git archive "$tip" -- "${prettier_files[@]}" ${prettier_configs[@]+"${prettier_configs[@]}"} | tar -x -C "$tmp_prettier"
+    ignore_path="$root/.prettierignore"
+    [ -f "$tmp_prettier/.prettierignore" ] && ignore_path="$tmp_prettier/.prettierignore"
+    if ! (cd "$tmp_prettier" && "$root/node_modules/.bin/prettier" --check --ignore-path "$ignore_path" "${prettier_files[@]}"); then
+      echo '✗ Prettier would change these files; run pnpm format and commit.' >&2
+      exit 1
+    fi
+    rm -rf "$tmp_prettier"
+    trap - EXIT
+  fi
+
+  if [ "$check_sleeps" = 1 ]; then
+    tmp_sleeps="$(mktemp -d)"
+    trap 'rm -rf "$tmp_sleeps"' EXIT
+    git archive "$tip" -- app/src scripts/app-sleeps.json scripts/check-app-sleeps.mjs | tar -x -C "$tmp_sleeps"
+    node "$tmp_sleeps/scripts/check-app-sleeps.mjs" || exit 1
+    rm -rf "$tmp_sleeps"
+    trap - EXIT
+  fi
+fi
+
+exec "$root/scripts/commit-credits.sh" "${revs[@]}"

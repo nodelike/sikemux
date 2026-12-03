@@ -4,16 +4,18 @@
 
 use crate::server::changed::ChangedCore;
 use crate::server::changed::What;
+use crate::server::serving::ServeParts;
+use crate::server::watch_hub::{WatchHandle, WatchHub};
 use crate::server::workspace_state::WorkspaceParts;
 pub use sikemux_calls::skill_library::{
     GlobalSkillAdded, Located, Named, NewSkill, OwnSkills, SkillsOverview, Source,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use notify::{RecursiveMode, Watcher};
+use notify::RecursiveMode;
 use sikemux_process::sync::Locked;
 
 use super::changed::Topic;
@@ -140,7 +142,7 @@ pub async fn added(core: &Core) -> CoreResult<Vec<GlobalSkillAdded>> {
 }
 
 pub async fn create(core: &Core, skill: NewSkill) -> CoreResult<Skill> {
-    on_library(core, move |data_dir| {
+    let created = on_library(core, move |data_dir| {
         Ok(skills::create(
             data_dir,
             &skill.name,
@@ -148,11 +150,13 @@ pub async fn create(core: &Core, skill: NewSkill) -> CoreResult<Skill> {
             &skill.body,
         )?)
     })
-    .await
+    .await?;
+    core.changed(What::Read(Topic::Skills));
+    Ok(created)
 }
 
 pub async fn install(core: &Core, from: Source) -> CoreResult<Skill> {
-    on_library(core, move |data_dir| {
+    let installed = on_library(core, move |data_dir| {
         let source = from.source.trim();
         Ok(if source.starts_with('/') {
             skills::install_folder(data_dir, Path::new(source))?
@@ -165,23 +169,29 @@ pub async fn install(core: &Core, from: Source) -> CoreResult<Skill> {
             skills::install_git(data_dir, source, subfolder)?
         })
     })
-    .await
+    .await?;
+    core.changed(What::Read(Topic::Skills));
+    Ok(installed)
 }
 
 pub async fn remove(core: &Core, named: Named) -> CoreResult<()> {
     on_library(core, move |data_dir| {
         Ok(skills::remove(data_dir, &named.name)?)
     })
-    .await
+    .await?;
+    core.changed(What::Read(Topic::Skills));
+    Ok(())
 }
 
 pub async fn adopt(core: &Core, located: Located) -> CoreResult<Skill> {
-    on_library(core, move |data_dir| {
+    let adopted = on_library(core, move |data_dir| {
         let skill = adopt_global(data_dir, &global_folders(), &located.path)?;
         newly_added().retain(|added| added.path != located.path);
         Ok(skill)
     })
-    .await
+    .await?;
+    core.changed(What::Read(Topic::Skills));
+    Ok(adopted)
 }
 
 fn added_skills(
@@ -215,16 +225,21 @@ pub fn resolved(folder: &Path) -> PathBuf {
         .join(rest)
 }
 
-/// Where to watch for a skills folder: the folder itself once it exists, or
-/// else the nearest folder above it, which shows it being made. Both are
-/// watched to any depth: on macOS a shallow watch hears nothing from below.
-pub fn watch_target(folder: &Path) -> PathBuf {
+/// Where to watch for a folder and how deeply: the folder itself recursively, or the
+/// nearest existing ancestor (recursive on macOS for FSEvents, shallow elsewhere).
+pub fn watch_target(folder: &Path) -> (PathBuf, RecursiveMode) {
     let folder = resolved(folder);
-    folder
+    let target = folder
         .ancestors()
         .find(|above| above.is_dir())
         .unwrap_or(&folder)
-        .to_path_buf()
+        .to_path_buf();
+    let mode = if target == folder || cfg!(target_os = "macos") {
+        RecursiveMode::Recursive
+    } else {
+        RecursiveMode::NonRecursive
+    };
+    (target, mode)
 }
 
 /// Whether a change at `path` can add a skill: it is inside a skills folder,
@@ -239,9 +254,13 @@ fn concerns(path: &Path, folders: &[PathBuf]) -> bool {
 /// one that does not exist yet, and tells every client about a skill that
 /// shows up in one, so the person can move it in.
 pub fn watch_global(core: &Arc<Core>) {
+    let hub = core.watch_hub().clone();
     let core = Arc::downgrade(core);
-    std::thread::spawn(move || {
-        watch_folders(global_folders(), |skill| {
+    tokio::spawn(async move {
+        let Ok(folders) = tokio::task::spawn_blocking(global_folders).await else {
+            return;
+        };
+        watch_folders(&hub, folders, |skill| {
             let Some(core) = core.upgrade() else {
                 return;
             };
@@ -252,41 +271,83 @@ pub fn watch_global(core: &Arc<Core>) {
             kept.push(skill);
             drop(kept);
             core.changed(What::Read(Topic::Skills));
-        });
+        })
+        .await;
     });
 }
 
-fn watch_folders(folders: Vec<(&'static str, PathBuf)>, mut tell: impl FnMut(GlobalSkillAdded)) {
-    let mut known = HashSet::new();
-    added_skills(&folders, &mut known);
-    let real: Vec<PathBuf> = folders.iter().map(|(_, folder)| resolved(folder)).collect();
-    let (changed, changes) = std::sync::mpsc::channel::<()>();
-    let Ok(mut watcher) =
-        notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-            if event.is_ok_and(|event| event.paths.iter().any(|path| concerns(path, &real))) {
-                let _ = changed.send(());
+async fn follow_watch_targets(
+    watcher: &Arc<WatchHandle>,
+    folders: &[(&'static str, PathBuf)],
+    watching: &mut HashMap<PathBuf, RecursiveMode>,
+) {
+    let paths: Vec<PathBuf> = folders.iter().map(|(_, folder)| folder.clone()).collect();
+    let current = watching.clone();
+    let watcher = Arc::clone(watcher);
+    if let Ok(Some(watched)) = tokio::task::spawn_blocking(move || {
+        let mut targets: HashMap<PathBuf, RecursiveMode> = HashMap::new();
+        for folder in paths {
+            let (target, mode) = watch_target(&folder);
+            let entry = targets.entry(target).or_insert(mode);
+            if mode == RecursiveMode::Recursive {
+                *entry = RecursiveMode::Recursive;
             }
-        })
+        }
+        if targets == current {
+            None
+        } else {
+            Some(watcher.set_paths(targets))
+        }
+    })
+    .await
+    {
+        *watching = watched;
+    }
+}
+
+async fn watch_folders(
+    hub: &Arc<WatchHub>,
+    folders: Vec<(&'static str, PathBuf)>,
+    mut tell: impl FnMut(GlobalSkillAdded),
+) {
+    let Ok((mut known, real)) = tokio::task::spawn_blocking({
+        let folders = folders.clone();
+        move || {
+            let mut known = HashSet::new();
+            added_skills(&folders, &mut known);
+            let real: Vec<PathBuf> = folders.iter().map(|(_, folder)| resolved(folder)).collect();
+            (known, real)
+        }
+    })
+    .await
     else {
         return;
     };
-    let mut watching: HashSet<PathBuf> = HashSet::new();
-    let mut follow = |watcher: &mut notify::RecommendedWatcher| {
-        for (_, folder) in &folders {
-            let target = watch_target(folder);
-            if !watching.contains(&target)
-                && watcher.watch(&target, RecursiveMode::Recursive).is_ok()
-            {
-                watching.insert(target);
-            }
+    let (changed, mut changes) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let watcher = Arc::new(hub.subscribe(move |event| {
+        if event.paths.iter().any(|path| concerns(path, &real)) {
+            let _ = changed.send(());
         }
-    };
-    follow(&mut watcher);
-    while changes.recv().is_ok() {
-        std::thread::sleep(Duration::from_millis(500));
+    }));
+    let mut watching: HashMap<PathBuf, RecursiveMode> = HashMap::new();
+    follow_watch_targets(&watcher, &folders, &mut watching).await;
+    while changes.recv().await.is_some() {
+        tokio::time::sleep(Duration::from_millis(500)).await;
         while changes.try_recv().is_ok() {}
-        follow(&mut watcher);
-        for added in added_skills(&folders, &mut known) {
+        follow_watch_targets(&watcher, &folders, &mut watching).await;
+        let Ok((next_known, added)) = tokio::task::spawn_blocking({
+            let folders = folders.clone();
+            move || {
+                let added = added_skills(&folders, &mut known);
+                (known, added)
+            }
+        })
+        .await
+        else {
+            return;
+        };
+        known = next_known;
+        for added in added {
             tell(added);
         }
     }
@@ -370,10 +431,18 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let real = sikemux_process::files::real_path(root.path()).unwrap();
         let skills = root.path().join(".claude/skills");
+        let ancestor_mode = if cfg!(target_os = "macos") {
+            RecursiveMode::Recursive
+        } else {
+            RecursiveMode::NonRecursive
+        };
         assert_eq!(resolved(&skills), real.join(".claude/skills"));
-        assert_eq!(watch_target(&skills), real);
+        assert_eq!(watch_target(&skills), (real.clone(), ancestor_mode));
         std::fs::create_dir_all(&skills).unwrap();
-        assert_eq!(watch_target(&skills), real.join(".claude/skills"));
+        assert_eq!(
+            watch_target(&skills),
+            (real.join(".claude/skills"), RecursiveMode::Recursive)
+        );
     }
 
     #[test]
@@ -394,26 +463,37 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn a_skill_written_into_a_folder_made_after_watching_began_is_reported() {
+    #[tokio::test]
+    async fn a_skill_written_into_a_folder_made_after_watching_began_is_reported() {
         let root = tempfile::tempdir().unwrap();
+        let hub = Arc::new(WatchHub::new());
         let skills = root.path().join(".claude/skills");
-        let (told, heard) = std::sync::mpsc::channel();
+        let (told, mut heard) = tokio::sync::mpsc::unbounded_channel();
         let folders = vec![("Claude", skills.clone())];
-        std::thread::spawn(move || {
-            watch_folders(folders, move |added| {
-                let _ = told.send(added);
-            })
+        let task = tokio::spawn({
+            let hub = hub.clone();
+            async move {
+                watch_folders(&hub, folders, move |added| {
+                    let _ = told.send(added);
+                })
+                .await;
+            }
         });
-        std::thread::sleep(Duration::from_millis(300));
+        tokio::time::sleep(Duration::from_millis(300)).await;
 
         std::fs::create_dir_all(&skills).unwrap();
-        let added = (0..30)
-            .find_map(|attempt| {
-                write_skill(&skills, &format!("notes-{attempt}"));
-                heard.recv_timeout(Duration::from_secs(1)).ok()
-            })
-            .expect("a new skill is reported");
+        let mut found = None;
+        for attempt in 0..30 {
+            write_skill(&skills, &format!("notes-{attempt}"));
+            if let Ok(Some(added)) =
+                tokio::time::timeout(Duration::from_secs(1), heard.recv()).await
+            {
+                found = Some(added);
+                break;
+            }
+        }
+        task.abort();
+        let added = found.expect("a new skill is reported");
         assert!(added.name.starts_with("notes-"), "{}", added.name);
         assert_eq!(added.agent, "Claude");
     }

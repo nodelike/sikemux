@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use sikemux_view::device::HostKind;
 use std::path::PathBuf;
 
 #[derive(Deserialize, Serialize)]
@@ -136,6 +137,8 @@ pub struct HostRow {
     pub id: Option<String>,
     pub name: String,
     pub platform: Option<String>,
+    #[serde(default)]
+    pub kind: HostKind,
     pub reach: Reach,
     /// The SSH host it was installed on or found at from here, or the row's own alias.
     pub ssh: Option<String>,
@@ -160,6 +163,8 @@ pub struct LinkedHost {
     pub id: String,
     pub name: String,
     pub platform: String,
+    #[serde(default)]
+    pub kind: HostKind,
     pub linked_at: u64,
     pub last_seen: Option<u64>,
     pub connected: bool,

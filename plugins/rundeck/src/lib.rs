@@ -99,31 +99,11 @@ impl Plugin for Rundeck {
                     let FindJobsParams { project, filter } = params(input)?;
                     answer(agent::find_jobs(session, project, filter)).await
                 }
-                "agentJobPlace" => {
-                    answer(agent::place(
-                        session,
-                        params(input)?,
-                        &saved.settings.prod_envs,
-                    ))
-                    .await
-                }
-                "agentRun" => {
-                    answer(agent::run(
-                        session,
-                        params(input)?,
-                        &saved.settings.prod_envs,
-                    ))
-                    .await
-                }
+                "agentRun" => answer(agent::run(session, params(input)?)).await,
                 "agentExport" => answer(definition::export(session, params(input)?)).await,
-                "agentImport" => {
-                    answer(definition::import(
-                        session,
-                        params(input)?,
-                        &saved.settings.prod_envs,
-                    ))
-                    .await
-                }
+                "agentImport" => answer(definition::import(session, params(input)?)).await,
+                "agentCreate" => answer(definition::create(session, params(input)?)).await,
+                "agentEdit" => answer(definition::edit(session, params(input)?)).await,
                 "agentExecutions" => {
                     answer(agent::history(session, params(input)?, branch_options)).await
                 }

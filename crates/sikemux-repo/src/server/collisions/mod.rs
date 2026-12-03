@@ -9,7 +9,6 @@
 
 mod fragile;
 mod merge;
-mod watch;
 
 use crate::server::changed::ChangedCore;
 use crate::server::changed::What;
@@ -210,15 +209,11 @@ pub struct State {
     /// The inbox changed, so devices are sent the view again.
     publish: bool,
     bytes: usize,
-    /// Files to start or stop watching once the lock is let go of.
-    follow: Vec<PathBuf>,
-    unfollow: Vec<PathBuf>,
 }
 
 pub struct Collisions {
     state: Mutex<State>,
     pub wake: Wake,
-    watch: watch::Watch,
     core: Weak<Core>,
 }
 
@@ -297,25 +292,7 @@ impl Collisions {
         Self {
             state: Mutex::new(State::default()),
             wake: Wake::default(),
-            watch: watch::Watch::default(),
             core,
-        }
-    }
-
-    /// Starts and stops watching what the last change asked for.
-    fn watch_files(&self) {
-        let (follow, unfollow) = {
-            let mut state = self.state.locked();
-            (
-                std::mem::take(&mut state.follow),
-                std::mem::take(&mut state.unfollow),
-            )
-        };
-        for path in follow {
-            self.watch.follow(&self.core, &path);
-        }
-        for path in unfollow {
-            self.watch.unfollow(&path);
         }
     }
 
@@ -410,7 +387,6 @@ impl Collisions {
                     core.collisions().observe(path, text, None);
                 }
             }
-            core.collisions().watch_files();
         });
         began
     }
@@ -439,9 +415,6 @@ impl Collisions {
         };
         let mut state = self.state.locked();
         let tracked = state.files.contains_key(path);
-        if !tracked {
-            state.follow.push(path.to_path_buf());
-        }
         let file = state.files.entry(path.to_path_buf()).or_default();
         file.used = now;
         let added = match file.versions.back_mut() {
@@ -481,7 +454,6 @@ impl Collisions {
         }
     }
 
-    /// A file in a watched folder changed on disk.
     pub fn disk_changed(&self, path: &Path) {
         if !self.state.locked().files.contains_key(path) {
             return;
@@ -489,6 +461,39 @@ impl Collisions {
         if let Some(text) = read(path) {
             self.observe(path, text, None);
         }
+    }
+
+    pub fn project_changed(&self, project: &Path, paths: Option<&[String]>) {
+        let root = real(project);
+        let matched: Vec<PathBuf> = {
+            let state = self.state.locked();
+            if state.files.is_empty() {
+                return;
+            }
+            match paths {
+                Some(paths) => paths
+                    .iter()
+                    .map(|rel| root.join(rel))
+                    .filter(|path| state.files.contains_key(path))
+                    .collect(),
+                None => state
+                    .files
+                    .keys()
+                    .filter(|path| path.starts_with(&root))
+                    .cloned()
+                    .collect(),
+            }
+        };
+        if matched.is_empty() {
+            return;
+        }
+        let core = self.core.clone();
+        off_thread(move || {
+            let Some(core) = core.upgrade() else { return };
+            for path in matched {
+                core.collisions().disk_changed(&path);
+            }
+        });
     }
 
     /// An agent's tool call just changed `changes`, relative to `cwd`. A
@@ -554,7 +559,6 @@ impl Collisions {
                 *change = Change::Lines(lines);
             }
         }
-        self.watch_files();
     }
 
     /// Writes `ours`, made from `base`, merged with `theirs`, which the file
@@ -870,7 +874,6 @@ fn forget(state: &mut State, path: &Path) {
     if let Some(file) = state.files.remove(path) {
         let freed: usize = file.versions.iter().map(|version| version.text.len()).sum();
         state.bytes = state.bytes.saturating_sub(freed);
-        state.unfollow.push(path.to_path_buf());
     }
     let mut freed = 0;
     state.seen.retain(|(_, seen), copy| {
@@ -1084,7 +1087,6 @@ pub fn settle(core: &Arc<Core>) {
     let notes = std::mem::take(&mut state.notes);
     let publish = std::mem::take(&mut state.publish) || flushed;
     drop(state);
-    collisions.watch_files();
     if let Some(next) = next {
         collisions.wake.at(next);
     }
@@ -1121,7 +1123,7 @@ fn warn(
     now: u64,
 ) {
     let (path, writer, owner) = key;
-    let name = |id: &str| core.names().name_or_id(id);
+    let name = |id: &str| crate::server::names::at_name_now(core, id);
     let file = shown(path, &overlap.project);
     let lines = spoken(&overlap.lines);
     let owner_name = name(owner);
@@ -1385,9 +1387,9 @@ impl Collisions {
 
     /// The chat agents in `project` that were running a shell command at
     /// `at`, ended one up to `grace` before, or were heard to begin one up to
-    /// `late` after, in the checkout holding `place` or having read, written or
-    /// named `place` itself, each with the text of those commands. An agent in
-    /// a checkout of its own still edits files kept only in the main checkout.
+    /// `late` after, each with the text of those commands: those in the checkout
+    /// holding `place`, and those whose command reaches into it for a file they
+    /// saw or name, as for files kept only in the main checkout.
     fn commands(
         &self,
         core: &Core,
@@ -1398,7 +1400,7 @@ impl Collisions {
         late: u64,
     ) -> BTreeMap<String, Vec<Arc<str>>> {
         let mut found: BTreeMap<String, Vec<Arc<str>>> = BTreeMap::new();
-        let handled: BTreeSet<String>;
+        let saw: BTreeSet<String>;
         {
             let state = self.state.locked();
             let open = state
@@ -1414,20 +1416,25 @@ impl Collisions {
             for (agent, command) in open.chain(ended) {
                 found.entry(agent.clone()).or_default().extend(command);
             }
-            handled = found
-                .iter()
-                .filter(|(agent, commands)| {
+            saw = found
+                .keys()
+                .filter(|agent| {
                     state
                         .seen
                         .contains_key(&((*agent).clone(), place.to_path_buf()))
-                        || commands.iter().any(|command| names_file(command, place))
                 })
-                .map(|(agent, _)| agent.clone())
+                .cloned()
                 .collect();
         }
-        found.retain(|agent, _| {
+        found.retain(|agent, commands| {
             in_project(core, project, agent)
-                && (handled.contains(agent) || holds(core, place, agent))
+                && core.edits().checkout_of(core, agent).is_none_or(|own| {
+                    place.starts_with(&own)
+                        || commands.iter().any(|command| {
+                            reaches(command, place, &own)
+                                && (saw.contains(agent) || names_file(command, place))
+                        })
+                })
         });
         found
     }
@@ -1481,6 +1488,32 @@ fn command_text(update: &Value) -> Option<Arc<str>> {
         end -= 1;
     }
     Some(Arc::from(text.get(..end).unwrap_or_default()))
+}
+
+/// Whether `command` names the folder that sets `place` apart from the checkout
+/// `own`, from the root or the home folder.
+fn reaches(command: &str, place: &Path, own: &Path) -> bool {
+    let Some(apart) = place
+        .ancestors()
+        .take_while(|folder| !own.starts_with(folder))
+        .last()
+    else {
+        return false;
+    };
+    let home = sikemux_process::paths::home();
+    let below_home = home.and_then(|home| apart.strip_prefix(home).ok());
+    let folder = match below_home {
+        Some(below) => format!("/{}", below.display()),
+        None => apart.display().to_string(),
+    }
+    .replace('\\', "/");
+    let command = command.replace('\\', "/");
+    command.match_indices(&folder).any(|(at, _)| {
+        command
+            .get(at + folder.len()..)
+            .and_then(|tail| tail.chars().next())
+            .is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.')))
+    })
 }
 
 /// Whether `command` names the file at `place`, as a script that writes it does.

@@ -1,14 +1,12 @@
 import SwiftUI
 
 /// A notice as a plain line: its icon, then its words, at the transcript's left with a little room around.
-private struct NoticeLine<Content: View>: View {
+struct NoticeLine<Content: View>: View {
     @ViewBuilder let content: Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) { content }
-            .padding(.vertical, 4)
-            .padding(.leading, 12)
-            .padding(.vertical, 2)
+            .padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
@@ -101,8 +99,8 @@ struct AgentNoticeLine: View {
             WeekLine(week: week)
         } else if let rule = notice.ruleChange {
             RuleLine(line: rule)
-        } else if let page = notice.workerPage {
-            WorkerPageLine(page: page)
+        } else if let card = notice.signIn {
+            SignInNotice(card: card)
         } else if let closed = notice.closedCard {
             ClosedCardLine(closed: closed)
         } else {
@@ -126,28 +124,6 @@ struct AgentNoticeLine: View {
     }
 }
 
-/// A page one of the agent's workers showed: a line naming the worker over the page's card.
-struct WorkerPageLine: View {
-    @Environment(\.palette) private var palette
-    let page: WorkerPage
-
-    var body: some View {
-        let said = CallWords.showedPage(page.name)
-        VStack(alignment: .leading, spacing: 0) {
-            NoticeLine {
-                HStack(spacing: 8) {
-                    IconView(icon: Icons.tabs, size: 12).foregroundStyle(palette.inkDim)
-                    Text(said).font(Theme.ui(12.5)).foregroundStyle(palette.inkDim).lineLimit(1)
-                }
-                .frame(minHeight: 18)
-            }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(said)
-            PageCard(page: PageRef(id: page.id, title: page.title))
-        }
-    }
-}
-
 struct AccountLine: View {
     @Environment(\.palette) private var palette
     let move: AccountMove
@@ -165,6 +141,43 @@ struct AccountLine: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(String(localized: "Moved to \(move.label)") + (why.map { ". \($0)" } ?? ""))
+    }
+}
+
+/// Where the chat went on with another model or agent, handed what it said: one quiet line between rules.
+struct ContextHandoffLine: View {
+    @Environment(\.palette) private var palette
+    let handoff: ContextHandoff
+
+    var body: some View {
+        let rule = Rectangle().fill(palette.border).frame(minWidth: 12, maxWidth: .infinity).frame(height: 1)
+        HStack(spacing: 6) {
+            rule
+            IconView(icon: Icons.swap, size: 12)
+            Text("Context handoff").fixedSize()
+            end(handoff.from)
+            Text("→").fixedSize()
+            end(handoff.to)
+            rule
+        }
+        .font(Theme.ui(12))
+        .foregroundStyle(palette.inkFaint)
+        .frame(minHeight: 18)
+        .padding(.vertical, 6)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(String(localized: "Context handoff: \(name(handoff.from)) → \(name(handoff.to))"))
+    }
+
+    private func name(_ side: HandoffSide) -> String {
+        side.model ?? Catalog.label(side.agent)
+    }
+
+    private func end(_ side: HandoffSide) -> some View {
+        HStack(spacing: 4) {
+            MakerMark(maker: side.maker, provider: side.agent, size: 12)
+            Text(name(side)).lineLimit(1)
+                .foregroundStyle(side.maker.flatMap(Catalog.makerBrand) ?? Catalog.brand(side.agent) ?? palette.inkDim)
+        }
     }
 }
 
@@ -215,28 +228,112 @@ struct ResourceChip: View {
     }
 }
 
-/// A page the agent showed, open in a tab on its desk. The phone has no web view to draw it in, so it names the page
-/// and where it is.
+/// Pages the agent showed, one row each in a shared frame. Tapping opens the artifact viewer
+/// when the host is available.
 struct PageCard: View {
     @Environment(\.palette) private var palette
-    let page: PageRef
+    @Environment(\.hostCore) private var hostCore
+    var core: String?
+    let pages: [PageRef]
+    var subtitle: String?
+
+    private var targetCore: String? {
+        let resolved = core ?? hostCore
+        return resolved.isEmpty ? nil : resolved
+    }
 
     var body: some View {
-        HStack(spacing: 10) {
-            IconView(icon: Icons.tabs, size: 14).foregroundStyle(palette.inkDim)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(page.title).font(Theme.ui(13, .medium)).foregroundStyle(palette.ink).lineLimit(2)
-                    .truncationMode(.tail).fixedSize(horizontal: false, vertical: true)
-                Text("In a tab on the desk").font(Theme.ui(12)).foregroundStyle(palette.inkFaint).lineLimit(1)
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        VStack(spacing: 0) {
+            ForEach(Array(pages.enumerated()), id: \.offset) { at, page in
+                if at > 0 { Rectangle().fill(palette.border).frame(height: 1) }
+                row(page)
             }
         }
+        .clipShape(shape)
+        .background(shape.fill(palette.raised))
+        .overlay(shape.strokeBorder(palette.border, lineWidth: 1))
+        .padding(.vertical, 6)
+    }
+
+    @ViewBuilder
+    private func row(_ page: PageRef) -> some View {
+        let place = subtitle ?? String(localized: "In Artifacts")
+        let title = page.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shownTitle = title.isEmpty ? String(localized: "Artifact") : title
+        let rowBody = HStack(spacing: 10) {
+            PageCardThumbnail(core: targetCore, pageId: page.id)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(shownTitle).font(Theme.ui(14, .medium)).foregroundStyle(palette.ink).lineLimit(2)
+                    .truncationMode(.tail).fixedSize(horizontal: false, vertical: true)
+                Text(place).font(Theme.ui(12)).foregroundStyle(palette.inkFaint).lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            Spacer(minLength: 4)
+            if targetCore != nil {
+                IconView(icon: Icons.chevron, size: 12).foregroundStyle(palette.rest)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 8)
         .padding(.horizontal, 10)
-        .background(RoundedRectangle(cornerRadius: 8).fill(palette.raised))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.border, lineWidth: 1))
-        .padding(.vertical, 6)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Page \(page.title), in a tab on the desk")
+        .contentShape(Rectangle())
+
+        if let targetCore {
+            Button {
+                Haptics.tap()
+                Router.shared.push(.artifact(core: targetCore, id: page.id, title: shownTitle))
+            } label: {
+                rowBody
+            }
+            .buttonStyle(ActiveFill(radius: 0))
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Artifact \(shownTitle), \(place)")
+            .accessibilityAddTraits(.isButton)
+        } else {
+            rowBody
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Artifact \(shownTitle), \(place)")
+        }
+    }
+}
+
+private struct PageCardThumbnail: View {
+    @Environment(\.palette) private var palette
+    let core: String?
+    let pageId: String
+    @State private var image: UIImage?
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        ZStack {
+            palette.sunken
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: 96, height: 54, alignment: .top)
+                    .clipped()
+            } else {
+                IconView(icon: Icons.presentation, size: 18).foregroundStyle(palette.inkDim)
+            }
+        }
+        .frame(width: 96, height: 54)
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(palette.border, lineWidth: 1))
+        .task(id: "\(core ?? "")|\(pageId)") {
+            guard let core, !core.isEmpty else {
+                image = nil
+                return
+            }
+            let store = HostArtifacts.of(core)
+            if let cached = store.cachedPicture(pageId) {
+                image = cached
+                return
+            }
+            image = nil
+            image = await store.picture(pageId)
+        }
     }
 }
 
@@ -407,7 +504,7 @@ struct SubagentRow: View {
     }
 
     static func cost(_ subagent: SubagentCard) -> String? {
-        var pieces: [String] = []
+        var pieces: [String] = subagent.model.map { [modelName($0)] } ?? []
         if let tokens = subagent.tokens, tokens > 0 {
             pieces.append(String(localized: "\(Format.tokens(tokens)) tokens"))
         }
@@ -462,33 +559,6 @@ private struct SubagentEnd: View {
     }
 }
 
-/// Where a chat with a worktree of its own runs, above its first message: its branch, then its folder more quietly.
-struct WorktreeLine: View {
-    @Environment(\.palette) private var palette
-    let worktree: AgentWorktree
-
-    var body: some View {
-        HStack(spacing: 10) {
-            IconView(icon: Icons.git, size: 14)
-                .foregroundStyle(palette.accent)
-                .frame(width: 30, height: 30)
-                .background(RoundedRectangle(cornerRadius: 7).fill(palette.accent.opacity(0.16)))
-            VStack(alignment: .leading, spacing: 2) {
-                Text(
-                    "Working in a worktree on \(Text(worktree.branch).font(Theme.mono(12)).foregroundStyle(palette.ink))"
-                )
-                .font(Theme.ui(12)).foregroundStyle(palette.tertiary).lineLimit(1)
-                Text(worktree.path).font(Theme.mono(11.5)).foregroundStyle(palette.inkFaint).lineLimit(1)
-                    .truncationMode(.head)
-            }
-        }
-        .padding(.top, 12)
-        .padding(.bottom, 4)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Working in a worktree on \(worktree.branch), at \(worktree.path)")
-    }
-}
-
 /// A trigger that came due, folded to a line with its name, which opens onto its prompt in a bubble at the left and the
 /// webhook request that fired it.
 struct FiredTrigger: View {
@@ -503,62 +573,77 @@ struct FiredTrigger: View {
         let shown = context.folds.isOpen("\(id)/fired", false)
         let open = context.folds.isOpen("\(id)/request", false)
         VStack(alignment: .leading, spacing: 0) {
-            From(at: at, bubbled: shown) {
-                Button {
+            Button {
+                Haptics.select()
+                withAnimation(.easeOut(duration: 0.16)) {
                     context.folds.set("\(id)/fired", !shown)
-                } label: {
-                    HStack(spacing: 6) {
-                        IconView(icon: Icons.chevron, size: 10).foregroundStyle(palette.inkFaint).rotationEffect(
-                            .degrees(shown ? 90 : 0))
-                        IconView(icon: Icons.timer, size: 13).foregroundStyle(palette.cmd)
-                        Text(fired.title).font(Theme.ui(12.5, .semibold)).foregroundStyle(palette.ink).lineLimit(1)
-                    }
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(fired.title)
-                .accessibilityValue(shown ? "expanded" : "collapsed")
-            } content: {
-                Text(fired.prompt).sentWords(palette).textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
+            } label: {
+                HStack(spacing: 6) {
+                    IconView(icon: Icons.chevron, size: 10).foregroundStyle(palette.inkFaint).rotationEffect(
+                        .degrees(shown ? 90 : 0))
+                    IconView(icon: Icons.timer, size: 13).foregroundStyle(palette.cmd)
+                    Text(fired.title).font(Theme.ui(12.5, .semibold)).foregroundStyle(palette.ink).lineLimit(1)
+                    Spacer(minLength: 0)
+                    if let at {
+                        Text(ChatWords.clock(at)).font(Theme.ui(11.5)).monospacedDigit()
+                            .foregroundStyle(palette.inkFaint)
+                    }
+                }
+                .frame(minHeight: 24)
+                .contentShape(Rectangle())
             }
-            if shown, let request = fired.request {
-                Button {
-                    context.folds.set("\(id)/request", !open)
-                } label: {
-                    HStack(spacing: 6) {
-                        IconView(icon: Icons.chevron, size: 10).foregroundStyle(palette.inkFaint).rotationEffect(
-                            .degrees(open ? 90 : 0))
-                        Text(Self.summary(request)).font(Theme.mono(11)).foregroundStyle(palette.inkFaint).lineLimit(1)
-                    }
-                    .padding(.vertical, 4).padding(.horizontal, 8)
-                }
-                .buttonStyle(.plain)
-                .padding(.top, 6)
-                .accessibilityLabel("The request that fired it: \(Self.summary(request))")
-                if open {
-                    VStack(alignment: .leading, spacing: 8) {
-                        VStack(alignment: .leading, spacing: 0) {
-                            ForEach(request.headers, id: \.name) { header in
-                                Text("\(Text(header.name).foregroundStyle(palette.inkFaint)) \(header.value)")
-                                    .font(Theme.mono(11)).foregroundStyle(palette.ink).textSelection(.enabled)
+            .buttonStyle(.plain)
+            .accessibilityLabel(fired.title)
+            .accessibilityValue(shown ? "expanded" : "collapsed")
+            if shown {
+                LetterFrame {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(fired.prompt).sentWords(palette).textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let request = fired.request {
+                            Button {
+                                context.folds.set("\(id)/request", !open)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    IconView(icon: Icons.chevron, size: 10).foregroundStyle(palette.inkFaint)
+                                        .rotationEffect(.degrees(open ? 90 : 0))
+                                    Text(Self.summary(request)).font(Theme.mono(11)).foregroundStyle(palette.inkFaint)
+                                        .lineLimit(1)
+                                }
+                                .padding(.vertical, 4)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("The request that fired it: \(Self.summary(request))")
+                            if open {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    VStack(alignment: .leading, spacing: 0) {
+                                        ForEach(request.headers, id: \.name) { header in
+                                            Text(
+                                                "\(Text(header.name).foregroundStyle(palette.inkFaint)) \(header.value)"
+                                            )
+                                            .font(Theme.mono(11)).foregroundStyle(palette.ink)
+                                            .textSelection(.enabled)
+                                        }
+                                    }
+                                    if let tree = request.bodyTree {
+                                        LongText(
+                                            id: "\(id)/request/body", text: request.body, md: tree, live: false,
+                                            style: .prose(palette))
+                                    }
+                                }
+                                .padding(10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(RoundedRectangle(cornerRadius: 8).fill(palette.raised))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8).strokeBorder(
+                                        palette.border, lineWidth: 1 / scale)
+                                )
                             }
                         }
-                        if let tree = request.bodyTree {
-                            LongText(
-                                id: "\(id)/request/body", text: request.body, md: tree, live: false,
-                                style: .prose(palette))
-                        }
                     }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(palette.raised))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8).strokeBorder(
-                            palette.border, lineWidth: 1 / scale)
-                    )
-                    .padding(.top, 4)
                 }
+                .padding(.top, 4)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

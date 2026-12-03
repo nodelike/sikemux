@@ -14,8 +14,9 @@ use sikemux_process::vars;
 use sikemux_view::changed::Topic;
 use sikemux_view::host_stats::HostEventKind;
 
+use super::removal::{self, Reopening};
 use super::{
-    add_again, base_branch, branch_exists, branch_for, copy_included, cut, inside, warm,
+    add_again, base_branch, branch_exists, branch_for, copy_included, cut, inside, left, warm,
     worktrees_folder, AgentWorktree,
 };
 use crate::git::{main_checkout, Git};
@@ -47,7 +48,6 @@ pub fn cut_for(
     let base = base_branch(&repo).ok();
     let (branch, path) = cut(&repo, branch, &start_sha)?;
     copy_included(&main, &path);
-    warm::seed_in_background(&main, &path);
     let inside = if cwd.starts_with(&repo) {
         inside(cwd, &repo)
     } else {
@@ -65,6 +65,12 @@ pub fn cut_for(
         },
         path.join(inside),
     ))
+}
+
+/// Starts filling `tree` with the build output and packages cloned from its repository. Done once
+/// the agent owns the tree: a cut that is removed again would otherwise race the cloning.
+pub fn warm_up(tree: &AgentWorktree) {
+    warm::seed_in_background(&tree.repo, &tree.path);
 }
 
 /// A worktree cut for an agent that has not started yet, removed again if
@@ -121,6 +127,12 @@ pub fn resumed_in(cwd: &Path, branch: Option<&str>) -> Result<ResumedIn, String>
         worktree: Some(worktree),
         made_again: true,
     })
+}
+
+/// Keeps the folder of an agent about to be woken from removal until this is dropped.
+pub async fn waking(core: &Arc<Core>, agent_id: &str) -> CoreResult<Reopening> {
+    let agent = core.workspaces().agent_or_gone(agent_id)?;
+    Ok(removal::reopening(core, &agent.cwd).await)
 }
 
 /// Makes again the worktree a stored agent ran in when it was cleaned away, so it wakes on its
@@ -191,6 +203,7 @@ fn make_again(cwd: &Path, branch: Option<&str>) -> Result<AgentWorktree, String>
         }
     };
     add_again(&repo, &path, &branch, &start)?;
+    left::take_up(&path)?;
     Ok(AgentWorktree {
         repo,
         path,
@@ -221,7 +234,7 @@ fn lost_worktree(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
 }
 
 /// The local branch whose worktree folder is named `folder`, as [`super::cut`] names them.
-fn branch_for_folder(repo: &Path, folder: &str) -> Option<String> {
+pub(super) fn branch_for_folder(repo: &Path, folder: &str) -> Option<String> {
     Git::quick(repo)
         .trimmed(&["for-each-ref", "--format=%(refname:short)", "refs/heads"])
         .ok()?
@@ -231,13 +244,19 @@ fn branch_for_folder(repo: &Path, folder: &str) -> Option<String> {
 }
 
 fn read_back(cwd: &Path) -> Option<AgentWorktree> {
+    linked_at(cwd).filter(|tree| tree.path.starts_with(worktrees_folder(&tree.repo)))
+}
+
+/// The linked worktree `cwd` lies in, whoever made it. The main checkout's current branch stands
+/// in as its base.
+pub fn linked_at(cwd: &Path) -> Option<AgentWorktree> {
     let path = PathBuf::from(
         Git::quick(cwd)
             .trimmed(&["rev-parse", "--path-format=absolute", "--show-toplevel"])
             .ok()?,
     );
     let main = main_checkout(&path)?;
-    if !path.starts_with(worktrees_folder(&main)) {
+    if path == main {
         return None;
     }
     let branch = Git::quick(&path)
@@ -279,6 +298,7 @@ pub async fn for_agent(
     let branch = branch_for(&params.message);
     let (mut worktree, tree_cwd) = blocking(move || Ok(cut_for(&checkout, &cwd, &branch)?)).await?;
     checkout::claim(core, &mut worktree);
+    warm_up(&worktree);
     let project = core
         .workspaces()
         .view()
@@ -413,14 +433,11 @@ fn linked(path: &Path) -> bool {
         .is_some_and(|gitdir| gitdir.is_dir())
 }
 
-/// The integration checkout's folder in the repository's worktrees folder.
 const INTEGRATION: &str = ".integration";
-/// The gates checkout's folder beside it.
 const GATES: &str = ".gates";
-/// The merge queue's checkout's folder beside them.
 const MERGE_QUEUE: &str = ".merge-queue";
-/// The reservoir checkout's folder beside them.
 const RESERVOIR: &str = ".reservoir";
+pub(super) const INTERNAL_CHECKOUTS: [&str; 4] = [INTEGRATION, GATES, MERGE_QUEUE, RESERVOIR];
 
 /// Runs `project`'s `worktree.onCreate` commands in the new checkout at `cwd`
 /// once the person trusts its `sikemux.json`, asked on behalf of `agent_id`
@@ -598,7 +615,7 @@ pub fn shell(
     };
     let mut printed = output.stdout;
     printed.extend(output.stderr);
-    if let Ok(mut file) = std::fs::File::create(log) {
+    if let Ok(mut file) = sikemux_process::files::create_private(log) {
         let _ = std::io::Write::write_all(&mut file, &printed);
     }
     match output.status.success() {

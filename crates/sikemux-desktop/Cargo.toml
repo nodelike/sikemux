@@ -1,0 +1,31 @@
+[package]
+name = "sikemux-desktop"
+version.workspace = true
+edition = "2021"
+publish = false
+description = "Cross-platform desktop automation engine and desktop_drive Code Mode over the on-demand sikemux-desktop helper"
+
+[dependencies]
+base64.workspace = true
+hex = "0.4"
+rquickjs = { version = "0.14", default-features = false, features = ["std", "futures", "disable-assertions"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"
+sikemux-base = { path = "../sikemux-base" }
+sikemux-process = { path = "../sikemux-process" }
+tokio = { version = "1", features = ["rt", "sync", "time", "io-util", "macros"] }
+
+[build-dependencies]
+hex = "0.4"
+sha2 = "0.11"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+workspace-hack = { version = "0.1", path = "../workspace-hack" }
+
+[lints]
+workspace = true

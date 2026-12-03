@@ -28,12 +28,19 @@ struct ConfigSheet: View {
     /// The models new chats of the agent started on lately, newest first.
     var recent: [RecentModel] = []
     @State private var query = ""
+    @State private var searchFocused = false
     /// The older releases of the agent's models show, which start folded away.
     @State private var older = false
 
     var body: some View {
         let name = Catalog.label(provider, core: core)
         let typed = query.trimmingCharacters(in: .whitespaces).lowercased()
+        let searching = !typed.isEmpty || searchFocused
+        let hasUsage = !searching && usage != nil
+        let hasEffort = !searching && effort.map { !$0.choices.isEmpty } ?? false
+        let hasSpeed = !searching && speed.map { $0.choices.count > 1 } ?? false
+        let hasFooter = hasUsage || hasEffort || hasSpeed
+        let hasBody = model != nil || (typed.isEmpty && expiredCache != nil)
         VStack(alignment: .leading, spacing: 0) {
             if agents.count > 1 {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -75,106 +82,92 @@ struct ConfigSheet: View {
                         ? signedOut : failed ?? String(localized: "Couldn't ask \(name) for its models.")
                 )
                 .font(Theme.ui(13)).lineSpacing(3).foregroundStyle(palette.secondary)
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 4).padding(.bottom, 12)
             }
-            if let model {
+            if model != nil {
                 Field(
                     placeholder: String(localized: "Search \(name)'s models…"), text: $query, icon: Icons.search,
-                    font: Theme.ui(15))
-                let heading = Catalog.entry(provider, core: core)?.maker ?? name
-                let routed = routes.map { ($0, Self.matching($0, typed: typed)) }.filter { !$0.1.isEmpty }
-                if typed.isEmpty { recentModels(model) }
-                models(model, typed: typed, heading: heading, others: !routed.isEmpty)
-                ForEach(routed, id: \.0.id) { route, shown in
-                    section(route, shown: shown)
-                }
+                    font: Theme.ui(15), onFocusChange: { searchFocused = $0 })
             }
-            if typed.isEmpty {
-                if let effort, !effort.choices.isEmpty {
-                    HStack(spacing: 6) {
-                        IconView(icon: Icons.gauge, size: 13)
-                        Text("Effort")
-                        Spacer(minLength: 8)
-                        if let model = Composer.label(model) {
-                            Text(model).font(Theme.ui(12)).lineLimit(1)
-                        }
-                    }
-                    .font(Theme.label)
-                    .foregroundStyle(palette.tertiary)
-                    .padding(.top, 14)
-                    .padding(.bottom, 8)
-                    .padding(.horizontal, 6)
-                    EffortSteps(effort: effort) { onPick(effort, $0) }
-                }
-                if let speed, speed.choices.count > 1 {
-                    HStack {
-                        Text("Speed").font(Theme.label).foregroundStyle(palette.tertiary)
-                        Spacer(minLength: 12)
-                        Track(
-                            options: speed.choices.map { Track.Option(value: $0.value, label: $0.label) },
-                            value: Binding(get: { speed.current }, set: { onPick(speed, $0) })
-                        )
-                        .frame(maxWidth: 200)
-                    }
-                    .padding(.top, 14)
-                    .padding(.leading, 6)
-                }
-                if let usage {
-                    let share = ContextFill.share(usage)
+            if hasBody {
+                SheetScrollBody {
                     VStack(alignment: .leading, spacing: 0) {
-                        HStack {
-                            (usage.compactAt == nil ? Text("Context") : Text("Until compaction")).font(Theme.label)
-                                .foregroundStyle(palette.tertiary)
-                            Spacer()
-                            Text(
-                                "\(Int((share * 100).rounded()))% · \(Format.tokens(usage.used)) of \(Format.tokens(ContextFill.limit(usage)))"
-                            )
-                            .font(Theme.mono(12))
-                            .foregroundStyle(palette.tertiary)
-                        }
-                        GeometryReader { proxy in
-                            ZStack(alignment: .leading) {
-                                Capsule().fill(palette.border)
-                                Capsule().fill(ContextFill.color(usage, provider: provider, palette: palette))
-                                    .frame(width: proxy.size.width * share)
+                        if let model {
+                            let heading = Catalog.entry(provider, core: core)?.maker ?? name
+                            let routed = routes.map { ($0, Self.matching($0, typed: typed)) }.filter { !$0.1.isEmpty }
+                            if typed.isEmpty { recentModels(model) }
+                            models(model, typed: typed, heading: heading, others: !routed.isEmpty)
+                            ForEach(routed, id: \.0.id) { route, shown in
+                                section(route, shown: shown)
                             }
                         }
-                        .frame(height: 4)
-                        .padding(.top, 8)
-                        if usage.compactAt != nil {
-                            Text("Model window \(Format.tokens(usage.size))")
-                                .font(Theme.ui(12.5)).foregroundStyle(palette.inkDim).padding(.top, 8)
-                        }
-                        if let cost = usage.cost {
-                            Text("Session cost \(ContextFill.money(cost))").font(Theme.ui(12.5)).foregroundStyle(
-                                palette.tertiary
-                            ).padding(.top, 8)
+                        if typed.isEmpty, let expiredCache {
+                            VStack(alignment: .leading, spacing: 0) {
+                                let ago = Format.ago(Format.date(millis: expiredCache.at))
+                                Text(
+                                    "Cache expired \(ago) · your next message re-reads all \(Format.tokens(expiredCache.tokens)) tokens"
+                                )
+                                .font(Theme.ui(12.5)).foregroundStyle(palette.secondary)
+                                HStack(spacing: 12) {
+                                    Text("Summarise the chat before your next message")
+                                        .font(Theme.ui(15, .medium))
+                                        .foregroundStyle(palette.ink)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    Toggle(
+                                        "Summarise the chat before your next message",
+                                        isOn: Binding(get: { expiredCache.summarise }, set: { onSummarise($0) })
+                                    )
+                                    .labelsHidden()
+                                    .toggleStyle(AuraSwitchStyle())
+                                }
+                                .frame(minHeight: 48)
+                                .padding(.top, 8)
+                            }
+                            .padding(.top, 16)
+                            .overlay(alignment: .top) { palette.border.frame(height: 1 / scale) }
+                            .padding(.top, 18)
+                            .padding(.horizontal, 4)
                         }
                     }
-                    .padding(.top, 20)
-                    .padding(.horizontal, 4)
+                    .padding(.bottom, hasFooter ? 10 : 0)
                 }
-                if let expiredCache {
-                    VStack(alignment: .leading, spacing: 0) {
-                        let ago = Format.ago(Format.date(millis: expiredCache.at))
-                        Text(
-                            "Cache expired \(ago) · your next message re-reads all \(Format.tokens(expiredCache.tokens)) tokens"
-                        )
-                        .font(Theme.ui(12.5)).foregroundStyle(palette.secondary)
-                        Toggle(
-                            isOn: Binding(get: { expiredCache.summarise }, set: { onSummarise($0) })
-                        ) {
-                            Text("Summarise the chat before your next message")
-                                .font(Theme.ui(15, .medium)).foregroundStyle(palette.ink)
-                        }
-                        .tint(palette.accent)
-                        .frame(minHeight: 48)
-                        .padding(.top, 8)
+            }
+            if hasFooter {
+                VStack(alignment: .leading, spacing: 0) {
+                    if hasBody { palette.border.frame(height: 1 / scale) }
+                    if let usage, hasUsage {
+                        UsageSection(usage: usage, provider: provider)
                     }
-                    .padding(.top, 16)
-                    .overlay(alignment: .top) { palette.border.frame(height: 1 / scale) }
-                    .padding(.top, 18)
-                    .padding(.horizontal, 4)
+                    if let effort, hasEffort {
+                        HStack(spacing: 6) {
+                            IconView(icon: Icons.gauge, size: 13)
+                            Text("Effort")
+                            Spacer(minLength: 8)
+                            if let model = Composer.label(model) {
+                                Text(model).font(Theme.ui(12)).lineLimit(1)
+                            }
+                        }
+                        .font(Theme.label)
+                        .foregroundStyle(palette.tertiary)
+                        .padding(.top, 14)
+                        .padding(.bottom, 8)
+                        .padding(.horizontal, 6)
+                        EffortSteps(effort: effort) { onPick(effort, $0) }
+                    }
+                    if let speed, hasSpeed {
+                        HStack {
+                            Text("Speed").font(Theme.label).foregroundStyle(palette.tertiary)
+                            Spacer(minLength: 12)
+                            Track(
+                                options: speed.choices.map { Track.Option(value: $0.value, label: $0.label) },
+                                value: Binding(get: { speed.current }, set: { onPick(speed, $0) })
+                            )
+                            .frame(maxWidth: 200)
+                        }
+                        .padding(.top, 14)
+                        .padding(.leading, 6)
+                    }
                 }
             }
         }
@@ -251,7 +244,7 @@ struct ConfigSheet: View {
             onPick(model, choice.value)
         } label: {
             HStack(spacing: 11) {
-                AgentMark(provider: provider, size: 17)
+                MakerMark(maker: choice.maker, provider: provider, size: 17)
                 Text(choice.label)
                     .font(Theme.ui(15))
                     .foregroundStyle(on ? palette.ink : palette.secondary)
@@ -347,6 +340,59 @@ struct RoutePick: Equatable {
     let model: String
 }
 
+/// How full the chat's context window is, pinned above the effort picker in the sticky footer.
+private struct UsageSection: View {
+    @Environment(\.palette) private var palette
+    let usage: ContextUsage
+    let provider: String
+
+    var body: some View {
+        let share = ContextFill.share(usage)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                (usage.compactAt == nil ? Text("Context") : Text("Until compaction"))
+                    .font(Theme.label)
+                    .foregroundStyle(palette.tertiary)
+                Spacer()
+                Text(
+                    "\(Int((share * 100).rounded()))% · \(Format.tokens(usage.used)) of \(Format.tokens(ContextFill.limit(usage)))"
+                )
+                .font(Theme.mono(12))
+                .foregroundStyle(palette.tertiary)
+            }
+            GeometryReader { proxy in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(palette.border)
+                    Capsule().fill(ContextFill.color(usage, provider: provider, palette: palette))
+                        .frame(width: proxy.size.width * share)
+                }
+            }
+            .frame(height: 4)
+            .padding(.top, 6)
+            if usage.compactAt != nil || usage.cost != nil {
+                HStack(spacing: 8) {
+                    if usage.compactAt != nil {
+                        Text("Model window \(Format.tokens(usage.size))")
+                            .font(Theme.ui(12))
+                            .foregroundStyle(palette.inkDim)
+                    }
+                    if usage.compactAt != nil && usage.cost != nil {
+                        Spacer(minLength: 8)
+                    }
+                    if let cost = usage.cost {
+                        Text("Session cost \(ContextFill.money(cost))")
+                            .font(Theme.ui(12))
+                            .foregroundStyle(palette.tertiary)
+                    }
+                }
+                .padding(.top, 6)
+            }
+        }
+        .padding(.top, 12)
+        .padding(.horizontal, 6)
+    }
+}
+
 /// The efforts a model thinks at, side by side, each led by the Mac's strength bars.
 private struct EffortSteps: View {
     @Environment(\.palette) private var palette
@@ -415,35 +461,39 @@ struct RecentSheet: View {
     private static let shown = 20
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 0) {
             Text("Sent in this chat")
                 .font(Theme.label)
                 .foregroundStyle(palette.tertiary)
                 .padding(.bottom, 8)
                 .padding(.horizontal, 6)
-            ForEach(Array(prompts.reversed().prefix(Self.shown).enumerated()), id: \.offset) { _, prompt in
-                Button {
-                    onPick(prompt)
-                } label: {
-                    HStack(alignment: .top, spacing: 12) {
-                        IconView(icon: Icons.clock, size: 15).foregroundStyle(palette.inkFaint).padding(.top, 2)
-                        Text(prompt)
-                            .font(Theme.ui(14.5))
-                            .lineSpacing(20 - 14.5 * 1.2)
-                            .foregroundStyle(palette.secondary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+            SheetScrollBody {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(Array(prompts.reversed().prefix(Self.shown).enumerated()), id: \.offset) { _, prompt in
+                        Button {
+                            onPick(prompt)
+                        } label: {
+                            HStack(alignment: .top, spacing: 12) {
+                                IconView(icon: Icons.clock, size: 15).foregroundStyle(palette.inkFaint).padding(.top, 2)
+                                Text(prompt)
+                                    .font(Theme.ui(14.5))
+                                    .lineSpacing(20 - 14.5 * 1.2)
+                                    .foregroundStyle(palette.secondary)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .padding(.vertical, 11)
+                            .padding(.horizontal, 8)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(ActiveFill(radius: 9))
+                        .accessibilityHint("Puts it in the composer")
                     }
-                    .padding(.vertical, 11)
-                    .padding(.horizontal, 8)
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(ActiveFill(radius: 9))
-                .accessibilityHint("Puts it in the composer")
+                .padding(.bottom, 4)
             }
         }
-        .padding(.bottom, 4)
     }
 
     /// What the person sent in this chat, oldest first, with a message repeated back to back kept once.

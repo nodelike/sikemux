@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::base::{ScrollbarMode, ScrollbarThumbStyle};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::Scrollbar;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::Role;
 use gpui_kit::{
@@ -41,10 +42,6 @@ use crate::ui;
 use crate::ui::path::{this_home, tilde};
 use crate::workbench::Workbench;
 
-const TERMINAL_HEIGHT: f32 = 190.;
-const TERMINAL_HEIGHT_COMPACT: f32 = 104.;
-/// How often to look again for a starting terminal that can take the keys.
-const TERMINAL_WAIT: Duration = Duration::from_millis(50);
 const COMPACT_HEIGHT: f32 = 700.;
 const COMPACT_WIDTH: f32 = 1100.;
 const ROW_HEIGHT: f32 = 46.;
@@ -98,6 +95,7 @@ const DOTS_WIDTH: f32 = 60.;
 /// A character's average width, as a share of the text's size.
 const SAID_CHAR: f32 = 0.5;
 const MONO_CHAR: f32 = 0.6;
+const PRIVACY_LINE: f32 = 1.4;
 const BACK_LINE: f32 = 1.2;
 /// The most of a row a project's name takes before its path.
 const NAME_SHARE: f32 = 0.62;
@@ -134,9 +132,8 @@ enum Stop {
     Field,
     Browse,
     Back,
-    Terminal,
-    SheetClose,
     Recheck,
+    Share,
 }
 
 struct Candidate {
@@ -196,8 +193,6 @@ pub struct Welcome {
     /// The agent the person picked when they moved on to projects, which the first chat opens on.
     chosen: Option<String>,
     opening: bool,
-    /// The terminal of a command just started takes the keys once it has been drawn.
-    terminal_due: bool,
     /// A command was running as the last frame drew, so its ending can take the keys back.
     was_busy: bool,
     scan_failed: bool,
@@ -233,7 +228,6 @@ impl Welcome {
             agent: None,
             chosen: None,
             opening: false,
-            terminal_due: false,
             was_busy: false,
             scan_failed: false,
             filter: String::new(),
@@ -355,10 +349,17 @@ fn opening_is_up(bench: &Workbench) -> bool {
     welcome_in(bench).is_some_and(|welcome| matches!(welcome.beat, Beat::Resolving(_)))
 }
 
+/// Whether `text` looks like a filesystem path rather than a folder name filter.
+fn looks_like_path(text: &str) -> bool {
+    text.starts_with(['/', '\\', '~', '.'])
+        || Path::new(text).is_absolute()
+        || matches!(text.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
+}
+
 /// Which rows the field leaves showing. A path being typed narrows nothing.
 fn visible_rows(welcome: &Welcome) -> Vec<usize> {
     let filter = welcome.filter.trim().to_lowercase();
-    let is_path = filter.starts_with(['/', '~', '.']);
+    let is_path = looks_like_path(&filter);
     (welcome.rows.iter().enumerate())
         .filter(|(_, row)| {
             filter.is_empty()
@@ -375,8 +376,8 @@ pub fn take_keys(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Wo
     if welcome_in(bench).is_none() {
         return;
     }
-    let terminal = setup::terminal_focus(bench);
     let busy = bench.agent_setup.busy();
+    let shown = bench.agent_setup.shown();
     let tile = welcome_in(bench).and_then(|welcome| pill_row(bench, welcome));
     let Some(welcome) = welcome_of(bench) else {
         return;
@@ -426,26 +427,9 @@ pub fn take_keys(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Wo
     let finished = std::mem::replace(&mut welcome.was_busy, busy) && !busy;
     if finished && welcome.stage == Stage::Agents {
         welcome.at = tile.map(Stop::Row);
-        welcome.terminal_due = false;
         welcome.root.focus(window, cx);
-    } else if welcome.terminal_due {
-        match terminal {
-            Some(terminal) => {
-                welcome.terminal_due = false;
-                welcome.at = Some(Stop::Terminal);
-                terminal.focus(window, cx);
-                return;
-            }
-            None if busy => cx
-                .spawn(async move |bench, cx| {
-                    cx.background_executor().timer(TERMINAL_WAIT).await;
-                    let _ = bench.update(cx, |bench, cx| redraw(bench, cx));
-                })
-                .detach(),
-            None => welcome.terminal_due = false,
-        }
     }
-    if !welcome.root.contains_focused(window, cx) {
+    if !shown && !welcome.root.contains_focused(window, cx) {
         welcome.root.focus(window, cx);
     }
     take_shortcut(bench, window, cx);
@@ -605,21 +589,16 @@ fn start_agent(bench: &Workbench) -> Option<&Found> {
 
 fn stops(bench: &Workbench, welcome: &Welcome) -> Vec<Stop> {
     match welcome.stage {
-        Stage::Agents => {
-            let progress = &bench.agent_setup;
-            let sheet = (progress.shown().then_some(Stop::Terminal).into_iter())
-                .chain(progress.shown().then_some(Stop::SheetClose));
-            (0..listed_agents(bench).len())
-                .map(Stop::Row)
-                .chain(sheet)
-                .chain(recheck_offered(bench).then_some(Stop::Recheck))
-                .chain(anyway_offered(bench).then_some(Stop::Anyway))
-                .collect()
-        }
+        Stage::Agents => (0..listed_agents(bench).len())
+            .map(Stop::Row)
+            .chain(recheck_offered(bench).then_some(Stop::Recheck))
+            .chain(anyway_offered(bench).then_some(Stop::Anyway))
+            .chain([Stop::Share])
+            .collect(),
         Stage::Projects => [Stop::Field, Stop::Browse]
             .into_iter()
             .chain(visible_rows(welcome).into_iter().map(Stop::Row))
-            .chain([Stop::Back])
+            .chain([Stop::Back, Stop::Share])
             .collect(),
     }
 }
@@ -631,7 +610,6 @@ fn go(bench: &mut Workbench, stop: Stop, window: &mut Window, cx: &mut Context<W
     welcome.at = Some(stop);
     match (stop, &welcome.path) {
         (Stop::Field, Some(path)) => path.update(cx, |path, cx| path.focus(window, cx)),
-        (Stop::Terminal, _) => welcome.terminal_due = true,
         _ => welcome.root.focus(window, cx),
     }
     if let Stop::Row(row) = stop {
@@ -653,12 +631,7 @@ fn step(bench: &mut Workbench, forward: bool, window: &mut Window, cx: &mut Cont
     let Some(welcome) = welcome_in(bench) else {
         return;
     };
-    let focused = |focus: Option<FocusHandle>| focus.is_some_and(|focus| focus.is_focused(window));
-    let in_terminal = focused(setup::terminal_focus(bench));
-    let here = match (welcome.stage, welcome.at) {
-        _ if in_terminal => Some(Stop::Terminal),
-        (_, at) => at,
-    };
+    let here = welcome.at;
     let stops = stops(bench, welcome);
     let Some(last) = stops.len().checked_sub(1) else {
         return;
@@ -746,15 +719,6 @@ fn run_step(bench: &mut Workbench, row: usize, cx: &mut Context<Workbench>) {
             welcome.agent = Some(kind);
         }
         setup::run(bench, sheet, cx);
-        hand_terminal_the_keys(bench);
-    }
-}
-
-/// The running command's terminal takes the keys once it has been drawn.
-fn hand_terminal_the_keys(bench: &mut Workbench) {
-    if let Some(welcome) = welcome_of(bench) {
-        welcome.at = Some(Stop::Terminal);
-        welcome.terminal_due = true;
     }
 }
 
@@ -785,6 +749,10 @@ fn primary(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbenc
     }
 }
 
+fn share(bench: &mut Workbench, on: bool) {
+    crate::settings::set(bench, PreferenceChange::ShareUsageData(on));
+}
+
 /// Space does what a row offers; Return presses a button or moves the setup on.
 fn activate(bench: &mut Workbench, space: bool, window: &mut Window, cx: &mut Context<Workbench>) {
     let Some(welcome) = welcome_in(bench) else {
@@ -793,16 +761,9 @@ fn activate(bench: &mut Workbench, space: bool, window: &mut Window, cx: &mut Co
     match (welcome.stage, welcome.at) {
         (_, Some(Stop::Anyway)) => show_stage(bench, Stage::Projects, window, cx),
         (_, Some(Stop::Recheck)) => setup::recheck(bench, cx),
-        (_, Some(Stop::SheetClose)) => {
-            let tile = pill_row(bench, welcome);
-            setup::close(bench, cx);
-            match tile {
-                Some(tile) => go(bench, Stop::Row(tile), window, cx),
-                None => redraw(bench, cx),
-            }
-        }
         (_, Some(Stop::Browse)) => browse(window, cx),
         (_, Some(Stop::Back)) => back(bench, window, cx),
+        (_, Some(Stop::Share)) => share(bench, !bench.preferences().share_usage_data),
         (Stage::Agents, Some(Stop::Row(row))) => {
             let pill = listed_agents(bench)
                 .get(row)
@@ -861,7 +822,12 @@ fn leave(bench: &mut Workbench, cx: &mut Context<Workbench>) {
 
 fn path_problem(typed: &str, resolved: &Resolved) -> Option<String> {
     if !Path::new(&resolved.path).is_absolute() {
-        return Some(t!("Type the whole path, starting with / or ~").to_owned());
+        let hint = if cfg!(windows) {
+            t!("Type the whole path, e.g. C:\\Users\\me\\work")
+        } else {
+            t!("Type the whole path, starting with / or ~")
+        };
+        return Some(hint.to_owned());
     }
     match resolved.kind.as_deref() {
         Some("dir") => None,
@@ -883,7 +849,7 @@ fn add_typed(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbe
     if typed.is_empty() {
         return primary(bench, window, cx);
     }
-    if !typed.starts_with(['/', '~', '.']) {
+    if !looks_like_path(&typed) {
         let first = welcome_in(bench).and_then(|welcome| visible_rows(welcome).first().copied());
         if let Some(at) = first {
             toggle(bench, at, cx);
@@ -1017,7 +983,12 @@ fn finish(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench
                 Target::here(&bench.asks)
                     .call_quietly::<call::FirstRunStep>(Step::SetupFinished { skipped });
             }
+            let unseen = welcome_in(bench)
+                .is_some_and(|welcome| welcome.required && welcome.shortcut == Shortcut::Taken);
             leave(bench, cx);
+            if unseen {
+                tell_what_is_shared(bench, cx);
+            }
             if let Some(agent) = opened {
                 bench.open_here(OpenTab::new(At::project(&project), PaneKind::Agent, agent));
             }
@@ -1027,8 +998,32 @@ fn finish(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench
     .detach();
 }
 
+/// Says what the setup's own row would have, after a setup that finished by itself.
+fn tell_what_is_shared(bench: &mut Workbench, cx: &mut Context<Workbench>) {
+    if !bench.preferences().share_usage_data {
+        return;
+    }
+    let this = cx.weak_entity();
+    let note = crate::toast::acting(
+        t!("Sikemux shares usage and crash reports, and reads plan limits with each agent's own sign-in."),
+        t!("Turn off sharing"),
+        move |_, cx| {
+            let _ = this.update(cx, |bench, _| share(bench, false));
+        },
+    );
+    bench.notify(note, cx);
+}
+
 fn keep_press(_: &MouseDownEvent, _: &mut Window, cx: &mut App) {
     cx.stop_propagation();
+}
+
+fn top_inset() -> f32 {
+    if cfg!(target_os = "windows") {
+        crate::tabs::bar_height() + f32::from(theme::border())
+    } else {
+        0.
+    }
 }
 
 /// What differs between a roomy window and a small one.
@@ -1042,7 +1037,8 @@ struct Room {
 impl Room {
     fn of(window: &Window) -> Self {
         let size = window.viewport_size();
-        let (width, height) = (f32::from(size.width), f32::from(size.height));
+        let width = f32::from(size.width);
+        let height = (f32::from(size.height) - top_inset()).max(0.);
         Self {
             compact: height < COMPACT_HEIGHT || width < COMPACT_WIDTH,
             width,
@@ -1119,11 +1115,25 @@ impl Room {
         self.fit(96., 66.) + warning
     }
 
-    /// The welcome, what it says and the row with the button: always this tall.
+    fn privacy_top(self) -> f32 {
+        self.fit(12., 4.)
+    }
+
+    fn privacy_size(self) -> f32 {
+        self.fit(14., 11.5)
+    }
+
+    fn privacy_height(self) -> f32 {
+        (self.privacy_size() * PRIVACY_LINE * self.fit(2., 4.)).ceil()
+    }
+
+    /// The welcome, what it says, what is sent and the row with the button: always this tall.
     fn words_height(self, git_missing: bool) -> f32 {
         self.title_size() * 2.
             + self.copy_top()
             + self.copy_height(git_missing)
+            + self.privacy_top()
+            + self.privacy_height()
             + self.foot_top()
             + self.primary_height()
     }
@@ -1239,7 +1249,7 @@ fn luminance_fit(colour: Hsla) -> f32 {
     (lum(reference) / lum(colour.to_rgb()).max(0.001)).sqrt()
 }
 /// An agent's mark at the size that reads as `target`, its ink flush with the left of a box.
-fn sized_mark(kind: &str, target: f32) -> (Div, f32, f32) {
+fn sized_mark(kind: &str, target: f32, cx: &App) -> (Div, f32, f32) {
     let [left, top, right, bottom, area] = mark_ink(kind);
     let (ink_width, ink_height) = (right - left, bottom - top);
     let optical = (area * ink_width * ink_height).powf(0.25);
@@ -1257,9 +1267,57 @@ fn sized_mark(kind: &str, target: f32) -> (Div, f32, f32) {
                 .absolute()
                 .left(px(-left * size))
                 .top(px(box_height / 2. - (top + bottom) / 2. * size))
-                .child(ui::mark(kind, size)),
+                .child(ui::mark(kind, size, cx)),
         );
     (slot, box_width, box_height)
+}
+
+/// What Sikemux sends and reads with nobody asking, with the switch for what it sends.
+fn privacy(
+    shares: bool,
+    lit: Option<Stop>,
+    room: Room,
+    this: &Entity<Workbench>,
+    t: &Tokens,
+) -> Div {
+    let this = this.clone();
+    let on = lit == Some(Stop::Share);
+    div()
+        .flex_none()
+        .mt(px(room.privacy_top()))
+        .h(px(room.privacy_height()))
+        .flex()
+        .items_start()
+        .justify_between()
+        .gap(px(room.fit(24., 14.)))
+        .text_size(theme::ui_text(room.privacy_size()))
+        .line_height(relative(PRIVACY_LINE))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_color(t.text_tertiary)
+                .child(
+                    div()
+                        .text_color(if on { t.text_primary } else { t.text_secondary })
+                        .child(t!("Share usage and crash reports")),
+                )
+                .child(t!("Plan limits are read with each agent's own sign-in.")),
+        )
+        .child(
+            div()
+                .flex_none()
+                .on_mouse_down(MouseButton::Left, keep_press)
+                .child(Switch::new("welcome-share").checked(shares).on_change(
+                    move |on: &bool, window, cx| {
+                        let on = *on;
+                        this.update(cx, |bench, cx| {
+                            go(bench, Stop::Share, window, cx);
+                            share(bench, on);
+                        })
+                    },
+                )),
+        )
 }
 
 /// What the poster says and offers under the mark on a step.
@@ -1345,6 +1403,7 @@ fn poster(
     poster: Poster,
     resolved: f32,
     welcome: &Welcome,
+    sharing: Div,
     room: Room,
     this: &Entity<Workbench>,
     cx: &App,
@@ -1455,6 +1514,7 @@ fn poster(
                             copy.child(div().flex().gap(px(room.fit(14., 10.))).children(above))
                         }),
                 )
+                .child(sharing)
                 .child(
                     div()
                         .flex_none()
@@ -1500,7 +1560,7 @@ fn agent_tile(
     let t = Tokens::get(cx).clone();
     let welcome_fade = welcome_in(bench).map_or(1., |welcome| welcome.fade.get());
     let state = tile_state(bench, agent, &t);
-    let brand = theme::brand(&agent.kind);
+    let brand = theme::brand(&agent.kind, cx);
     let busy = bench.agent_setup.busy();
     let (edge, left) = (room.fit(40., 10.), room.fit(44., 14.));
     let (name_size, word_size) = (room.fit(30., 16.), room.fit(17., 13.));
@@ -1510,7 +1570,7 @@ fn agent_tile(
     let target = room
         .fit(46., 28.)
         .min((size.1 - edge * 2. - labels - MARK_TO_NAME) / MARK_BOX);
-    let (slot, slot_width, slot_height) = sized_mark(&agent.kind, target);
+    let (slot, slot_width, slot_height) = sized_mark(&agent.kind, target, cx);
     let widest = (agent.label.chars().count() as f32 * name_size)
         .max(state.word.chars().count() as f32 * word_size)
         * 0.56;
@@ -1662,13 +1722,9 @@ fn agents_grid(
         .map(|(row, _)| row)
         .filter(|_| keyboard);
     let row_count = listed.len().div_ceil(TILES_ACROSS).max(1);
-    let below = match bench.agent_setup.shown() {
-        true => room.pick(TERMINAL_HEIGHT, TERMINAL_HEIGHT_COMPACT),
-        false => 0.,
-    };
     let size = (
         (room.pane_width() - 1.) / TILES_ACROSS as f32,
-        (room.height - below - (row_count - 1) as f32) / row_count as f32,
+        (room.height - (row_count - 1) as f32) / row_count as f32,
     );
     let mut grid = div()
         .flex_1()
@@ -1726,35 +1782,11 @@ fn agents_pane(
     this: &Entity<Workbench>,
     cx: &mut Context<Workbench>,
 ) -> Div {
-    let t = Tokens::get(cx).clone();
-    let grid = agents_grid(bench, welcome, keyboard, room, this, cx);
-    let terminal = setup::terminal_pane(bench, this, cx);
-    let shown = bench.agent_setup.shown();
     div()
         .size_full()
         .flex()
         .flex_col()
-        .child(grid)
-        .when(shown, |pane| {
-            pane.child(
-                div()
-                    .flex_none()
-                    .h(px(room.pick(TERMINAL_HEIGHT, TERMINAL_HEIGHT_COMPACT)))
-                    .border_t(crate::theme::border())
-                    .border_color(t.border)
-                    .bg(t.surface_sunken)
-                    .py(px(room.pick(20., 10.)))
-                    .px(px(room.list_edge()))
-                    .on_mouse_down(MouseButton::Left, keep_press)
-                    .child(
-                        div()
-                            .size_full()
-                            .ml(-theme::SPACE_2)
-                            .mt(-theme::SPACE_2)
-                            .children(terminal),
-                    ),
-            )
-        })
+        .child(agents_grid(bench, welcome, keyboard, room, this, cx))
 }
 
 fn tick(on: bool, t: &Tokens) -> Div {
@@ -2245,7 +2277,6 @@ fn agents_poster(
 ) -> Poster {
     let t = Tokens::get(cx).clone();
     let progress = &bench.agent_setup;
-    let busy = progress.busy();
     let (sentence, command) = agents_say(bench, welcome, keyboard, &t);
     let action = t!("Continue").to_owned();
     let enabled = usable_agents(bench) > 0;
@@ -2261,7 +2292,6 @@ fn agents_poster(
     } else {
         t!("Check again")
     };
-    let close_words = if busy { t!("Cancel") } else { t!("Close") };
     let mut quiet_lengths = Vec::new();
     let mut extras = Vec::new();
     if recheck_offered(bench) {
@@ -2270,18 +2300,6 @@ fn agents_poster(
             "welcome-check",
             check_words.to_owned(),
             Stop::Recheck,
-            lit,
-            room,
-            this,
-            &t,
-        ));
-    }
-    if progress.shown() {
-        quiet_lengths.push(close_words.chars().count());
-        extras.push(quiet(
-            "welcome-sheet-close",
-            close_words.to_owned(),
-            Stop::SheetClose,
             lit,
             room,
             this,
@@ -2396,6 +2414,8 @@ pub fn render(
             projects_pane(welcome, lit, room, this, cx),
         ),
     };
+    let shares = bench.preferences().share_usage_data;
+    let sharing = privacy(shares, lit, room, this, &t);
     let keys = this.clone();
     let next = this.clone();
     let previous = this.clone();
@@ -2420,6 +2440,7 @@ pub fn render(
         .absolute()
         .inset_0()
         .flex()
+        .flex_col()
         .overflow_hidden()
         .bg(t.surface_sunken)
         .occlude()
@@ -2428,14 +2449,34 @@ pub fn render(
         .on_key_down(move |event, window, cx| {
             keys.update(cx, |bench, cx| key_down(bench, event, window, cx))
         })
-        .child(poster(left, resolved, welcome, room, this, cx))
+        .when(cfg!(target_os = "windows"), |el| {
+            el.child(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .h(px(crate::tabs::bar_height()))
+                    .bg(t.surface_sunken)
+                    .window_control_area(WindowControlArea::Drag),
+            )
+        })
         .child(
             div()
                 .flex_1()
-                .min_w_0()
-                .h_full()
-                .opacity(step_fade)
-                .child(pane),
+                .min_h_0()
+                .w_full()
+                .flex()
+                .when(cfg!(target_os = "windows"), |el| {
+                    el.border_t(theme::border()).border_color(t.border)
+                })
+                .child(poster(left, resolved, welcome, sharing, room, this, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .opacity(step_fade)
+                        .child(pane),
+                ),
         )
         .into_any_element()
 }

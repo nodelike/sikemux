@@ -14,7 +14,10 @@ done
 case "${1:-}" in
   fmt) cargo fmt --all -- --check ;;
   hakari) cargo hakari generate --diff ;;
-  clippy) cargo clippy --all-targets --all-features -- -D warnings ;;
+  clippy)
+    cargo clippy --all-targets --all-features -- -D warnings
+    cargo clippy -p sikemux-desktop-helper --all-targets -- -D warnings
+    ;;
   no-plugins) cargo clippy -p sikemux-host --no-default-features --all-targets -- -D warnings ;;
   # CI's tests run as two jobs so each compiles the core once: its unit tests in one, and in the
   # other every remaining target, which between them is `--all-targets --all-features`.

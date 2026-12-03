@@ -58,7 +58,8 @@ DEB_PLUGINS="gstreamer1.0-plugins-base, gstreamer1.0-plugins-good"
 DEB_H264=gstreamer1.0-plugins-ugly
 # Without a CJK font, Chinese, Japanese and Korean text draws as empty boxes.
 DEB_CJK_FONT=fonts-noto-cjk
-RECORDING_PLUGINS=(coreelements app videoconvertscale vpx matroska isomp4)
+# GStreamer 1.22 merged the videoconvert plugin into videoconvertscale.
+RECORDING_PLUGINS=(coreelements app "videoconvert*" vpx matroska isomp4)
 GSTREAMER_SETS=(gstreamer1.0-plugins-base gstreamer1.0-plugins-good)
 GSTREAMER_DIR=/usr/lib/$ARCH-linux-gnu/gstreamer-1.0
 
@@ -86,6 +87,8 @@ fetch() {
 STEP="${BUILD_STEP:-all}"
 [[ "$STEP" == "all" || "$STEP" == "compile" || "$STEP" == "package" ]] || fail "BUILD_STEP must be compile or package"
 build_app() {
+  echo "→ Building the desktop helper"
+  node scripts/build-desktop-helper.mjs
   echo "→ Building the app"
   (cd app && cargo build --release --locked --bin sikemux)
 }
@@ -129,6 +132,7 @@ DESKTOP
 lay_out_shared() {
   local root="$1"
   mkdir -p "$root/usr/share/applications"
+  install -Dm644 "$ROOT/packaging/ThirdPartyNotices.txt" "$root/usr/share/doc/sikemux/ThirdPartyNotices.txt"
   desktop_entry sikemux >"$root/usr/share/applications/$APP_IDENTIFIER.desktop"
   for size in 32 128 256 512; do
     mkdir -p "$root/usr/share/icons/hicolor/${size}x${size}/apps"
@@ -137,14 +141,20 @@ lay_out_shared() {
 }
 
 # The core finds its Pi extension, and the app its core, in the folder their own
-# program is in, so all three sit in one.
+# program is in, so all three sit in one. The thin launcher picks whichever of
+# /usr/local/lib/sikemux/current and /usr/lib/sikemux is newer.
 PACKAGE="$WORK/package"
-mkdir -p "$PACKAGE/usr/lib/sikemux" "$PACKAGE/usr/bin"
+mkdir -p "$PACKAGE/usr/lib/sikemux" "$PACKAGE/usr/bin" "$PACKAGE/usr/lib/systemd/system"
 install -m 755 "$APP" "$PACKAGE/usr/lib/sikemux/sikemux"
 install -m 755 "$CORE" "$PACKAGE/usr/lib/sikemux/sikemux-host"
 install -m 644 "$PI_TOOLS" "$PACKAGE/usr/lib/sikemux/sikemux_pi_tools.ts"
-ln -s ../lib/sikemux/sikemux "$PACKAGE/usr/bin/sikemux"
-ln -s ../lib/sikemux/sikemux-host "$PACKAGE/usr/bin/sikemux-host"
+printf '%s\n' "$VERSION" >"$PACKAGE/usr/lib/sikemux/VERSION"
+chmod 644 "$PACKAGE/usr/lib/sikemux/VERSION"
+install -m 755 "$ROOT/packaging/linux/sikemux-launcher.sh" "$PACKAGE/usr/lib/sikemux/launcher"
+ln -s ../lib/sikemux/launcher "$PACKAGE/usr/bin/sikemux"
+ln -s ../lib/sikemux/launcher "$PACKAGE/usr/bin/sikemux-host"
+install -m 644 "$ROOT/packaging/linux/sikemux-update.socket" "$PACKAGE/usr/lib/systemd/system/sikemux-update.socket"
+install -m 644 "$ROOT/packaging/linux/sikemux-update@.service" "$PACKAGE/usr/lib/systemd/system/sikemux-update@.service"
 lay_out_shared "$PACKAGE"
 
 echo "→ Packing the tarball"
@@ -160,9 +170,6 @@ mkdir -p "$DEB_ROOT/DEBIAN" "$WORK/shlibs/debian"
 touch "$WORK/shlibs/debian/control"
 LINKED="$(cd "$WORK/shlibs" && dpkg-shlibdeps -O "$DEB_ROOT/usr/lib/sikemux/sikemux" "$DEB_ROOT/usr/lib/sikemux/sikemux-host" | sed -n 's/^shlibs:Depends=//p')"
 [[ -n "$LINKED" ]] || fail "dpkg-shlibdeps found no libraries"
-# Ubuntu 24.04 renamed libraries such as libgtk-3-0 to libgtk-3-0t64 and still answers
-# to the old names, which are the only ones older Debian and Ubuntu know.
-LINKED="$(sed -E 's/([a-z0-9.+-]+)t64( |,|$)/\1\2/g' <<<"$LINKED")"
 cat >"$DEB_ROOT/DEBIAN/control" <<CONTROL
 Package: sikemux
 Version: $PACKAGE_VERSION
@@ -212,7 +219,7 @@ mkdir -p "$WORK/gstreamer"
 cp "$GSTREAMER_DIR/libgstcoreelements.so" "$WORK/gstreamer/"
 dpkg -L "${GSTREAMER_SETS[@]}" | grep -x "$GSTREAMER_DIR/libgst[^/]*\.so" | xargs -I{} cp {} "$WORK/gstreamer/"
 for plugin in "${RECORDING_PLUGINS[@]}"; do
-  [[ -f "$WORK/gstreamer/libgst$plugin.so" ]] || fail "GStreamer's $plugin plugin, which recording needs, is not installed"
+  compgen -G "$WORK/gstreamer/libgst$plugin.so" >/dev/null || fail "GStreamer's $plugin plugin, which recording needs, is not installed"
 done
 (
   cd "$TOOLS"

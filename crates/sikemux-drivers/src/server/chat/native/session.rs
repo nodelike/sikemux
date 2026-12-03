@@ -2,9 +2,6 @@
 //! tells the chat what its agent does through a [`Sink`].
 
 use std::collections::HashMap;
-use std::future::Future;
-use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
@@ -151,6 +148,12 @@ pub trait Backend: Sized + Send {
     /// chat's brief goes there rather than with its first message.
     const INSTRUCTIONS: bool = false;
 
+    /// Whether this specific launch accepts system instructions at start.
+    /// Defaults to [`Self::INSTRUCTIONS`]; shared drivers like ACP override per provider.
+    fn supports_instructions(_launch: &ChatLaunch) -> bool {
+        Self::INSTRUCTIONS
+    }
+
     /// The agent takes a new effort while a turn runs, so the person need not stop it first.
     const EFFORT_MID_TURN: bool = false;
 
@@ -202,6 +205,10 @@ pub trait Backend: Sized + Send {
     fn compact(&mut self) -> impl std::future::Future<Output = Result<(), String>> + Send {
         async { Ok(()) }
     }
+
+    /// Asks the agent, between turns and outside the conversation, what the person sends next,
+    /// and shows its answer as the suggestion.
+    fn suggest(&mut self) {}
 
     /// Asks the session between turns what a fresh one would need to know, with no turn in
     /// the chat to show for it, and answers with what it wrote.
@@ -335,6 +342,10 @@ pub trait Told: Send + Sync {
     /// Whether the chat's session gives way to fresh ones, so it may be asked for a handoff note.
     fn rotates(&self) -> bool;
 
+    fn spawned_worker(&self) -> bool {
+        false
+    }
+
     /// The core's own compaction has ended, done or not.
     fn compaction_over(&self);
 
@@ -355,13 +366,13 @@ pub trait Told: Send + Sync {
 
 pub type Telling = dyn Told;
 
-/// What a held shell command's agent is told, once the chat has checked the command.
-pub type ShipHeld = Pin<Box<dyn Future<Output = Option<String>> + Send>>;
-
 /// What the chat does for a driver's [`Sink`].
 pub trait SinkPort: Send + Sync {
     /// Whether the provider has a saved session to load.
     fn has_answered(&self) -> bool;
+
+    /// Whether the chat moved to another account its agent has not opened it on yet.
+    fn account_moved(&self) -> bool;
 
     /// Whether a turn this side prompted is being answered.
     fn running(&self) -> bool;
@@ -418,16 +429,17 @@ pub trait SinkPort: Send + Sync {
     /// Whether the chat answers what it may for the person, as under YOLO.
     fn approves(&self) -> bool;
 
-    /// What the agent is told in place of running the shell command `command` in `cwd`, when
-    /// something it sends off this machine is held for the person.
-    fn ship_held(&self, command: String, cwd: PathBuf) -> ShipHeld;
-
     /// Puts `request` to the person. `kept` is the reply as plain data, for a core that takes
     /// the chat over, and `respond` is told the chosen option's id, or none when cancelled.
     fn hold(&self, request: Value, kept: Value, respond: Respond);
 
     /// What it tells the chat of a session's history.
     fn telling(&self) -> &Telling;
+
+    /// Sikemux's tool instructions when the agent drops MCP `initialize.instructions`.
+    fn tool_instructions(&self) -> Option<&str> {
+        None
+    }
 }
 
 impl std::ops::Deref for dyn SinkPort {

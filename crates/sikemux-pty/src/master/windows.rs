@@ -1,15 +1,14 @@
 use std::io::{PipeReader, PipeWriter, Read as _, Write};
-use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle, RawHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::sync::{Arc, Mutex};
 
 use portable_pty::{
     Child, ChildKiller, CommandBuilder, ExitStatus, MasterPty, PtyPair, PtySize, SlavePty,
 };
 use tokio::sync::{mpsc, oneshot};
-use windows_sys::Win32::Foundation::{CloseHandle, WAIT_FAILED};
+use windows_sys::Win32::Foundation::WAIT_FAILED;
 use windows_sys::Win32::System::Console::{
     ClosePseudoConsole, CreatePseudoConsole, ResizePseudoConsole, COORD, HPCON,
-    PSEUDOCONSOLE_INHERIT_CURSOR,
 };
 use windows_sys::Win32::System::Threading::{
     OpenProcess, TerminateProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
@@ -68,11 +67,14 @@ impl Master {
             })?;
 
         if let Some(program) = program {
+            let process = open_process_for_exit(program);
             let console = console.clone();
             std::thread::Builder::new()
                 .name("sikemux-pty-exit".into())
                 .spawn(move || {
-                    wait_for_exit(program);
+                    if let Some(process) = process {
+                        wait_for_exit(process);
+                    }
                     console
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -144,24 +146,20 @@ impl Master {
     }
 }
 
-fn wait_for_exit(program: u32) {
-    // SAFETY: the handle is checked, waited on and closed here, and nothing else uses it.
-    unsafe {
-        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, program);
-        if process.is_null() {
-            return;
-        }
-        if WaitForSingleObject(process, INFINITE) == WAIT_FAILED {
-            CloseHandle(process);
-            return;
-        }
-        CloseHandle(process);
+fn open_process_for_exit(program: u32) -> Option<OwnedHandle> {
+    // SAFETY: OpenProcess returns an owned handle or null.
+    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, program) };
+    if process.is_null() {
+        return None;
     }
+    // SAFETY: `process` is non-null and owned exclusively by this handle.
+    Some(unsafe { OwnedHandle::from_raw_handle(process) })
 }
 
-// Flags Windows Terminal passes that Windows does not document; portable-pty passed them too.
-const PSEUDOCONSOLE_RESIZE_QUIRK: u32 = 0x2;
-const PSEUDOCONSOLE_WIN32_INPUT_MODE: u32 = 0x4;
+fn wait_for_exit(process: OwnedHandle) {
+    // SAFETY: `process` stays valid for the duration of the wait.
+    let _ = unsafe { WaitForSingleObject(process.as_raw_handle(), INFINITE) == WAIT_FAILED };
+}
 
 /// A new pseudoconsole. Its program starts through the core's own command, so it gets the
 /// token every child of the core starts on.
@@ -169,15 +167,16 @@ pub fn open_pty(size: PtySize) -> std::io::Result<PtyPair> {
     let (console_input, input) = std::io::pipe()?;
     let (output, console_output) = std::io::pipe()?;
     let mut console: HPCON = 0;
+    // Pass 0 rather than PSEUDOCONSOLE_INHERIT_CURSOR or PSEUDOCONSOLE_WIN32_INPUT_MODE:
+    // inheriting a cursor blocks output waiting for a DSR 6n reply, and we send xterm VT
+    // input (such as 0x03 for Ctrl+C) rather than Win32 input mode sequences.
     // SAFETY: both pipe ends are open for the call, and the pseudoconsole keeps copies of its own.
     let result = unsafe {
         CreatePseudoConsole(
             coord(size),
             console_input.as_raw_handle(),
             console_output.as_raw_handle(),
-            PSEUDOCONSOLE_INHERIT_CURSOR
-                | PSEUDOCONSOLE_RESIZE_QUIRK
-                | PSEUDOCONSOLE_WIN32_INPUT_MODE,
+            0,
             &mut console,
         )
     };

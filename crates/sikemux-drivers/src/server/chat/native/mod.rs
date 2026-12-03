@@ -1,5 +1,5 @@
 pub mod acp;
-mod antigravity;
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
 mod commands;
@@ -12,6 +12,7 @@ mod parts;
 mod patch;
 mod pending;
 pub mod pi;
+mod predict;
 pub mod process;
 mod rpc;
 mod rpc_driver;

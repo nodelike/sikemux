@@ -6,8 +6,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sikemux_view::chat::{
-    ChiefWeek, ClosedCard, DecidedLine, GoalMarker, KeptRule, OverruledDecision, RuleChange,
-    StopReason, WorkerPage,
+    AgentLetter, ChiefWeek, ClosedCard, DecidedLine, GoalMarker, KeptRule, OverruledDecision,
+    RuleChange, SignInCard, StopReason,
 };
 
 use crate::ChatEventKind;
@@ -352,6 +352,12 @@ pub fn notice(severity: &str, title: &str, description: Option<&str>) -> Value {
     update
 }
 
+/// A message from another agent that the agent read along with another one, shown as a
+/// message of its own.
+pub fn letter(letter: &AgentLetter) -> Value {
+    json!({ "sessionUpdate": UpdateKind::Notice, "letter": letter })
+}
+
 /// The line in a chat where the goal `marker` began or ended.
 pub fn goal_notice(title: &str, marker: GoalMarker) -> Value {
     let mut update = notice("info", title, None);
@@ -363,13 +369,6 @@ pub fn goal_notice(title: &str, marker: GoalMarker) -> Value {
 pub fn overruled_notice(title: &str, overruled: OverruledDecision) -> Value {
     let mut update = notice("info", title, None);
     set(&mut update, "overruled", json!(overruled));
-    update
-}
-
-/// The row in a lead's chat for a page one of its workers showed.
-pub fn worker_page_notice(page: WorkerPage) -> Value {
-    let mut update = notice("info", "Page shown", None);
-    set(&mut update, "workerPage", json!(page));
     update
 }
 
@@ -401,11 +400,25 @@ pub fn closed_card_notice(title: &str, closed_card: ClosedCard) -> Value {
     update
 }
 
-/// The line in a chat that says a rule was kept from what the person said there.
+/// The card that asks the person to sign in to connectors an agent needs.
+pub fn sign_in_notice(card: SignInCard) -> Value {
+    let mut update = notice("info", "Sign in", None);
+    set(&mut update, "signIn", json!(card));
+    update
+}
+
+/// The line in a chat that says a rule or fact was kept from what the person said there.
 pub fn rule_notice(rule: KeptRule) -> Value {
-    let title = match rule.undone {
-        true => "Kept as a rule, then undone",
-        false => "Kept as a rule",
+    let title = match (rule.undone, rule.store, rule.sensitive, rule.knowledge) {
+        (true, _, _, true) => "Kept as a note, then undone",
+        (true, _, _, false) => "Kept as a rule, then undone",
+        (false, sikemux_view::memory::Store::Personal, true, _) => {
+            "Kept privately for all projects"
+        }
+        (false, sikemux_view::memory::Store::Personal, false, _) => "Kept for all projects",
+        (false, _, true, _) => "Kept privately for this project",
+        (false, _, false, true) => "Kept as a note",
+        (false, _, false, false) => "Kept as a rule",
     };
     let mut update = notice("info", title, None);
     set(&mut update, "rule", json!(rule));

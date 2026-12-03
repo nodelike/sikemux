@@ -5,8 +5,9 @@
 use serde_json::{Map, Value};
 use sikemux_view::chat::{ToolAction, ToolCall, ToolFamily, ToolIntent};
 
+use super::row::agent_arg_value;
 use super::servers;
-use super::tools::{sikemux_tool, sikemux_tool_name};
+use super::tools::{sikemux_tool_name, sikemux_tool_of};
 
 /// Calls the reader never needs to see as calls: they show as themselves, or only load
 /// what the agent goes on to use.
@@ -19,6 +20,7 @@ const HOUSEKEEPING: &[&str] = &[
     "gif",
     "page_preview",
     "page_show",
+    "sign_in",
     "ask",
     "AskUserQuestion",
     "mark_chapter",
@@ -41,7 +43,7 @@ pub(super) fn kind(
     action: ToolAction,
     server: Option<&str>,
 ) -> Kind {
-    let called = sikemux_tool(&tool.title, args);
+    let called = sikemux_tool_of(&tool.title, tool.raw_input.as_ref(), args);
     let ours = (sikemux_tool_name(&tool.title) != tool.title.trim()).then_some(called.as_ref());
     let name = ours
         .or(tool.name.as_deref())
@@ -101,6 +103,14 @@ fn named(name: &str, tool: &ToolCall, args: &Map<String, Value>) -> Option<Kind>
         let text = text.trim().trim_start_matches('@');
         (!text.is_empty()).then(|| text.to_owned())
     };
+    let agent = || {
+        let text = match agent_arg_value(args)? {
+            Value::Array(items) => items.iter().find_map(Value::as_str)?,
+            value => value.as_str()?,
+        };
+        let text = text.trim().trim_start_matches('@');
+        (!text.is_empty()).then(|| text.to_owned())
+    };
     let (family, intent, subject) = match name {
         "Bash" | "PowerShell" => return Some(command(tool)),
         "WebSearch" => (F::Web, I::Search, arg("query")),
@@ -115,15 +125,16 @@ fn named(name: &str, tool: &ToolCall, args: &Map<String, Value>) -> Option<Kind>
             })
         }
         "ExitPlanMode" | "EnterPlanMode" => (F::Other, I::Mode, None),
-        "agent_send" | "SendMessage" => (F::Agents, I::Message, arg("to").or_else(|| arg("agent"))),
+        "agent_send" | "SendMessage" => (F::Agents, I::Message, agent()),
         "agent_spawn" => (F::Agents, I::Start, arg("name")),
         "Agent" | "Task" => (F::Agents, I::Start, arg("subagent_type")),
-        "agent_close" => (F::Agents, I::Stop, arg("agent")),
-        "agent_account" => (F::Agents, I::Move, arg("agent")),
+        "agent_close" | "agent_stop" => (F::Agents, I::Stop, agent()),
+        "agent_account" => (F::Agents, I::Move, agent()),
+        "agent_hire" => (F::Agents, I::Edit, agent()),
         "agent_read" | "agent_list" | "agent_sessions" | "ListAgents" => {
-            (F::Agents, I::Read, arg("agent"))
+            (F::Agents, I::Read, agent())
         }
-        "agent_wait" => (F::Waiting, I::Wait, arg("agent").or_else(|| arg("agents"))),
+        "agent_wait" => (F::Waiting, I::Wait, agent()),
         "events_wait" | "Monitor" | "ScheduleWakeup" | "process_read" | "task_read"
         | "BashOutput" | "TaskOutput" => (F::Waiting, I::Wait, None),
         "process_start" | "process_restart" | "task_start" | "task_restart" => {
@@ -132,10 +143,8 @@ fn named(name: &str, tool: &ToolCall, args: &Map<String, Value>) -> Option<Kind>
         "process_stop" | "task_stop" | "TaskStop" | "KillShell" => (F::Shell, I::Stop, None),
         "git_commit" => (F::Git, I::Commit, None),
         "who_wrote" | "why" => (F::Git, I::Query, None),
-        "browser_navigate" | "browser_switch_tab" | "navigate" | "preview_start" => {
-            (F::Browser, I::Open, None)
-        }
-        "browser_click" | "browser_act" | "browser_drag" | "browser_scroll" | "computer" => {
+        "browser_navigate" | "navigate" | "preview_start" => (F::Browser, I::Open, None),
+        "browser_click" | "browser_drive" | "browser_drag" | "browser_scroll" | "computer" => {
             (F::Browser, I::Click, None)
         }
         "browser_type" | "browser_press" | "browser_upload" | "form_input" => {
@@ -166,12 +175,14 @@ fn named(name: &str, tool: &ToolCall, args: &Map<String, Value>) -> Option<Kind>
         "sim_launch" | "sim_open_url" | "sim_install" | "sim_attach" => {
             (F::Simulator, I::Open, None)
         }
-        "sim_detach" | "sim_terminate" | "sim_rotate" => (F::Simulator, I::Use, None),
+        "sim_detach" | "sim_terminate" | "sim_uninstall" | "sim_rotate" => {
+            (F::Simulator, I::Use, None)
+        }
         _ => {
             let (prefix, _) = name.split_once('_')?;
             let family = match prefix {
                 "bitbucket" | "forgejo" | "github" | "gitlab" => F::Git,
-                "signoz" | "aws" | "rundeck" | "vercel" | "db" | "app" => F::Ops,
+                "signoz" | "aws" | "rundeck" | "vercel" | "cloudflare" | "db" | "app" => F::Ops,
                 "jira" | "board" | "linear" => F::Trackers,
                 _ => return None,
             };
@@ -197,7 +208,14 @@ fn service(server: &str, name: &str) -> ToolFamily {
     } else if has(&["jira", "atlassian", "linear", "confluence"]) {
         ToolFamily::Trackers
     } else if has(&[
-        "sentry", "datadog", "grafana", "vercel", "aws", "postgres", "supabase",
+        "sentry",
+        "datadog",
+        "grafana",
+        "vercel",
+        "cloudflare",
+        "aws",
+        "postgres",
+        "supabase",
     ]) {
         ToolFamily::Ops
     } else {
@@ -214,6 +232,7 @@ fn service_intent(name: &str) -> ToolIntent {
             !matches!(
                 *word,
                 "bitbucket"
+                    | "cloudflare"
                     | "github"
                     | "jira"
                     | "board"
@@ -227,44 +246,50 @@ fn service_intent(name: &str) -> ToolIntent {
         })
         .unwrap_or(&name);
     let starts = |words: &[&str]| words.iter().any(|word| first.starts_with(word));
-    if starts(&[
-        "get",
-        "list",
-        "search",
-        "read",
-        "query",
-        "find",
-        "fetch",
-        "logs",
-        "traces",
-        "issue",
-        "pull",
-        "pipeline",
-        "step",
-        "execution",
-        "metrics",
-        "services",
-        "fields",
-        "dashboards",
-        "describe",
-        "tables",
-        "databases",
-        "identity",
-        "profiles",
-        "cost",
-        "projects",
-        "deployment",
-        "domains",
-        "env",
-        "comments",
-        "console",
-        "jobs",
-        "plan",
-        "target",
-        "task",
-        "ec2",
-        "ecs",
-    ]) {
+    if name.ends_with("_list")
+        || starts(&[
+            "get",
+            "list",
+            "search",
+            "read",
+            "query",
+            "find",
+            "fetch",
+            "logs",
+            "traces",
+            "issue",
+            "pull",
+            "pipeline",
+            "step",
+            "execution",
+            "metrics",
+            "services",
+            "fields",
+            "dashboards",
+            "describe",
+            "tables",
+            "databases",
+            "identity",
+            "profiles",
+            "cost",
+            "projects",
+            "deployment",
+            "domains",
+            "env",
+            "comments",
+            "console",
+            "jobs",
+            "plan",
+            "target",
+            "task",
+            "ec2",
+            "ecs",
+            "accounts",
+            "zones",
+            "workers",
+            "pages",
+        ])
+    {
         ToolIntent::Query
     } else {
         ToolIntent::Use

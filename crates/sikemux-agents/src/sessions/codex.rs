@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -13,6 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
 use tokio::process::ChildStdin;
 
 use super::context::{last_line_matching, SessionContext};
+use super::dir_cache;
 use super::index::{indexed, Indexed};
 use super::recent::{Found, Hit, Listed, PageScan};
 use super::roots::agent_config_root;
@@ -22,8 +23,8 @@ use super::transcript::{self, Said};
 use super::AgentSession;
 use super::{apply_login_environment, apply_process_config};
 use super::{
-    collect_transcripts, condense, file_stamp, is_compressed, is_jsonl, stamped_transcripts,
-    transcript_lines, FileStamp, MAX_AGENT_TRANSCRIPTS_INSPECTED,
+    condense, file_stamp, is_compressed, is_jsonl, transcript_lines, FileStamp,
+    MAX_AGENT_TRANSCRIPTS_INSPECTED,
 };
 use crate::agent_accounts::defaults::{toml_effort, toml_model};
 use crate::agent_accounts::sign_in::{self, SignIn};
@@ -101,7 +102,7 @@ fn read_codex_index(path: &Path) -> CodexTitles {
             .get("thread_name")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|title| !title.is_empty())
+            .filter(|title| !title.is_empty() && !sikemux_fold::is_envelope_title(title))
         else {
             continue;
         };
@@ -143,15 +144,21 @@ pub(super) fn codex_sessions(cwd: &str, config_path: Option<&str>) -> Vec<AgentS
         return Vec::new();
     };
     let indexed_titles = codex_indexed_titles(&root);
-    let mut paths = Vec::new();
-    collect_transcripts(&root.join("sessions"), is_rollout, &mut paths, 0);
-    let mut files = stamped_transcripts(paths.into_iter());
+    let mut files = dir_cache::list_tree(&root.join("sessions"), is_rollout, false);
+    files.sort_unstable_by_key(|file| std::cmp::Reverse(file.stamp.modified_ns));
     files.truncate(MAX_AGENT_TRANSCRIPTS_INSPECTED);
 
     let mut out: Vec<AgentSession> = files
         .par_iter()
-        .filter_map(|(path, stamp)| {
-            codex_session(path, *stamp, &indexed_titles, Some(cwd)).map(|found| found.session)
+        .filter_map(|file| {
+            codex_session(
+                &file.path,
+                file.stamp,
+                file.indexed.as_ref(),
+                &indexed_titles,
+                Some(cwd),
+            )
+            .map(|found| found.session)
         })
         .collect();
     out.sort_by_key(|item| std::cmp::Reverse(item.mtime));
@@ -166,7 +173,8 @@ pub(super) fn codex_session_at(
 ) -> Option<AgentSession> {
     let root = agent_config_root("codex", config_path)?;
     let indexed_titles = codex_indexed_titles(&root);
-    codex_session(path, file_stamp(path), &indexed_titles, Some(cwd)).map(|found| found.session)
+    codex_session(path, file_stamp(path), None, &indexed_titles, Some(cwd))
+        .map(|found| found.session)
 }
 
 /// Rollouts for every project share one folder, so the page lists them all
@@ -176,21 +184,16 @@ pub(super) fn codex_recent(scan: &PageScan<'_>, config_path: Option<&str>) -> Ve
         return Vec::new();
     };
     let indexed_titles = codex_indexed_titles(&root);
-    let mut paths = Vec::new();
-    collect_transcripts(&root.join("sessions"), is_rollout, &mut paths, 0);
-    let listed = paths
+    let listed = dir_cache::list_tree(&root.join("sessions"), is_rollout, false)
         .into_iter()
-        .map(|path| {
-            let stamp = file_stamp(&path);
-            Listed {
-                at_ms: stamp.unix_millis(),
-                key: path.to_string_lossy().into_owned(),
-                item: (path, stamp),
-            }
+        .map(|file| Listed {
+            at_ms: file.stamp.unix_millis(),
+            key: file.key,
+            item: (file.path, file.stamp, file.indexed),
         })
         .collect();
-    scan.collect(listed, |(path, stamp)| {
-        codex_session(path, *stamp, &indexed_titles, None)
+    scan.collect(listed, |(path, stamp, cached)| {
+        codex_session(path, *stamp, cached.as_ref(), &indexed_titles, None)
     })
 }
 
@@ -198,10 +201,18 @@ pub(super) fn codex_recent(scan: &PageScan<'_>, config_path: Option<&str>) -> Ve
 fn codex_session(
     path: &Path,
     stamp: FileStamp,
+    cached: Option<&Arc<Indexed>>,
     indexed_titles: &CodexTitles,
     project: Option<&str>,
 ) -> Option<Found> {
-    let read = indexed(AgentKind::Codex, path, stamp, || read_rollout(path));
+    let read = match cached {
+        Some(read) => read.clone(),
+        None => {
+            let read = indexed(AgentKind::Codex, path, stamp, || read_rollout(path));
+            dir_cache::remember_indexed(path, stamp, read.clone());
+            read
+        }
+    };
     let (Some(id), Some(cwd)) = (&read.id, &read.cwd) else {
         return None;
     };
@@ -221,6 +232,7 @@ fn codex_session(
             mtime: stamp.unix_secs(),
         },
         place: Some(path.to_path_buf()),
+        stamp: Some(stamp),
     })
 }
 
@@ -558,12 +570,20 @@ impl AgentOps for Codex {
         Some(count_tokens)
     }
 
+    fn transcript_state_before(&self, path: &Path, before: u64) -> Option<ReadState> {
+        transcript_state_before(path, before)
+    }
+
     fn transcript_said(&self) -> Option<SaidReader> {
         Some(said)
     }
 
-    fn account_sign_in(&self) -> Option<&'static [&'static str]> {
-        Some(&["login"])
+    fn account_sign_in(&self, _config_path: Option<&str>, remote: bool) -> Option<Vec<String>> {
+        let args: &[&str] = match remote {
+            true => &["login", "--device-auth"],
+            false => &["login"],
+        };
+        Some(args.iter().map(|arg| (*arg).to_owned()).collect())
     }
 
     fn account_sign_out(&self) -> Option<&'static [&'static str]> {
@@ -699,6 +719,86 @@ fn codex_speed(tier: &str) -> &'static str {
     }
 }
 
+fn applied_settings(value: &Value) -> Option<&Value> {
+    if value.get("type").and_then(Value::as_str) == Some("turn_context") {
+        return value.get("payload");
+    }
+    if value.pointer("/payload/type").and_then(Value::as_str) == Some("thread_settings_applied")
+        || value.get("type").and_then(Value::as_str) == Some("thread_settings_applied")
+    {
+        return value.pointer("/payload/thread_settings");
+    }
+    None
+}
+
+pub(crate) fn transcript_state_before(path: &Path, before: u64) -> Option<ReadState> {
+    const FIRST_WINDOW: u64 = 256 * 1024;
+    const LAST_WINDOW: u64 = 32 * 1024 * 1024;
+    if before == 0 || is_compressed(path) {
+        return None;
+    }
+    let mut file = fs::File::open(path).ok()?;
+    let end = file.metadata().ok()?.len().min(before);
+    if end == 0 {
+        return None;
+    }
+    let mut model: Option<String> = None;
+    let mut speed: Option<String> = None;
+    let mut window = FIRST_WINDOW;
+    loop {
+        let start = end.saturating_sub(window);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut bytes = Vec::with_capacity((end - start) as usize);
+        file.by_ref()
+            .take(end - start)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        let text = String::from_utf8_lossy(&bytes);
+        let mut lines = text.lines().rev().peekable();
+        while let Some(line) = lines.next() {
+            let partial = start > 0 && lines.peek().is_none();
+            if partial {
+                break;
+            }
+            if !line.contains("\"turn_context\"") && !line.contains("\"thread_settings_applied\"") {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let Some(applied) = applied_settings(&value) else {
+                continue;
+            };
+            if model.is_none() {
+                model = applied
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .filter(|model| !model.is_empty())
+                    .map(str::to_owned);
+            }
+            if speed.is_none() {
+                speed = applied
+                    .get("service_tier")
+                    .and_then(Value::as_str)
+                    .map(|tier| codex_speed(tier).to_owned());
+            }
+            if model.is_some() && speed.is_some() {
+                break;
+            }
+        }
+        if model.is_some() || start == 0 || window >= LAST_WINDOW {
+            break;
+        }
+        window = (window * 4).min(LAST_WINDOW);
+    }
+    let model = model?;
+    Some(ReadState {
+        mark: String::new(),
+        model,
+        speed: speed.unwrap_or_else(|| "standard".to_owned()),
+    })
+}
+
 /// Codex reports each turn's usage beside a running total, and sometimes
 /// repeats a report. The mark is the running total last counted.
 pub(crate) fn count_tokens(text: &str, state: ReadState) -> (ModelTally, ReadState) {
@@ -713,19 +813,16 @@ pub(crate) fn count_tokens(text: &str, state: ReadState) -> (ModelTally, ReadSta
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        if context || settings {
-            let applied = if settings {
-                value.pointer("/payload/thread_settings")
-            } else {
-                value.get("payload")
-            };
-            if let Some(applied) = applied {
-                if let Some(model) = applied.get("model").and_then(Value::as_str) {
-                    state.model = model.to_string();
-                }
-                if let Some(tier) = applied.get("service_tier").and_then(Value::as_str) {
-                    state.speed = codex_speed(tier).to_string();
-                }
+        if let Some(applied) = applied_settings(&value) {
+            if let Some(model) = applied
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|model| !model.is_empty())
+            {
+                state.model = model.to_string();
+            }
+            if let Some(tier) = applied.get("service_tier").and_then(Value::as_str) {
+                state.speed = codex_speed(tier).to_string();
             }
             continue;
         }
@@ -770,6 +867,7 @@ pub(crate) fn count_tokens(text: &str, state: ReadState) -> (ModelTally, ReadSta
 #[cfg(test)]
 mod tests {
     use super::count_tokens;
+    use super::transcript_state_before;
     use super::{codex_indexed_titles, codex_sessions, file_stamp, indexed, read_rollout};
     use crate::agent_catalog::AgentKind;
     use crate::sessions::index::Indexed;
@@ -928,5 +1026,46 @@ mod tests {
             }
         );
         assert_eq!(state.mark, "150");
+    }
+
+    #[test]
+    fn transcript_state_before_reads_last_settings_before_offset() {
+        let mut transcript = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            transcript,
+            r#"{{"type":"turn_context","payload":{{"model":"gpt-5.3"}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            transcript,
+            r#"{{"type":"event_msg","payload":{{"type":"thread_settings_applied","thread_settings":{{"service_tier":"priority"}}}}}}"#
+        )
+        .unwrap();
+        transcript.flush().unwrap();
+        let before = transcript.as_file().metadata().unwrap().len();
+        writeln!(
+            transcript,
+            r#"{{"type":"turn_context","payload":{{"model":"gpt-5.4","service_tier":"standard"}}}}"#
+        )
+        .unwrap();
+        transcript.flush().unwrap();
+
+        assert_eq!(
+            transcript_state_before(transcript.path(), before),
+            Some(ReadState {
+                mark: String::new(),
+                model: "gpt-5.3".into(),
+                speed: "fast".into(),
+            })
+        );
+        let after = transcript.as_file().metadata().unwrap().len();
+        assert_eq!(
+            transcript_state_before(transcript.path(), after),
+            Some(ReadState {
+                mark: String::new(),
+                model: "gpt-5.4".into(),
+                speed: "standard".into(),
+            })
+        );
     }
 }

@@ -421,7 +421,7 @@ fn take_up(core: &Core, local: &str) {
         return;
     };
     for id in ids {
-        let moved = moving::move_to(core, &project, id, Store::Org, learned(core, None));
+        let moved = moving::move_to(core, &project, id, Store::Org, learned(core, None), false);
         let memory = core.memory();
         let mut state = memory.state.locked();
         if let Some(held) = state.held.get_mut(local) {

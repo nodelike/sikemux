@@ -29,6 +29,7 @@ const LAST_FULL = join(ROOT, "last-full.json");
 const TOOL_PATHS = [
   "tools",
   "crates/sikemux-host/src/tools_mcp",
+  "crates/sikemux-corekit/src/cli/manifest.rs",
   "plugins",
   "AGENTS.md",
   "sikemux.json",
@@ -112,6 +113,7 @@ export function runKey(inputs, variant, trial) {
     model: variant.id,
     search: variant.search ?? null,
     surface: variant.surface,
+    gateway: Boolean(variant.gateway),
     trial: trial ?? 1,
   });
 }

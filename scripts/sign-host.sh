@@ -28,9 +28,11 @@ if [[ "$SET" == windows ]]; then
 else
   HOSTS=("$ROOT"/target/host/sikemux-host-"$VERSION"-linux-*.tar.gz)
   APPIMAGES=("$ROOT"/target/release/bundle/appimage/Sikemux_"$VERSION"_*.AppImage)
+  TARBALLS=("$ROOT"/target/release/bundle/tar/Sikemux_"$VERSION"_*.tar.gz)
   [[ ${#HOSTS[@]} -eq 2 ]] || fail "expected the x86_64 and aarch64 host cores, found ${#HOSTS[@]}"
   [[ ${#APPIMAGES[@]} -eq 2 ]] || fail "expected the amd64 and arm64 AppImages, found ${#APPIMAGES[@]}"
-  SIGNED=("${HOSTS[@]}" "${APPIMAGES[@]}")
+  [[ ${#TARBALLS[@]} -eq 2 ]] || fail "expected the amd64 and arm64 Linux tarballs, found ${#TARBALLS[@]}"
+  SIGNED=("${HOSTS[@]}" "${APPIMAGES[@]}" "${TARBALLS[@]}")
 fi
 shopt -u nullglob
 
@@ -46,5 +48,5 @@ tar -xzf "$WORK/tauri-cli.tgz" -C "$WORK" cargo-tauri
 for signed in "${SIGNED[@]}"; do
   rm -f "$signed.sig"
   "$WORK/cargo-tauri" signer sign --app-version "$VERSION" "$signed" >/dev/null
-  node "$ROOT/scripts/verify-updater-signature.mjs" "$signed" "$signed.sig"
+  node "$ROOT/scripts/verify-updater-signature.mjs" "$signed" "$signed.sig" "$VERSION"
 done

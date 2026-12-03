@@ -7,19 +7,67 @@ import SwiftUI
     return launcher.label.hasPrefix(prefix) ? String(launcher.label.dropFirst(prefix.count)) : launcher.label
 }
 
+/// Persists the last host used for New Chat so 1-tap launch from Home opens directly on it.
+enum LastNewChatHost {
+    private static let key = "lastNewChatHostCore"
+
+    static var current: String? {
+        guard let stored = UserDefaults.standard.string(forKey: key), !stored.isEmpty else { return nil }
+        return stored
+    }
+
+    static func remember(_ core: String) {
+        guard !core.isEmpty else { return }
+        UserDefaults.standard.set(core, forKey: key)
+    }
+
+    @MainActor static func resolve(selectedCore: String?, devices: [PairedDevice]) -> String? {
+        let full = devices.filter { $0.access == .full }
+        guard !full.isEmpty else { return nil }
+        if let selectedCore, full.contains(where: { $0.core == selectedCore }) {
+            return selectedCore
+        }
+        let isOnline: (PairedDevice) -> Bool = { device in
+            let live = Hub.shared.live(device.core)
+            let status = HostStatus(live, device: device)
+            return status.online || (status.stale && live.quietReconnect)
+        }
+        if let last = current, let match = full.first(where: { $0.core == last && isOnline($0) }) {
+            return match.core
+        }
+        if let online = full.first(where: isOnline) {
+            return online.core
+        }
+        return full[0].core
+    }
+}
+
 /// A new chat: the agent and project it starts with, and its first message.
 struct NewChatScreen: View {
     let core: String
     var project: String?
     var launcher: String?
 
+    @State private var activeCore: String
+
+    init(core: String, project: String? = nil, launcher: String? = nil) {
+        self.core = core
+        self.project = project
+        self.launcher = launcher
+        _activeCore = State(initialValue: core)
+    }
+
     var body: some View {
-        NewChatContent(core: core, projectId: project, launcherId: launcher).watching(core)
+        HostScoped(core: activeCore) {
+            NewChatContent(core: $activeCore, projectId: project, launcherId: launcher)
+                .environment(\.hostBackdrop, nil)
+        }
+        .watching(activeCore)
     }
 }
 
 private struct NewChatContent: View {
-    enum SheetShown { case model, project, settings, attach, stash }
+    enum SheetShown { case model, project, host, settings, attach }
 
     /// What the screen held when it was left, so coming back to it finds it as it was.
     struct Kept: Codable {
@@ -39,10 +87,10 @@ private struct NewChatContent: View {
         let since: Date
     }
 
-    private static let idle = String(localized: "Ask about this project, or type / for commands")
+    private static let idle = String(localized: "Ask about this project, / for commands, $ for skills")
 
     @Environment(\.palette) private var palette
-    let core: String
+    @Binding var core: String
     @State var projectId: String?
     @State var launcherId: String?
     @State private var chosenMode: PermissionMode?
@@ -74,6 +122,7 @@ private struct NewChatContent: View {
     @State private var smartPick: AccountMove?
     @StateObject private var focus = ComposerFocus()
     @State private var focused = false
+    @State private var keyboardOpen = false
 
     var body: some View {
         let live = Hub.shared.live(core)
@@ -122,14 +171,16 @@ private struct NewChatContent: View {
                 .onTapGesture(perform: Keyboard.dismiss)
             } else {
                 VStack(spacing: 10) {
-                    if noAgents {
-                        PromptGlyph(icon: Icons.agentLine, small: true)
-                    } else if live.isOpen, workspace != nil, project == nil {
-                        PromptGlyph(icon: Icons.folder, small: true)
-                    } else if let project {
-                        Welcome(project: project.name).padding(.bottom, 14)
-                    }
-                    if noAgents { Text("No agents on the host.").metaStyle(palette).multilineTextAlignment(.center) }
+                    Welcome(
+                        project: project,
+                        hostName: hostName,
+                        hostIcon: currentHostKind.icon,
+                        hostState: currentHostState(live),
+                        locked: started != nil,
+                        noAgents: noAgents,
+                        compact: keyboardOpen,
+                        onPickHost: canSwitchHost ? { sheet = .host } : nil,
+                        onPickProject: { sheet = .project })
                     if let problem {
                         Text(problem).font(Theme.ui(13.5)).foregroundStyle(palette.danger).multilineTextAlignment(
                             .center)
@@ -139,10 +190,9 @@ private struct NewChatContent: View {
                         SmartPick(move: smartPick, provider: launcher.provider)
                     }
                 }
-                .padding(.horizontal, 28)
-                .padding(.bottom, 28)
-                // Nothing floats mid-screen: the start sits just above the composer it leads into.
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 12)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                 .contentShape(Rectangle())
                 .onTapGesture(perform: Keyboard.dismiss)
                 .gesture(
@@ -152,7 +202,13 @@ private struct NewChatContent: View {
             }
             composer(launcher: launcher, project: project, worktree: worktree, sendable: sendable, starting: starting)
         }
-        .sheet(shown: Binding(get: { sheet == .model }, set: { if !$0 { sheet = nil } })) {
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+            keyboardOpen = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            keyboardOpen = false
+        }
+        .sheet(shown: Binding(get: { sheet == .model }, set: { if !$0 { sheet = nil } }), scrolls: false) {
             if let launcher {
                 ConfigSheet(
                     provider: launcher.provider, agents: Composer.agents(core: core),
@@ -188,7 +244,7 @@ private struct NewChatContent: View {
             }
         }
         .onAppear(perform: restore)
-        .task(id: [launcher?.id, project?.id, live.isOpen ? "open" : nil]) {
+        .task(id: [core, launcher?.id, project?.id, live.isOpen ? "open" : nil]) {
             smartPick = nil
             guard let launcher, let project, let connection = live.connection else { return }
             do {
@@ -198,7 +254,7 @@ private struct NewChatContent: View {
                 print("sikemux: could not read the smart pick: \(Sikemux.problem(error))")
             }
         }
-        .task(id: [launcher?.provider, project?.id, live.isOpen ? "open" : nil]) {
+        .task(id: [core, launcher?.provider, project?.id, live.isOpen ? "open" : nil]) {
             routes = []
             guard let launcher, let project, let connection = live.connection else { return }
             do {
@@ -218,20 +274,41 @@ private struct NewChatContent: View {
         }
         .onDisappear { if sending == nil { keep() } }
         .attachSheet(
-            shown: Binding(get: { sheet == .attach || sheet == .stash }, set: { if !$0 { sheet = nil } }),
-            stash: sheet == .stash, room: WireLimits.maxAttachments - attachments.count,
+            shown: Binding(get: { sheet == .attach }, set: { if !$0 { sheet = nil } }),
+            room: WireLimits.maxAttachments - attachments.count,
             onAttach: attach, onStash: { fromStash($0) }, onStashPrompt: stashable ? { stashPrompt() } : nil,
             onProblem: { problem = $0 }
         )
         .sheet(
             shown: Binding(get: { sheet == .project }, set: { if !$0 { sheet = nil } }),
-            tall: (workspace?.projects.count ?? 0) > 6
+            tall: (workspace?.projects.count ?? 0) > 6,
+            scrolls: false
         ) {
-            ProjectSheet(projects: workspace?.projects ?? [], chosen: project?.id) {
-                if let next = $0 { projectId = next }
+            ProjectSheet(
+                projects: workspace?.projects ?? [],
+                chosen: project?.id,
+                tail: { item in
+                    if let branch = item.git?.branch, !branch.isEmpty {
+                        Text(branch)
+                            .font(Theme.mono(11))
+                            .foregroundStyle(palette.tertiary)
+                            .lineLimit(1)
+                    }
+                },
+                onChoose: {
+                    if let next = $0 { projectId = next }
+                    sheet = nil
+                })
+        }
+        .sheet(shown: Binding(get: { sheet == .host }, set: { if !$0 { sheet = nil } })) {
+            NewChatHostPicker(
+                devices: fullAccessDevices, accountHosts: AccountHosts.shared.hosts, selectedCore: core
+            ) { nextCore in
+                switchHost(to: nextCore)
                 sheet = nil
             }
         }
+        .watchingHosts(sheet == .host ? fullAccessDevices.map(\.core) : [])
     }
 
     @ViewBuilder
@@ -268,33 +345,37 @@ private struct NewChatContent: View {
                 }
                 ComposerInput(
                     text: $draft, tokens: ImageTags.tokens(in: draft, count: attachments.count), placeholder: Self.idle,
-                    editable: !starting, focus: focus, focusOnShow: true, onFocus: { focused = $0 })
-                HStack(spacing: 2) {
-                    let room = WireLimits.maxAttachments - attachments.count
+                    editable: !starting, focus: focus, focusOnShow: false, onFocus: { focused = $0 },
+                    attachments: attachments)
+                HStack(spacing: 4) {
                     Button {
                         sheet = .attach
                     } label: {
                         IconView(icon: Icons.plus, size: 17).foregroundStyle(palette.inkDim).frame(
-                            width: 34, height: 34
+                            width: 32, height: 34
                         ).contentShape(Circle())
                     }
                     .buttonStyle(RowPressStyle())
-                    .disabled(starting || room <= 0)
-                    .opacity(starting || room <= 0 ? 0.4 : 1)
-                    .accessibilityLabel("Add photos or files")
-                    StashButton { sheet = .stash }
+                    .disabled(starting)
+                    .opacity(starting ? 0.4 : 1)
+                    .accessibilityLabel("Add photos, files or stash")
+                    .fixedSize()
                     if let launcher {
                         YoloToggle(
                             core: core, mode: chosenMode ?? launcher.permissionMode, provider: launcher.provider,
                             locked: starting || started != nil
                         ) { chosenMode = $0 }
-                        ModelChip(
-                            provider: launcher.provider, model: routed?.model ?? Composer.label(picked(launcher.model)),
-                            effort: Composer.label(picked(launcher.effort))
-                        ) { sheet = .model }
-                        .disabled(started != nil)
+                        .fixedSize()
+                        Capped(width: 260) {
+                            ModelChip(
+                                provider: launcher.provider,
+                                model: routed?.model ?? Composer.label(picked(launcher.model)),
+                                effort: Composer.label(picked(launcher.effort))
+                            ) { sheet = .model }
+                            .disabled(started != nil)
+                        }
                     }
-                    Spacer()
+                    Spacer(minLength: 4)
                     Button {
                         // A finger lifted after holding Start has already stashed the prompt.
                         if heldStart {
@@ -324,65 +405,94 @@ private struct NewChatContent: View {
                     )
                     .disabled(!sendable && !stashable)
                     .accessibilityLabel("Start")
+                    .fixedSize()
                 }
-                .padding(.top, 6)
+                .padding(.top, 4)
             }
-            .padding(6)
-            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.composer))
+            .padding(8)
+            .background(RoundedRectangle(cornerRadius: Radius.row, style: .continuous).fill(palette.composer))
             .overlay {
-                let box = RoundedRectangle(cornerRadius: 10, style: .continuous)
+                let box = RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
                 if (chosenMode ?? launcher?.permissionMode) == .bypass {
                     box.strokeBorder(palette.accent.opacity(YoloToggle.edge), lineWidth: 1)
                 } else {
                     box.strokeBorder(focused ? palette.borderSelected : palette.border, lineWidth: 1)
                 }
             }
-            if let project { place(project, worktree: worktree, starting: starting) }
+            if let project, let git = project.git {
+                worktreeFooter(project: project, branch: git.branch, worktree: worktree, starting: starting)
+            }
         }
         .padding(.horizontal, 10)
         .padding(.top, 8)
         .padding(.bottom, 6)
     }
 
-    /// Where the chat will run, picked from the line under the box as on the Mac's new chat: the host, then the
-    /// project with its chevron, and the worktree switch at the right.
-    private func place(_ project: ProjectInfo, worktree: Bool, starting: Bool) -> some View {
-        HStack(spacing: 4) {
-            HStack(spacing: 6) {
-                IconView(icon: Icons.laptop, size: 12).foregroundStyle(palette.tertiary)
-                Text(hostName).font(Theme.ui(12)).foregroundStyle(palette.tertiary).lineLimit(1)
+    private func worktreeFooter(project: ProjectInfo, branch: String, worktree: Bool, starting: Bool) -> some View {
+        let active = worktree || inWorktree
+        let tint = active ? palette.accent : palette.tertiary
+        return HStack(spacing: 12) {
+            HStack(spacing: 5) {
+                IconView(icon: Icons.git, size: 12).foregroundStyle(tint)
+                Text(active ? String(localized: "new worktree from \(branch)") : branch)
+                    .font(Theme.mono(11))
+                    .foregroundStyle(tint)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
             }
-            .padding(.horizontal, 4)
-            .layoutPriority(-1)
-            Text("/").font(Theme.ui(13)).foregroundStyle(palette.borderStrong).accessibilityHidden(true)
-            Button {
-                sheet = .project
-            } label: {
-                HStack(spacing: 6) {
-                    IconView(icon: Icons.folder, size: 12).foregroundStyle(palette.live)
-                    Text(project.name).font(Theme.ui(12, .medium)).foregroundStyle(palette.ink).lineLimit(1)
-                    IconView(icon: Icons.chevron, size: 10).foregroundStyle(palette.inkFaint).rotationEffect(
-                        .degrees(90))
-                }
-                .padding(.horizontal, 4)
-                .frame(minHeight: 32)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(PressFade())
-            .disabled(started != nil)
-            .accessibilityLabel("Project, \(project.name)")
             Spacer(minLength: 4)
-            if project.git != nil {
-                WorktreeSwitch(on: worktree || inWorktree, disabled: starting || inWorktree) {
-                    flipWorktree(project, worktree)
-                }
+            WorktreeSwitch(on: active, disabled: starting || inWorktree) {
+                flipWorktree(project, worktree)
             }
         }
-        .padding(.top, 4)
-        .padding(.horizontal, 8)
+        .padding(.top, 6)
+        .padding(.horizontal, 6)
     }
 
-    private var hostName: String { Hub.shared.device(core)?.displayName ?? String(localized: "the host") }
+    private func currentHostState(_ live: HostLive) -> NewChatHostState {
+        let device = Hub.shared.device(core)
+        let status = HostStatus(live, device: device)
+        if status.online || (status.stale && live.quietReconnect) { return .online }
+        if status.connecting && status.problem == nil { return .connecting }
+        return .offline
+    }
+
+    private var fullAccessDevices: [PairedDevice] {
+        Hub.shared.devices.filter { $0.access == .full }
+    }
+
+    private var canSwitchHost: Bool {
+        fullAccessDevices.count > 1
+    }
+
+    private var hostName: String {
+        if let onAccount = AccountHosts.shared.hosts.first(where: { $0.key == core }), !onAccount.name.isEmpty {
+            return onAccount.name
+        }
+        return Hub.shared.device(core)?.displayName ?? String(localized: "the host")
+    }
+
+    private var currentHostKind: HostKind {
+        let live = Hub.shared.live(core)
+        let device = Hub.shared.device(core)
+        return resolveHostKind(viewKind: live.view?.hostKind, infoKind: live.host?.kind, savedKind: device?.hostKind)
+    }
+
+    private func switchHost(to nextCore: String) {
+        guard nextCore != core else { return }
+        if written { DraftStore.clear(keptKey) }
+        LastNewChatHost.remember(nextCore)
+        projectId = nil
+        launcherId = nil
+        chosenMode = nil
+        chosenConfig = [:]
+        routes = []
+        routed = nil
+        flipped = nil
+        smartPick = nil
+        problem = nil
+        core = nextCore
+    }
 
     private var written: Bool {
         !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty || !chips.isEmpty
@@ -573,6 +683,7 @@ private struct NewChatContent: View {
                     return
                 }
                 ChatSession.of(core: core, agentId: agentId).sendWhenAttached(text, sent)
+                LastNewChatHost.remember(core)
                 let taken = sent.compactMap(\.stashId) + chips.map(\.id)
                 if !taken.isEmpty { Task { await StashStore.shared.take(taken) } }
                 chips = []
@@ -638,6 +749,85 @@ private struct AccountPicker: View {
             .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(palette.raised))
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(palette.border, lineWidth: 1))
+        }
+    }
+}
+
+private struct NewChatHostPicker: View {
+    @Environment(\.palette) private var palette
+    let devices: [PairedDevice]
+    let accountHosts: [WireDevice]
+    let selectedCore: String
+    let onPick: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SheetLabel("Host")
+            VStack(spacing: 0) {
+                ForEach(Array(devices.enumerated()), id: \.element.core) { index, device in
+                    let onAccount = accountHosts.first { $0.key == device.core }
+                    let label = onAccount.map(\.name).flatMap { $0.isEmpty ? nil : $0 } ?? device.displayName
+                    let live = Hub.shared.live(device.core)
+                    let status = HostStatus(live, device: device)
+                    let showOnline = status.online || (status.stale && live.quietReconnect)
+                    let connecting = !showOnline && status.connecting && status.problem == nil
+                    let active = showOnline || connecting
+                    let selected = device.core == selectedCore
+                    let hostKind = resolveHostKind(
+                        viewKind: live.view?.hostKind, infoKind: live.host?.kind, savedKind: device.hostKind)
+                    let sub =
+                        showOnline
+                        ? (status.facts.isEmpty ? String(localized: "Online") : status.facts) : status.line
+
+                    Button {
+                        Haptics.select()
+                        onPick(device.core)
+                    } label: {
+                        HStack(spacing: 12) {
+                            IconView(icon: hostKind.icon, size: 21)
+                                .foregroundStyle(active ? palette.host : palette.tertiary)
+                                .frame(width: 28, height: 28)
+                                .overlay(alignment: .bottomTrailing) {
+                                    Circle()
+                                        .fill(showOnline ? palette.live : connecting ? palette.warn : palette.danger)
+                                        .overlay(Circle().strokeBorder(palette.raised, lineWidth: 2))
+                                        .frame(width: 9, height: 9)
+                                        .offset(x: 2, y: 0)
+                                }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(label)
+                                    .font(Theme.ui(15.5, .medium))
+                                    .foregroundStyle(active || selected ? palette.ink : palette.tertiary)
+                                    .lineLimit(1)
+                                Text(sub)
+                                    .font(Theme.ui(12))
+                                    .foregroundStyle(palette.tertiary)
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            if selected {
+                                IconView(icon: Icons.check, size: 17).foregroundStyle(palette.accent)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .frame(minHeight: 56)
+                        .background(selected ? palette.active : .clear)
+                        .opacity(active || selected ? 1 : 0.65)
+                        .overlay(alignment: .top) {
+                            if index > 0 { Rectangle().fill(palette.border).frame(height: 1) }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PressFade())
+                    .accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
+                }
+            }
+            .background(RoundedRectangle(cornerRadius: Radius.card, style: .continuous).fill(palette.raised))
+            .clipShape(RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: Radius.card, style: .continuous).strokeBorder(
+                    palette.border, lineWidth: 1))
         }
     }
 }

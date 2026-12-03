@@ -36,7 +36,7 @@ impl Choice {
     }
 }
 
-fn choices() -> [Choice; 9] {
+fn choices() -> [Choice; 8] {
     [
         Choice::of(
             PaneKind::Terminal,
@@ -73,13 +73,7 @@ fn choices() -> [Choice; 9] {
         Choice::of(
             PaneKind::Git,
             actions::FocusGit::ID,
-            t!("Changes, branches and stashes"),
-            true,
-        ),
-        Choice::of(
-            PaneKind::Search,
-            actions::FocusSearch::ID,
-            t!("Search across the project"),
+            t!("Review diffs, pull, push and open a PR"),
             true,
         ),
         Choice::of(
@@ -88,12 +82,13 @@ fn choices() -> [Choice; 9] {
             t!("Hosts and paired phones"),
             false,
         ),
-        Choice::of(
-            PaneKind::Mod,
-            actions::OpenMod::ID,
-            t!("A panel you or an agent made"),
-            false,
-        ),
+        Choice {
+            command: actions::OpenMod::ID,
+            label: t!("Mod"),
+            detail: t!("A panel you or an agent made"),
+            icon: Icon::Puzzle,
+            in_project: false,
+        },
     ]
 }
 

@@ -8,8 +8,9 @@ description = "What the core and its clients send each other"
 # The phone links this crate, so it stays out of workspace-hack: the desktop
 # app's dependencies must not decide when the phone needs a store build.
 [dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 tokio = { version = "1", features = ["io-util"] }
 
 [dev-dependencies]

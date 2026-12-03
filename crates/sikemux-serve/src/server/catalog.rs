@@ -2,11 +2,11 @@
 
 use sikemux_view::catalog::{CatalogAgent, ChatDriver as Driver};
 
-use crate::agent_catalog::{ChatDriver, AGENTS};
+use crate::agent_catalog::ChatDriver;
 
 pub fn view() -> Vec<CatalogAgent> {
-    AGENTS
-        .iter()
+    crate::agent_catalog::all()
+        .into_iter()
         .map(|agent| CatalogAgent {
             kind: agent.kind.to_owned(),
             label: agent.label.to_owned(),
@@ -16,6 +16,11 @@ pub fn view() -> Vec<CatalogAgent> {
             maker: agent.maker.map(str::to_owned),
             featured: agent.featured,
             accounts: agent.accounts,
+            accounts_by_hand: agent.accounts_by_hand,
+            account_variable: agent
+                .accounts
+                .then(|| agent.home.as_ref().map(|home| home.variable.to_owned()))
+                .flatten(),
             usage: agent.usage,
             free_models: agent.free_models,
             deletable_chats: agent.deletable_chats,
@@ -34,7 +39,7 @@ pub fn view() -> Vec<CatalogAgent> {
                 .iter()
                 .map(|effort| (*effort).to_owned())
                 .collect(),
-            install: agent.install.map(str::to_owned),
+            install: agent.install_command().map(str::to_owned),
             login: agent
                 .login
                 .map(|login| login.iter().map(|arg| (*arg).to_owned()).collect()),
@@ -46,6 +51,15 @@ pub fn view() -> Vec<CatalogAgent> {
                 ChatDriver::Opencode => Driver::Opencode,
                 ChatDriver::Acp { .. } => Driver::Acp,
             }),
+            custom: sikemux_agents::custom_agents::is_custom(agent.kind),
+            args: match &agent.chat {
+                Some(ChatDriver::Acp { args, .. })
+                    if sikemux_agents::custom_agents::is_custom(agent.kind) =>
+                {
+                    args.iter().map(|arg| (*arg).to_owned()).collect()
+                }
+                _ => Vec::new(),
+            },
         })
         .collect()
 }

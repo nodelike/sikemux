@@ -6,19 +6,24 @@ use sikemux_calls::account::AccountPictureParams;
 use sikemux_calls::remote_image::ImageParams;
 use sikemux_calls::remote_image::PictureData;
 use sikemux_calls::stash::StashItemParams;
+use std::collections::HashMap;
 use std::future::Future;
-use std::hash::{Hash, Hasher};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::panic::Location;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use base64::Engine;
 use gpui_kit::component::WindowExt;
 use gpui_kit::{
-    div, img, px, size, App, Asset, Context, Div, ElementId, FontWeight, Hsla, Image,
-    ImageCacheError, ImageFormat, ImageSource, ImgResourceLoader, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, Pixels, RenderImage, SharedString, Size, Styled, StyledImage,
-    WeakEntity, Window,
+    div, img, px, size, AnyElement, App, Asset, AvailableSpace, Bounds, Context, Corners,
+    DevicePixels, Div, Element, ElementId, FontWeight, Global, GlobalElementId, Hsla, Image,
+    ImageCacheError, ImageFormat, ImageSource, ImgResourceLoader, InspectorElementId,
+    InteractiveElement, IntoElement, LayoutId, ObjectFit, ParentElement, Pixels, RenderImage,
+    Resource, SharedString, Size, Style as LayoutStyle, Styled, StyledImage, SvgSize, WeakEntity,
+    Window,
 };
 use tokio::sync::mpsc;
 
@@ -139,6 +144,12 @@ enum Shrunk {
     Remote(Remote),
 }
 
+#[derive(Clone)]
+struct DecodedThumb {
+    image: Arc<RenderImage>,
+    scale: f32,
+}
+
 /// GPUI's loader for a thumbnail, which decodes the picture once and keeps only its
 /// shrunk copy.
 enum Thumbnail {}
@@ -149,7 +160,7 @@ static DECODING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 impl Asset for Thumbnail {
     type Source = Thumb;
-    type Output = Result<Arc<RenderImage>, ImageCacheError>;
+    type Output = Result<DecodedThumb, ImageCacheError>;
 
     fn load(
         thumb: Thumb,
@@ -163,21 +174,71 @@ impl Asset for Thumbnail {
                     let _decoding = DECODING.acquire().await;
                     let read =
                         std::fs::read(path).map_err(|error| unreadable(error.to_string()))?;
-                    return shrink(&read, thumb.longest).map_err(unreadable);
+                    return shrink(&read, thumb.longest)
+                        .map(|image| DecodedThumb { image, scale: 1.0 })
+                        .map_err(unreadable);
                 }
                 Shrunk::Sent(image) => image,
                 Shrunk::Remote(remote) => {
                     let image = remote.image().await?;
                     if !shrinks(image.format) {
-                        return image
+                        let scale = if image.format == ImageFormat::Svg {
+                            2.0
+                        } else {
+                            1.0
+                        };
+                        let rendered = image
                             .to_image_data(renderer)
-                            .map_err(|error| ImageCacheError::Other(Arc::new(error)));
+                            .map_err(|error| ImageCacheError::Other(Arc::new(error)))?;
+                        return Ok(DecodedThumb {
+                            image: rendered,
+                            scale,
+                        });
                     }
                     image
                 }
             };
             let _decoding = DECODING.acquire().await;
-            shrink(&image.bytes, thumb.longest).map_err(unreadable)
+            shrink(&image.bytes, thumb.longest)
+                .map(|image| DecodedThumb { image, scale: 1.0 })
+                .map_err(unreadable)
+        }
+    }
+}
+
+#[derive(Clone, Hash)]
+struct SvgSpec {
+    path: PathBuf,
+    width: u32,
+    height: Option<u32>,
+}
+
+enum SvgThumb {}
+
+impl Asset for SvgThumb {
+    type Source = SvgSpec;
+    type Output = Result<Arc<RenderImage>, ImageCacheError>;
+
+    fn load(
+        spec: SvgSpec,
+        cx: &mut App,
+    ) -> impl std::future::Future<Output = Self::Output> + Send + 'static {
+        let renderer = cx.svg_renderer();
+        async move {
+            let bytes = std::fs::read(&spec.path)
+                .map_err(|error| ImageCacheError::Asset(error.to_string().into()))?;
+            let parsed = renderer.parse_svg(&bytes)?;
+            let target = match spec.height {
+                Some(height) => SvgSize::ExactSize(size(
+                    DevicePixels(spec.width as i32),
+                    DevicePixels(height as i32),
+                )),
+                None => SvgSize::Size(size(
+                    DevicePixels(spec.width as i32),
+                    DevicePixels(spec.width as i32),
+                )),
+            };
+            Ok(renderer.render_parsed(&parsed, target)?)
         }
     }
 }
@@ -335,12 +396,74 @@ impl Picture {
             return self.source();
         };
         ImageSource::Custom(Arc::new(move |window, cx| {
-            let image = window.use_asset::<Thumbnail>(&thumb, cx);
+            let image = window
+                .use_asset::<Thumbnail>(&thumb, cx)
+                .map(|result| result.map(|decoded| decoded.image));
             if let Some(Ok(image)) = &image {
                 cx.decoded_image_drawn::<Thumbnail>(&thumb, image);
             }
             image
         }))
+    }
+
+    pub fn fitted_view(
+        &self,
+        max_width: Pixels,
+        explicit: (Option<Pixels>, Option<Pixels>),
+        fallback: impl Fn() -> AnyElement + 'static,
+    ) -> AnyElement {
+        let source = self.fitted_source(max_width, explicit);
+        FittedPicture {
+            key: source.cache_key(),
+            source,
+            max_width,
+            explicit,
+            fallback: Rc::new(fallback),
+        }
+        .into_any_element()
+    }
+
+    fn fitted_source(
+        &self,
+        max_width: Pixels,
+        explicit: (Option<Pixels>, Option<Pixels>),
+    ) -> FittedSource {
+        let target_longest = match explicit {
+            (Some(w), Some(h)) => w.max(h).min(max_width),
+            (Some(w), None) => w.min(max_width),
+            (None, Some(h)) => h.min(max_width),
+            (None, None) => max_width,
+        };
+        if let Picture::File(path) = self {
+            if format_of(path) == Some(ImageFormat::Svg) {
+                if let Some(w) = explicit.0 {
+                    let w = (f32::from(w.min(max_width)) * 2.).ceil().max(1.) as u32;
+                    let h = explicit
+                        .1
+                        .map(|h| (f32::from(h) * 2.).ceil().max(1.) as u32);
+                    return FittedSource::Svg(SvgSpec {
+                        path: path.clone(),
+                        width: w,
+                        height: h,
+                    });
+                }
+                return FittedSource::File {
+                    resource: Resource::Path(Arc::from(path.as_path())),
+                    scale: 2.0,
+                };
+            }
+        }
+        if let Some(thumb) = self.thumb(target_longest) {
+            return FittedSource::Thumb(thumb);
+        }
+        match self {
+            Picture::File(path) => FittedSource::File {
+                resource: Resource::Path(Arc::from(path.as_path())),
+                scale: 1.0,
+            },
+            Picture::Sent { image, .. } => FittedSource::Sent(image.clone()),
+            Picture::Remote(remote) => FittedSource::Remote(remote.clone()),
+        }
     }
 
     fn thumb(&self, longest: Pixels) -> Option<Thumb> {
@@ -362,8 +485,11 @@ impl Picture {
     fn fitted(&self, room: Size<Pixels>, cx: &mut App) -> Option<Size<Pixels>> {
         let thumb = self.thumb(room.width.max(room.height))?;
         let loaded = cx.fetch_asset::<Thumbnail>(&thumb)?.ok()?;
-        let pixels = loaded.size(0);
-        let natural = size(px(pixels.width.0 as f32), px(pixels.height.0 as f32));
+        let pixels = loaded.image.size(0);
+        let natural = size(
+            px(pixels.width.0 as f32 / loaded.scale),
+            px(pixels.height.0 as f32 / loaded.scale),
+        );
         let scale = (room.width / natural.width)
             .min(room.height / natural.height)
             .min(1.);
@@ -586,4 +712,462 @@ fn write(
         name: name.to_owned(),
         base64,
     })
+}
+
+enum FittedSource {
+    Thumb(Thumb),
+    Svg(SvgSpec),
+    File { resource: Resource, scale: f32 },
+    Sent(Arc<Image>),
+    Remote(Remote),
+}
+
+impl FittedSource {
+    fn cache_key(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        match self {
+            FittedSource::Thumb(thumb) => {
+                0u8.hash(&mut hasher);
+                thumb.hash(&mut hasher);
+            }
+            FittedSource::Svg(spec) => {
+                1u8.hash(&mut hasher);
+                spec.hash(&mut hasher);
+            }
+            FittedSource::File { resource, .. } => {
+                2u8.hash(&mut hasher);
+                resource.hash(&mut hasher);
+            }
+            FittedSource::Sent(image) => {
+                3u8.hash(&mut hasher);
+                image.hash(&mut hasher);
+            }
+            FittedSource::Remote(remote) => {
+                4u8.hash(&mut hasher);
+                remote.hash(&mut hasher);
+            }
+        }
+        hasher.finish()
+    }
+
+    fn load(&self, window: &mut Window, cx: &mut App) -> Option<Result<DecodedThumb, ()>> {
+        match self {
+            FittedSource::Thumb(thumb) => window
+                .use_asset::<Thumbnail>(thumb, cx)
+                .map(|res| res.map_err(|_| ())),
+            FittedSource::Svg(spec) => window.use_asset::<SvgThumb>(spec, cx).map(|res| {
+                res.map(|image| DecodedThumb { image, scale: 2.0 })
+                    .map_err(|_| ())
+            }),
+            FittedSource::File { resource, scale } => window
+                .use_asset::<ImgResourceLoader>(resource, cx)
+                .map(|res| {
+                    res.map(|image| DecodedThumb {
+                        image,
+                        scale: *scale,
+                    })
+                    .map_err(|_| ())
+                }),
+            FittedSource::Sent(image) => image
+                .clone()
+                .use_render_image(window, cx)
+                .map(|image| Ok(DecodedThumb { image, scale: 1.0 })),
+            FittedSource::Remote(remote) => window.use_asset::<Fetched>(remote, cx).map(|res| {
+                res.map(|image| DecodedThumb { image, scale: 1.0 })
+                    .map_err(|_| ())
+            }),
+        }
+    }
+
+    fn record_drawn(&self, image: &Arc<RenderImage>, cx: &mut App) {
+        match self {
+            FittedSource::Thumb(thumb) => cx.decoded_image_drawn::<Thumbnail>(thumb, image),
+            FittedSource::Svg(spec) => cx.decoded_image_drawn::<SvgThumb>(spec, image),
+            FittedSource::File { resource, .. } => {
+                cx.decoded_image_drawn::<ImgResourceLoader>(resource, image)
+            }
+            FittedSource::Remote(remote) => cx.decoded_image_drawn::<Fetched>(remote, image),
+            FittedSource::Sent(_) => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PictureEntry {
+    Size(Size<Pixels>),
+    Failed,
+}
+
+#[derive(Default)]
+struct PictureSizes(HashMap<u64, PictureEntry>);
+
+impl Global for PictureSizes {}
+
+struct FittedPicture {
+    key: u64,
+    source: FittedSource,
+    max_width: Pixels,
+    explicit: (Option<Pixels>, Option<Pixels>),
+    fallback: Rc<dyn Fn() -> AnyElement>,
+}
+
+impl IntoElement for FittedPicture {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+fn fit_picture_size(
+    explicit: (Option<Pixels>, Option<Pixels>),
+    natural: Option<Size<Pixels>>,
+    avail_w: Option<Pixels>,
+) -> Size<Pixels> {
+    let clamp = |mut w: Pixels, mut h: Pixels| {
+        if let Some(max) = avail_w {
+            if w > max && w > px(0.) {
+                h *= f32::from(max) / f32::from(w);
+                w = max;
+            }
+        }
+        size(w, h)
+    };
+    match (explicit, natural) {
+        ((Some(w), Some(h)), _) => clamp(w, h),
+        ((Some(w), None), Some(nat)) if nat.width > px(0.) => {
+            let h = w * (f32::from(nat.height) / f32::from(nat.width));
+            clamp(w, h)
+        }
+        ((None, Some(h)), Some(nat)) if nat.height > px(0.) => {
+            let w = h * (f32::from(nat.width) / f32::from(nat.height));
+            clamp(w, h)
+        }
+        ((None, None), Some(nat)) if nat.width > px(0.) && nat.height > px(0.) => {
+            clamp(nat.width, nat.height)
+        }
+        _ => size(px(0.), px(0.)),
+    }
+}
+
+fn visible_in_mask(bounds: Bounds<Pixels>, window: &Window) -> bool {
+    let mask = window.content_mask().bounds;
+    let scale = window.scale_factor();
+    if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
+        let clipped = bounds.intersect(&mask);
+        clipped.size.width * scale >= px(1.) && clipped.size.height * scale >= px(1.)
+    } else {
+        bounds.origin.y >= mask.top()
+            && bounds.origin.y <= mask.bottom()
+            && bounds.origin.x >= mask.left()
+            && bounds.origin.x <= mask.right()
+    }
+}
+
+enum FittedLayout {
+    Image,
+    Fallback(AnyElement),
+}
+
+enum FittedPrepaint {
+    Hidden,
+    Ready(Arc<RenderImage>),
+    Fallback,
+}
+
+impl Element for FittedPicture {
+    type RequestLayoutState = FittedLayout;
+    type PrepaintState = FittedPrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let entry = cx
+            .try_global::<PictureSizes>()
+            .and_then(|sizes| sizes.0.get(&self.key).copied());
+        if entry == Some(PictureEntry::Failed) {
+            let mut fallback = (self.fallback)();
+            let child_id = fallback.request_layout(window, cx);
+            let layout = window.request_layout(LayoutStyle::default(), [child_id], cx);
+            return (layout, FittedLayout::Fallback(fallback));
+        }
+        let natural = match entry {
+            Some(PictureEntry::Size(nat)) => Some(nat),
+            _ => None,
+        };
+        let (explicit, max_width) = (self.explicit, self.max_width);
+        let layout = window.request_measured_layout(
+            LayoutStyle::default(),
+            move |known, available, _, _| {
+                let avail_w = known.width.or(match available.width {
+                    AvailableSpace::Definite(w) => Some(w.min(max_width)),
+                    _ => Some(max_width),
+                });
+                let target = fit_picture_size(explicit, natural, avail_w);
+                size(
+                    known.width.unwrap_or(target.width),
+                    known.height.unwrap_or(target.height),
+                )
+            },
+        );
+        (layout, FittedLayout::Image)
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        if let FittedLayout::Fallback(fallback) = layout {
+            fallback.prepaint(window, cx);
+            return FittedPrepaint::Fallback;
+        }
+        if !visible_in_mask(bounds, window) {
+            return FittedPrepaint::Hidden;
+        }
+        let Some(result) = self.source.load(window, cx) else {
+            return FittedPrepaint::Hidden;
+        };
+        match result {
+            Ok(decoded) => {
+                let pixels = decoded.image.size(0);
+                let natural = size(
+                    px(pixels.width.0 as f32 / decoded.scale),
+                    px(pixels.height.0 as f32 / decoded.scale),
+                );
+                let entry = PictureEntry::Size(natural);
+                let sizes = cx.default_global::<PictureSizes>();
+                if sizes.0.len() >= 4096 && !sizes.0.contains_key(&self.key) {
+                    sizes.0.clear();
+                }
+                if sizes.0.insert(self.key, entry) != Some(entry) {
+                    let view = window.current_view();
+                    cx.defer(move |cx| cx.notify(view));
+                }
+                if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
+                    FittedPrepaint::Ready(decoded.image)
+                } else {
+                    FittedPrepaint::Hidden
+                }
+            }
+            Err(()) => {
+                let sizes = cx.default_global::<PictureSizes>();
+                if sizes.0.len() >= 4096 && !sizes.0.contains_key(&self.key) {
+                    sizes.0.clear();
+                }
+                if sizes.0.insert(self.key, PictureEntry::Failed) != Some(PictureEntry::Failed) {
+                    let view = window.current_view();
+                    cx.defer(move |cx| cx.notify(view));
+                }
+                FittedPrepaint::Hidden
+            }
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        match prepaint {
+            FittedPrepaint::Hidden => {}
+            FittedPrepaint::Fallback => {
+                if let FittedLayout::Fallback(fallback) = layout {
+                    fallback.paint(window, cx);
+                }
+            }
+            FittedPrepaint::Ready(image) => {
+                if image.frame_count() == 0 {
+                    return;
+                }
+                let image_bounds = ObjectFit::Contain.get_bounds(bounds, image.size(0));
+                if window
+                    .paint_image(
+                        bounds,
+                        image_bounds,
+                        Corners::default(),
+                        image.clone(),
+                        0,
+                        false,
+                    )
+                    .is_ok()
+                {
+                    self.source.record_drawn(image, cx);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::{point, Render, ScrollHandle, StatefulInteractiveElement, TestAppContext};
+    use gpui_transcript::{DocSelect, Markdown, Picture as MdPicture, Style as TranscriptStyle};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn fit_picture_size_preserves_aspect_ratio_and_explicit_dimensions() {
+        let wide = Some(size(px(1720.), px(986.)));
+        let fitted = fit_picture_size((None, None), wide, Some(px(804.)));
+        assert_eq!(fitted.width, px(804.));
+        assert!((f32::from(fitted.height) - 460.89767).abs() < 0.1);
+
+        let icon = fit_picture_size((Some(px(32.)), Some(px(32.))), None, Some(px(804.)));
+        assert_eq!(icon, size(px(32.), px(32.)));
+
+        let wordmark = fit_picture_size(
+            (Some(px(240.)), None),
+            Some(size(px(758.), px(157.))),
+            Some(px(804.)),
+        );
+        assert_eq!(wordmark.width, px(240.));
+        assert!((f32::from(wordmark.height) - 49.70976).abs() < 0.1);
+    }
+
+    #[gpui::test]
+    fn fitted_view_does_not_thrash_past_image_budget(cx: &mut TestAppContext) {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("sikemux-fitted-pic-{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut paths = Vec::new();
+        for i in 0..6 {
+            let path = dir.join(format!("big-{i}.svg"));
+            let svg = format!(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1000 1000\"><rect width=\"1000\" height=\"1000\" fill=\"#{:02x}3070\"/></svg>",
+                20 + i * 35
+            );
+            std::fs::write(&path, svg).unwrap();
+            paths.push(path);
+        }
+
+        cx.update(|cx| cx.set_decoded_image_budget(40 * 1024 * 1024));
+
+        let mut blocks = vec![
+            json!({
+                "t": "div",
+                "align": "center",
+                "c": [
+                    { "t": "p", "c": [{ "t": "img", "src": "0", "alt": "lockup", "width": 240 }] },
+                    { "t": "p", "c": [{ "t": "img", "src": "1", "alt": "hero" }] }
+                ]
+            }),
+            json!({ "t": "h", "l": 2, "c": ["Every agent you already pay for"] }),
+            json!({
+                "t": "div",
+                "align": "center",
+                "c": [{
+                    "t": "p",
+                    "c": [
+                        { "t": "img", "src": "2", "alt": "a", "width": 32, "height": 32 },
+                        { "t": "img", "src": "3", "alt": "b" }
+                    ]
+                }]
+            }),
+            json!({ "t": "p", "c": [{ "t": "img", "src": "4", "alt": "c" }] }),
+            json!({ "t": "p", "c": [{ "t": "img", "src": "5", "alt": "d" }] }),
+        ];
+        for i in 0..8 {
+            blocks.push(json!({ "t": "p", "c": [format!("Body {i}")] }));
+        }
+        let doc = Rc::new(Markdown::new(&json!(blocks), 0));
+        let renders = Arc::new(AtomicUsize::new(0));
+
+        struct Preview {
+            doc: Rc<Markdown>,
+            select: DocSelect,
+            scroll: ScrollHandle,
+            paths: Vec<PathBuf>,
+            renders: Arc<AtomicUsize>,
+        }
+
+        impl Render for Preview {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let count = self.renders.fetch_add(1, Ordering::Relaxed);
+                assert!(count < 40, "preview failed to settle (renders={count})");
+                let paths = self.paths.clone();
+                let style = Rc::new(TranscriptStyle {
+                    image: Some(Rc::new(move |pic: &MdPicture, _, _| {
+                        let ix: usize = pic.src.parse().unwrap();
+                        let explicit = (
+                            pic.width.map(|w| px(w as f32)),
+                            pic.height.map(|h| px(h as f32)),
+                        );
+                        Picture::File(paths[ix].clone())
+                            .fitted_view(px(860.), explicit, || div().into_any_element())
+                    })),
+                    gap: px(14.),
+                    ..TranscriptStyle::default()
+                });
+                let pen = self.select.pen(style, &self.doc, None);
+                div()
+                    .id("pages")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(
+                        div()
+                            .mx_auto()
+                            .max_w(px(860.))
+                            .px(px(28.))
+                            .py(px(24.))
+                            .child(pen.markdown("doc", &self.doc, window, cx)),
+                    )
+            }
+        }
+
+        let (preview, cx) = cx.add_window_view({
+            let (paths, renders) = (paths.clone(), renders.clone());
+            move |_, _| Preview {
+                doc,
+                select: DocSelect::default(),
+                scroll: ScrollHandle::new(),
+                paths,
+                renders,
+            }
+        });
+        cx.simulate_resize(size(px(1200.), px(900.)));
+        cx.run_until_parked();
+
+        let scroll = preview.read_with(cx, |p, _| p.scroll.clone());
+        scroll.set_offset(point(px(0.), px(-700.)));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        let settled = scroll.max_offset().y;
+        assert!(settled > px(0.));
+        for _ in 0..6 {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            assert_eq!(scroll.max_offset().y, settled);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

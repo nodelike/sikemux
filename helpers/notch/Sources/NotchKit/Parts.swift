@@ -51,20 +51,49 @@ struct TurnMark: View {
     let mark: Mark
     let turn: TurnState?
 
+    private var hasWaitRing: Bool {
+        guard let turn, turn.state == .waiting, let wait = turn.wait else { return false }
+        return Mark.fills(wait) && (wait.expectedMs ?? 0) > 0
+    }
+
+    private var hasMinuteLabel: Bool {
+        guard let turn else { return false }
+        switch turn.state {
+        case .waiting: return turn.wait?.until != nil
+        case .needsYou: return turn.call != nil
+        default: return false
+        }
+    }
+
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
-            let now = context.date.timeIntervalSince1970 * 1000
-            HStack(spacing: 2) {
-                if let turn, let time = Self.short(turn, now: now) {
-                    Text(time)
-                        .font(Theme.ui(11, .medium))
-                        .monospacedDigit()
-                        .foregroundStyle(mark == .needs ? Theme.warn : mark == .timer ? Theme.command : Theme.inkFaint)
+        Group {
+            if hasWaitRing {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    content(at: context.date)
                 }
-                StateMark(mark: mark, through: turn.flatMap { Self.through($0, now: now) })
+            } else if hasMinuteLabel {
+                TimelineView(.periodic(from: .now, by: 15)) { context in
+                    content(at: context.date)
+                }
+            } else {
+                StateMark(mark: mark)
             }
         }
         .fixedSize()
+    }
+
+    @ViewBuilder
+    private func content(at date: Date) -> some View {
+        let now = date.timeIntervalSince1970 * 1000
+        HStack(spacing: 2) {
+            if let turn, let time = Self.short(turn, now: now) {
+                Text(time)
+                    .font(Theme.ui(11, .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(mark == .needs ? Theme.warn : mark == .timer ? Theme.command : Theme.inkFaint)
+            }
+            StateMark(mark: mark, through: turn.flatMap { Self.through($0, now: now) })
+        }
     }
 
     /// How far a known wait has run.
@@ -73,7 +102,7 @@ struct TurnMark: View {
         return min(1, (now - Double(wait.startedAt)) / Double(expected))
     }
 
-    /// The minutes a known wait has left ("4m"), how long a call has waited ("12m"), or when a timer goes off.
+    /// The minutes a known wait has left ("4m"), how long a call has waited ("12m", "3h", "5d"), or when a timer goes off.
     static func short(_ turn: TurnState, now: Double) -> String? {
         switch turn.state {
         case .waiting:
@@ -85,7 +114,7 @@ struct TurnMark: View {
             return wait.until.map { TriggerTime.format(Date(timeIntervalSince1970: Double($0) / 1000), Date(timeIntervalSince1970: now / 1000)) }
         case .needsYou:
             guard let call = turn.call else { return nil }
-            return "\(max(1, Int((now - Double(call.waitingSince)) / 60_000)))m"
+            return CallCard.age(call.waitingSince, now: Date(timeIntervalSince1970: now / 1000))
         default:
             return nil
         }
@@ -130,37 +159,6 @@ struct ShellCount: View {
         .fixedSize()
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(count) \(count == 1 ? "shell or monitor" : "shells or monitors") running")
-    }
-}
-
-/// Where a heavy command the agent started stands in the host's line: "2nd in line", or the thing it waits for while
-/// another agent holds it, cut short so the task keeps its room.
-struct LinePlace: View {
-    let line: InLine
-
-    var body: some View {
-        let words = line.by == nil ? Self.words(line.place) : line.what
-        HStack(spacing: 3) {
-            IconView(icon: Icons.hourglass, size: 11).foregroundStyle(Theme.warn)
-            Text(words).font(Theme.ui(11, .medium)).monospacedDigit().foregroundStyle(Theme.ink)
-                .lineLimit(1).truncationMode(.tail).frame(maxWidth: 56, alignment: .leading)
-        }
-        .fixedSize()
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(words)
-        .help(words)
-    }
-
-    static func words(_ place: Int) -> String {
-        guard place > 1 else { return "next in line" }
-        let suffix = switch (place % 100, place % 10) {
-        case (11...13, _): "th"
-        case (_, 1): "st"
-        case (_, 2): "nd"
-        case (_, 3): "rd"
-        default: "th"
-        }
-        return "\(place)\(suffix) in line"
     }
 }
 
@@ -265,7 +263,11 @@ final class TwinkleGridView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil { startTwinkling() }
+        if window != nil {
+            startTwinkling()
+        } else {
+            stopTwinkling()
+        }
     }
 
     override func viewDidChangeBackingProperties() {
@@ -293,6 +295,10 @@ final class TwinkleGridView: NSView {
             layer.add(twinkle, forKey: "twinkle")
         }
         CATransaction.commit()
+    }
+
+    private func stopTwinkling() {
+        cellLayers.forEach { $0.removeAnimation(forKey: "twinkle") }
     }
 
     static func stillOpacity(_ index: Int) -> Double {
@@ -409,12 +415,18 @@ struct SinceText: View {
     let mark: Mark
     let since: Date?
 
+    private var interval: TimeInterval {
+        (mark == .done || mark == .failed) ? 15 : 1
+    }
+
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
-            Text(Self.format(mark, since, context.date))
-                .font(Theme.ui(11.5))
-                .monospacedDigit()
-                .foregroundStyle(Theme.inkFaint)
+        if since != nil {
+            TimelineView(.periodic(from: .now, by: interval)) { context in
+                Text(Self.format(mark, since, context.date))
+                    .font(Theme.ui(11.5))
+                    .monospacedDigit()
+                    .foregroundStyle(Theme.inkFaint)
+            }
         }
     }
 

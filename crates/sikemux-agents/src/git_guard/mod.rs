@@ -11,6 +11,7 @@ mod in_line;
 pub mod shim;
 
 use sikemux_process::command::{Command, Stdio};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 /// The other agents whose work a git command run in a folder would touch:
@@ -34,12 +35,14 @@ struct Sweep {
 /// Whether `command`, a shell command line run in `cwd`, runs a heavy command, which waits
 /// for its turn on the host.
 pub fn waits_in_line(command: &str, cwd: &Path) -> bool {
-    segments(command).iter().any(|words| {
-        let Some((first, args)) = command_words(words).and_then(<[String]>::split_first) else {
-            return false;
-        };
-        heavy::of_program(base_name(first), args, cwd).is_some()
-    })
+    segments(command)
+        .iter()
+        .any(|words| match command_words(words) {
+            Unwrapped::Command { words, .. } => words.split_first().is_some_and(|(first, args)| {
+                heavy::of_program(base_name(first), args, cwd).is_some()
+            }),
+            Unwrapped::None | Unwrapped::UnknownWrapperFlag { .. } => false,
+        })
 }
 
 /// Whether a heavy command started under `root` still waits for its turn on the host: a heavy
@@ -66,10 +69,22 @@ pub fn refusal(
     others: &Others,
     in_project: &InProject,
 ) -> Option<String> {
-    segments(command).iter().find_map(|words| {
-        let words = command_words(words)?;
+    refusal_at(command, cwd, others, in_project, 0)
+}
+
+fn refusal_at(
+    command: &str,
+    cwd: &Path,
+    others: &Others,
+    in_project: &InProject,
+    depth: u8,
+) -> Option<String> {
+    if depth >= 8 {
+        return None;
+    }
+    let check = |words: &[String]| {
         if let Some(script) = shell_script(words) {
-            return refusal(script, cwd, others, in_project);
+            return refusal_at(&script, cwd, others, in_project, depth + 1);
         }
         let (first, args) = words.split_first()?;
         if base_name(first) != "git" {
@@ -77,12 +92,33 @@ pub fn refusal(
         }
         let git = || crate::git::git_command(cwd);
         refused(args, false, &git, others, in_project)
-    })
+    };
+    segments(command)
+        .iter()
+        .find_map(|words| match command_words(words) {
+            Unwrapped::None => None,
+            Unwrapped::Command { words, .. } => check(&words),
+            Unwrapped::UnknownWrapperFlag { rest, .. } => rest
+                .iter()
+                .enumerate()
+                .filter(|(_, word)| !word.starts_with('-'))
+                .find_map(|(at, _)| rest.get(at..).and_then(check)),
+        })
 }
 
-/// The script of `sh -c script`, or of a shell given other options first.
-pub(crate) fn shell_script(words: &[String]) -> Option<&str> {
+/// The script of `sh -c script`, `sh <<< script`, or `eval script`.
+pub(crate) fn shell_script(words: &[String]) -> Option<String> {
     let (shell, rest) = words.split_first()?;
+    if shell == "eval" {
+        let rest = match rest.first().map(String::as_str) {
+            Some("--") => rest.get(1..).unwrap_or_default(),
+            _ => rest,
+        };
+        if rest.is_empty() {
+            return None;
+        }
+        return Some(rest.join(" "));
+    }
     if !is_shell(shell) {
         return None;
     }
@@ -92,8 +128,12 @@ pub(crate) fn shell_script(words: &[String]) -> Option<&str> {
             "-o" | "+o" => {
                 words.next();
             }
+            "<<<" => return words.next().cloned(),
+            here if here.starts_with("<<<") && here.len() > 3 => {
+                return here.get(3..).map(str::to_owned);
+            }
             flag if flag.starts_with('-') && !flag.starts_with("--") && flag.contains('c') => {
-                return words.next().map(String::as_str);
+                return words.next().cloned();
             }
             flag if flag.starts_with(['-', '+']) => {}
             _ => return None,
@@ -185,10 +225,10 @@ fn refused(
     }
 }
 
-/// Why an agent's `git push` of a branch from a project's own checkout may
-/// not run: git_commit's push runs the land check first, and a raw push would
-/// skip it. Pushing tags stays allowed, as does a push from a clone outside
-/// every project, which git_commit cannot reach.
+/// Why an agent's `git push` targeting the default branch from a project's own
+/// checkout may not run: git_commit's push runs the land check first, and a raw
+/// push would skip it. Non-default branches, tags, branch deletes off the
+/// default branch, linked worktrees, and outside clones stay allowed.
 fn pushes_shared_branch(
     subcommand: &[String],
     args: &[String],
@@ -196,81 +236,267 @@ fn pushes_shared_branch(
     in_project: &InProject,
 ) -> Option<String> {
     let (sub, rest) = subcommand.split_first()?;
-    if sub != "push" || rest.iter().any(|arg| arg == "--tags") {
+    if sub != "push" {
         return None;
     }
     let options = args
         .get(..args.len() - subcommand.len())
         .unwrap_or_default();
     let checkout = checkout(git(), options)?;
-    if checkout.linked
-        || in_project(&checkout.dir) == Some(false)
-        || pushes_to_git_dependency(rest, options, git)
-    {
+    if checkout.linked {
         return None;
     }
-    let refspecs: Vec<&str> = (rest.iter())
-        .filter(|arg| !arg.starts_with('-'))
-        .skip(1)
-        .map(|spec| {
-            spec.trim_start_matches('+')
-                .split(':')
-                .next()
-                .unwrap_or_default()
-        })
-        .collect();
-    let is_tag = |name: &str| {
-        name.starts_with("refs/tags/") || {
-            let mut git = git();
-            git.args(options)
-                .args([
-                    "rev-parse",
-                    "--verify",
-                    "--quiet",
-                    &format!("refs/tags/{name}"),
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            git.status().is_ok_and(|status| status.success())
-        }
+    let push = parse_push_args(rest);
+    let current = std::cell::OnceCell::new();
+    let current_branch = || {
+        current
+            .get_or_init(|| git_output(git(), options, &["symbolic-ref", "--short", "-q", "HEAD"]))
+            .as_deref()
     };
-    if !refspecs.is_empty() && refspecs.into_iter().all(is_tag) {
+    let remote = match push.remote {
+        Some(remote) => remote.to_owned(),
+        None => resolve_remote(current_branch(), options, git),
+    };
+    if !targets_default_branch(&push, &remote, &current_branch, options, git) {
+        return None;
+    }
+    if in_project(&checkout.dir) == Some(false) || pushes_to_git_dependency(&remote, options, git) {
         return None;
     }
     Some(format!(
-        "Sikemux refused `git {}`: from the project's own checkout a branch is pushed with the git_commit tool and `push: true`, which runs the land check on what it sends first.",
+        "Sikemux refused `git {}`: default-branch pushes from the main checkout must go through the git_commit tool with `push: true`, which runs the land check on what it sends first.",
         subcommand.join(" ")
     ))
 }
 
-/// Whether `git push` with `rest` goes to a GitHub repository the agent's checkout builds from as
-/// a git dependency in its Cargo.lock, such as the project's fork of a crate. git_commit acts only
-/// in the project, so a raw push is the one way to reach it.
-fn pushes_to_git_dependency(
-    rest: &[String],
+struct PushArgs<'a> {
+    remote: Option<&'a str>,
+    refspecs: Vec<&'a str>,
+    all: bool,
+    mirror: bool,
+    tags: bool,
+    delete: bool,
+}
+
+fn parse_push_args(rest: &[String]) -> PushArgs<'_> {
+    let mut all = false;
+    let mut mirror = false;
+    let mut tags = false;
+    let mut delete = false;
+    let mut repo_flag = None;
+    let mut positionals = Vec::new();
+    let mut words = rest.iter();
+    while let Some(word) = words.next() {
+        let arg = word.as_str();
+        if arg == "--" {
+            positionals.extend(words.by_ref().map(String::as_str));
+            break;
+        }
+        match arg {
+            "--all" | "--branches" => all = true,
+            "--no-all" | "--no-branches" => all = false,
+            "--mirror" => mirror = true,
+            "--no-mirror" => mirror = false,
+            "--tags" => tags = true,
+            "--no-tags" => tags = false,
+            "--delete" => delete = true,
+            "--no-delete" => delete = false,
+            "--repo" => repo_flag = words.next().map(String::as_str),
+            "--push-option" | "--receive-pack" | "--exec" | "--recurse-submodules" => {
+                words.next();
+            }
+            arg if arg.starts_with("--repo=") => {
+                repo_flag = arg.strip_prefix("--repo=");
+            }
+            arg if arg.starts_with("--") => {}
+            _ => match arg.strip_prefix('-').filter(|short| !short.is_empty()) {
+                Some(short) => {
+                    for (at, letter) in short.char_indices() {
+                        match letter {
+                            'd' => delete = true,
+                            'o' => {
+                                if at + 1 == short.len() {
+                                    words.next();
+                                }
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                None => positionals.push(arg),
+            },
+        }
+    }
+    let remote = positionals.first().copied().or(repo_flag);
+    let refspecs = positionals.get(1..).unwrap_or_default().to_vec();
+    PushArgs {
+        remote,
+        refspecs,
+        all,
+        mirror,
+        tags,
+        delete,
+    }
+}
+
+fn targets_default_branch<'a>(
+    push: &PushArgs<'_>,
+    remote: &str,
+    current_branch: &impl Fn() -> Option<&'a str>,
     options: &[String],
     git: &dyn Fn() -> Command,
 ) -> bool {
+    if push.all || push.mirror {
+        return true;
+    }
+    if push.refspecs.is_empty() {
+        if push.tags {
+            return false;
+        }
+        let default = remote_default_branch(remote, options, git);
+        if let Some(branch) = current_branch() {
+            if is_default_name(branch, default.as_deref()) {
+                return true;
+            }
+            match git_output(git(), options, &["config", "--get", "push.default"]).as_deref() {
+                Some("matching") => return true,
+                Some("upstream" | "tracking") => {
+                    let key = format!("branch.{branch}.merge");
+                    if let Some(merge) = git_output(git(), options, &["config", "--get", &key]) {
+                        return matches_default_branch(&merge, default.as_deref(), Some(branch));
+                    }
+                }
+                _ => {}
+            }
+            return false;
+        }
+        return git_output(git(), options, &["config", "--get", "push.default"]).as_deref()
+            == Some("matching");
+    }
+    let default = remote_default_branch(remote, options, git);
+    let mut specs = push.refspecs.iter().copied();
+    while let Some(raw) = specs.next() {
+        if !push.delete && raw == "tag" && specs.next().is_some() {
+            continue;
+        }
+        let spec = raw.strip_prefix('+').unwrap_or(raw);
+        let dst = if push.delete {
+            spec
+        } else if let Some((src, dst)) = spec.split_once(':') {
+            if dst.is_empty() {
+                if src.is_empty() {
+                    return true;
+                }
+                src
+            } else {
+                dst
+            }
+        } else {
+            spec
+        };
+        let current = matches!(dst, "HEAD" | "@").then(current_branch).flatten();
+        if matches_default_branch(dst, default.as_deref(), current) {
+            return true;
+        }
+    }
+    false
+}
+
+fn matches_default_branch(dst: &str, default: Option<&str>, current: Option<&str>) -> bool {
+    if matches!(dst, "HEAD" | "@") {
+        return current.is_some_and(|branch| is_default_name(branch, default));
+    }
+    if let Some((prefix, suffix)) = dst.split_once('*') {
+        let candidates: &[&str] = match default {
+            Some(branch) => &[branch],
+            None => &["main", "master"],
+        };
+        return candidates.iter().any(|branch| {
+            let candidate = if dst.starts_with("refs/") {
+                Cow::Owned(format!("refs/heads/{branch}"))
+            } else if dst.starts_with("heads/") {
+                Cow::Owned(format!("heads/{branch}"))
+            } else {
+                Cow::Borrowed(*branch)
+            };
+            candidate.starts_with(prefix)
+                && candidate.ends_with(suffix)
+                && candidate.len() >= prefix.len() + suffix.len()
+        });
+    }
+    if let Some(branch) = dst.strip_prefix("refs/heads/") {
+        return is_default_name(branch, default);
+    }
+    if dst.starts_with("refs/") {
+        return false;
+    }
+    let branch = dst.strip_prefix("heads/").unwrap_or(dst);
+    is_default_name(branch, default)
+}
+
+fn is_default_name(branch: &str, default: Option<&str>) -> bool {
+    match default {
+        Some(default) => branch == default,
+        None => matches!(branch, "main" | "master"),
+    }
+}
+
+fn resolve_remote(branch: Option<&str>, options: &[String], git: &dyn Fn() -> Command) -> String {
+    if let Some(branch) = branch {
+        let key = format!("branch.{branch}.pushRemote");
+        if let Some(remote) = git_output(git(), options, &["config", "--get", &key]) {
+            return remote;
+        }
+    }
+    if let Some(remote) = git_output(git(), options, &["config", "--get", "remote.pushDefault"]) {
+        return remote;
+    }
+    if let Some(branch) = branch {
+        let key = format!("branch.{branch}.remote");
+        if let Some(remote) = git_output(git(), options, &["config", "--get", &key]) {
+            return remote;
+        }
+    }
+    "origin".to_owned()
+}
+
+fn remote_default_branch(
+    remote: &str,
+    options: &[String],
+    git: &dyn Fn() -> Command,
+) -> Option<String> {
+    let symref = format!("refs/remotes/{remote}/HEAD");
+    let prefix = format!("refs/remotes/{remote}/");
+    git_output(git(), options, &["symbolic-ref", "--quiet", &symref])
+        .and_then(|target| target.strip_prefix(&prefix).map(str::to_owned))
+}
+
+fn git_output(mut git: Command, options: &[String], args: &[&str]) -> Option<String> {
+    let output = git
+        .args(options)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Whether `git push` to `remote` goes to a GitHub repository the agent's checkout builds from as
+/// a git dependency in its Cargo.lock, such as the project's fork of a crate. git_commit acts only
+/// in the project, so a raw push is the one way to reach it.
+fn pushes_to_git_dependency(remote: &str, options: &[String], git: &dyn Fn() -> Command) -> bool {
     let Some(root) = std::env::var_os(sikemux_corekit::tasks::checkout::ROOT_VAR) else {
         return false;
     };
     let Ok(lock) = std::fs::read_to_string(Path::new(&root).join("Cargo.lock")) else {
         return false;
     };
-    let remote = (rest.iter().find(|arg| !arg.starts_with('-'))).map_or("origin", String::as_str);
-    let url = {
-        let mut git = git();
-        git.args(options)
-            .args(["remote", "get-url", "--push", remote])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null());
-        git.output()
-            .ok()
-            .filter(|output| output.status.success())
-            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-            .unwrap_or_else(|| remote.to_owned())
-    };
+    let url = git_output(git(), options, &["remote", "get-url", "--push", remote])
+        .unwrap_or_else(|| remote.to_owned());
     let Some(target) = github_repository(&url) else {
         return false;
     };
@@ -594,7 +820,8 @@ pub(crate) fn git_args(args: &[String]) -> &[String] {
     let mut at = 0;
     while let Some(arg) = args.get(at) {
         match arg.as_str() {
-            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => at += 2,
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
+            | "--exec-path" | "--super-prefix" => at += 2,
             arg if arg.starts_with('-') => at += 1,
             _ => break,
         }
@@ -602,57 +829,534 @@ pub(crate) fn git_args(args: &[String]) -> &[String] {
     args.get(at..).unwrap_or_default()
 }
 
-/// A command's words without what runs it, such as `env X=1` or `sudo`.
-pub(crate) fn command_words(words: &[String]) -> Option<&[String]> {
-    let runner = |word: &str| {
-        matches!(
-            word,
-            "env" | "command" | "exec" | "sudo" | "time" | "nice" | "nohup" | "builtin"
-        ) || word.split_once('=').is_some_and(|(name, _)| {
-            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        })
-    };
-    let mut at = 0;
-    let mut in_env = false;
-    while let Some(word) = words.get(at) {
-        match word.as_str() {
-            "-C" | "--chdir" | "-u" | "--unset" if in_env => at += 2,
-            option if in_env && option.starts_with('-') => at += 1,
-            word if runner(word) => {
-                in_env = word == "env";
-                at += 1;
-            }
-            _ => return words.get(at..),
-        }
-    }
-    None
+pub(crate) enum Unwrapped<'a> {
+    None,
+    Command { words: Cow<'a, [String]> },
+    UnknownWrapperFlag { rest: Cow<'a, [String]> },
 }
 
-/// The folder an `env -C` among the words that start `words`' command moves it to.
-pub(crate) fn env_folder(words: &[String]) -> Option<&str> {
-    let command = command_words(words).map_or(words.len(), |command| words.len() - command.len());
-    let starting = words.get(..command)?;
-    let env = starting.iter().position(|word| word == "env")?;
-    let mut options = starting.get(env + 1..)?.iter();
-    let mut folder = None;
-    while let Some(option) = options.next() {
-        match option.as_str() {
-            "-C" | "--chdir" => folder = options.next().map(String::as_str),
-            option => {
-                if let Some(to) = option.strip_prefix("--chdir=") {
-                    folder = Some(to);
+fn is_env_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+fn split_env_string(text: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut current: Option<String> = None;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                let buf = current.get_or_insert_with(String::new);
+                let mut closed = false;
+                for ch in chars.by_ref() {
+                    if ch == '\'' {
+                        closed = true;
+                        break;
+                    }
+                    buf.push(ch);
+                }
+                if !closed {
+                    return None;
                 }
             }
+            '"' => {
+                let buf = current.get_or_insert_with(String::new);
+                let mut closed = false;
+                while let Some(ch) = chars.next() {
+                    match ch {
+                        '"' => {
+                            closed = true;
+                            break;
+                        }
+                        '\\' => buf.push(chars.next()?),
+                        ch => buf.push(ch),
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            '\\' => current.get_or_insert_with(String::new).push(chars.next()?),
+            c if c.is_whitespace() => {
+                if let Some(word) = current.take() {
+                    words.push(word);
+                }
+            }
+            c => current.get_or_insert_with(String::new).push(c),
         }
     }
-    folder
+    if let Some(word) = current.take() {
+        words.push(word);
+    }
+    Some(words)
+}
+
+fn consume_short_cluster(
+    word: &str,
+    booleans: &str,
+    valued: &str,
+    at: &mut usize,
+    len: usize,
+) -> bool {
+    let Some(short) = word
+        .strip_prefix('-')
+        .filter(|rest| !rest.is_empty() && !rest.starts_with('-'))
+    else {
+        return false;
+    };
+    for (idx, ch) in short.char_indices() {
+        if valued.contains(ch) {
+            if idx + ch.len_utf8() == short.len() {
+                *at = (*at + 2).min(len);
+            } else {
+                *at += 1;
+            }
+            return true;
+        }
+        if !booleans.contains(ch) {
+            return false;
+        }
+    }
+    *at += 1;
+    true
+}
+
+fn cow_tail<'a>(owned: Option<Vec<String>>, words: &'a [String], at: usize) -> Cow<'a, [String]> {
+    match owned {
+        Some(buf) => Cow::Owned(buf.get(at..).unwrap_or_default().to_vec()),
+        None => Cow::Borrowed(words.get(at..).unwrap_or_default()),
+    }
+}
+
+/// A command's words without what runs it, such as `env X=1`, `command -p`, `sudo -u`, `nice -n`,
+/// `time -p`, `timeout 5` or `xargs -n1`, or the shell's own word in front of it, such as `then`,
+/// `do` or `!`.
+pub(crate) fn command_words(words: &[String]) -> Unwrapped<'_> {
+    let mut owned: Option<Vec<String>> = None;
+    let mut at = 0;
+    let mut split_depth = 0;
+
+    loop {
+        let current: &[String] = owned.as_deref().unwrap_or(words);
+        let Some(word) = current.get(at) else {
+            return Unwrapped::None;
+        };
+        if is_env_assignment(word) {
+            at += 1;
+            continue;
+        }
+        let runner = match word.as_str() {
+            "command" | "exec" | "builtin" | "if" | "then" | "elif" | "else" | "do" | "while"
+            | "until" | "!" => Some(word.as_str()),
+            _ => match base_name(word) {
+                name @ ("env" | "sudo" | "time" | "nice" | "nohup" | "xargs") => Some(name),
+                "timeout" | "gtimeout" => Some("timeout"),
+                _ => None,
+            },
+        };
+        let Some(runner) = runner else {
+            return Unwrapped::Command {
+                words: cow_tail(owned, words, at),
+            };
+        };
+        at += 1;
+
+        match runner {
+            "env" => loop {
+                let current: &[String] = owned.as_deref().unwrap_or(words);
+                let Some(arg) = current.get(at) else {
+                    return Unwrapped::None;
+                };
+                if arg == "--" {
+                    at += 1;
+                    break;
+                }
+                if arg == "-" {
+                    at += 1;
+                    continue;
+                }
+                if let Some((split_raw, consumed)) = arg
+                    .strip_prefix("--split-string=")
+                    .map(|raw| (raw, 1))
+                    .or_else(|| {
+                        (arg == "-S" || arg == "--split-string")
+                            .then(|| current.get(at + 1).map(|raw| (raw.as_str(), 2)))
+                            .flatten()
+                    })
+                    .or_else(|| {
+                        let short = arg
+                            .strip_prefix('-')
+                            .filter(|rest| !rest.starts_with('-'))?;
+                        let (before, after) = short.split_once('S')?;
+                        if !before.chars().all(|c| "i0v".contains(c)) {
+                            return None;
+                        }
+                        if after.is_empty() {
+                            current.get(at + 1).map(|raw| (raw.as_str(), 2))
+                        } else {
+                            Some((after, 1))
+                        }
+                    })
+                {
+                    let split_raw = split_raw.to_owned();
+                    let next_at = at + consumed;
+                    if split_depth >= 4 {
+                        return Unwrapped::UnknownWrapperFlag {
+                            rest: cow_tail(owned, words, at),
+                        };
+                    }
+                    split_depth += 1;
+                    let Some(mut spliced) = split_env_string(&split_raw) else {
+                        return Unwrapped::UnknownWrapperFlag {
+                            rest: cow_tail(owned, words, at),
+                        };
+                    };
+                    if let Some(tail) = current.get(next_at..) {
+                        spliced.extend_from_slice(tail);
+                    }
+                    owned = Some(spliced);
+                    at = 0;
+                    continue;
+                }
+                if arg == "-S" || arg == "--split-string" {
+                    return Unwrapped::None;
+                }
+                if matches!(
+                    arg.as_str(),
+                    "-i" | "--ignore-environment"
+                        | "-0"
+                        | "--null"
+                        | "-v"
+                        | "--debug"
+                        | "--default-signal"
+                        | "--ignore-signal"
+                        | "--block-signal"
+                ) || arg.starts_with("--default-signal=")
+                    || arg.starts_with("--ignore-signal=")
+                    || arg.starts_with("--block-signal=")
+                    || arg.starts_with("--unset=")
+                    || arg.starts_with("--chdir=")
+                    || arg.starts_with("--argv0=")
+                {
+                    at += 1;
+                    continue;
+                }
+                if matches!(
+                    arg.as_str(),
+                    "-u" | "--unset" | "-C" | "--chdir" | "-a" | "--argv0" | "-P"
+                ) {
+                    at = (at + 2).min(current.len());
+                    continue;
+                }
+                if consume_short_cluster(arg, "i0v", "uCaP", &mut at, current.len()) {
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    return Unwrapped::UnknownWrapperFlag {
+                        rest: cow_tail(owned, words, at),
+                    };
+                }
+                break;
+            },
+            "command" => {
+                let mut inspect_only = false;
+                loop {
+                    let current: &[String] = owned.as_deref().unwrap_or(words);
+                    let Some(arg) = current.get(at) else {
+                        return Unwrapped::None;
+                    };
+                    if arg == "--" {
+                        at += 1;
+                        break;
+                    }
+                    if let Some(short) = arg
+                        .strip_prefix('-')
+                        .filter(|rest| !rest.is_empty() && !rest.starts_with('-'))
+                    {
+                        if short.chars().all(|c| matches!(c, 'p' | 'v' | 'V')) {
+                            if short.contains(['v', 'V']) {
+                                inspect_only = true;
+                            }
+                            at += 1;
+                            continue;
+                        }
+                    }
+                    if arg.starts_with('-') {
+                        return Unwrapped::UnknownWrapperFlag {
+                            rest: cow_tail(owned, words, at),
+                        };
+                    }
+                    break;
+                }
+                if inspect_only {
+                    return Unwrapped::None;
+                }
+            }
+            "sudo" => loop {
+                let current: &[String] = owned.as_deref().unwrap_or(words);
+                let Some(arg) = current.get(at) else {
+                    return Unwrapped::None;
+                };
+                if arg == "--" {
+                    at += 1;
+                    break;
+                }
+                const SUDO_VALUED_LONG: &[&str] = &[
+                    "--user",
+                    "--group",
+                    "--close-from",
+                    "--host",
+                    "--prompt",
+                    "--role",
+                    "--type",
+                    "--command-timeout",
+                    "--other-user",
+                    "--chdir",
+                    "--chroot",
+                ];
+                const SUDO_BOOL_LONG: &[&str] = &[
+                    "--askpass",
+                    "--background",
+                    "--bell",
+                    "--preserve-env",
+                    "--set-home",
+                    "--reset-timestamp",
+                    "--remove-timestamp",
+                    "--list",
+                    "--non-interactive",
+                    "--no-update",
+                    "--preserve-groups",
+                    "--stdin",
+                    "--validate",
+                    "--version",
+                ];
+                if SUDO_VALUED_LONG.contains(&arg.as_str()) {
+                    at = (at + 2).min(current.len());
+                    continue;
+                }
+                if SUDO_BOOL_LONG.contains(&arg.as_str())
+                    || arg.starts_with("--preserve-env=")
+                    || SUDO_VALUED_LONG.iter().any(|flag| {
+                        arg.strip_prefix(flag)
+                            .is_some_and(|rest| rest.starts_with('='))
+                    })
+                {
+                    at += 1;
+                    continue;
+                }
+                if consume_short_cluster(
+                    arg,
+                    "AbBEHkKlnNPSvV",
+                    "ugChprtTUDR",
+                    &mut at,
+                    current.len(),
+                ) {
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    return Unwrapped::UnknownWrapperFlag {
+                        rest: cow_tail(owned, words, at),
+                    };
+                }
+                break;
+            },
+            "nice" => loop {
+                let current: &[String] = owned.as_deref().unwrap_or(words);
+                let Some(arg) = current.get(at) else {
+                    return Unwrapped::None;
+                };
+                if arg == "--" {
+                    at += 1;
+                    break;
+                }
+                if matches!(arg.as_str(), "-n" | "--adjustment") {
+                    at = (at + 2).min(current.len());
+                    continue;
+                }
+                if arg.starts_with("--adjustment=")
+                    || arg.strip_prefix("-n").is_some_and(|rest| !rest.is_empty())
+                    || arg
+                        .strip_prefix("--")
+                        .or_else(|| arg.strip_prefix('-'))
+                        .or_else(|| arg.strip_prefix('+'))
+                        .is_some_and(|rest| {
+                            !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+                        })
+                {
+                    at += 1;
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    return Unwrapped::UnknownWrapperFlag {
+                        rest: cow_tail(owned, words, at),
+                    };
+                }
+                break;
+            },
+            "time" => loop {
+                let current: &[String] = owned.as_deref().unwrap_or(words);
+                let Some(arg) = current.get(at) else {
+                    return Unwrapped::None;
+                };
+                if arg == "--" {
+                    at += 1;
+                    break;
+                }
+                if matches!(arg.as_str(), "-f" | "--format" | "-o" | "--output") {
+                    at = (at + 2).min(current.len());
+                    continue;
+                }
+                if matches!(
+                    arg.as_str(),
+                    "--portability" | "--append" | "--verbose" | "--quiet"
+                ) || arg.starts_with("--format=")
+                    || arg.starts_with("--output=")
+                {
+                    at += 1;
+                    continue;
+                }
+                if consume_short_cluster(arg, "plhavq", "fo", &mut at, current.len()) {
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    return Unwrapped::UnknownWrapperFlag {
+                        rest: cow_tail(owned, words, at),
+                    };
+                }
+                break;
+            },
+            "exec" => loop {
+                let current: &[String] = owned.as_deref().unwrap_or(words);
+                let Some(arg) = current.get(at) else {
+                    return Unwrapped::None;
+                };
+                if arg == "--" {
+                    at += 1;
+                    break;
+                }
+                if arg == "-a" {
+                    at = (at + 2).min(current.len());
+                    continue;
+                }
+                if consume_short_cluster(arg, "cl", "a", &mut at, current.len()) {
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    return Unwrapped::UnknownWrapperFlag {
+                        rest: cow_tail(owned, words, at),
+                    };
+                }
+                break;
+            },
+            "timeout" => {
+                loop {
+                    let current: &[String] = owned.as_deref().unwrap_or(words);
+                    let Some(arg) = current.get(at) else {
+                        return Unwrapped::None;
+                    };
+                    if arg == "--" {
+                        at += 1;
+                        break;
+                    }
+                    if matches!(arg.as_str(), "-s" | "--signal" | "-k" | "--kill-after") {
+                        at = (at + 2).min(current.len());
+                        continue;
+                    }
+                    if matches!(
+                        arg.as_str(),
+                        "--foreground" | "--preserve-status" | "--verbose"
+                    ) || arg.starts_with("--signal=")
+                        || arg.starts_with("--kill-after=")
+                    {
+                        at += 1;
+                        continue;
+                    }
+                    if consume_short_cluster(arg, "fpv", "sk", &mut at, current.len()) {
+                        continue;
+                    }
+                    if arg.starts_with('-') {
+                        return Unwrapped::UnknownWrapperFlag {
+                            rest: cow_tail(owned, words, at),
+                        };
+                    }
+                    break;
+                }
+                // The word after its flags is how long it waits, not the command.
+                at = (at + 1).min(owned.as_deref().unwrap_or(words).len());
+            }
+            "xargs" => loop {
+                let current: &[String] = owned.as_deref().unwrap_or(words);
+                let Some(arg) = current.get(at) else {
+                    return Unwrapped::None;
+                };
+                if arg == "--" {
+                    at += 1;
+                    break;
+                }
+                const XARGS_VALUED_LONG: &[&str] = &[
+                    "--arg-file",
+                    "--delimiter",
+                    "--max-args",
+                    "--max-chars",
+                    "--max-procs",
+                    "--process-slot-var",
+                ];
+                const XARGS_BOOL_LONG: &[&str] = &[
+                    "--null",
+                    "--no-run-if-empty",
+                    "--verbose",
+                    "--interactive",
+                    "--exit",
+                    "--open-tty",
+                    "--show-limits",
+                    "--replace",
+                    "--max-lines",
+                    "--eof",
+                ];
+                if XARGS_VALUED_LONG.contains(&arg.as_str()) {
+                    at = (at + 2).min(current.len());
+                    continue;
+                }
+                if XARGS_BOOL_LONG.contains(&arg.as_str())
+                    || (arg.starts_with("--") && arg.contains('='))
+                {
+                    at += 1;
+                    continue;
+                }
+                if consume_short_cluster(arg, "0eiloprtx", "EIJLRSPadns", &mut at, current.len()) {
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    return Unwrapped::UnknownWrapperFlag {
+                        rest: cow_tail(owned, words, at),
+                    };
+                }
+                break;
+            },
+            "nohup" | "builtin" => {
+                let current: &[String] = owned.as_deref().unwrap_or(words);
+                if let Some(arg) = current.get(at) {
+                    if arg == "--" {
+                        at += 1;
+                    } else if arg.starts_with('-') {
+                        return Unwrapped::UnknownWrapperFlag {
+                            rest: cow_tail(owned, words, at),
+                        };
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 pub(crate) fn base_name(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
 
-fn is_shell(word: &str) -> bool {
+pub(crate) fn is_shell(word: &str) -> bool {
     matches!(base_name(word), "sh" | "bash" | "zsh" | "dash")
 }
 
@@ -677,18 +1381,34 @@ pub enum Piece {
 
 /// [`segments`], with where each subshell, `$(…)` or backtick command starts and ends.
 pub fn pieces(line: &str) -> Vec<Piece> {
+    pieces_at(line, 0)
+}
+
+fn pieces_at(line: &str, depth: u8) -> Vec<Piece> {
     let mut pieces = Vec::new();
     let mut words: Vec<String> = Vec::new();
     let mut word: Option<String> = None;
+    let mut nested: Vec<String> = Vec::new();
     let mut in_backticks = false;
-    let mut chars = line.chars();
-    let end_words =
-        |word: &mut Option<String>, words: &mut Vec<String>, pieces: &mut Vec<Piece>| {
-            words.extend(word.take());
-            if !words.is_empty() {
-                pieces.push(Piece::Words(std::mem::take(words)));
+    let mut chars = line.chars().peekable();
+    let end_words = |word: &mut Option<String>,
+                     words: &mut Vec<String>,
+                     pieces: &mut Vec<Piece>,
+                     nested: &mut Vec<String>| {
+        words.extend(word.take());
+        if !words.is_empty() {
+            pieces.push(Piece::Words(std::mem::take(words)));
+        }
+        if depth < 8 {
+            for inner in nested.drain(..) {
+                pieces.push(Piece::Open);
+                pieces.extend(pieces_at(&inner, depth + 1));
+                pieces.push(Piece::Close);
             }
-        };
+        } else {
+            nested.clear();
+        }
+    };
     while let Some(c) = chars.next() {
         match c {
             '\'' => {
@@ -700,25 +1420,128 @@ pub fn pieces(line: &str) -> Vec<Piece> {
                 while let Some(c) = chars.next() {
                     match c {
                         '"' => break,
-                        '\\' => text.extend(chars.next()),
+                        '\\' => match chars.next() {
+                            Some(escaped @ ('"' | '\\' | '$' | '`')) => text.push(escaped),
+                            Some('\n') => {}
+                            Some(other) => {
+                                text.push('\\');
+                                text.push(other);
+                            }
+                            None => text.push('\\'),
+                        },
+                        '`' => {
+                            let inner = take_backtick_sub(&mut chars);
+                            text.push('`');
+                            text.push_str(&inner);
+                            text.push('`');
+                            if !inner.trim().is_empty() {
+                                nested.push(inner);
+                            }
+                        }
+                        '$' if chars.peek() == Some(&'(') => {
+                            chars.next();
+                            if chars.peek() == Some(&'(') {
+                                text.push_str("$(");
+                            } else {
+                                let inner = take_paren_sub(&mut chars);
+                                text.push_str("$(");
+                                text.push_str(&inner);
+                                text.push(')');
+                                if !inner.trim().is_empty() {
+                                    nested.push(inner);
+                                }
+                            }
+                        }
                         c => text.push(c),
                     }
                 }
             }
-            '\\' => word.get_or_insert_with(String::new).extend(chars.next()),
+            '\\' => match chars.next() {
+                Some('\n') => {}
+                escaped => word.get_or_insert_with(String::new).extend(escaped),
+            },
             '(' | ')' | '`' => {
-                end_words(&mut word, &mut words, &mut pieces);
+                end_words(&mut word, &mut words, &mut pieces, &mut nested);
                 let opens = c == '(' || (c == '`' && !in_backticks);
                 in_backticks ^= c == '`';
                 pieces.push(if opens { Piece::Open } else { Piece::Close });
             }
-            ';' | '&' | '|' | '\n' | '{' | '}' => end_words(&mut word, &mut words, &mut pieces),
+            '{' if chars.peek() == Some(&'}') => {
+                chars.next();
+                word.get_or_insert_with(String::new).push_str("{}");
+            }
+            ';' | '&' | '|' | '\n' | '{' | '}' => {
+                end_words(&mut word, &mut words, &mut pieces, &mut nested);
+            }
             c if c.is_whitespace() => words.extend(word.take()),
             c => word.get_or_insert_with(String::new).push(c),
         }
     }
-    end_words(&mut word, &mut words, &mut pieces);
+    end_words(&mut word, &mut words, &mut pieces, &mut nested);
     pieces
+}
+
+fn take_backtick_sub(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    let mut inner = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '`' => break,
+            '\\' => match chars.next() {
+                Some(escaped @ ('`' | '\\' | '$')) => inner.push(escaped),
+                Some(other) => {
+                    inner.push('\\');
+                    inner.push(other);
+                }
+                None => inner.push('\\'),
+            },
+            c => inner.push(c),
+        }
+    }
+    inner
+}
+
+fn take_paren_sub(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    let mut inner = String::new();
+    let mut depth = 1usize;
+    let mut quote: Option<char> = None;
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            inner.push(c);
+            if q == '"' && c == '\\' {
+                if let Some(next) = chars.next() {
+                    inner.push(next);
+                }
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\\' => {
+                inner.push(c);
+                if let Some(next) = chars.next() {
+                    inner.push(next);
+                }
+            }
+            '\'' | '"' => {
+                quote = Some(c);
+                inner.push(c);
+            }
+            '(' => {
+                depth += 1;
+                inner.push(c);
+            }
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+                inner.push(c);
+            }
+            c => inner.push(c),
+        }
+    }
+    inner
 }
 
 #[cfg(test)]
@@ -825,24 +1648,164 @@ mod tests {
             git.args(["-c", "user.name=t", "-c", "user.email=t@t"]);
             assert!(git.args(args).current_dir(dir).status().unwrap().success());
         };
-        git(top.path(), &["init", "-q", "--bare", "upstream"]);
+        git(
+            top.path(),
+            &["init", "-q", "--bare", "-b", "main", "upstream"],
+        );
         git(top.path(), &["clone", "-q", "upstream", "clone"]);
-        git(&clone, &["checkout", "-qb", "add-sikemux"]);
+        git(&clone, &["checkout", "-qb", "main"]);
         git(
             &clone,
             &["commit", "-q", "--allow-empty", "-m", "add Sikemux"],
         );
         let others = |_: &Path, _: &[String]| Some(Vec::new());
-        let push = "git push -u origin add-sikemux";
+        let push = "git push -u origin main";
 
         let outside = |_: &Path| Some(false);
         assert_eq!(refusal(push, &clone, &others, &outside), None);
-        git(&clone, &["push", "-q", "-u", "origin", "add-sikemux"]);
-        git(&upstream, &["rev-parse", "--verify", "-q", "add-sikemux"]);
+        git(&clone, &["push", "-q", "-u", "origin", "main"]);
+        git(&upstream, &["rev-parse", "--verify", "-q", "main"]);
 
         let project = |_: &Path| Some(true);
         let unsure = |_: &Path| None;
         assert!(refusal(push, &clone, &others, &project).is_some());
         assert!(refusal(push, &clone, &others, &unsure).is_some());
+    }
+
+    #[test]
+    fn push_guard_only_refuses_default_branch_from_main_checkout() {
+        let top = tempfile::tempdir().unwrap();
+        let clone = top.path().join("clone");
+        let git = |dir: &Path, args: &[&str]| {
+            let mut git = sikemux_process::user_environment::command("git");
+            git.args(["-c", "user.name=t", "-c", "user.email=t@t"]);
+            let output = git.args(args).current_dir(dir).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        git(
+            top.path(),
+            &["init", "-q", "--bare", "-b", "main", "upstream"],
+        );
+        git(top.path(), &["clone", "-q", "upstream", "clone"]);
+        git(&clone, &["checkout", "-qb", "main"]);
+        git(&clone, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        git(&clone, &["push", "-q", "-u", "origin", "main"]);
+        git(&clone, &["remote", "set-head", "origin", "main"]);
+        let sha = git(&clone, &["rev-parse", "HEAD"]);
+
+        let others = |_: &Path, _: &[String]| Some(Vec::new());
+        let project = |_: &Path| Some(true);
+        let unsure = |_: &Path| None;
+
+        let allowed = [
+            format!("git push --atomic origin {sha}:refs/heads/release/0.6 {sha}:refs/tags/v0.6.4"),
+            format!("git push origin {sha}:refs/tags/v0.6.4"),
+            "git push origin --delete feat/ci-run".to_owned(),
+            "git push -d origin feat/ci-run".to_owned(),
+            "git push origin :feat/ci-run".to_owned(),
+            "git push origin feat/pr-branch".to_owned(),
+            "git push origin main:feat/x".to_owned(),
+            "git push --tags origin".to_owned(),
+        ];
+        for command in &allowed {
+            assert_eq!(
+                refusal(command, &clone, &others, &project),
+                None,
+                "expected allowed: {command}"
+            );
+            assert_eq!(
+                refusal(command, &clone, &others, &unsure),
+                None,
+                "expected allowed when core busy: {command}"
+            );
+        }
+
+        let refused_on_main = [
+            "git push",
+            "git push origin",
+            "git push origin main",
+            "git push -o ci.skip origin main",
+            "git push -o=ci.skip origin main",
+            "git push --push-option ci.skip origin main",
+            "git push --force-with-lease origin main",
+            "git push -- origin main",
+            "git push origin --delete main",
+            "git push -d origin main",
+            "git push origin :main",
+            "git push origin :refs/heads/main",
+            "git push origin HEAD:refs/heads/main",
+            "git push origin +HEAD:refs/heads/main",
+            "git push origin HEAD",
+            "git push origin HEAD:",
+            "git push --all origin",
+            "git push --mirror origin",
+            "git push --tags origin main",
+        ];
+        for command in refused_on_main {
+            assert!(
+                refusal(command, &clone, &others, &project).is_some(),
+                "expected refused on main: {command}"
+            );
+        }
+
+        git(&clone, &["checkout", "-qb", "feat/x"]);
+        for command in [
+            "git push",
+            "git push origin",
+            "git push origin HEAD",
+            "git push origin HEAD:",
+        ] {
+            assert_eq!(
+                refusal(command, &clone, &others, &project),
+                None,
+                "expected allowed on feat/x: {command}"
+            );
+        }
+        assert!(refusal(
+            "git push origin HEAD:refs/heads/main",
+            &clone,
+            &others,
+            &project
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn wrapper_flags_do_not_bypass_git_guard() {
+        let top = tempfile::tempdir().unwrap();
+        let top = top.path();
+        let git = |args: &[&str]| {
+            let mut git = sikemux_process::user_environment::command("git");
+            git.args(["-c", "user.name=t", "-c", "user.email=t@t"]);
+            assert!(git.args(args).current_dir(top).status().unwrap().success());
+        };
+        git(&["init", "-q"]);
+        std::fs::write(top.join("store.ts"), "x\n").unwrap();
+        git(&["add", "store.ts"]);
+        git(&["commit", "-qm", "store"]);
+        std::fs::write(top.join("store.ts"), "y\n").unwrap();
+        let others = |_: &Path, _: &[String]| Some(vec!["Cowslip".to_owned()]);
+        let in_project = |_: &Path| Some(true);
+        let refused = |command: &str| refusal(command, top, &others, &in_project).is_some();
+        for line in [
+            "command -p git reset --hard HEAD",
+            "sudo -u root git reset --hard HEAD",
+            "sudo -Eu root -C 3 git reset --hard HEAD",
+            "nice -n 10 git reset --hard HEAD",
+            "nice -10 git reset --hard HEAD",
+            "time -p git reset --hard HEAD",
+            "env -S 'git reset --hard HEAD'",
+            "env -iS 'git reset --hard HEAD'",
+            "sudo --unknown-flag git reset --hard HEAD",
+            "exec -c git reset --hard HEAD",
+        ] {
+            assert!(refused(line), "expected refused: {line}");
+        }
+        assert!(!refused("command -v git reset --hard HEAD"));
     }
 }

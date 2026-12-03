@@ -18,9 +18,10 @@ use tokio::sync::Notify;
 use super::{streams, themes, ServerConfig};
 
 use super::{
-    chief, device_view, finished, git, goal_summary, goals, harness, hooks, host_stats, hosts,
-    inbox, layout, lifecycle, line, memory, mods, now, outside, pictures, pins, remote_image,
-    session_watch, settling, spare, stalls, tasks, tools, triggers, updates, Core,
+    agent_vault, chief, device_view, finished, git, goal_summary, goals, harness, hooks,
+    host_stats, hosts, inbox, layout, lifecycle, line, memory, mods, now, outside, pictures, pins,
+    remote_image, rooms, session_watch, settling, spare, stalls, tasks, tools, triggers, updates,
+    Core,
 };
 
 pub(crate) struct Fields {
@@ -29,7 +30,7 @@ pub(crate) struct Fields {
     /// Rings when a window opens, so the day's usage counts it at once.
     pub(super) usage_wake: Notify,
     /// Watches the SSH config once a client has listed its hosts.
-    pub(super) ssh_watch: OnceLock<Option<::notify::RecommendedWatcher>>,
+    pub(super) ssh_watch: OnceLock<Option<super::watch_hub::WatchHandle>>,
     /// Answers in parts on the connections that asked for them.
     pub(super) streams: streams::Streams,
     pub(super) look: themes::Look,
@@ -66,13 +67,15 @@ pub(crate) struct Fields {
     pub(super) now: now::Now,
     pub(super) finishing: finished::Finishing,
     pub(super) peer: super::peer::Peer,
+    pub(super) agent_vault: agent_vault::AgentVault,
+    pub(super) rooms: rooms::Rooms,
 }
 
 pub(crate) trait Parts {
     fn config(&self) -> &ServerConfig;
     fn manifest_folder(&self) -> &Mutex<Option<PathBuf>>;
     fn usage_wake(&self) -> &Notify;
-    fn ssh_watch(&self) -> &OnceLock<Option<::notify::RecommendedWatcher>>;
+    fn ssh_watch(&self) -> &OnceLock<Option<super::watch_hub::WatchHandle>>;
     fn streams(&self) -> &streams::Streams;
     fn look(&self) -> &themes::Look;
     fn harness(&self) -> &harness::Harness;
@@ -105,6 +108,8 @@ pub(crate) trait Parts {
     fn now(&self) -> &now::Now;
     fn finishing(&self) -> &finished::Finishing;
     fn peer(&self) -> &super::peer::Peer;
+    fn agent_vault(&self) -> &agent_vault::AgentVault;
+    fn rooms(&self) -> &rooms::Rooms;
 }
 
 impl Parts for Core {
@@ -120,7 +125,7 @@ impl Parts for Core {
         &self.kept::<Fields>().usage_wake
     }
 
-    fn ssh_watch(&self) -> &OnceLock<Option<::notify::RecommendedWatcher>> {
+    fn ssh_watch(&self) -> &OnceLock<Option<super::watch_hub::WatchHandle>> {
         &self.kept::<Fields>().ssh_watch
     }
 
@@ -251,11 +256,19 @@ impl Parts for Core {
     fn peer(&self) -> &super::peer::Peer {
         &self.kept::<Fields>().peer
     }
+
+    fn agent_vault(&self) -> &agent_vault::AgentVault {
+        &self.kept::<Fields>().agent_vault
+    }
+
+    fn rooms(&self) -> &rooms::Rooms {
+        &self.kept::<Fields>().rooms
+    }
 }
 
 /// Walking every part of the core.
 pub(crate) trait PartCore {
-    fn parts(&self) -> [&dyn Part; 37];
+    fn parts(&self) -> [&dyn Part; 44];
 
     /// Every feature's tasks, to end when the core stops.
     fn start_parts(self: &Arc<Self>) -> Vec<JoinHandle<()>>;
@@ -267,7 +280,7 @@ pub(crate) trait PartCore {
 }
 
 impl PartCore for Core {
-    fn parts(&self) -> [&dyn Part; 37] {
+    fn parts(&self) -> [&dyn Part; 44] {
         [
             self.harness(),
             self.outside(),
@@ -276,6 +289,12 @@ impl PartCore for Core {
             self.boards(),
             self.memory(),
             self.triggers(),
+            self.pictures(),
+            self.peer(),
+            self.agent_vault(),
+            self.rooms(),
+            self.waits(),
+            self.inbox(),
             self.collisions(),
             self.checks(),
             self.workspaces(),
@@ -293,6 +312,7 @@ impl PartCore for Core {
             self.window(),
             self.chats(),
             self.seen(),
+            self.goals(),
             self.settling(),
             self.open_files(),
             self.mods(),
@@ -325,6 +345,44 @@ impl PartCore for Core {
     fn tell_parts_client_gone(self: &Arc<Self>, client: GoneClient) {
         for part in self.parts() {
             part.client_gone(self, client);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PartCore, Parts};
+    use crate::server::serving::ServeParts;
+    use crate::server::{pictures, Core, ServerCore};
+
+    #[test]
+    fn flush_parts_persists_pictures_peer_waits_and_inbox_immediately() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).expect("data dir");
+        let core = Core::new(
+            sikemux_wire::protocol::BuildIdentity::default(),
+            Some(&data),
+        )
+        .expect("core");
+
+        pictures::tidy(&core, false);
+        core.peer().save_soon_for_test();
+        core.waits().took("ci:test", 1_250);
+        core.inbox().started("agent-1");
+
+        core.flush_parts();
+
+        for file in [
+            "pictures.json",
+            "teammate-boards.json",
+            "waits.json",
+            "turns.json",
+        ] {
+            assert!(
+                data.join(file).is_file(),
+                "{file} must be flushed to disk by core.flush_parts()"
+            );
         }
     }
 }

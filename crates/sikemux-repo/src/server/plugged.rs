@@ -91,6 +91,25 @@ pub trait Plugins: Send + Sync {
     )> {
         Vec::new()
     }
+    /// Remote MCP connectors (curated presets and user-added Streamable HTTP servers).
+    fn remote_listed<'a>(
+        &'a self,
+        _setting_up: bool,
+    ) -> Pin<Box<dyn Future<Output = Vec<sikemux_view::plugins::Listed>> + Send + 'a>> {
+        Box::pin(async { Vec::new() })
+    }
+    /// Resolves a Remote MCP connector by id, slug, or display name to `(id, name)`.
+    fn remote_lookup(&self, _named: &str) -> Option<(String, String)> {
+        None
+    }
+    /// Display names of known Remote MCP connectors.
+    fn remote_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Whether `plugin` is handled by the Remote MCP connector engine.
+    fn is_remote_mcp(&self, _plugin: &str) -> bool {
+        false
+    }
 }
 
 /// The plugins the binary that runs the core provides. They live as long as
@@ -191,7 +210,7 @@ pub fn explain(failure: &PluginFailure) -> String {
     ) || matches!(failure.status, Some(401 | 403));
     if signed_out {
         format!(
-            "{} is not signed in ({}). Ask the person to sign in from its pane in Sikemux, then try again; do not switch to another tool or MCP server for it.",
+            "{} is not signed in ({}). Call sign_in with it and why you need it, then end your turn: Sikemux tells you once the person signed in. Do not switch to another tool or MCP server for it.",
             failure.plugin, failure.message
         )
     } else {

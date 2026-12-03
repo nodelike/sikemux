@@ -35,6 +35,7 @@ chown sikemux-deploy:sikemux-deploy /var/lib/sikemux-deploy/.ssh/authorized_keys
 chmod 600 /var/lib/sikemux-deploy/.ssh/authorized_keys
 install -D -m 644 -o root -g root "$here/lib.sh" /usr/local/lib/sikemux/lib.sh
 install -D -m 755 -o root -g root "$here/receive-release" /usr/local/lib/sikemux/receive-release
+install -D -m 755 -o root -g root "$here/migrate-blobs-to-r2" /usr/local/lib/sikemux/migrate-blobs-to-r2
 
 cat >/etc/sudoers.d/sikemux-deploy <<'EOF'
 sikemux-deploy ALL=(root) NOPASSWD: /usr/bin/systemctl restart sikemux-api, /usr/bin/journalctl -u sikemux-api -n 50 --no-pager
@@ -44,9 +45,22 @@ visudo -cf /etc/sudoers.d/sikemux-deploy
 
 step "folders"
 install -d -m 755 -o sikemux-deploy -g sikemux-deploy /srv/sikemux /srv/sikemux/releases
-# Phone update assets: written only by the deploy user, read by Caddy, which serves them as they are.
+# Phone update assets: written to R2 when /etc/sikemux/updates-r2.env has credentials, else local disk.
 install -d -m 755 -o sikemux-deploy -g sikemux-deploy /srv/sikemux/updates /srv/sikemux/updates/assets
 install -d -m 750 -o root -g sikemux /etc/sikemux
+if [ ! -f /etc/sikemux/updates-r2.env ]; then
+  cat >/etc/sikemux/updates-r2.env <<'EOF'
+# Optional: Cloudflare R2 bucket for Expo OTA assets (shared with api.env's R2_* settings).
+# Leave blank to keep storing OTA assets under /srv/sikemux/updates/assets.
+R2_ACCOUNT_ID=
+R2_ACCESS_KEY_ID=
+R2_SECRET_ACCESS_KEY=
+R2_BUCKET=
+# R2_PUBLIC_ORIGIN=https://assets.sikemux.com
+EOF
+fi
+chown root:sikemux-deploy /etc/sikemux/updates-r2.env
+chmod 640 /etc/sikemux/updates-r2.env
 if [ ! -f /etc/sikemux/api.env ]; then
   cat >/etc/sikemux/api.env <<EOF
 HOST=127.0.0.1
@@ -154,17 +168,22 @@ install -m 644 "$here/sikemux-purge.timer" /etc/systemd/system/sikemux-purge.tim
 install -m 644 "$here/sikemux-places.service" /etc/systemd/system/sikemux-places.service
 install -m 644 "$here/sikemux-places.timer" /etc/systemd/system/sikemux-places.timer
 install -D -m 755 -o root -g root "$here/update-places" /usr/local/lib/sikemux/update-places
-install -m 644 "$here/sikemux-leaderboard.service" /etc/systemd/system/sikemux-leaderboard.service
-install -m 644 "$here/sikemux-leaderboard.timer" /etc/systemd/system/sikemux-leaderboard.timer
-install -D -m 755 -o root -g root "$here/update-leaderboard" /usr/local/lib/sikemux/update-leaderboard
+# Remove the leaderboard job that earlier runs of this script installed.
+if [ -e /etc/systemd/system/sikemux-leaderboard.timer ]; then
+  systemctl disable --now sikemux-leaderboard.timer >/dev/null
+fi
+if [ -e /etc/systemd/system/sikemux-leaderboard.service ]; then
+  systemctl stop sikemux-leaderboard.service
+fi
+rm -f /etc/systemd/system/sikemux-leaderboard.timer /etc/systemd/system/sikemux-leaderboard.service \
+  /usr/local/lib/sikemux/update-leaderboard /etc/sikemux/leaderboard.env \
+  /var/lib/systemd/timers/stamp-sikemux-leaderboard.timer
 systemctl daemon-reload
 systemctl enable sikemux-api >/dev/null
 [ "$api_env_changed" = 0 ] || systemctl try-restart sikemux-api
 systemctl enable --now sikemux-purge.timer >/dev/null
 systemctl enable --now sikemux-places.timer >/dev/null
 [ -f /var/lib/sikemux-places/dbip-asn-lite.mmdb ] || systemctl start sikemux-places
-# Needs POSTHOG_API_KEY, a PostHog personal key that can write insights.
-[ ! -f /etc/sikemux/leaderboard.env ] || systemctl enable --now sikemux-leaderboard.timer >/dev/null
 
 step "backups: nightly, encrypted to an offline age key, sent to R2"
 if ! command -v age >/dev/null || ! command -v rclone >/dev/null; then

@@ -20,10 +20,8 @@ pub enum Reach {
     /// An agent's own command: pull requests, issues and Actions, never the repository's contents.
     #[default]
     Agent,
-    /// The core's own push or merge, which may write contents. Revoked once it is done.
+    /// The core's own push or merge, which may write contents and workflows. Revoked once it is done.
     Core,
-    /// The core's push of a workflow change the person passed. Revoked once it is done.
-    CoreWorkflows,
 }
 
 /// Who commits made with a credential carry as committer.

@@ -6,8 +6,11 @@ use std::sync::OnceLock;
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use sikemux_core::cli::manifest::{GUIDE, TOOLS};
-use sikemux_core::cli::protocol::{RESOURCES_OFFER, SETUP_OFFER};
+use sikemux_core::cli::manifest::{
+    compact_tool_signature, format_tool_line_with_signature, gateway_instructions_with_list,
+    is_tool_offered, GATEWAY_CALL, GUIDE, TOOLS,
+};
+use sikemux_core::cli::protocol::RESOURCES_OFFER;
 
 use super::family::{self, Chosen, Family};
 
@@ -34,6 +37,10 @@ pub struct Tool {
     /// The tool a plugin offers its tools as, which the core says beside each.
     #[serde(default)]
     family: Option<Family>,
+    /// Set on the few tools nearly every chat calls, so Claude Code lists them up front
+    /// instead of spending a round trip to look each one up.
+    #[serde(default, rename = "alwaysLoad")]
+    always_load: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -123,12 +130,8 @@ impl Manifest {
     /// Leaves out the simulator tools unless the app said this Mac can run
     /// them, and tools offered on a condition this binary does not know.
     pub fn offering(mut self, simulator: bool) -> Self {
-        self.tools.retain(|tool| match tool.offered.as_deref() {
-            None => true,
-            Some("simulator") => simulator,
-            Some(SETUP_OFFER) => true,
-            Some(_) => false,
-        });
+        self.tools
+            .retain(|tool| is_tool_offered(tool.offered.as_deref(), simulator, false, true));
         self
     }
 
@@ -156,8 +159,7 @@ impl Manifest {
         &self.guide.name
     }
 
-    /// The guide's opening, which every agent reads, or one topic of it, or
-    /// all of it for `"all"`.
+    /// The guide's opening, which every agent reads, or one topic of it.
     pub fn guide_text(&self, topic: Option<&str>) -> Result<&str, String> {
         let guide = self.guide_text.as_str();
         let sections = guide_topics(guide);
@@ -167,7 +169,6 @@ impl Manifest {
                     .first()
                     .map_or(guide, |(_, start)| guide.get(..*start).unwrap_or(guide)),
             )),
-            Some(ALL_TOPICS) => Ok(guide),
             Some(wanted) => sections
                 .iter()
                 .enumerate()
@@ -193,10 +194,7 @@ impl Manifest {
                 })
                 .ok_or_else(|| {
                     let names: Vec<&str> = sections.iter().map(|(name, _)| *name).collect();
-                    format!(
-                        "No guide topic '{wanted}'. Topics: {}, or {ALL_TOPICS}",
-                        names.join(", ")
-                    )
+                    format!("No guide topic '{wanted}'. Topics: {}", names.join(", "))
                 }),
         }
     }
@@ -217,30 +215,282 @@ impl Manifest {
     }
 
     pub fn instructions(&self) -> String {
-        let guide = &self.guide.name;
-        let mut instructions = format!(
-            "Sikemux runs the person's project and your desk's browser. Read {guide} before your first process or browser call.\n\
-             - process_start for dev servers, builds and anything the person may watch, not your shell. It runs in this project only: never cd or pass a path out of it in the command. To wait over a minute (build, CI, agent) set trigger_add process, ci or agent, then end your turn; never sleep or poll.\n\
-             - Pages: browser_navigate on your desk (WebKit), never headless Chromium or curl. Look there before saying a change works; for a page bug, open it there, reproduce the bug and read browser_console before changing any code. Load browser_navigate, _act, _state, _find, _click, _type, _wait and _screenshot together.\n\
-             - Desk tabs are signed in as the person: read them before asking. Leave a tab they type or pay in; use newTab: true.\n\
-             - Visuals: an HTML page, page_preview, then page_show, which opens it in a desk tab (pages topic of {guide}); never its path or browser_navigate. If the person didn't start the turn, the desk stays shut: link the page in an ask.\n\
-             - Plugin tools (jira, slack, signoz, aws, rundeck…) use the person's sign-in: use them for those services, never another MCP, CLI or API, whatever a skill says. If SigNoz has nothing for the service or environment asked about, look in CloudWatch with aws logs before saying there is none.\n\
-             - Skills: only through the skills tool.\n\
-             - Other agents, named like Otter: agent_list, agent_sessions, agent_send, agent_spawn and agent_read, never your CLI's SendMessage; load them together and read the agents topic of {guide} first. Uncommitted lines you didn't write in a file you'd change: another agent is on it. Pass the request to its owner with agent_send instead of editing. Another agent's commit, build or test in your way is its owner's to fix: message or resume it.\n\
-             - A local page differs from the code: workspace_inspect shows which checkout serves it.\n\
-             - Hand a change the person calls big or long, or one over a few minutes, to a teammate with agent_spawn (they can watch, pause and resume it) and tell them; a long command is a process; subagents are for short pieces.\n\
-             - When a request fits more than one place in the code, ask which before changing any.\n\
-             - who_wrote, before git log, gh or a CI's API: who broke or wrote something.\n\
-             - A tool refuses: do what its error says, such as messaging an agent, or tell the person; never get around it another way, such as raw git or a cd in a command.\n\
-             - ask: a question to your lead, or the person if you have none. An answer on the call closes it; one in chat leaves it open: take it back with ask edit and withdraw: true.\n\
-             - Commit only with git_commit, never git commit or hand staging."
+        sikemux_core::cli::manifest::instructions_for(&self.guide.name, self.offers_simulator())
+    }
+
+    pub fn gateway_instructions(&self, plugins: &[Tool], setup: bool) -> String {
+        gateway_instructions_with_list(
+            &self.guide.name,
+            self.offers_simulator(),
+            &self.offered_summary(plugins, setup),
+        )
+    }
+
+    pub fn gateway_declarations(&self) -> Vec<Value> {
+        let mut guide_props = guide_properties(&self.guide_text);
+        guide_props.insert(
+            "tool".into(),
+            json!({
+                "type": "string",
+                "description": "Tool name to inspect its parameters and description."
+            }),
         );
-        if self.offers_simulator() {
-            instructions.push_str(
-                "\n- Mobile apps: sim attach a device, live on your desk, never Simulator.app. Read it with sim state; act with sim tap, sim type and sim swipe. Install with sim install and sim launch, never expo run, react-native run-* or flutter run.",
+        guide_props.insert(
+            "connector".into(),
+            json!({
+                "type": "string",
+                "description": "Connector/family name (e.g. notion, sentry, aws) to list its actions and parameters."
+            }),
+        );
+        guide_props.insert(
+            "query".into(),
+            json!({
+                "type": "string",
+                "description": "Search available tools and connected connectors by keyword."
+            }),
+        );
+        let mut call_props = Map::new();
+        call_props.insert(
+            "name".into(),
+            json!({ "type": "string", "description": "Sikemux tool name." }),
+        );
+        call_props.insert(
+            "arguments".into(),
+            json!({ "type": "object", "description": "Arguments for that tool." }),
+        );
+        vec![
+            declaration(
+                &self.guide.name,
+                "Read Sikemux workflow topics, search tools (query), inspect a connector's actions (connector), or inspect one tool's parameters (tool) before calling it.",
+                &guide_props,
+                &[],
+            ),
+            declaration(
+                GATEWAY_CALL,
+                &format!(
+                    "Invoke a Sikemux tool by name. Call {} with tool: \"<name>\" first if unsure of its parameters.",
+                    self.guide.name
+                ),
+                &call_props,
+                &["name".to_owned()],
+            ),
+        ]
+    }
+
+    pub fn offered_summary(&self, plugins: &[Tool], setup: bool) -> String {
+        self.declarations(plugins, setup)
+            .into_iter()
+            .filter_map(|decl| {
+                let name = decl.get("name")?.as_str()?;
+                if name == self.guide.name {
+                    return None;
+                }
+                let description = decl
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let actions: Vec<&str> = decl
+                    .pointer("/inputSchema/properties/action/enum")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let required: Vec<&str> = decl
+                    .pointer("/inputSchema/required")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let signature = actions
+                    .is_empty()
+                    .then(|| {
+                        decl.pointer("/inputSchema/properties")
+                            .and_then(Value::as_object)
+                            .and_then(|props| compact_tool_signature(name, props, &required))
+                    })
+                    .flatten();
+                Some(format_tool_line_with_signature(
+                    name,
+                    &actions,
+                    signature.as_deref(),
+                    description,
+                ))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub fn is_offered(&self, plugins: &[Tool], setup: bool, name: &str) -> bool {
+        name != self.guide.name
+            && self
+                .declarations(plugins, setup)
+                .iter()
+                .any(|decl| decl.get("name").and_then(Value::as_str) == Some(name))
+    }
+
+    pub fn family_hint(
+        &self,
+        plugins: &[Tool],
+        setup: bool,
+        name: &str,
+    ) -> Option<(String, String)> {
+        self.declarations(plugins, setup)
+            .into_iter()
+            .find_map(|decl| {
+                let family = decl.get("name")?.as_str()?;
+                let action = name.strip_prefix(family)?.strip_prefix('_')?;
+                let actions = decl
+                    .pointer("/inputSchema/properties/action/enum")
+                    .and_then(Value::as_array)?;
+                actions
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|listed| listed == action)
+                    .then(|| (family.to_owned(), action.to_owned()))
+            })
+    }
+
+    pub fn tool_schema_text(
+        &self,
+        plugins: &[Tool],
+        setup: bool,
+        name: &str,
+    ) -> Result<String, String> {
+        if !self.is_offered(plugins, setup, name) {
+            if let Some((family, action)) = self.family_hint(plugins, setup, name) {
+                return Err(format!(
+                    "'{name}' is action '{action}' of '{family}'. Call {} with tool: \"{family}\", then call '{family}' with action: \"{action}\" in arguments.",
+                    self.guide.name
+                ));
+            }
+            return Err(format!(
+                "Tool '{name}' is not available here. Call {} with no arguments to list available tools.",
+                self.guide.name
+            ));
+        }
+        let tools = self.with(plugins);
+        let families = self.families_with(plugins);
+        if let Some(family) = families.iter().find(|family| family.name == name) {
+            let members = family.members(&tools);
+            return Ok(format_family_schema(family, &members));
+        }
+        if let Some(tool) = tools.iter().find(|tool| tool.name == name) {
+            return Ok(format_tool_schema(tool));
+        }
+        Err(format!(
+            "Tool '{name}' is not available here. Call {} with no arguments to list available tools.",
+            self.guide.name
+        ))
+    }
+
+    /// Compact schema for one tool, or for the named action of a family tool,
+    /// appended inline to gateway validation errors for 1-step recovery.
+    pub fn error_schema_text(
+        &self,
+        plugins: &[Tool],
+        setup: bool,
+        name: &str,
+        arguments: &Value,
+    ) -> Option<String> {
+        if !self.is_offered(plugins, setup, name) {
+            return None;
+        }
+        let tools = self.with(plugins);
+        let families = self.families_with(plugins);
+        if let Some(family) = families.iter().find(|family| family.name == name) {
+            let members = family.members(&tools);
+            if let Some(asked) = arguments.get(family::ACTION).and_then(Value::as_str) {
+                if let Some((action, tool)) = family::named(&family.name, &members, asked) {
+                    return Some(format_action_schema(&family.name, action, tool));
+                }
+            }
+            return Some(format_family_schema(family, &members));
+        }
+        tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .map(|tool| format_tool_schema(tool))
+    }
+
+    pub fn connector_schema_text(
+        &self,
+        plugins: &[Tool],
+        connector: &str,
+    ) -> Result<String, String> {
+        let wanted = connector.trim().to_ascii_lowercase();
+        let tools = self.with(plugins);
+        let families = self.families_with(plugins);
+        if let Some(family) = families.iter().find(|f| {
+            f.name.eq_ignore_ascii_case(&wanted)
+                || f.name
+                    .strip_prefix("mcp_")
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&wanted))
+        }) {
+            let members = family.members(&tools);
+            if !members.is_empty() {
+                return Ok(format_family_schema(family, &members));
+            }
+        }
+        let matching: Vec<&Tool> = tools
+            .iter()
+            .copied()
+            .filter(|t| {
+                t.name.eq_ignore_ascii_case(&wanted)
+                    || t.name
+                        .to_ascii_lowercase()
+                        .starts_with(&format!("{wanted}_"))
+            })
+            .collect();
+        if !matching.is_empty() {
+            let lines: Vec<String> = matching.iter().map(|t| format_tool_schema(t)).collect();
+            return Ok(lines.join("\n\n"));
+        }
+        let available: Vec<&str> = families.iter().map(|f| f.name.as_str()).collect();
+        Err(format!(
+            "No connected connector '{connector}'. Connected tool families: {}. If you need a disconnected connector, call sign_in with it.",
+            if available.is_empty() {
+                "none".to_owned()
+            } else {
+                available.join(", ")
+            }
+        ))
+    }
+
+    pub fn search_tools_text(&self, plugins: &[Tool], query: &str) -> String {
+        let tools = self.with(plugins);
+        let families = self.families_with(plugins);
+        let hits = super::search::search_tools(&families, &tools, query);
+        if hits.is_empty() {
+            return format!(
+                "No available tools match '{query}'. Call {} with no arguments to list available tools, or call sign_in if a connector is not connected yet.",
+                self.guide.name
             );
         }
-        instructions
+        let mut lines = Vec::with_capacity(hits.len() + 1);
+        lines.push(format!("Tools matching '{query}':"));
+        for hit in hits {
+            let summary = hit
+                .tool
+                .description()
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim();
+            match hit.action {
+                Some(action) => lines.push(format!(
+                    "- {} (action: \"{}\") — {summary}",
+                    hit.call_name, action
+                )),
+                None => lines.push(format!("- {} — {summary}", hit.call_name)),
+            }
+        }
+        lines.push(format!(
+            "Call {} with tool: \"<name>\" to inspect full parameters before calling {GATEWAY_CALL}.",
+            self.guide.name
+        ));
+        lines.join("\n")
     }
 
     pub fn tool(&self, name: &str) -> Option<&Tool> {
@@ -296,14 +546,9 @@ impl Manifest {
 
     /// What `tools/list` gives: each family as one tool and the rest as they are, the
     /// built-in ones and the guide before the plugins'.
-    /// The setup tools are listed only once `setup`, after the agent read the guide's setup topic.
-    pub fn declarations(&self, plugins: &[Tool], setup: bool) -> Vec<Value> {
+    pub fn declarations(&self, plugins: &[Tool], _setup: bool) -> Vec<Value> {
         let tools = self.with(plugins);
         let (built_in, theirs) = tools.split_at(self.tools.len());
-        let built_in: Vec<&Tool> = (built_in.iter().copied())
-            .filter(|tool| setup || tool.offered.as_deref() != Some(SETUP_OFFER))
-            .collect();
-        let built_in = built_in.as_slice();
         let families = self.families_with(plugins);
         let mut declared = family::declarations(&families, built_in);
         declared.push(declaration(
@@ -316,8 +561,6 @@ impl Manifest {
         declared
     }
 }
-
-const ALL_TOPICS: &str = "all";
 
 /// Whether a topic asked for by a near name, such as `page` for `pages`, or
 /// `input` for `browser-input` when not `whole`, means `name`.
@@ -378,11 +621,10 @@ fn guide_parts(guide: &str) -> std::collections::BTreeMap<Option<&str>, &str> {
 }
 
 fn guide_properties(guide: &str) -> Map<String, Value> {
-    let mut topics: Vec<&str> = guide_topics(guide)
+    let topics: Vec<&str> = guide_topics(guide)
         .into_iter()
         .map(|(name, _)| name)
         .collect();
-    topics.push(ALL_TOPICS);
     let mut properties = Map::new();
     properties.insert("topic".into(), json!({ "enum": topics }));
     properties
@@ -423,17 +665,29 @@ fn declaration(
 }
 
 impl Tool {
+    pub fn description(&self) -> &str {
+        &self.description
+    }
+
+    pub fn property_names(&self) -> impl Iterator<Item = &str> {
+        self.properties.keys().map(String::as_str)
+    }
+
     pub fn takes(&self, argument: &str) -> bool {
         self.properties.contains_key(argument)
     }
 
     pub fn declaration(&self) -> Value {
-        declaration(
+        let mut declared = declaration(
             &self.name,
             &self.description,
             &self.properties,
             &self.required,
-        )
+        );
+        if let Some(fields) = declared.as_object_mut().filter(|_| self.always_load) {
+            fields.insert("_meta".into(), json!({ "anthropic/alwaysLoad": true }));
+        }
+        declared
     }
 
     /// The wording matches what the agent used to read from the Python server,
@@ -495,6 +749,7 @@ impl Tool {
         let Value::Object(mut object) = arguments else {
             return arguments;
         };
+        self.settle_named(&mut object);
         let unknown: Vec<String> = object
             .keys()
             .filter(|name| !self.properties.contains_key(*name))
@@ -522,9 +777,8 @@ impl Tool {
                 continue;
             };
             if meant == "timeoutMs" && in_seconds(&name, &value) {
-                value = value
-                    .as_f64()
-                    .map_or(value, |seconds| json!((seconds * 1000.0) as u64));
+                value =
+                    numeric_f64(&value).map_or(value, |seconds| json!((seconds * 1000.0) as u64));
             }
             object.insert(meant.to_owned(), value);
         }
@@ -541,6 +795,66 @@ impl Tool {
             }
         }
         Value::Object(object)
+    }
+
+    fn settle_named(&self, object: &mut Map<String, Value>) {
+        match self.name.as_str() {
+            "process_start" if object.contains_key("command") => {
+                if let Some(value) = object.remove("name") {
+                    object.entry("label").or_insert(value);
+                }
+            }
+            "decide" if !object.contains_key("text") => {
+                let is_text = object
+                    .get("decision")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| text.trim().parse::<i64>().is_err());
+                if is_text {
+                    if let Some(value) = object.remove("decision") {
+                        object.insert("text".into(), value);
+                    }
+                }
+            }
+            "agent_read" => {
+                for extra in ["limit", "last", "tail"] {
+                    if !self.properties.contains_key(extra) {
+                        object.remove(extra);
+                    }
+                }
+                if !object.contains_key("agent") {
+                    if let Some(value) = object.remove("name") {
+                        object.insert("agent".into(), value);
+                    }
+                }
+            }
+            "agent_spawn" => {
+                if object
+                    .get("resume")
+                    .and_then(Value::as_str)
+                    .is_some_and(|session| !session.trim().is_empty())
+                {
+                    object.remove("checkout");
+                } else if object
+                    .get("checkout")
+                    .and_then(Value::as_str)
+                    .is_some_and(|mode| mode.eq_ignore_ascii_case("inherit"))
+                {
+                    object.insert("checkout".into(), json!("shared"));
+                }
+            }
+            "task_update" | "task_claim" | "task_list" if !object.contains_key("task") => {
+                for alias in ["id", "taskId", "task_id"] {
+                    if let Some(value) = object.remove(alias) {
+                        object.insert("task".into(), value);
+                        break;
+                    }
+                }
+            }
+            name if name.starts_with("sim_") && !self.properties.contains_key("platform") => {
+                object.remove("platform");
+            }
+            _ => {}
+        }
     }
 
     fn split_repo(&self, name: &str, value: &Value) -> Option<(Option<String>, String)> {
@@ -581,12 +895,27 @@ impl Tool {
             ("url", &["href", "link"]),
             (
                 "to",
-                &["agent", "agents", "agentid", "agent_id", "recipient"],
+                &[
+                    "agent",
+                    "agents",
+                    "agentid",
+                    "agent_id",
+                    "agentids",
+                    "agent_ids",
+                    "recipient",
+                ],
             ),
             ("agent", &["to", "agents", "agentid", "agent_id"]),
             (
                 "agents",
-                &["to", "agent", "agentid", "agent_id", "agentids"],
+                &[
+                    "to",
+                    "agent",
+                    "agentid",
+                    "agent_id",
+                    "agentids",
+                    "agent_ids",
+                ],
             ),
             ("text", &["value", "content", "message", "body"]),
             ("prompt", &["message", "text", "instructions"]),
@@ -595,6 +924,9 @@ impl Tool {
             ("trigger", &["id", "triggerid", "trigger_id"]),
             ("target", &["run", "commit", "test", "path"]),
             ("process", &["processid", "executionid", "execution_id"]),
+            ("words", &["query"]),
+            ("result", &["note"]),
+            ("device", &["udid"]),
         ];
         let lowered = name.to_ascii_lowercase();
         SAME_MEANING
@@ -624,13 +956,38 @@ impl Tool {
     }
 }
 
+fn numeric_f64(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_str()?.trim().parse::<f64>().ok())
+}
+
 /// Whether a timeout given under another name counts seconds. A bare `timeout` under 1000
 /// does too: nobody waits less than a second on purpose, and shells and Python taught seconds.
 fn in_seconds(name: &str, value: &Value) -> bool {
     let name = name.to_ascii_lowercase();
     name.ends_with("seconds")
         || name.ends_with("_s")
-        || (name == "timeout" && value.as_f64().is_some_and(|number| number < 1000.0))
+        || (name == "timeout" && numeric_f64(value).is_some_and(|number| number < 1000.0))
+}
+
+fn expects_only_integer(schema: &Value) -> bool {
+    match schema.get("type") {
+        Some(Value::String(kind)) => kind == "integer",
+        Some(Value::Array(kinds)) => {
+            let mut has_int = false;
+            for kind in kinds.iter().filter_map(Value::as_str) {
+                if kind == "string" {
+                    return false;
+                }
+                if kind == "integer" {
+                    has_int = true;
+                }
+            }
+            has_int
+        }
+        _ => false,
+    }
 }
 
 fn settle_value(value: &mut Value, schema: &Value) {
@@ -650,6 +1007,12 @@ fn settle_value(value: &mut Value, schema: &Value) {
             } else {
                 json!(held)
             };
+        }
+        Value::String(text) if expects_only_integer(schema) => {
+            if let Ok(parsed) = text.trim().parse::<i64>() {
+                *value = json!(parsed);
+                settle_value(value, schema);
+            }
         }
         Value::String(text) if schema.get("type") == Some(&json!("array")) => {
             *value = json!([std::mem::take(text)]);
@@ -865,6 +1228,252 @@ fn has_type(value: &Value, expected: &str) -> bool {
         "null" => value.is_null(),
         _ => true,
     }
+}
+
+fn variant_note(tool_name: &str, prop: &str) -> Option<&'static str> {
+    match (tool_name, prop) {
+        ("memory_add", "about" | "check") => Some("only with kind: \"knowledge\""),
+        ("memory_add", "goal") => Some("only with kind: \"rule\""),
+        ("agent_spawn", "checkout") => Some("omit with resume"),
+        ("process_start", "label" | "cwd" | "needs") => Some("only with command"),
+        ("ask", "withdraw") => Some("only with edit"),
+        ("vault_request", "fields") => Some("omit for category defaults; kind: text|email|phone|address|secret|password|totp|cardNumber|expiry|cvc|taxId|accountNumber|document|url"),
+        ("vault_request", "waitMs") => Some("wait inline ms; 0=return now, default 50000, max 55000; card stays open on timeout"),
+        _ => None,
+    }
+}
+
+fn format_object_fields(schema: &Value) -> Option<String> {
+    let props = schema.get("properties").and_then(Value::as_object)?;
+    if props.is_empty() {
+        return None;
+    }
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let fields: Vec<String> = props
+        .iter()
+        .map(|(key, prop_schema)| {
+            let star = if required.contains(&key.as_str()) {
+                "*"
+            } else {
+                ""
+            };
+            let summary = format_schema_meta(prop_schema, None, false);
+            if summary.is_empty() {
+                format!("{key}{star}")
+            } else {
+                format!("{key}{star} ({summary})")
+            }
+        })
+        .collect();
+    let strict = if schema.get("additionalProperties") == Some(&Value::Bool(false)) {
+        "; no extra keys"
+    } else {
+        ""
+    };
+    Some(format!("{{{}{strict}}}", fields.join(", ")))
+}
+
+fn format_schema_meta(schema: &Value, note: Option<&str>, is_required: bool) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut kind = match schema.get("type") {
+        Some(Value::String(kind)) => kind.clone(),
+        Some(Value::Array(kinds)) => kinds
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("|"),
+        _ => String::new(),
+    };
+    if kind == "array" {
+        if let Some(items) = schema.get("items") {
+            let item_type = items.get("type").and_then(Value::as_str);
+            if item_type == Some("object") {
+                kind = match format_object_fields(items) {
+                    Some(fields) => format!("object[] {fields}"),
+                    None => "object[]".to_owned(),
+                };
+            } else if let Some(item_type) = item_type {
+                kind = format!("{item_type}[]");
+                if let Some(choices) = items.get("enum").and_then(Value::as_array) {
+                    let listed = enum_values(choices);
+                    if !listed.is_empty() {
+                        kind.push_str(&format!(" of {}", listed.join("|")));
+                    }
+                }
+            }
+        }
+    } else if kind == "object" {
+        if let Some(fields) = format_object_fields(schema) {
+            kind = format!("object {fields}");
+        }
+    }
+    if !kind.is_empty() {
+        parts.push(kind);
+    }
+    if let Some(choices) = schema.get("enum").and_then(Value::as_array) {
+        let listed = enum_values(choices);
+        if !listed.is_empty() {
+            parts.push(format!("one of: {}", listed.join(", ")));
+        }
+    }
+    if let Some(most) = schema
+        .get("maxLength")
+        .and_then(Value::as_u64)
+        .filter(|most| *most <= 1000)
+    {
+        parts.push(format!("max {most} chars"));
+    }
+    if let Some(note) = note {
+        parts.push(note.to_owned());
+    }
+    if is_required {
+        parts.push("required".to_owned());
+    }
+    parts.join(", ")
+}
+
+fn enum_values(choices: &[Value]) -> Vec<String> {
+    choices
+        .iter()
+        .map(|choice| match choice.as_str() {
+            Some(text) => text.to_owned(),
+            None => choice.to_string(),
+        })
+        .collect()
+}
+
+fn format_tool_schema(tool: &Tool) -> String {
+    let mut out = format!("{}: {}", tool.name, tool.description);
+    if tool.properties.is_empty() {
+        out.push_str("\nParameters: none");
+        return out;
+    }
+    if tool.required.is_empty() {
+        out.push_str("\nParameters:");
+    } else {
+        out.push_str(&format!(
+            "\nParameters (required: {}):",
+            tool.required.join(", ")
+        ));
+    }
+    for (prop, schema) in &tool.properties {
+        let is_required = tool.required.iter().any(|req| req == prop);
+        let meta = format_schema_meta(schema, variant_note(&tool.name, prop), is_required);
+        let desc = schema
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let meta = if meta.is_empty() {
+            String::new()
+        } else {
+            format!(" ({meta})")
+        };
+        if desc.is_empty() {
+            out.push_str(&format!("\n- {prop}{meta}"));
+        } else {
+            out.push_str(&format!("\n- {prop}{meta}: {desc}"));
+        }
+    }
+    out
+}
+
+fn format_action_schema(family: &str, action: &str, tool: &Tool) -> String {
+    let mut out = format!("{family} (action: \"{action}\"): {}", tool.description);
+    let mut required = vec!["action".to_owned()];
+    required.extend(tool.required.iter().cloned());
+    out.push_str(&format!(
+        "\nParameters (required: {}):",
+        required.join(", ")
+    ));
+    out.push_str(&format!("\n- action (string, required): \"{action}\""));
+    for (prop, schema) in &tool.properties {
+        let is_required = tool.required.iter().any(|req| req == prop);
+        let meta = format_schema_meta(schema, variant_note(&tool.name, prop), is_required);
+        let desc = schema
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let meta = if meta.is_empty() {
+            String::new()
+        } else {
+            format!(" ({meta})")
+        };
+        if desc.is_empty() {
+            out.push_str(&format!("\n- {prop}{meta}"));
+        } else {
+            out.push_str(&format!("\n- {prop}{meta}: {desc}"));
+        }
+    }
+    out
+}
+
+fn format_family_schema(family: &Family, members: &[(&str, &Tool)]) -> String {
+    let mut out = format!(
+        "{}: {}\nPass 'action' in arguments.",
+        family.name, family.description
+    );
+    let shared: Vec<(&str, &Value, bool)> = match members.split_first() {
+        Some(((_, first), rest)) if !rest.is_empty() => first
+            .properties
+            .iter()
+            .filter_map(|(prop, schema)| {
+                let req = first.required.iter().any(|item| item == prop);
+                let all_match = rest.iter().all(|(_, other)| {
+                    other.properties.get(prop) == Some(schema)
+                        && other.required.iter().any(|item| item == prop) == req
+                });
+                all_match.then_some((prop.as_str(), schema, req))
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    if !shared.is_empty() {
+        let listed: Vec<String> = shared
+            .iter()
+            .map(|(prop, schema, req)| {
+                let star = if *req { "*" } else { "" };
+                let meta = format_schema_meta(schema, None, false);
+                if meta.is_empty() {
+                    format!("{prop}{star}")
+                } else {
+                    format!("{prop}{star} ({meta})")
+                }
+            })
+            .collect();
+        out.push_str(&format!("\nShared parameters: {}", listed.join(", ")));
+    }
+    out.push_str("\nActions (* = required):");
+    for (action, tool) in members {
+        out.push_str(&format!("\n- {action}: {}", tool.description));
+        let params: Vec<String> = tool
+            .properties
+            .iter()
+            .filter(|(prop, _)| !shared.iter().any(|(common, _, _)| common == prop))
+            .map(|(prop, schema)| {
+                let star = if tool.required.iter().any(|req| req == prop) {
+                    "*"
+                } else {
+                    ""
+                };
+                let meta = format_schema_meta(schema, variant_note(&tool.name, prop), false);
+                if meta.is_empty() {
+                    format!("{prop}{star}")
+                } else {
+                    format!("{prop}{star} ({meta})")
+                }
+            })
+            .collect();
+        if !params.is_empty() {
+            out.push_str(&format!("\n  params: {}", params.join(", ")));
+        }
+    }
+    out
 }
 
 fn describe(value: &Value) -> String {

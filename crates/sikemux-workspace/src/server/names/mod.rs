@@ -91,6 +91,8 @@ struct Entry {
     /// The task title its lead started it with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     task: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    for_person: bool,
 }
 
 impl Entry {
@@ -121,6 +123,8 @@ struct Book {
     /// The list new agents' names are taken from.
     #[serde(default)]
     theme: NameTheme,
+    #[serde(skip)]
+    finishing: HashSet<String>,
 }
 
 pub trait NameThemeExt: Sized {
@@ -153,6 +157,8 @@ struct ClosedSession {
     chosen: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     buddy: Option<AgentBuddy>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    for_person: bool,
 }
 
 /// The provider session an agent ran, and the project it ran in.
@@ -303,6 +309,7 @@ impl Names {
             terminal: false,
             role: None,
             task: adopted.task.map(str::to_owned),
+            for_person: false,
         };
         let named = entry.view();
         book.agents.push(entry);
@@ -334,6 +341,7 @@ impl Names {
                 terminal: false,
                 role: None,
                 task: None,
+                for_person: false,
             });
         }
         self.save(&book);
@@ -371,13 +379,56 @@ impl Names {
         }
     }
 
-    /// The id and name of the agent `named` names by its id or its name, a name read first among
-    /// the agents of `near`'s project.
+    /// The id, canonical name and CLI of the agent named `name` (open or closed), preferring open
+    /// agents of `near`'s project, then any open agent, then closed sessions of `near`'s project.
+    pub fn named_in_project(
+        &self,
+        name: &str,
+        near: &str,
+    ) -> Option<(String, String, Option<String>)> {
+        let book = self.book.locked();
+        let project = (book.agents.iter())
+            .find(|entry| entry.agent_id == near)
+            .map(|entry| entry.project.as_str())
+            .or_else(|| {
+                (book.closed_sessions.iter())
+                    .find(|closed| closed.agent_id == near)
+                    .map(|closed| closed.ran.project.as_str())
+            });
+        if let Some(entry) = (book.agents.iter())
+            .filter(|entry| entry.name == name)
+            .max_by_key(|entry| Some(entry.project.as_str()) == project)
+        {
+            return Some((
+                entry.agent_id.clone(),
+                entry.name.clone(),
+                entry.provider.clone(),
+            ));
+        }
+        let project = project?;
+        (book.closed_sessions.iter())
+            .find(|closed| closed.ran.project == project && closed.name.as_deref() == Some(name))
+            .map(|closed| {
+                (
+                    closed.agent_id.clone(),
+                    name.to_owned(),
+                    Some(closed.ran.provider.clone()),
+                )
+            })
+    }
+
+    /// The id and name of the agent `named` names by its id or its name, checking open agents
+    /// first and then recently closed sessions, preferring `near`'s project.
     pub fn called(&self, named: &str, near: &str) -> Option<(String, String)> {
         let book = self.book.locked();
         let project = (book.agents.iter())
             .find(|entry| entry.agent_id == near)
-            .map(|entry| entry.project.as_str());
+            .map(|entry| entry.project.as_str())
+            .or_else(|| {
+                (book.closed_sessions.iter())
+                    .find(|closed| closed.agent_id == near)
+                    .map(|closed| closed.ran.project.as_str())
+            });
         let by_id = book
             .agents
             .iter()
@@ -387,17 +438,49 @@ impl Names {
                 .filter(|entry| entry.name.eq_ignore_ascii_case(named))
                 .max_by_key(|entry| Some(entry.project.as_str()) == project)
         };
-        (by_id.or_else(by_name)).map(|entry| (entry.agent_id.clone(), entry.name.clone()))
+        if let Some(entry) = by_id.or_else(by_name) {
+            return Some((entry.agent_id.clone(), entry.name.clone()));
+        }
+        let closed_by_id = book.closed_sessions.iter().find(|closed| {
+            closed.name.is_some() && (closed.agent_id == named || closed.ran.session_id == named)
+        });
+        let closed_by_name = || {
+            let matches = |closed: &&ClosedSession| {
+                closed
+                    .name
+                    .as_deref()
+                    .is_some_and(|called| called.eq_ignore_ascii_case(named))
+            };
+            project
+                .and_then(|project| {
+                    book.closed_sessions
+                        .iter()
+                        .find(|closed| closed.ran.project == project && matches(closed))
+                })
+                .or_else(|| book.closed_sessions.iter().find(matches))
+        };
+        closed_by_id
+            .or_else(closed_by_name)
+            .and_then(|closed| Some((closed.agent_id.clone(), closed.name.clone()?)))
     }
 
     /// The id and name of the worker `lead` most lately started for the task titled `task`.
     pub fn hired(&self, lead: &str, task: &str) -> Option<(String, String)> {
         let book = self.book.locked();
-        (book.agents.iter())
+        if let Some(entry) = (book.agents.iter())
             .filter(|entry| entry.parent.as_deref() == Some(lead))
             .filter(|entry| entry.task.as_deref() == Some(task))
             .max_by_key(|entry| entry.at)
-            .map(|entry| (entry.agent_id.clone(), entry.name.clone()))
+        {
+            return Some((entry.agent_id.clone(), entry.name.clone()));
+        }
+        (book.closed_sessions.iter())
+            .find(|closed| {
+                closed.lead.as_deref() == Some(lead)
+                    && closed.ran.title.as_deref() == Some(task)
+                    && closed.name.is_some()
+            })
+            .and_then(|closed| Some((closed.agent_id.clone(), closed.name.clone()?)))
     }
 
     pub fn get(&self, agent_id: &str) -> Option<AgentName> {
@@ -474,6 +557,17 @@ impl Names {
             self.save(&book);
             return Ok(named);
         }
+        let for_person = worker.session.is_some_and(|session| {
+            book.agents.iter().any(|entry| {
+                entry.for_person
+                    && entry.provider.as_deref() == Some(worker.provider)
+                    && entry.session_id.as_deref() == Some(session)
+            }) || book.closed_sessions.iter().any(|closed| {
+                closed.for_person
+                    && closed.ran.provider == worker.provider
+                    && closed.ran.session_id == session
+            })
+        });
         let entry = Entry {
             agent_id: worker.agent_id.to_owned(),
             name: book.fresh(&project, worker.agent_id, &open),
@@ -491,6 +585,7 @@ impl Names {
             terminal: false,
             role: None,
             task: worker.task.map(str::to_owned),
+            for_person,
         };
         let named = entry.view();
         book.agents.push(entry);
@@ -501,6 +596,7 @@ impl Names {
     /// Forgets a worker that never started, so its name is free again.
     pub fn forget(&self, agent_id: &str) {
         let mut book = self.book.locked();
+        book.finishing.remove(agent_id);
         if book.remove(|entry| entry.agent_id == agent_id) {
             self.save(&book);
         }
@@ -514,6 +610,73 @@ impl Names {
             .iter()
             .find(|entry| entry.agent_id == agent_id && !entry.quiet)
             .and_then(|entry| entry.parent.clone())
+    }
+
+    /// Whether the agent works on something the person asked for.
+    pub fn for_person(&self, agent_id: &str) -> bool {
+        let book = self.book.locked();
+        if book.finishing.contains(agent_id) {
+            return true;
+        }
+        if let Some(entry) = book.agents.iter().find(|entry| entry.agent_id == agent_id) {
+            return entry.for_person;
+        }
+        book.closed_sessions
+            .iter()
+            .any(|closed| closed.agent_id == agent_id && closed.for_person)
+    }
+
+    pub fn mark_for_person(&self, agent_id: &str, for_person: bool) {
+        let mut book = self.book.locked();
+        book.finishing.remove(agent_id);
+        if let Some(entry) = book.entry_mut(agent_id) {
+            if entry.for_person != for_person {
+                entry.for_person = for_person;
+                self.save(&book);
+            }
+            return;
+        }
+        if let Some(closed) = book
+            .closed_sessions
+            .iter_mut()
+            .find(|closed| closed.agent_id == agent_id)
+        {
+            if closed.for_person != for_person {
+                closed.for_person = for_person;
+                self.save(&book);
+            }
+        }
+    }
+
+    pub fn finish_for_person(&self, agent_id: &str, keep_until_reported: bool) {
+        let mut book = self.book.locked();
+        let mut was = book.finishing.contains(agent_id);
+        if let Some(entry) = book.entry_mut(agent_id) {
+            if entry.for_person {
+                entry.for_person = false;
+                was = true;
+                self.save(&book);
+            }
+        } else if let Some(closed) = book
+            .closed_sessions
+            .iter_mut()
+            .find(|closed| closed.agent_id == agent_id)
+        {
+            if closed.for_person {
+                closed.for_person = false;
+                was = true;
+                self.save(&book);
+            }
+        }
+        if keep_until_reported && was {
+            book.finishing.insert(agent_id.to_owned());
+        } else {
+            book.finishing.remove(agent_id);
+        }
+    }
+
+    pub fn clear_finishing_for_person(&self, agent_id: &str) {
+        self.book.locked().finishing.remove(agent_id);
     }
 
     /// The agent at the top of `agent_id`'s chain of leads, the one the person
@@ -538,18 +701,42 @@ impl Names {
             .collect()
     }
 
+    /// Names of agents `lead` started itself (open or closed), excluding `@Chief`.
+    pub fn worker_names(&self, lead: &str) -> Vec<String> {
+        let book = self.book.locked();
+        let mut names = Vec::new();
+        for entry in &book.agents {
+            if entry.parent.as_deref() == Some(lead)
+                && entry.name != CHIEF
+                && !names.contains(&entry.name)
+            {
+                names.push(entry.name.clone());
+            }
+        }
+        for closed in &book.closed_sessions {
+            if closed.lead.as_deref() == Some(lead) {
+                if let Some(name) = &closed.name {
+                    if name != CHIEF && !names.contains(name) {
+                        names.push(name.clone());
+                    }
+                }
+            }
+        }
+        names
+    }
+
     /// Whether `lead` started `agent_id`, or started an agent that did.
     pub fn leads(&self, lead: &str, agent_id: &str) -> bool {
         self.book.locked().leads(lead, agent_id)
     }
 
-    /// The agent that started `agent_id`, the one that started that, and so on up.
+    /// The agent that started `agent_id`, open or closed, the one that started that, and so on up.
     pub fn leads_of(&self, agent_id: &str) -> Vec<String> {
         let book = self.book.locked();
         let mut leads = Vec::new();
         let mut current = agent_id;
         for _ in 0..=book.agents.len() + book.closed_leads.len() {
-            match book.parent(current) {
+            match book.parent(current).or_else(|| book.closed_lead(current)) {
                 Some(parent) => {
                     leads.push(parent.to_owned());
                     current = parent;
@@ -570,6 +757,35 @@ impl Names {
                 .filter(|entry| entry.agent_id != lead && book.leads(lead, &entry.agent_id))
                 .map(|entry| entry.agent_id.clone()),
         );
+        team
+    }
+
+    /// `lead` and every agent it started (open or closed since), including nested workers.
+    pub fn session_team(&self, lead: &str) -> Vec<String> {
+        let book = self.book.locked();
+        let mut seen = HashSet::new();
+        let mut team = Vec::new();
+        let mut add = |id: &str| {
+            if seen.insert(id.to_owned()) {
+                team.push(id.to_owned());
+            }
+        };
+        add(lead);
+        for entry in &book.agents {
+            if entry.agent_id != lead && book.leads_any(lead, &entry.agent_id) {
+                add(&entry.agent_id);
+            }
+        }
+        for id in book.closed_leads.keys() {
+            if id != lead && book.leads_any(lead, id) {
+                add(id);
+            }
+        }
+        for closed in &book.closed_sessions {
+            if closed.agent_id != lead && book.leads_any(lead, &closed.agent_id) {
+                add(&closed.agent_id);
+            }
+        }
         team
     }
 
@@ -916,10 +1132,28 @@ impl Book {
         }
     }
 
+    fn closed_lead(&self, agent_id: &str) -> Option<&str> {
+        (self.closed_sessions.iter())
+            .find(|closed| closed.agent_id == agent_id)
+            .and_then(|closed| closed.lead.as_deref())
+    }
+
     fn leads(&self, lead: &str, agent_id: &str) -> bool {
         let mut current = agent_id;
         for _ in 0..=self.agents.len() + self.closed_leads.len() {
             match self.parent(current) {
+                Some(parent) if parent == lead => return true,
+                Some(parent) => current = parent,
+                None => break,
+            }
+        }
+        false
+    }
+
+    fn leads_any(&self, lead: &str, agent_id: &str) -> bool {
+        let mut current = agent_id;
+        for _ in 0..=self.agents.len() + self.closed_leads.len() + self.closed_sessions.len() {
+            match self.parent(current).or_else(|| self.closed_lead(current)) {
                 Some(parent) if parent == lead => return true,
                 Some(parent) => current = parent,
                 None => break,
@@ -962,6 +1196,7 @@ impl Book {
                     quiet: entry.quiet,
                     chosen: entry.chosen,
                     buddy: entry.buddy.clone(),
+                    for_person: entry.for_person,
                 });
                 self.closed_sessions.truncate(MAX_CLOSED_SESSIONS);
             }
@@ -1048,6 +1283,17 @@ impl Book {
             }
             return (entry.view(), true);
         }
+        let for_person = resume_id.is_some_and(|session| {
+            self.agents.iter().any(|entry| {
+                entry.for_person
+                    && entry.session_id.as_deref() == Some(session)
+                    && provider.is_none_or(|provider| entry.provider.as_deref() == Some(provider))
+            }) || self.closed_sessions.iter().any(|closed| {
+                closed.for_person
+                    && closed.ran.session_id == session
+                    && provider.is_none_or(|provider| closed.ran.provider == provider)
+            })
+        });
         let name = self.fresh(&project, agent_id, open);
         let entry = Entry {
             agent_id: agent_id.to_owned(),
@@ -1066,6 +1312,7 @@ impl Book {
             terminal: false,
             role: None,
             task: None,
+            for_person,
         };
         let named = entry.view();
         self.agents.push(entry);
@@ -1122,6 +1369,7 @@ impl Book {
             terminal: closed.ran.terminal,
             role: None,
             task: None,
+            for_person: closed.for_person,
         });
         Some(Returned { buddy, same_name })
     }
@@ -1339,13 +1587,32 @@ pub fn set_name_theme(core: &Core, params: NameThemeParams) -> NameThemeParams {
     params
 }
 
-/// An agent as a note to another agent names it: its name with its id beside
+/// An agent's name as models read it: prefixed with `@` so agents keep the `@` that draws a pill.
+/// An agent id or empty string stays as it is.
+pub fn at_name(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.starts_with('@') || trimmed.starts_with("agent-") {
+        trimmed.to_owned()
+    } else {
+        format!("@{trimmed}")
+    }
+}
+
+/// [`at_name`] for an agent by its id, under the name it has now.
+pub fn at_name_now(core: &crate::server::Core, agent_id: &str) -> String {
+    match core.names().name(agent_id) {
+        Some(name) => at_name(&name),
+        None => agent_id.to_owned(),
+    }
+}
+
+/// An agent as a note to another agent names it: its `@name` with its id beside
 /// it, since a name can pass to another agent once it closes.
 pub fn called(name: &str, agent_id: &str) -> String {
     if name == agent_id {
         agent_id.to_owned()
     } else {
-        format!("{name} ({agent_id})")
+        format!("{} ({agent_id})", at_name(name))
     }
 }
 
@@ -1417,5 +1684,49 @@ mod tests {
         assert!(returned.same_name);
         let (again, _) = names.give(starting(&back), open(&["agent-a", "agent-b"]));
         assert_eq!(again, first);
+    }
+
+    #[test]
+    fn called_and_hired_find_recently_closed_workers() {
+        let names = Names::new(None);
+        let open = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
+        names.give(
+            Starting {
+                agent_id: "agent-lead",
+                project: "/p".into(),
+                provider: Some("claude"),
+                resume_id: None,
+            },
+            open(&["agent-lead"]),
+        );
+        let hired = names
+            .hire(
+                Worker {
+                    agent_id: "agent-w",
+                    lead: "agent-lead",
+                    project: None,
+                    provider: "claude",
+                    session: Some("ses-w"),
+                    reports: true,
+                    task: Some("Fix pills"),
+                },
+                open(&["agent-lead"]),
+            )
+            .unwrap();
+        names.settle(open(&["agent-lead", "agent-w"]));
+        names.settle(open(&["agent-lead"]));
+
+        assert_eq!(
+            names.called("agent-w", "agent-lead"),
+            Some(("agent-w".into(), hired.name.clone()))
+        );
+        assert_eq!(
+            names.called(&hired.name, "agent-lead"),
+            Some(("agent-w".into(), hired.name.clone()))
+        );
+        assert_eq!(
+            names.called("ses-w", "agent-lead"),
+            Some(("agent-w".into(), hired.name))
+        );
     }
 }

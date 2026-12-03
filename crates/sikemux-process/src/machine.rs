@@ -53,6 +53,35 @@ pub fn memory() -> Option<Memory> {
     system::memory()
 }
 
+pub fn native_arch() -> &'static str {
+    static ARCH: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    ARCH.get_or_init(system::native_arch)
+}
+
+pub fn is_laptop() -> bool {
+    static LAPTOP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LAPTOP.get_or_init(system::is_laptop)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PsiAvgs {
+    pub some_avg10: f32,
+    pub full_avg10: Option<f32>,
+}
+
+pub fn linux_psi(resource: &str) -> Option<PsiAvgs> {
+    system::psi(resource)
+}
+
+fn normalize_arch(raw: &str) -> &'static str {
+    match raw {
+        "arm64" | "aarch64" => "arm64",
+        "x86_64" | "amd64" => "x86_64",
+        "x86" | "i386" | "i686" => "x86",
+        _ => std::env::consts::ARCH,
+    }
+}
+
 /// Past this many runnable threads per core, the computer is overloaded and agents' heavy work waits.
 pub const OVERLOADED_PER_CORE: f64 = 1.5;
 
@@ -196,6 +225,73 @@ impl CpuMeter {
         self.last = Some(now);
         share.flatten()
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+struct LinuxHostSignals {
+    chassis_type: Option<u32>,
+    has_battery: bool,
+    has_lid: bool,
+    vendor: Option<String>,
+    model: Option<String>,
+    on_omarchy: bool,
+    has_desktop_session: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_linux_laptop(signals: &LinuxHostSignals) -> bool {
+    // SMBIOS server chassis types: Main Server, Rack Mount, Multi-system, Blade, Blade Enclosure.
+    if matches!(signals.chassis_type, Some(17 | 23 | 25 | 28 | 29)) {
+        return false;
+    }
+    // SMBIOS portable chassis types: Portable, Laptop, Notebook, Hand Held, Sub Notebook,
+    // Tablet, Convertible, Detachable.
+    let portable_chassis = matches!(
+        signals.chassis_type,
+        Some(8 | 9 | 10 | 11 | 14 | 30 | 31 | 32)
+    );
+    let portable_model = signals.model.as_deref().is_some_and(|model| {
+        let lower = model.to_ascii_lowercase();
+        lower.contains("book") || lower.contains("laptop") || lower.contains("notebook")
+    });
+    if portable_chassis || signals.has_battery || signals.has_lid || portable_model {
+        return true;
+    }
+    if is_cloud_or_vm(signals.vendor.as_deref()) || is_cloud_or_vm(signals.model.as_deref()) {
+        return false;
+    }
+    signals.on_omarchy || signals.has_desktop_session
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_cloud_or_vm(text: Option<&str>) -> bool {
+    const MARKERS: &[&str] = &[
+        "amazon",
+        "ec2",
+        "hetzner",
+        "digitalocean",
+        "google compute",
+        "oracle",
+        "linode",
+        "vultr",
+        "ovh",
+        "scaleway",
+        "qemu",
+        "kvm",
+        "xen",
+        "bochs",
+        "hyper-v",
+        "virtual machine",
+        "vmware",
+        "virtualbox",
+        "proxmox",
+        "openstack",
+    ];
+    text.is_some_and(|text| {
+        let lower = text.to_ascii_lowercase();
+        MARKERS.iter().any(|marker| lower.contains(marker))
+    })
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -404,6 +500,25 @@ mod system {
         }
     }
 
+    pub(super) fn native_arch() -> &'static str {
+        if sysctl::<i32>(c"sysctl.proc_translated") == Some(1)
+            || sysctl::<i32>(c"hw.optional.arm64") == Some(1)
+        {
+            return "arm64";
+        }
+        super::normalize_arch(std::env::consts::ARCH)
+    }
+
+    pub(super) fn psi(_resource: &str) -> Option<super::PsiAvgs> {
+        None
+    }
+
+    pub(super) fn is_laptop() -> bool {
+        product_name()
+            .or_else(|| sysctl_text(c"hw.model"))
+            .is_some_and(|model| model.to_ascii_lowercase().contains("book"))
+    }
+
     pub(super) fn about() -> About {
         let chip = sysctl_text(c"machdep.cpu.brand_string")
             .map(|chip| chip.trim_start_matches("Apple ").to_owned());
@@ -532,6 +647,105 @@ mod system {
         (!named.is_empty()).then(|| named.join(", "))
     }
 
+    pub(super) fn native_arch() -> &'static str {
+        let mut info = std::mem::MaybeUninit::<libc::utsname>::zeroed();
+        // SAFETY: `info` is a writable utsname buffer.
+        if unsafe { libc::uname(info.as_mut_ptr()) } == 0 {
+            // SAFETY: uname succeeded and initialized `info`.
+            let info = unsafe { info.assume_init() };
+            // SAFETY: uname NUL-terminates `info.machine`.
+            let raw = unsafe { std::ffi::CStr::from_ptr(info.machine.as_ptr()) };
+            if let Ok(text) = raw.to_str() {
+                return super::normalize_arch(text);
+            }
+        }
+        super::normalize_arch(std::env::consts::ARCH)
+    }
+
+    pub(super) fn psi(resource: &str) -> Option<super::PsiAvgs> {
+        let content = fs::read_to_string(format!("/proc/pressure/{resource}")).ok()?;
+        let parse_avg10 = |prefix: &str| -> Option<f32> {
+            let line = content.lines().find(|line| line.starts_with(prefix))?;
+            line.split_whitespace()
+                .find_map(|tok| tok.strip_prefix("avg10="))?
+                .parse()
+                .ok()
+        };
+        let some_avg10 = parse_avg10("some ")?;
+        let full_avg10 = parse_avg10("full ");
+        Some(super::PsiAvgs {
+            some_avg10,
+            full_avg10,
+        })
+    }
+
+    fn has_system_battery() -> bool {
+        let Ok(entries) = fs::read_dir("/sys/class/power_supply") else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let kind = fs::read_to_string(path.join("type")).ok();
+            if kind.as_deref().map(str::trim) != Some("Battery") {
+                continue;
+            }
+            let scope = fs::read_to_string(path.join("scope")).ok();
+            if scope.as_deref().map(str::trim) == Some("Device") {
+                continue;
+            }
+            return true;
+        }
+        false
+    }
+
+    fn has_lid_switch() -> bool {
+        fs::read_dir("/proc/acpi/button/lid")
+            .ok()
+            .is_some_and(|mut entries| entries.next().is_some())
+    }
+
+    fn on_omarchy() -> bool {
+        std::env::var_os("HOME").is_some_and(|home| {
+            let home = std::path::Path::new(&home);
+            home.join(".local/state/omarchy").exists() || home.join(".config/omarchy").exists()
+        })
+    }
+
+    fn has_desktop_session() -> bool {
+        let non_empty_env = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .is_some_and(|value| !value.trim().is_empty())
+        };
+        if non_empty_env("WAYLAND_DISPLAY")
+            || non_empty_env("DESKTOP_SESSION")
+            || non_empty_env("XDG_CURRENT_DESKTOP")
+        {
+            return true;
+        }
+        std::env::var("XDG_SESSION_TYPE")
+            .ok()
+            .is_some_and(|kind| matches!(kind.trim(), "wayland" | "x11"))
+    }
+
+    pub(super) fn is_laptop() -> bool {
+        let vendor = read("/sys/class/dmi/id/sys_vendor").filter(|vendor| !is_placeholder(vendor));
+        let model = read("/sys/class/dmi/id/product_name")
+            .filter(|product| !is_placeholder(product))
+            .or_else(|| read("/proc/device-tree/model"));
+        let signals = super::LinuxHostSignals {
+            chassis_type: read("/sys/class/dmi/id/chassis_type")
+                .and_then(|raw| raw.parse::<u32>().ok()),
+            has_battery: has_system_battery(),
+            has_lid: has_lid_switch(),
+            vendor,
+            model,
+            on_omarchy: on_omarchy(),
+            has_desktop_session: has_desktop_session(),
+        };
+        super::is_linux_laptop(&signals)
+    }
+
     pub(super) fn about() -> About {
         let vendor = read("/sys/class/dmi/id/sys_vendor").filter(|vendor| !is_placeholder(vendor));
         let product =
@@ -585,10 +799,92 @@ mod system {
         None
     }
 
+    pub(super) fn native_arch() -> &'static str {
+        super::normalize_arch(std::env::consts::ARCH)
+    }
+
+    pub(super) fn psi(_resource: &str) -> Option<super::PsiAvgs> {
+        None
+    }
+
+    pub(super) fn is_laptop() -> bool {
+        cfg!(target_os = "windows")
+    }
+
     pub(super) fn about() -> About {
         About {
             system: std::env::consts::OS.to_owned(),
             ..About::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_linux_laptop, LinuxHostSignals};
+
+    #[test]
+    fn linux_laptops_classify_as_laptop_even_headless() {
+        let asahi_omarchy_macbook = LinuxHostSignals {
+            has_battery: true,
+            model: Some("Apple MacBook Pro (14-inch, M1 Pro, 2021)".into()),
+            on_omarchy: true,
+            ..Default::default()
+        };
+        assert!(is_linux_laptop(&asahi_omarchy_macbook));
+
+        let intel_omarchy_laptop_bogus_desktop_chassis = LinuxHostSignals {
+            chassis_type: Some(3),
+            has_battery: true,
+            has_lid: true,
+            vendor: Some("LENOVO".into()),
+            model: Some("ThinkPad X1 Carbon".into()),
+            on_omarchy: true,
+            ..Default::default()
+        };
+        assert!(is_linux_laptop(&intel_omarchy_laptop_bogus_desktop_chassis));
+
+        let omarchy_desktop = LinuxHostSignals {
+            chassis_type: Some(3),
+            on_omarchy: true,
+            has_desktop_session: true,
+            ..Default::default()
+        };
+        assert!(is_linux_laptop(&omarchy_desktop));
+    }
+
+    #[test]
+    fn linux_servers_and_cloud_vms_classify_as_server() {
+        let rack_server = LinuxHostSignals {
+            chassis_type: Some(23),
+            vendor: Some("Dell Inc.".into()),
+            model: Some("PowerEdge R650".into()),
+            ..Default::default()
+        };
+        assert!(!is_linux_laptop(&rack_server));
+
+        let headless_box = LinuxHostSignals {
+            chassis_type: Some(3),
+            vendor: Some("Supermicro".into()),
+            model: Some("SYS-5019S".into()),
+            ..Default::default()
+        };
+        assert!(!is_linux_laptop(&headless_box));
+
+        let hetzner_vps = LinuxHostSignals {
+            vendor: Some("Hetzner".into()),
+            model: Some("vServer".into()),
+            has_desktop_session: true,
+            ..Default::default()
+        };
+        assert!(!is_linux_laptop(&hetzner_vps));
+
+        let ec2_instance = LinuxHostSignals {
+            vendor: Some("Amazon EC2".into()),
+            model: Some("c7g.xlarge".into()),
+            on_omarchy: true,
+            ..Default::default()
+        };
+        assert!(!is_linux_laptop(&ec2_instance));
     }
 }

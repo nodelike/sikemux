@@ -113,6 +113,22 @@ impl Workbench {
                 let app = shot.app.clone();
                 let made = made(shot);
                 let Some(agent) = agent else {
+                    if let Some(key) = bench
+                        .front_room_topic()
+                        .and_then(|topic| bench.front_room_key(&topic))
+                    {
+                        let owner = key.owner_id();
+                        bench.attach_picture(&owner, made, window, cx);
+                        if bring_forward {
+                            let note = t!(
+                                "SnapShot of {app} added to {chat}",
+                                app = app,
+                                chat = key.topic
+                            );
+                            bench.notify(toast::success(note), cx);
+                        }
+                        return;
+                    }
                     let went = bench.hand_to_front_chat(made, "SnapShots", window, cx);
                     if let Some(chat) = went.filter(|_| bring_forward) {
                         let note = t!("SnapShot of {app} added to {chat}", app = app, chat = chat);

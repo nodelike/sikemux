@@ -26,7 +26,7 @@ pub(crate) async fn read(core: &Arc<Core>, params: BoardParams) -> Result<Projec
 
 pub(crate) fn of_folder(core: &Core, folder: &str) -> ProjectTasks {
     let mut rows: Vec<TaskRow> = (super::person_calls::shown(core).iter())
-        .filter(|call| call.state == CallState::Open && call.project == folder)
+        .filter(|call| call.state == CallState::Open && !call.snoozed() && call.project == folder)
         .map(call_row)
         .collect();
     rows.extend(board::task_rows(core, folder));
@@ -53,7 +53,7 @@ fn call_row(call: &PersonCall) -> TaskRow {
             id: call.id.clone(),
         },
         section: TaskSection::ForYou,
-        title: call.title.clone().unwrap_or_else(|| call.question.clone()),
+        title: call.name().to_owned(),
         fact: Some(TaskFact::Call {
             call: call.kind,
             choices: count(call.options.len()),

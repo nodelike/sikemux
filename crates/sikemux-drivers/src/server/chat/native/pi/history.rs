@@ -34,8 +34,10 @@ pub fn branch<'a>(entries: &'a [Value], leaf: Option<&str>) -> Vec<&'a Value> {
 /// The first user message among `entries`, the new ones since a turn began.
 /// The words of the first user message on a branch, to title a session Pi has no name for.
 pub(super) fn first_prompt(branch: &[&Value]) -> Option<String> {
-    let entry = branch.iter().find(|entry| is_user_message(entry))?;
-    crate::server::chat::feed::title(&user_text(&entry["message"]))
+    branch
+        .iter()
+        .filter(|entry| is_user_message(entry))
+        .find_map(|entry| crate::server::chat::feed::title(&user_text(&entry["message"])))
 }
 
 fn role(entry: &Value) -> Option<&str> {

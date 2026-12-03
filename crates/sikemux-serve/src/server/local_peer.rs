@@ -39,6 +39,10 @@ struct Trust {
     team_signed: bool,
     /// Empty for a core its team signed, which never trusts a path.
     app_paths: Vec<PathBuf>,
+    /// Own executable path for unsigned/dev builds so `sikemux restart` authenticates.
+    own_path: Option<PathBuf>,
+    /// True when this core runs from an installed Linux system or overlay location.
+    installed_linux_core: bool,
 }
 
 static TRUST: OnceLock<Trust> = OnceLock::new();
@@ -52,13 +56,19 @@ pub fn settle() {
 fn trust() -> &'static Trust {
     TRUST.get_or_init(|| {
         let team_signed = platform::own_code_signed_by_team();
-        let app_paths = match own_executable() {
-            Some(own) if !team_signed => app_paths_beside(&own),
+        let own = own_executable();
+        let installed_linux_core = cfg!(target_os = "linux")
+            && !team_signed
+            && own.as_deref().is_some_and(host_update::is_installed_core);
+        let app_paths = match &own {
+            Some(own) if !team_signed => app_paths_beside(own),
             _ => Vec::new(),
         };
         Trust {
             team_signed,
             app_paths,
+            own_path: (!team_signed).then_some(own).flatten(),
+            installed_linux_core,
         }
     })
 }
@@ -80,8 +90,9 @@ fn app_paths_beside(own: &Path) -> Vec<PathBuf> {
         }
         None => paths.push(directory.join(APP)),
     }
-    if own == Path::new(host_update::INSTALLED_CORE) {
+    if host_update::is_installed_core(own) {
         paths.push(Path::new(host_update::INSTALLED_APP).join(host_update::INSTALLED_APP_PROGRAM));
+        paths.push(PathBuf::from(host_update::SYSTEM_APP));
     }
     if cfg!(debug_assertions) {
         paths.extend(DEV_NOTCH.iter().map(|dev| directory.join(dev)));
@@ -100,18 +111,35 @@ pub fn pid(stream: &Connection) -> Option<u32> {
     sikemux_client::local::peer(stream).map(|credentials| credentials.pid())
 }
 
+pub struct LocalIdentity {
+    pub peer: Peer,
+    /// True for `Peer::App` or a verified Sikemux binary (such as `sikemux restart`).
+    pub sikemux_binary: bool,
+}
+
 pub async fn identify(stream: &Connection) -> Peer {
+    identify_local(stream).await.peer
+}
+
+pub async fn identify_local(stream: &Connection) -> LocalIdentity {
     let Some(credentials) = sikemux_client::local::peer(stream) else {
-        return Peer::Local;
+        return LocalIdentity {
+            peer: Peer::Local,
+            sikemux_binary: false,
+        };
     };
-    let app = tokio::task::spawn_blocking(move || is_app(&credentials))
-        .await
-        .unwrap_or(false);
-    if app {
-        Peer::App
-    } else {
-        Peer::Local
+    if outranks_core(&credentials) || credentials.pid() == std::process::id() {
+        return LocalIdentity {
+            peer: Peer::App,
+            sikemux_binary: true,
+        };
     }
+    tokio::task::spawn_blocking(move || classify(&credentials))
+        .await
+        .unwrap_or(LocalIdentity {
+            peer: Peer::Local,
+            sikemux_binary: false,
+        })
 }
 
 /// Whether this core tells its app by the code signature, which nothing on
@@ -122,22 +150,109 @@ pub fn app_is_signed() -> bool {
 
 /// Root may do anything on this host already, so it acts as the app, unless
 /// the core runs as root and its agents do too.
-fn is_app(credentials: &Credentials) -> bool {
+fn classify(credentials: &Credentials) -> LocalIdentity {
     let pid = credentials.pid();
     let trust = trust();
     if outranks_core(credentials)
         || pid == std::process::id()
         || cfg!(debug_assertions) && !trust.team_signed && Some(pid) == parent_id()
     {
-        return true;
+        return LocalIdentity {
+            peer: Peer::App,
+            sikemux_binary: true,
+        };
     }
     let examined = platform::examine(credentials);
     if examined.signed_app {
-        return true;
+        return LocalIdentity {
+            peer: Peer::App,
+            sikemux_binary: true,
+        };
     }
-    examined
-        .program
-        .is_some_and(|program| trust.app_paths.contains(&program))
+    let matches_app_path = examined.program.as_ref().is_some_and(|program| {
+        trust.app_paths.contains(program)
+            || (trust.installed_linux_core && trusted_overlay_app(program))
+    });
+    if matches_app_path {
+        return LocalIdentity {
+            peer: Peer::App,
+            sikemux_binary: true,
+        };
+    }
+    let matches_own_path = examined.program.as_ref().is_some_and(|program| {
+        trust.own_path.as_ref() == Some(program)
+            || (trust.installed_linux_core && trusted_overlay_core(program))
+    });
+    LocalIdentity {
+        peer: Peer::Local,
+        sikemux_binary: examined.signed_team || matches_own_path,
+    }
+}
+
+#[cfg(unix)]
+fn trusted_overlay_app(program: &Path) -> bool {
+    is_trusted_overlay_app_under(
+        Path::new(host_update::OVERLAY_ROOT),
+        Path::new(host_update::VERSIONS_DIR),
+        program,
+        0,
+    )
+}
+
+#[cfg(not(unix))]
+fn trusted_overlay_app(_program: &Path) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn trusted_overlay_core(program: &Path) -> bool {
+    (program == Path::new(host_update::SYSTEM_CORE)
+        && is_owned_and_protected(Path::new(host_update::SYSTEM_ROOT), program, 0))
+        || (host_update::is_overlay_core_under(Path::new(host_update::VERSIONS_DIR), program)
+            && is_owned_and_protected(Path::new(host_update::OVERLAY_ROOT), program, 0))
+}
+
+#[cfg(not(unix))]
+fn trusted_overlay_core(_program: &Path) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn is_trusted_overlay_app_under(
+    overlay_root: &Path,
+    versions_dir: &Path,
+    program: &Path,
+    expected_uid: u32,
+) -> bool {
+    host_update::is_overlay_app_under(versions_dir, program)
+        && is_owned_and_protected(overlay_root, program, expected_uid)
+}
+
+/// Checks `program` is a regular file and every entry from `program` up to `root` is owned by
+/// `expected_uid` with no group or world write bits, so an unprivileged peer cannot forge it.
+#[cfg(unix)]
+fn is_owned_and_protected(root: &Path, program: &Path, expected_uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::metadata(program) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let mut cursor = Some(program);
+    while let Some(path) = cursor {
+        let Ok(entry) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        if entry.uid() != expected_uid || entry.mode() & 0o022 != 0 {
+            return false;
+        }
+        if path == root {
+            return true;
+        }
+        cursor = path.parent();
+    }
+    false
 }
 
 #[cfg(unix)]
@@ -170,6 +285,8 @@ fn own_executable() -> Option<PathBuf> {
 struct Examined {
     /// Signed by Sikemux's team as its app or notch.
     signed_app: bool,
+    /// Signed by Sikemux's team (any Sikemux binary, including the CLI).
+    signed_team: bool,
     program: Option<PathBuf>,
 }
 
@@ -217,12 +334,17 @@ mod platform {
         let Ok(code) = SecCode::copy_guest_with_attribues(None, &attributes, Flags::NONE) else {
             return Examined {
                 signed_app: false,
+                signed_team: false,
                 program: None,
             };
         };
         let signed_app = SIGNED_APP
             .parse::<SecRequirement>()
             .is_ok_and(|requirement| code.check_validity(Flags::NONE, &requirement).is_ok());
+        let signed_team = signed_app
+            || team!()
+                .parse::<SecRequirement>()
+                .is_ok_and(|requirement| code.check_validity(Flags::NONE, &requirement).is_ok());
         let program = (!signed_app)
             .then(|| {
                 sikemux_process::files::real_path(code.path(Flags::NONE).ok()?.to_path()?).ok()
@@ -230,6 +352,7 @@ mod platform {
             .flatten();
         Examined {
             signed_app,
+            signed_team,
             program,
         }
     }
@@ -246,9 +369,77 @@ mod platform {
     pub fn examine(credentials: &Credentials) -> Examined {
         Examined {
             signed_app: false,
+            signed_team: false,
             program: credentials
                 .program()
                 .and_then(|program| sikemux_process::files::real_path(program).ok()),
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn overlay_app_trust_requires_canonical_version_path_and_safe_permissions() {
+        let dir = TempDir(
+            std::env::temp_dir().join(format!("sikemux-local-peer-test-{}", std::process::id())),
+        );
+        let _ = fs::remove_dir_all(&dir.0);
+        let root = dir.0.join("sikemux");
+        let versions = root.join("versions");
+        let ver = versions.join("0.6.4-nightly.10");
+        let app = ver.join("sikemux");
+        let appimage_dir = ver.join("app/usr/bin");
+        let appimage_app = appimage_dir.join("sikemux");
+        fs::create_dir_all(&appimage_dir).unwrap();
+        fs::write(&app, b"elf").unwrap();
+        fs::write(&appimage_app, b"elf").unwrap();
+        for folder in [
+            &root,
+            &versions,
+            &ver,
+            &ver.join("app"),
+            &ver.join("app/usr"),
+            &appimage_dir,
+        ] {
+            fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::set_permissions(&app, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&appimage_app, fs::Permissions::from_mode(0o755)).unwrap();
+        let uid = fs::metadata(&app).unwrap().uid();
+
+        assert!(is_trusted_overlay_app_under(&root, &versions, &app, uid));
+        assert!(is_trusted_overlay_app_under(
+            &root,
+            &versions,
+            &appimage_app,
+            uid
+        ));
+        assert!(!is_trusted_overlay_app_under(
+            &root,
+            &versions,
+            &app,
+            uid.wrapping_add(1)
+        ));
+
+        fs::set_permissions(&app, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(!is_trusted_overlay_app_under(&root, &versions, &app, uid));
+        fs::set_permissions(&app, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fs::set_permissions(&ver, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(!is_trusted_overlay_app_under(&root, &versions, &app, uid));
     }
 }

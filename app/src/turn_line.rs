@@ -30,7 +30,6 @@ pub struct Said {
 /// What `turn` says, for an agent of `maker` (the agent's own name, such as Claude). Working
 /// with nothing said about what it is on says nothing, so the caller draws the live activity.
 pub fn said(turn: &TurnState, maker: &str, now: u64) -> Option<Said> {
-    let minutes = |from: u64| (now.saturating_sub(from) / 60_000).max(1);
     let (word, parts): (String, Vec<String>) = match turn.state {
         TurnPhase::Working => {
             let on = turn.on.clone()?;
@@ -61,7 +60,7 @@ pub fn said(turn: &TurnState, maker: &str, now: u64) -> Option<Said> {
                 t!("Needs you").into(),
                 vec![
                     format!("{}{more}", call.question),
-                    t!("{minutes} min", minutes = minutes(call.waiting_since)),
+                    ui::time::age(call.waiting_since),
                 ],
             )
         }
@@ -88,9 +87,14 @@ pub fn said(turn: &TurnState, maker: &str, now: u64) -> Option<Said> {
             (t!("Done").into(), parts)
         }
         TurnPhase::Stopped => {
-            let left = (turn.stopped.as_ref()).and_then(|stopped| stopped.left.as_deref());
+            let stopped = turn.stopped.as_ref();
+            let left = stopped.and_then(|stopped| stopped.left.as_deref());
+            let by = stopped.and_then(|stopped| stopped.by.as_deref());
             let mut parts: Vec<String> = left.map(lowered).into_iter().collect();
-            parts.push(t!("nothing set to wake it").into());
+            parts.push(match by {
+                Some(by) => t!("by @{name}", name = by),
+                None => t!("nothing set to wake it").into(),
+            });
             (t!("Stopped").into(), parts)
         }
         TurnPhase::Failed => {
@@ -165,7 +169,7 @@ fn filling(wait: &TurnWait, now: u64) -> Option<f32> {
 }
 
 /// The time a row shows beside its mark: the minutes a filling wait has left ("4m"), when a
-/// timer goes off, or how long a call has waited on the person ("12m").
+/// timer goes off, or how long a call has waited on the person ("12m", "3h", "5d").
 pub fn short(turn: &TurnState, now: u64) -> Option<String> {
     match turn.state {
         TurnPhase::Waiting => {
@@ -181,10 +185,7 @@ pub fn short(turn: &TurnState, now: u64) -> Option<String> {
         }
         TurnPhase::NeedsYou => {
             let call = turn.call.as_ref()?;
-            Some(t!(
-                "{minutes}m",
-                minutes = (now.saturating_sub(call.waiting_since) / 60_000).max(1)
-            ))
+            Some(ui::time::age(call.waiting_since))
         }
         _ => None,
     }
@@ -517,8 +518,11 @@ pub fn line(
 }
 
 /// The agent's own name for `provider`, such as Claude, as a failure names it.
-pub fn maker(provider: &str) -> &'static str {
-    sikemux_agents::agent_catalog::agent(provider).map_or(t!("the agent"), |agent| agent.label)
+pub fn maker(provider: &str, cx: &App) -> String {
+    crate::reads::Catalog::global(cx)
+        .kind(provider)
+        .map(|agent| agent.label.clone())
+        .unwrap_or_else(|| t!("the agent").to_owned())
 }
 
 /// Whether the words count time by the second while the turn stands so.
@@ -536,7 +540,7 @@ pub fn header(turn: &TurnState, provider: &str, key: SharedString) -> AnyElement
         key.clone(),
         HeaderFact {
             turn: turn.clone(),
-            maker: maker(provider),
+            provider: provider.to_owned(),
             key,
         },
     )
@@ -545,7 +549,7 @@ pub fn header(turn: &TurnState, provider: &str, key: SharedString) -> AnyElement
 
 struct HeaderFact {
     turn: TurnState,
-    maker: &'static str,
+    provider: String,
     key: SharedString,
 }
 
@@ -554,7 +558,8 @@ impl Render for HeaderFact {
         if ticks(self.turn.state) {
             ui::clock::second(window, cx);
         }
-        match said(&self.turn, self.maker, ui::time::now_ms()) {
+        let maker = maker(&self.provider, cx);
+        match said(&self.turn, &maker, ui::time::now_ms()) {
             Some(said) => header_fact(&said, self.key.clone(), cx).into_any_element(),
             None => div().into_any_element(),
         }

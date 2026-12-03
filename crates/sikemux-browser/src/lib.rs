@@ -48,22 +48,22 @@ pub use host::{BrowserResult, Error, Host};
 pub use linux::choose_page_rendering;
 #[cfg(target_os = "linux")]
 pub use linux::page::give_keyboard_back;
-pub use manager::BrowserManager;
+pub use manager::{ArtifactOpen, ArtifactOutcome, BrowserManager};
 pub use strip::TabPage;
-pub use tab::{Opener, ParentView, Tab, TabSpec};
+pub use tab::{Opener, ParentView, ProfileStore, Tab, TabProfile, TabSpec};
 #[cfg(windows)]
 pub use windows::{run_pages_on_this_thread, runtime_version};
 
-pub(crate) use sikemux_base::runtime::spawn;
+pub(crate) use sikemux_base::runtime::{spawn, try_spawn};
 
 pub const BLANK_URL: &str = "about:blank";
 /// The width of a chat's reply column, also the width `page_preview` lays a page out at by default.
 pub const REPLY_COLUMN_WIDTH: f32 = 756.0;
 /// Past this many dialogs in `DIALOG_WINDOW`, a page's dialogs are answered
 /// with Cancel unseen, the way browsers offer to stop a page's dialogs.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) const DIALOG_LIMIT: usize = 3;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) const DIALOG_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 /// Parked pages sit outside the window, since a hidden view still takes file
 /// drops over the spot it last covered. They are hidden too once they are idle.
@@ -74,6 +74,10 @@ pub const RECORDER_SCRIPT: &str = include_str!("recorder.js");
 /// The agents' helpers, run in a world of their own beside the page.
 pub const PAGE_SCRIPT: &str = include_str!("page.js");
 pub const RECORDS_SCRIPT: &str = include_str!("records.js");
+/// Called with whether the page an agent works in is told it has focus.
+pub(crate) const PAGE_FOCUS_SCRIPT: &str = include_str!("page_focus.js");
+/// Called with how much room a page leaves at its end for what the app draws over it.
+pub(crate) const PAGE_FOOT_SCRIPT: &str = include_str!("page_foot.js");
 
 /// WebKit's own agent string names no browser at all, and sites answer that
 /// with an "unsupported browser" page, so tabs — and the fetch that goes after
@@ -126,6 +130,30 @@ pub struct BrowserTab {
     pub acting: bool,
     /// The file on this computer the page shows, when it is one.
     pub local_file: Option<PathBuf>,
+    /// Opened in the background without bringing out a shut desk or taking focus.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
+    /// An alert, confirm or prompt currently blocking this tab's page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialog: Option<PageDialog>,
+    /// The browser profile id this tab's webview runs in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    /// Whether this tab explicitly overrides the project/space/global default profile.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub profile_override: bool,
+    /// Who applied the tab override when an agent requested a different profile (e.g. `@Wren`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_override_by: Option<String>,
+    /// Reusable unpinned artifact preview slot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preview: bool,
+    /// Explicitly pinned tab that stays open on the desk and survives restarts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    /// Canonical `(agent_id, title)` artifact group for in-place version replacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_group: Option<(String, String)>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -133,6 +161,15 @@ pub struct BrowserTab {
 pub struct BrowserSnapshot {
     pub tabs: Vec<BrowserTab>,
     pub active_tab_id: Option<String>,
+}
+
+/// A tab owned by another agent that is currently projected onto a host desk.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectedTab {
+    pub owner_agent_id: String,
+    pub tab: BrowserTab,
+    pub active_on_desk: bool,
 }
 
 /// Where the page area sits, in the main window's CSS pixels. The clips are
@@ -230,13 +267,131 @@ impl TabStall {
     }
 }
 
-/// An alert, confirm or prompt the page is blocked on until someone answers.
+/// An alert, confirm, prompt or HTTP authentication challenge the page is blocked on until answered.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PageDialog {
     pub kind: &'static str,
     pub message: String,
     pub default_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthChallenge>,
+}
+
+/// Details of a pending HTTP Basic or Digest authentication challenge.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthChallenge {
+    pub scheme: &'static str,
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realm: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_proxy: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub previous_failures: u32,
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+impl AuthChallenge {
+    pub fn display_host(&self) -> String {
+        match self.port {
+            Some(port) if port != 80 && port != 443 => format!("{}:{port}", self.host),
+            _ => self.host.clone(),
+        }
+    }
+
+    pub fn space_key(&self) -> (String, Option<u16>, Option<String>) {
+        (
+            self.host.to_ascii_lowercase(),
+            self.port,
+            self.realm.clone(),
+        )
+    }
+
+    pub fn page_dialog(&self, proposed_username: Option<String>) -> PageDialog {
+        let host = self.display_host();
+        let target = if host.is_empty() {
+            "this site".to_owned()
+        } else {
+            host
+        };
+        let realm = self
+            .realm
+            .as_deref()
+            .filter(|r| !r.is_empty())
+            .map(|r| format!(" ({r})"))
+            .unwrap_or_default();
+        let suffix = if self.previous_failures > 0 {
+            " — invalid credentials"
+        } else {
+            ""
+        };
+        PageDialog {
+            kind: "auth",
+            message: format!("Sign in to {target}{realm}{suffix}"),
+            default_text: proposed_username.filter(|u| !u.is_empty()),
+            auth: Some(self.clone()),
+        }
+    }
+}
+
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    let hay = haystack.as_bytes();
+    let pat = needle.as_bytes();
+    if pat.is_empty() || pat.len() > hay.len() {
+        return None;
+    }
+    hay.windows(pat.len())
+        .position(|window| window.eq_ignore_ascii_case(pat))
+}
+
+/// Parses a `WWW-Authenticate` header (such as `Basic realm="NoVNC"`) into `(scheme, realm)`.
+pub fn parse_www_authenticate(header: &str) -> (&'static str, Option<String>) {
+    let trimmed = header.trim();
+    let scheme = if trimmed
+        .split_whitespace()
+        .next()
+        .is_some_and(|s| s.eq_ignore_ascii_case("digest"))
+    {
+        "digest"
+    } else {
+        "basic"
+    };
+    let realm = find_ascii_case_insensitive(trimmed, "realm=")
+        .and_then(|start| trimmed.get(start + 6..))
+        .map(str::trim_start)
+        .and_then(|rest| {
+            if let Some(quoted) = rest.strip_prefix('"') {
+                let mut out = String::new();
+                let mut escaped = false;
+                for ch in quoted.chars() {
+                    if escaped {
+                        out.push(ch);
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        break;
+                    } else {
+                        out.push(ch);
+                    }
+                }
+                (!out.is_empty()).then_some(out)
+            } else {
+                let token = rest
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .next()
+                    .unwrap_or_default();
+                (!token.is_empty()).then(|| token.to_owned())
+            }
+        });
+    (scheme, realm)
 }
 
 /// A page finished starting or loading, and where its history can go.
@@ -269,4 +424,12 @@ pub trait TabEvents: Send + Sync + 'static {
     fn upload(&self) -> Option<Vec<PathBuf>>;
     fn document(&self, event: DocumentEvent);
     fn health(&self, stall: Option<TabStall>);
+    /// Whether this tab surfaces HTTP Basic/Digest auth challenges instead of cancelling them.
+    fn accepts_auth_challenges(&self) -> bool {
+        true
+    }
+    /// The desk currently displaying this tab, when it may differ from its owning agent.
+    fn display_desk(&self) -> Option<String> {
+        None
+    }
 }

@@ -4,17 +4,15 @@ import type {
   PlanId,
   ShedBoxes,
 } from "@sikemux/protocol";
-import { sql, type Kysely } from "kysely";
+import type { Kysely } from "kysely";
 
 import type { Tables } from "../db.ts";
 import { ALL_FEATURES, featuresOf, product } from "./catalog.ts";
+import { mayUseTeam, teamActive, teamPaid } from "./team.ts";
 
 type Payer = { userId: string } | { orgId: string };
 
-/**
- * The products a payer pays for now, with their quantities. A Pro paused here for a seat still
- * counts, as its paid time is kept; lapsed, ended and other paused ones count for nothing.
- */
+/** The products a payer pays for now, with their quantities. */
 async function paidFor(db: Kysely<Tables>, payer: Payer) {
   return db
     .selectFrom("subscriptions")
@@ -24,15 +22,7 @@ async function paidFor(db: Kysely<Tables>, payer: Payer) {
       "subscriptions.customer_id",
     )
     .select(["subscriptions.product", "subscriptions.quantity"])
-    .where((eb) =>
-      eb.or([
-        eb("subscriptions.status", "=", "active"),
-        eb.and([
-          eb("subscriptions.status", "=", "paused"),
-          eb("subscriptions.paused_for_seat_at", "is not", null),
-        ]),
-      ]),
-    )
+    .where("subscriptions.status", "=", "active")
     .where(
       "userId" in payer
         ? "billing_customers.user_id"
@@ -53,44 +43,24 @@ function boxesOf(
   return [...counts].map(([id, quantity]) => ({ product: id, quantity }));
 }
 
-/** The orgs whose paid Team plan `userId` holds a seat in. */
+/** The orgs `userId` holds a seat with Team in, free ones only while Team is open to them. */
 async function seatOrgs(db: Kysely<Tables>, userId: string): Promise<string[]> {
+  const open = await mayUseTeam(db, userId);
   const rows = await db
-    .selectFrom("org_users")
-    .innerJoin(
-      "billing_customers",
-      "billing_customers.org_id",
-      "org_users.org_id",
+    .selectFrom("orgs")
+    .select("orgs.id")
+    .where("orgs.id", "in", (eb) =>
+      eb.selectFrom("org_users").select("org_id").where("user_id", "=", userId),
     )
-    .innerJoin(
-      "subscriptions",
-      "subscriptions.customer_id",
-      "billing_customers.id",
-    )
-    .select("org_users.org_id")
-    .where("org_users.user_id", "=", userId)
-    .where("subscriptions.product", "=", "team")
-    .where("subscriptions.status", "=", "active")
-    .distinct()
+    .where(open ? teamActive : teamPaid)
     .execute();
-  return rows.map((row) => row.org_id);
-}
-
-/** When the Pro a person was given free ends, while it has not. */
-async function giftEnds(db: Kysely<Tables>, userId: string) {
-  const gift = await db
-    .selectFrom("plan_gifts")
-    .select("ends_at")
-    .where("user_id", "=", userId)
-    .where("ends_at", ">", sql<Date>`now()`)
-    .executeTakeFirst();
-  return gift?.ends_at;
+  return rows.map((row) => row.id);
 }
 
 /**
- * A person's or an org's plan and what it may use: Pro's features for Pro, paid or given free
- * until a date, Team's through a seat in a paid org (a seat includes Pro), and the Shed boxes it
- * bought. Until billing is live, everyone may use everything; the plan still says what was bought.
+ * A person's or an org's plan and what it may use: Free's features for everyone, Team's through a
+ * seat in a paid org, and the Shed boxes it bought. Until billing is live, everyone may use
+ * everything; the plan still says what was bought.
  */
 export async function allowance(
   db: Kysely<Tables>,
@@ -100,19 +70,12 @@ export async function allowance(
   const rows = await paidFor(db, payer);
   const orgs = "userId" in payer ? await seatOrgs(db, payer.userId) : [];
   const owns = (id: BillingProductId) => rows.some((row) => row.product === id);
-  const paid: PlanId =
-    owns("team") || orgs.length > 0 ? "team" : owns("pro") ? "pro" : "free";
-  const gift =
-    paid === "free" && "userId" in payer
-      ? await giftEnds(db, payer.userId)
-      : undefined;
-  const plan = gift ? "pro" : paid;
+  const plan: PlanId = owns("team") || orgs.length > 0 ? "team" : "free";
   return {
     plan,
     features: [...(live ? featuresOf(plan) : ALL_FEATURES)],
     boxes: boxesOf(rows),
     ...("userId" in payer ? { seatOrgs: orgs } : {}),
-    ...(gift ? { giftEnds: gift.toISOString() } : {}),
   };
 }
 

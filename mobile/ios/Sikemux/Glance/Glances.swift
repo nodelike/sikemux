@@ -9,8 +9,6 @@ import WidgetKit
 enum Glances {
     /// Hosts change their agents in bursts; the glance follows once they settle.
     private static let settle: Duration = .seconds(1)
-    /// Limits change slowly, and the Mac reads them this often too.
-    private static let limitsEvery: TimeInterval = 5 * 60
     /// With nothing new this long, a Live Activity says its numbers may be old.
     private static let staleAfter: TimeInterval = 15 * 60
     /// A Live Activity stays on the lock screen this long after its last agent stops.
@@ -19,8 +17,6 @@ enum Glances {
     private static var written: Glance?
     private static var settling: Task<Void, Never>?
     private static var signedIn = false
-    private static var usages: [String: [AccountUsage]] = [:]
-    private static var usagesRead: [String: Date] = [:]
     /// The push token of each host's Live Activity, as the phone last heard it.
     private static var tokens: [String: String] = [:]
     /// What each host was last told of its Live Activity's token, empty once told there is none, and on which
@@ -37,8 +33,7 @@ enum Glances {
         signedIn = false
         settling?.cancel()
         written = nil
-        usages = [:]
-        usagesRead = [:]
+        LimitsStore.shared.forget()
         handed = [:]
         tokens = [:]
         GlanceStore.write(nil)
@@ -55,26 +50,20 @@ enum Glances {
         settling = Task {
             try? await Task.sleep(for: settle)
             guard !Task.isCancelled else { return }
-            await readLimits()
+            await LimitsStore.shared.refreshIfDue()
             await write()
         }
     }
 
-    private static func readLimits() async {
-        let now = Date()
-        for (core, connection) in Hub.shared.openConnections {
-            guard now.timeIntervalSince(usagesRead[core] ?? .distantPast) >= limitsEvery else { continue }
-            usagesRead[core] = now
-            do {
-                usages[core] = try await connection.call(PhoneCall.AgentUsages.self, NoParams())
-            } catch {
-                print("sikemux: could not read the plan limits of \(core.prefix(8)): \(error)")
-            }
-        }
+    /// Refreshes widget snapshots after `LimitsStore` completes a manual or background usage read.
+    static func usagesUpdated() {
+        guard signedIn else { return }
+        Task { await write() }
     }
 
     private static func write() async {
-        let next = Glance(hosts: hosts(), limits: limits(), hidden: Lock.shared.on)
+        let hidden = Lock.shared.on
+        let next = Glance(hosts: hosts(hidden: hidden), limits: limits(), hidden: hidden)
         if next != written {
             let agentsMoved = next.hosts != written?.hosts || next.hidden != written?.hidden
             let limitsMoved = next.limits != written?.limits
@@ -87,16 +76,23 @@ enum Glances {
         await hand()
     }
 
-    /// Each host's agents at a glance, as the host sends them.
-    private static func hosts() -> [HostGlance] {
+    /// Each host's agents at a glance, as the host sends them. Only live connections publish to widgets/Live Activities.
+    private static func hosts(hidden: Bool) -> [HostGlance] {
         Hub.shared.devices.compactMap { device in
-            guard let agents = Hub.shared.live(device.core).view?.inbox.glance else { return nil }
-            return HostGlance(host: device.core, hostName: device.displayName, agents: agents)
+            let live = Hub.shared.live(device.core)
+            guard live.isOpen, let agents = live.view?.inbox.glance else { return nil }
+            let published =
+                hidden
+                ? ActivityGlance(
+                    needed: agents.needed, working: agents.working, done: agents.done, rows: [], more: 0, projects: [])
+                : agents
+            return HostGlance(host: device.core, hostName: device.displayName, agents: published)
         }
     }
 
     /// Every signed-in account's windows once, however many hosts share it, from the newest reading.
     private static func limits() -> [LimitGlance] {
+        let usages = LimitsStore.shared.byHost
         var newest: [String: AccountUsage] = [:]
         for device in Hub.shared.devices {
             for account in usages[device.core] ?? [] where account.signedIn && account.usage != nil {
@@ -106,8 +102,11 @@ enum Glances {
         }
         return newest.values.sorted { ($0.provider, $0.label) < ($1.provider, $1.label) }.flatMap { account in
             (account.usage?.windows ?? []).map { window in
-                LimitGlance(
-                    provider: account.provider, account: account.label,
+                let safeName = LimitsFormat.safeAccountName(
+                    account.label, provider: account.provider, index: 0, total: 1)
+                return LimitGlance(
+                    provider: account.provider,
+                    account: safeName,
                     plan: account.usage?.tier ?? account.usage?.plan,
                     window: window.scope.map { "\(window.label) · \($0)" } ?? window.label,
                     used: window.usedPercent, resetsAt: window.resetsAt?.date,
@@ -173,21 +172,12 @@ enum Glances {
             let token = keys.get(host: core) == nil ? nil : tokens[core]
             let told = (connection: ObjectIdentifier(connection), token: token ?? "")
             if let last = handed[core], last == told { continue }
-            handed[core] = told
             do {
                 _ = try await connection.call(PhoneCall.LiveActivity.self, ActivityParams(token: token))
+                handed[core] = told
             } catch {
                 print("sikemux: could not tell \(core.prefix(8)) of its Live Activity: \(error)")
             }
-        }
-    }
-}
-
-extension UsageResetAt {
-    var date: Date? {
-        switch self {
-        case .unix(let seconds): Date(timeIntervalSince1970: Double(seconds))
-        case .iso(let text): Format.date(iso: text)
         }
     }
 }

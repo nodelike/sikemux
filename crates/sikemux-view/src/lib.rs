@@ -5,10 +5,12 @@
 
 pub mod audit;
 pub mod backdrop;
+pub mod browser_profiles;
 pub mod calls;
 pub mod catalog;
 pub mod changed;
 pub mod chat;
+pub mod detection;
 pub mod device;
 pub mod goals;
 pub mod host_stats;
@@ -19,12 +21,13 @@ pub mod notch;
 pub mod now;
 pub mod owners;
 pub mod pins;
-pub mod places;
 pub mod playbook;
 pub mod plugins;
 pub mod prefs;
 pub mod push;
 pub mod questions;
+pub mod rooms;
+pub mod sent;
 pub mod share;
 pub mod shown;
 pub mod slice;

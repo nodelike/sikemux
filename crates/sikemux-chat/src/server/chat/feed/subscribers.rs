@@ -9,11 +9,78 @@ use sikemux_view::chat::ChatChange;
 use super::super::super::connection::{ClientConn, ClientId};
 use super::super::history::History;
 use super::{Feed, Inner, Standing};
+use serde::Serialize;
 use sikemux_fold::Fold;
 use sikemux_process::sync::Locked;
-use sikemux_wire::protocol::{
-    ask, encode_control, fits, ChatAttachment, ChatMark, Event, RequestId, ServerMessage,
-};
+use sikemux_wire::protocol::{ask, encode_control, fits, ChatAttachment, ChatMark, RequestId};
+
+#[derive(Serialize)]
+struct ChatEventEnvelope<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    event: ChatEventPayload<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatEventPayload<'a> {
+    kind: &'static str,
+    agent_id: &'a str,
+    seq: u64,
+    changes: &'a [ChatChange],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AttachResponseEnvelope<'a, T: Serialize + ?Sized> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    request_id: RequestId,
+    response: AttachResponseKind<'a, T>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AttachResponseKind<'a, T: Serialize + ?Sized> {
+    kind: &'static str,
+    attachment: DirectAttachment<'a, T>,
+}
+
+#[derive(Serialize)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum DirectAttachment<'a, T: Serialize + ?Sized> {
+    Live { view: &'a T, mark: ChatMark },
+    Resumed { changes: &'a T, mark: ChatMark },
+}
+
+fn send_direct_attachment<T: Serialize + ?Sized>(
+    client: &ClientConn,
+    request_id: RequestId,
+    attachment: DirectAttachment<'_, T>,
+) {
+    let Ok(frame) = encode_control(&AttachResponseEnvelope {
+        kind: "response",
+        request_id,
+        response: AttachResponseKind {
+            kind: "chatAttached",
+            attachment,
+        },
+    }) else {
+        return;
+    };
+    if fits(&frame) {
+        client.send(frame.into());
+    } else {
+        client.respond(
+            request_id,
+            Err("the answer is larger than a connection to the core carries".into()),
+        );
+    }
+}
 
 /// A client hearing the chat, and the last change it was sent when it fell
 /// behind: a slow client is sent only how the chat stands once it catches up.
@@ -42,11 +109,13 @@ impl Feed {
     }
 
     pub fn frame(&self, seq: u64, changes: &[ChatChange]) -> Option<Arc<[u8]>> {
-        let frame = encode_control(&ServerMessage::Event {
-            event: Event::Chat {
-                agent_id: self.agent_id.clone(),
+        let frame = encode_control(&ChatEventEnvelope {
+            kind: "event",
+            event: ChatEventPayload {
+                kind: "chat",
+                agent_id: &self.agent_id,
                 seq,
-                changes: serde_json::to_value(changes).ok()?,
+                changes,
             },
         })
         .ok()?;
@@ -93,6 +162,9 @@ impl Feed {
         let seq = inner.replay.delivered();
         fold.number(seq + 1);
         inner.flushed_at = Some(Instant::now());
+        if inner.subscribers.is_empty() {
+            return;
+        }
         let frame = self.frame(seq, &changes);
         let mut behind = false;
         inner.subscribers.retain(|_, subscriber| {
@@ -112,6 +184,9 @@ impl Feed {
 
     /// Sends every client the chat as it stands, in place of what each holds.
     pub fn send_view(&self, inner: &mut Inner) {
+        if inner.subscribers.is_empty() {
+            return;
+        }
         self.flush_locked(inner);
         let seq = inner.replay.seq;
         let older = Self::holds_older(inner);
@@ -195,6 +270,9 @@ impl Feed {
     }
 
     pub fn flush_later(self: &Arc<Self>, inner: &mut Inner) {
+        if inner.subscribers.is_empty() && inner.fold.is_none() {
+            return;
+        }
         if inner.flush_scheduled {
             return;
         }
@@ -214,20 +292,17 @@ impl Feed {
         });
     }
 
-    /// Lets go of the fold of a chat nobody watches and no turn runs in. It is
-    /// built again from the chat's events when a client comes.
+    /// Keeps the fold warm briefly when nobody watches; once the warm cap or idle TTL expires it
+    /// is dropped and built again from the chat's events when a client comes.
     pub fn let_go(&self, inner: &mut Inner) {
-        if inner.subscribers.is_empty()
-            && !inner.replay.in_turn
-            && !inner.holding
-            && inner.fold.as_ref().is_some_and(|fold| !fold.is_dirty())
-        {
-            inner.fold = None;
+        if inner.subscribers.is_empty() && !inner.holding {
+            self.keep_warm(inner);
         }
     }
 
     pub fn subscribe(&self, client: &Arc<ClientConn>) {
         self.viewed();
+        self.clear_warm();
         let mut inner = self.inner.locked();
         self.fold(&mut inner);
         inner.subscribers.insert(
@@ -243,11 +318,32 @@ impl Feed {
         self.inner.locked().subscribers.contains_key(&client)
     }
 
+    /// Whether any client has the chat open.
+    pub fn watched(&self) -> bool {
+        !self.inner.locked().subscribers.is_empty()
+    }
+
     pub fn unsubscribe(&self, client: ClientId) {
         self.viewed();
         let mut inner = self.inner.locked();
         inner.subscribers.remove(&client);
         self.let_go(&mut inner);
+    }
+
+    /// Tells clients still watching this feed that the chat moved to another, so each
+    /// attaches to the new one.
+    pub fn reattach_subscribers(&self) {
+        let mut inner = self.inner.locked();
+        inner.closed = true;
+        if inner.subscribers.is_empty() {
+            return;
+        }
+        let frame = self.frame(inner.replay.seq.saturating_add(2), &[]);
+        for (_, subscriber) in inner.subscribers.drain() {
+            if let Some(frame) = &frame {
+                subscriber.client.send(frame.clone());
+            }
+        }
     }
 
     /// Answers the client with the chat as it stands, or what changed since
@@ -261,9 +357,9 @@ impl Feed {
         since: Option<ChatMark>,
     ) {
         self.viewed();
+        self.clear_warm();
         let mut inner = self.inner.locked();
-        let unopened = inner.start.is_none() && !inner.waits_for_person && !Self::said(&inner);
-        if inner.closed || unopened {
+        if inner.closed {
             client.answer::<ask::AcpAttach>(request_id, Ok(ChatAttachment::Missing));
             return;
         }
@@ -275,21 +371,25 @@ impl Feed {
             .filter(|since| since.feed == self.id && since.seq <= inner.replay.seq)
             .and_then(|since| self.fold(&mut inner).catch_up(since.seq));
         let mark = self.mark(&inner);
-        let attachment = match resumed {
-            Some(changes) => ChatAttachment::Resumed {
-                changes: serde_json::to_value(changes).unwrap_or_default(),
-                mark,
-            },
+        match resumed {
+            Some(changes) => send_direct_attachment(
+                client,
+                request_id,
+                DirectAttachment::Resumed {
+                    changes: changes.as_slice(),
+                    mark,
+                },
+            ),
             None => {
                 let older = Self::holds_older(&inner);
                 let view = self.fold(&mut inner).view(older);
-                ChatAttachment::Live {
-                    view: serde_json::to_value(view).unwrap_or_default(),
-                    mark,
-                }
+                send_direct_attachment(
+                    client,
+                    request_id,
+                    DirectAttachment::Live { view: &view, mark },
+                );
             }
-        };
-        client.answer::<ask::AcpAttach>(request_id, Ok(attachment));
+        }
         inner.subscribers.insert(
             client.id,
             Subscriber {

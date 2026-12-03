@@ -39,7 +39,7 @@ const WAIT: Duration = Duration::from_secs(30);
 fn init_env() {
     static ENV: Once = Once::new();
     ENV.call_once(|| {
-        sikemux_process::user_environment::search_path_only_from_now();
+        sikemux_process::user_environment::stand_ins_only_from_now();
         stand_in_ssh();
         std::env::set_var("SHELL", "/bin/sh");
         std::env::set_var("PS1", "$ ");
@@ -761,7 +761,7 @@ async fn a_device_lists_the_app_s_chats_and_wakes_a_sleeping_one() {
     let workspace = workspace_of(&client).await;
     assert_eq!(
         workspace.palette.get("ground").map(String::as_str),
-        Some("#0f0f13"),
+        Some("#0b0b0d"),
         "a device draws in the core's own colours for the person's theme"
     );
     #[cfg(target_os = "macos")]

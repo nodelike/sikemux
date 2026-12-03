@@ -12,13 +12,15 @@
 //! - `count` says how many messages the person sent before this one;
 //! - `limit` fails the way Claude Code does when the account is out of usage;
 //! - `question` asks three questions, or `question {...}` asks the AskUserQuestion input given;
-//! - `suggest WORDS` says `Done.` and, started with `--prompt-suggestions`, predicts WORDS next;
+//! - `suggest WORDS` says `Done.` and answers the side question after it that the person sends
+//!   WORDS next;
 //! - `apps N` says a line and calls the `counter` server's `show_counter` N times, then says it
 //!   is done, a tool that
 //!   names an MCP App's page, after saying at the turn's start that it hosts MCP Apps as Claude
 //!   Code 2.1.301 does; `tools N` does the same with `count`, a tool with no page, for a chat
 //!   as long with no apps. With `FAKE_CLAUDE_APP_CALLS` set, each tool an app calls is
 //!   written to that file, a line each;
+//! - a prompt holding `which effort`, wherever it is, says the effort it was last set to;
 //! - anything else is echoed back.
 //!
 //! `FAKE_CLAUDE_SCRIPT` names a JSON file of replies for recorded demos, each
@@ -30,7 +32,9 @@
 //! `{ "send": {...}, "ms": 0 }`, a message sent as it is, such as a task starting or ending, or
 //! `{ "ask": {...} }`, which asks the AskUserQuestion input given and waits for the answer. A tool step
 //! with `"call": "browser.navigate"` makes that call to Sikemux's own tools with
-//! its input, as the agent's tools server would, and answers with what they said. While
+//! its input, as the agent's tools server would, and answers with what they said; a relative
+//! `path` in it is the project's, and `"$page"` is the id of the page the session last showed, or
+//! found first with `page.list`, `"$worker"` of the agent it last started. While
 //! `FAKE_CLAUDE_CLOCK` names a file holding a time in milliseconds, those
 //! pauses follow that time rather than the real one, so a recording that
 //! draws slower than real time still sees the reply arrive at a steady pace.
@@ -61,7 +65,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
@@ -101,14 +105,18 @@ struct Claude {
     out: Mutex<std::io::Stdout>,
     waiting: Mutex<HashMap<String, Sender<Value>>>,
     interrupted: AtomicBool,
-    /// Started with `--prompt-suggestions`, so it predicts the next prompt after a turn.
-    suggesting: bool,
+    /// What it predicts the person sends next, when a side question asks.
+    next: Mutex<Option<String>>,
+    /// The page it last showed or found, and the agent it last started, by id.
+    named: Mutex<(String, String)>,
     /// How many times an app called `add_one`.
     added: AtomicUsize,
     session_id: String,
     transcript: PathBuf,
     /// The newest record of the conversation, which the next one follows.
     leaf: Mutex<Option<String>>,
+    /// The effort level the core last set through its flag settings.
+    effort: Mutex<Option<String>>,
 }
 
 fn context() -> u64 {
@@ -276,6 +284,13 @@ impl Claude {
         let message_id = format!("msg-{uuid}");
         if let Some(steps) = scripted_reply(text) {
             self.play(uuid, &message_id, &steps);
+            return;
+        }
+        if text.contains("which effort") {
+            let effort = self.effort.locked().clone();
+            let effort = effort.as_deref().unwrap_or("default");
+            self.say(&message_id, &format!("at effort {effort}"));
+            self.finish(uuid, None);
             return;
         }
         let mut words = text.split_whitespace();
@@ -519,15 +534,11 @@ impl Claude {
             }
             "suggest" => {
                 self.say(&message_id, "Done.");
+                let suggestion: Vec<&str> = words
+                    .take_while(|word| !word.starts_with("sikemux://"))
+                    .collect();
+                *self.next.locked() = Some(suggestion.join(" "));
                 self.finish(uuid, None);
-                if self.suggesting {
-                    let suggestion: Vec<&str> = words
-                        .take_while(|word| !word.starts_with("sikemux://"))
-                        .collect();
-                    self.send(
-                        json!({ "type": "prompt_suggestion", "suggestion": suggestion.join(" ") }),
-                    );
-                }
             }
             "limit" => {
                 let resets_at = sikemux_process::clock::epoch_secs() + 3600;
@@ -551,6 +562,7 @@ impl Claude {
     /// Plays a reply from `FAKE_CLAUDE_SCRIPT`, each step its own message.
     fn play(&self, uuid: &str, message_id: &str, steps: &[Value]) {
         let mut clock = Clock::start();
+        let (mut shown, mut started) = self.named.locked().clone();
         for (at, step) in steps.iter().enumerate() {
             let id = format!("{message_id}-{at}");
             let per_second = step["perSecond"].as_f64().unwrap_or(30.).max(1.);
@@ -567,15 +579,29 @@ impl Claude {
                 let tool_id = step["id"]
                     .as_str()
                     .map_or_else(|| format!("toolu-{uuid}-{at}"), str::to_owned);
+                let input = with_ids(&step["input"], &shown, &started);
                 self.send(json!({
                     "type": "assistant", "uuid": uuid::Uuid::new_v4().to_string(), "parent_tool_use_id": null,
                     "message": { "id": id, "model": model(), "role": "assistant",
-                        "content": [{ "type": "tool_use", "id": tool_id, "name": name, "input": step["input"] }] },
+                        "content": [{ "type": "tool_use", "id": tool_id, "name": name, "input": input }] },
                 }));
                 let result = match step["call"].as_str() {
-                    Some(method) => sikemux_tool(method, &step["input"]),
+                    Some(method) => sikemux_tool(method, &input),
                     None => step["result"].as_str().unwrap_or_default().to_owned(),
                 };
+                let made = |id: &str| {
+                    let answer = serde_json::from_str::<Value>(&result).unwrap_or_default();
+                    (answer.pointer(id).and_then(Value::as_str))
+                        .unwrap_or_default()
+                        .to_owned()
+                };
+                match step["call"].as_str() {
+                    Some("page.show") => shown = made("/page/id"),
+                    Some("page.list") => shown = made("/pages/0/id"),
+                    Some("agent.spawn") => started = made("/agentId"),
+                    _ => {}
+                }
+                *self.named.locked() = (shown.clone(), started.clone());
                 clock.wait(step["ms"].as_f64().unwrap_or(600.));
                 self.send(json!({
                     "type": "user", "uuid": uuid::Uuid::new_v4().to_string(), "parent_tool_use_id": null,
@@ -664,6 +690,12 @@ impl Claude {
                 }));
                 json!({})
             }
+            Some("apply_flag_settings") => {
+                if let Some(effort) = request.pointer("/settings/effortLevel") {
+                    *self.effort.locked() = effort.as_str().map(str::to_owned);
+                }
+                json!({})
+            }
             Some("get_settings") => json!({
                 "effective": { "model": std::env::var("FAKE_CLAUDE_SETTINGS_MODEL").ok() },
             }),
@@ -675,6 +707,10 @@ impl Claude {
                     { "name": "count", "annotations": { "readOnly": true } },
                 ],
             }] }),
+            Some("side_question") => {
+                let next = self.next.locked().take().unwrap_or_default();
+                json!({ "response": format!("<next>{next}</next>"), "synthetic": false })
+            }
             Some("mcp_read_resource") if request["uri"] == APP_URI => json!({
                 "contents": [{ "uri": APP_URI, "mimeType": "text/html;profile=mcp-app", "text": APP_PAGE }],
             }),
@@ -731,13 +767,20 @@ fn sikemux_tool(method: &str, params: &Value) -> String {
     let project = std::env::current_dir()
         .map(|cwd| cwd.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let mut params = params.clone();
+    if let Some(path) = params
+        .get_mut("path")
+        .filter(|path| (path.as_str()).is_some_and(|path| Path::new(path).is_relative()))
+    {
+        *path = json!(Path::new(&project).join(path.as_str().unwrap_or_default()));
+    }
     let agent = std::env::var(vars::TOOLS_AGENT_ID).ok();
     match sikemux_core::cli::client::attempt(
-        std::path::Path::new(&endpoint),
+        Path::new(&endpoint),
         &project,
         agent.as_deref(),
         method,
-        params,
+        &params,
         std::time::Duration::from_secs(60),
     ) {
         Ok(answer) => answer.to_string(),
@@ -745,6 +788,20 @@ fn sikemux_tool(method: &str, params: &Value) -> String {
             sikemux_core::cli::client::Failure::NotSent(error)
             | sikemux_core::cli::client::Failure::Sent(error),
         ) => error,
+    }
+}
+
+/// `input` with every `"$page"` in it made `page`, and every `"$worker"` made `worker`.
+fn with_ids(input: &Value, page: &str, worker: &str) -> Value {
+    let within = |value: &Value| with_ids(value, page, worker);
+    match input {
+        Value::String(text) if text == "$page" => json!(page),
+        Value::String(text) if text == "$worker" => json!(worker),
+        Value::Array(items) => items.iter().map(within).collect(),
+        Value::Object(fields) => (fields.iter())
+            .map(|(key, value)| (key.clone(), within(value)))
+            .collect(),
+        other => other.clone(),
     }
 }
 
@@ -874,11 +931,13 @@ fn main() {
         out: Mutex::new(std::io::stdout()),
         waiting: Mutex::new(HashMap::new()),
         interrupted: AtomicBool::new(false),
-        suggesting: args.iter().any(|arg| arg == "--prompt-suggestions"),
+        next: Mutex::new(None),
+        named: Mutex::new((String::new(), String::new())),
         added: AtomicUsize::new(0),
         session_id,
         transcript,
         leaf: Mutex::new(None),
+        effort: Mutex::new(None),
     });
     if resume.is_some() {
         let records = claude.records();

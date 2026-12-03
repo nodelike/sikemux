@@ -31,8 +31,9 @@ SCRIPTS = (
     "rust-toolchain.toml",
     "mobile/scripts/phone-core.py",
     "mobile/ios/scripts/build-core.sh",
-    "mobile/native/scripts/ubrn.mjs",
-    "mobile/native/ubrn.config.yaml",
+    "mobile/android/scripts/build-core.sh",
+    "mobile/android/scripts/uniffi.toml",
+    "mobile/android/scripts/android-exports.map",
 )
 BUILD_ENV = ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS")
 

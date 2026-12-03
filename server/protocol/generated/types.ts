@@ -11,6 +11,7 @@ export interface Account {
   staff: Staff;
   /** The plan the account holds, its own or through a seat; plan.changed says when it changes. */
   plan: PlanId;
+  team?: TeamAccess;
 }
 
 /** Every device is revoked and every token refused from the moment this is answered, except to read or restore the account. Signing in again before deletesAt can restore it. */
@@ -102,8 +103,6 @@ export interface Allowance {
   boxes: ShedBoxes[];
   /** For a person: the orgs whose paid Team plan they hold a seat in. */
   seatOrgs?: OrgId[];
-  /** For a person holding the plan as a gift, with nothing paid: when it ends. */
-  giftEnds?: string;
 }
 
 /** The body of every response that is not a success. */
@@ -172,13 +171,9 @@ export interface BillingOverview {
   card?: PaymentCard;
 }
 
-/** Who a product may be bought by: a person, an org, or either. */
-export type BillingPayer = "person" | "org" | "either";
-export const billingPayerValues: readonly BillingPayer[] = [
-  "person",
-  "org",
-  "either",
-];
+/** Who a product may be bought by: an org, or either a person or an org. */
+export type BillingPayer = "org" | "either";
+export const billingPayerValues: readonly BillingPayer[] = ["org", "either"];
 
 /** A plan and everything it includes, the plans it includes counted in. */
 export interface BillingPlan {
@@ -207,9 +202,8 @@ export interface BillingProduct {
 
 /** What can be bought: a plan, or one of the Shed's boxes. */
 export type BillingProductId =
-  "pro" | "team" | "shed" | "shed_always_on" | "shed_large";
+  "team" | "shed" | "shed_always_on" | "shed_large";
 export const billingProductIdValues: readonly BillingProductId[] = [
-  "pro",
   "team",
   "shed",
   "shed_always_on",
@@ -223,13 +217,9 @@ export const billingProductKindValues: readonly BillingProductKind[] = [
   "shed",
 ];
 
-/** What the quantity counts: the one account, a seat in an org, or a box. */
-export type BillingUnit = "account" | "seat" | "box";
-export const billingUnitValues: readonly BillingUnit[] = [
-  "account",
-  "seat",
-  "box",
-];
+/** What the quantity counts: a seat in an org, or a box. */
+export type BillingUnit = "seat" | "box";
+export const billingUnitValues: readonly BillingUnit[] = ["seat", "box"];
 
 /** A one-time value a device signs to prove it holds its key. */
 export interface Challenge {
@@ -455,6 +445,19 @@ export const foldWhyValues: readonly FoldWhy[] = [
   "seat",
 ];
 
+/** Which releases a host follows, as chosen on it. Staff follows every build of main. */
+export type FollowedChannel = "stable" | "nightly" | "staff";
+export const followedChannelValues: readonly FollowedChannel[] = [
+  "stable",
+  "nightly",
+  "staff",
+];
+
+/** What a host says about the releases it follows. */
+export interface FollowedReleases {
+  channel: FollowedChannel;
+}
+
 /** Whether the API can serve requests, and which build is answering. */
 export interface Health {
   status: HealthStatus;
@@ -665,15 +668,13 @@ export interface Invoice {
   at: string;
   /** A refund was asked of the provider, which has not made it yet. */
   refundRequestedAt?: string;
-  /** What the provider paid back of a payment it did not refund in full, such as the unused days of a Pro paused for a seat. */
-  partlyRefunded?: Money;
   /** Only on a plan's first payment, while the plan may still be refunded. */
   refundableUntil?: string;
 }
 
 export type InvoiceId = string;
 
-/** One product a payment was for, and how many accounts, seats or boxes of it the subscription held after it. */
+/** One product a payment was for, and how many seats or boxes of it the subscription held after it. */
 export interface InvoiceLine {
   product: BillingProductId;
   quantity: number;
@@ -1046,11 +1047,18 @@ export interface Org {
   role: OrgRole;
   seats: OrgSeats;
   createdAt: string;
+  /** Only true: the org has its seats free while Team is in preview. */
+  preview?: boolean;
+  /** Only when the org has a logo, which GET /v1/orgs/{orgId}/logo answers. */
+  logo?: OrgLogoId;
 }
 
 /** What happened. ownership is handed over when role_changed has to: owner. */
 export type OrgAuditAction =
   | "created"
+  | "renamed"
+  | "logo_changed"
+  | "logo_removed"
   | "joined"
   | "left"
   | "removed"
@@ -1080,6 +1088,9 @@ export type OrgAuditAction =
   | "vault_remade";
 export const orgAuditActionValues: readonly OrgAuditAction[] = [
   "created",
+  "renamed",
+  "logo_changed",
+  "logo_removed",
   "joined",
   "left",
   "removed",
@@ -1128,7 +1139,9 @@ export interface OrgAuditEntry {
   via?: OrgJoinedVia;
   /** The team's name at the time. */
   team?: OrgTeamName;
-  /** A renamed team's old name. */
+  /** What the org was renamed to. */
+  name?: OrgName;
+  /** A renamed org or team's old name. */
   previousName?: OrgTeamName;
   domain?: OrgDomainName;
   joining?: OrgDomainJoining;
@@ -1237,6 +1250,10 @@ export interface OrgInvite {
   id: OrgInviteId;
   /** The role whoever accepts it joins with. */
   role: OrgRole;
+  /** The address the invite was emailed to; omitted for a link-only invite. */
+  email?: string;
+  /** When the invite email was last sent; omitted for a link-only invite. */
+  sentAt?: string;
   /** The name of who sent it, from their sign-in; null when it has none or cannot be read right now. */
   invitedBy: string | null;
   createdAt: string;
@@ -1245,9 +1262,11 @@ export interface OrgInvite {
 
 export interface OrgInviteCreate {
   role: OrgRole;
+  /** Email the invite to this address. Omit to make a shareable link without sending mail. */
+  email?: string;
 }
 
-/** A new invite. Nothing is sent: the inviter copies the link and passes it on. The link is shown only now; it works once, for 7 days. */
+/** A new or resent invite. When created with an email, Sikemux emails the link as well; the link is shown only now and works once, for 7 days. */
 export interface OrgInviteCreated {
   invite: OrgInvite;
   token: OrgInviteToken;
@@ -1284,12 +1303,17 @@ export interface OrgList {
   orgs: Org[];
 }
 
+/** A logo's id, a UUID in lowercase: a new picture has a new one. */
+export type OrgLogoId = string;
+
 /** Someone in the org. name and imageUrl come from their sign-in, and are null when it has none or cannot be read right now. */
 export interface OrgMember {
   id: OrgMemberId;
   role: OrgRole;
   name: string | null;
   imageUrl: string | null;
+  /** What their picture is drawn from when they have no imageUrl: a short hash of their account, the same in every org and for everyone who sees them. */
+  avatarSeed: string;
   joinedAt: string;
   /** True on the row of the person asking. */
   you: boolean;
@@ -1311,6 +1335,10 @@ export interface OrgMembership {
   role: OrgRole;
   plan: OrgPlan;
   policy: OrgPolicy;
+  /** Only true: the org has its seats free while Team is in preview. */
+  preview?: boolean;
+  /** Only true: the host keeps what it holds of the org and shows nothing of it. */
+  hidden?: boolean;
 }
 
 /** The orgs the account is in, oldest first. orgs.changed says when to read it again. */
@@ -1433,7 +1461,14 @@ export interface OrgVault {
   changes: OrgVaultChanges;
   /** The after this answer starts from: entries and ended hold only what changed since then. Null when they hold everything. */
   since: OrgVaultChanges | null;
+  /** Every host in holders and waiting, with its membership. */
+  hosts?: OrgVaultHost[];
+  /** What the members' hosts signed of each other. */
+  vouches?: OrgVaultVouch[];
 }
+
+/** The asking host seals the key only for hosts a person let in. A host that does not say so is refused. */
+export type OrgVaultApprovedOnly = boolean;
 
 /** A count of the changes to an org vault's entries. */
 export type OrgVaultChanges = number;
@@ -1445,6 +1480,7 @@ export type OrgVaultChangesParam = string;
 export interface OrgVaultCreate {
   /** The org's key sealed for the asking host. */
   key: OrgVaultWrapped;
+  approvedOnly?: OrgVaultApprovedOnly;
 }
 
 /** An entry removed from an org's vault, one revision above the last it had. */
@@ -1502,10 +1538,24 @@ export interface OrgVaultHolder {
   lastSeenAt: string | null;
 }
 
-/** A member's host holding the org's key at the current generation seals it for other members' hosts: an owner's or admin's host for any, any other member's only for its own account's. A host that already has the key sealed for it keeps that one. */
+/** A member's host and the membership its account has in the org. */
+export interface OrgVaultHost {
+  hostKey: DeviceKey;
+  member: OrgMemberId;
+  /** The computer's name, as its account named it. Only for the asking host's own account's, and for every host to an owner's or admin's. */
+  computer?: string;
+}
+
+/** The hosts the signing host trusts, sealed for the host it lets in and bound to the code that host showed, in URL-safe base64. */
+export type OrgVaultIntroduction = string;
+
+/** A member's host holding the org's key at the current generation seals it for other members' hosts: an owner's or admin's host for any, any other member's only for its own account's. A host that already has the key sealed for it keeps that one. One for a host that no host vouched for is left out. */
 export interface OrgVaultKeysAdd {
   generation: VaultGeneration;
   keys: OrgWrappedKey[];
+  /** What the asking host signed of the hosts it lets in with this, added first. */
+  vouches?: OrgVaultVouchPut[];
+  approvedOnly?: OrgVaultApprovedOnly;
 }
 
 /** An owner's or admin's host whose computer cannot open the org's vault makes it again: every entry and every wrap is dropped, and the generation goes up with a new key held by the asking host alone. */
@@ -1514,21 +1564,58 @@ export interface OrgVaultRemake {
   from: VaultGeneration;
   /** The new key sealed for the asking host at the next generation. */
   key: OrgVaultWrapped;
+  approvedOnly?: OrgVaultApprovedOnly;
 }
 
 /** An owner's or admin's host replaces the org's key: every wrap and every entry moves to the next generation at once. */
 export interface OrgVaultRotate {
   /** The current generation. */
   from: VaultGeneration;
-  /** The new key sealed for each member's host that keeps it, the asking host among them. Every other wrap is dropped. */
+  /** The new key sealed for each member's host that keeps it, the asking host among them. One for a host that neither held the key nor was vouched for is left out. Every other wrap is dropped. */
   keys: OrgWrappedKey[];
-  /** Every entry in the vault, each once. */
+  /** Every entry in the vault but those in drops, each once. */
   entries: VaultEntryReseal[];
+  /** A shared project's entries that do not open on the asking host, removed from the vault at the revision given. */
+  drops?: OrgVaultEntryRead[];
+  /** What the asking host signed of the hosts it lets in with this, added first. */
+  vouches?: OrgVaultVouchPut[];
+  approvedOnly?: OrgVaultApprovedOnly;
 }
 
 export interface OrgVaultState {
   /** Null until an owner's or admin's host makes the vault. */
   vault: OrgVault | null;
+}
+
+/** What one member's host signed of another, kept after the signer leaves. Hosts seal the org's key only for hosts they let in themselves or reach through these, and check each signature: the server only passes them on. */
+export interface OrgVaultVouch {
+  hostKey: DeviceKey;
+  /** The membership hostKey's account had when it was signed, and has now. */
+  member: OrgMemberId;
+  by: DeviceKey;
+  /** The membership by's account had when it was signed. It may have left since. */
+  byMember: OrgMemberId;
+  /** When it was signed, in milliseconds since 1970 by the signing host's clock. */
+  at: number;
+  /** The signing host's Ed25519 signature, in URL-safe base64, over the org, both hosts, the membership of each and the time. */
+  signature: string;
+  /** Given to hostKey alone. */
+  introduction?: OrgVaultIntroduction;
+}
+
+/** A host that holds the org's key adds what it signed of other members' hosts: an owner's or admin's host of any, any other member's only of its own account's and of a host that vouched for it. Each replaces what it signed of that host before, though an introduction stays until another comes. One it may not sign is left out. */
+export interface OrgVaultVouches {
+  vouches: OrgVaultVouchPut[];
+}
+
+/** A host that holds the org's key says it trusts another member's host with it. */
+export interface OrgVaultVouchPut {
+  hostKey: DeviceKey;
+  /** When it was signed, in milliseconds since 1970 by the signing host's clock. */
+  at: number;
+  /** The signing host's Ed25519 signature, in URL-safe base64, over the org, both hosts, the membership of each and the time. */
+  signature: string;
+  introduction?: OrgVaultIntroduction;
 }
 
 /** The org's key sealed for one host, in URL-safe base64. */
@@ -1551,6 +1638,81 @@ export const paddleEnvironmentValues: readonly PaddleEnvironment[] = [
   "sandbox",
   "production",
 ];
+
+/** An opaque asset identifier inside a chunked shared page. */
+export type PageAssetId = string;
+
+/** A short-lived presigned R2 GET URL for a chunked-AEAD asset. */
+export interface PageAssetUrl {
+  url: string;
+  /** When the presigned URL expires, in Unix milliseconds. */
+  expiresAt: number;
+}
+
+/** A shared page's id: 16 random bytes the host picks, in unpadded base64url. */
+export type PageId = string;
+
+/** A page the host shared. Its HTML is sealed with the key in the link, so the server cannot read it. */
+export interface PageShare {
+  id: PageId;
+  /** When the link stops working, in Unix milliseconds. */
+  expiresAt: number;
+  /** How many times a viewer has opened the page. */
+  views: number;
+}
+
+/** A shared page as it stands, and whether the host stopped it. */
+export interface PageShareState {
+  id: PageId;
+  /** When the link stops or stopped working, in Unix milliseconds. */
+  expiresAt: number;
+  views: number;
+  /** The host stopped sharing it. An expired page is not ended; its expiresAt is past. */
+  ended: boolean;
+}
+
+/** A chunked-AEAD asset to upload directly to R2 for a shared page. */
+export interface PageUploadAssetInput {
+  id: PageAssetId;
+  /** Encrypted ciphertext byte length of the asset. */
+  size: number;
+}
+
+/** A presigned R2 PUT URL for one chunked-AEAD asset. */
+export interface PageUploadAssetTarget {
+  id: PageAssetId;
+  url: string;
+  contentType: string;
+}
+
+/** Presigned R2 PUT targets for a shared page manifest and its encrypted assets. */
+export interface PageUploadSession {
+  revision: PageId;
+  /** When the presigned upload session expires, in Unix milliseconds. */
+  expiresAt: number;
+  manifest: PageUploadTarget;
+  assets: PageUploadAssetTarget[];
+}
+
+/** Starts a direct-to-R2 upload session for a shared page and its chunked assets. */
+export interface PageUploadStartRequest {
+  /** SHA-256 hex of the viewer proof derived from the link key. */
+  viewerCheck: string;
+  anyone?: boolean;
+  /** When the share link stops working, in Unix milliseconds. */
+  expiresAt?: number;
+  title?: string;
+  sharedBy?: string;
+  /** Byte length of the sealed manifest text to upload directly to R2. */
+  manifestSize: number;
+  assets?: PageUploadAssetInput[];
+}
+
+/** A presigned R2 PUT URL for uploading a sealed object. */
+export interface PageUploadTarget {
+  url: string;
+  contentType: string;
+}
 
 /** The card a payer pays with, as the provider shows it. Nothing more of a card is ever sent or kept. */
 export interface PaymentCard {
@@ -1601,7 +1763,7 @@ export interface PendingHost {
   removedAt?: string;
 }
 
-/** Something a paid plan includes. Free's are everyone's and are not listed. */
+/** Something a plan includes. */
 export type PlanFeature =
   | "sync"
   | "move_work"
@@ -1631,8 +1793,8 @@ export const planFeatureValues: readonly PlanFeature[] = [
 ];
 
 /** A plan. Free is having no paid plan; Team is held through a seat in an org whose Team plan is paid. */
-export type PlanId = "free" | "pro" | "team";
-export const planIdValues: readonly PlanId[] = ["free", "pro", "team"];
+export type PlanId = "free" | "team";
+export const planIdValues: readonly PlanId[] = ["free", "team"];
 
 /** you: the person asking pays, and may change seats, resume, see the card and open the payment page. another_owner: another of the org's owners pays, and only they may. departed: whoever paid no longer owns the org, so its plans end at the period's end and can be bought again once ended. */
 export type PlanPayer = "you" | "another_owner" | "departed";
@@ -1757,14 +1919,6 @@ export interface ScheduledChange {
 
 /** What the host sealed for the share's viewers: a 12-byte nonce, then AES-256-GCM ciphertext and tag, in unpadded base64url. The key lives only in the share's link, so the server cannot read it. */
 export type Sealed = string;
-
-/** A person's own Pro, paused at the provider while a seat in an org includes Pro, so it is never paid twice. Its status stays active: the paid time it had left is kept and counts as Pro once no seat does. */
-export interface SeatPause {
-  /** The names of the orgs whose seat includes Pro now. Empty once the last seat ended and the kept time is running. */
-  orgs: string[];
-  /** Once no seat includes Pro: when the kept time runs out and the provider bills a new period. */
-  resumesAt?: string;
-}
 
 /** Host only: the sealed answer to one viewer's question. */
 export interface ShareAnswer {
@@ -2236,7 +2390,6 @@ export interface Subscription {
   refundRequestedAt?: string;
   /** What the refund returns, or returns once paid: every payment on the plan in its first refundDays. */
   refundAmount?: Money;
-  seatPause?: SeatPause;
 }
 
 /** A new quantity, product or interval, now with the rest of the period charged or credited, or from the next renewal. Plans change only to another of the same kind: a Shed box to another Shed box. */
@@ -2256,6 +2409,15 @@ export const subscriptionStatusValues: readonly SubscriptionStatus[] = [
   "active",
   "lapsed",
   "ended",
+];
+
+/** How far Team is open to the account. sold: to start by paying; preview: to start free; kept: not open, but the account is in an org it can read, hand over and leave; shut: not open, and nothing of it is shown. */
+export type TeamAccess = "sold" | "preview" | "kept" | "shut";
+export const teamAccessValues: readonly TeamAccess[] = [
+  "sold",
+  "preview",
+  "kept",
+  "shut",
 ];
 
 /** The account's vault, as the host that asked sees it. */
@@ -2487,6 +2649,8 @@ export interface Definitions {
   FoldSecret: FoldSecret;
   FoldStart: FoldStart;
   FoldWhy: FoldWhy;
+  FollowedChannel: FollowedChannel;
+  FollowedReleases: FollowedReleases;
   Health: Health;
   HealthStatus: HealthStatus;
   Hook: Hook;
@@ -2596,6 +2760,7 @@ export interface Definitions {
   OrgJoin: OrgJoin;
   OrgJoinedVia: OrgJoinedVia;
   OrgList: OrgList;
+  OrgLogoId: OrgLogoId;
   OrgMember: OrgMember;
   OrgMemberId: OrgMemberId;
   OrgMemberList: OrgMemberList;
@@ -2619,6 +2784,7 @@ export interface Definitions {
   OrgTeamName: OrgTeamName;
   OrgTeamRename: OrgTeamRename;
   OrgVault: OrgVault;
+  OrgVaultApprovedOnly: OrgVaultApprovedOnly;
   OrgVaultChanges: OrgVaultChanges;
   OrgVaultChangesParam: OrgVaultChangesParam;
   OrgVaultCreate: OrgVaultCreate;
@@ -2628,14 +2794,29 @@ export interface Definitions {
   OrgVaultEntryPut: OrgVaultEntryPut;
   OrgVaultEntryRead: OrgVaultEntryRead;
   OrgVaultHolder: OrgVaultHolder;
+  OrgVaultHost: OrgVaultHost;
+  OrgVaultIntroduction: OrgVaultIntroduction;
   OrgVaultKeysAdd: OrgVaultKeysAdd;
   OrgVaultRemake: OrgVaultRemake;
   OrgVaultRotate: OrgVaultRotate;
   OrgVaultState: OrgVaultState;
+  OrgVaultVouch: OrgVaultVouch;
+  OrgVaultVouches: OrgVaultVouches;
+  OrgVaultVouchPut: OrgVaultVouchPut;
   OrgVaultWrapped: OrgVaultWrapped;
   OrgWrappedKey: OrgWrappedKey;
   PaddleCheckout: PaddleCheckout;
   PaddleEnvironment: PaddleEnvironment;
+  PageAssetId: PageAssetId;
+  PageAssetUrl: PageAssetUrl;
+  PageId: PageId;
+  PageShare: PageShare;
+  PageShareState: PageShareState;
+  PageUploadAssetInput: PageUploadAssetInput;
+  PageUploadAssetTarget: PageUploadAssetTarget;
+  PageUploadSession: PageUploadSession;
+  PageUploadStartRequest: PageUploadStartRequest;
+  PageUploadTarget: PageUploadTarget;
   PaymentCard: PaymentCard;
   PeerTicket: PeerTicket;
   PeerTicketRequest: PeerTicketRequest;
@@ -2662,7 +2843,6 @@ export interface Definitions {
   RevokeReason: RevokeReason;
   ScheduledChange: ScheduledChange;
   Sealed: Sealed;
-  SeatPause: SeatPause;
   ShareAnswer: ShareAnswer;
   ShareAnswered: ShareAnswered;
   ShareAsk: ShareAsk;
@@ -2728,6 +2908,7 @@ export interface Definitions {
   SubscriptionChange: SubscriptionChange;
   SubscriptionId: SubscriptionId;
   SubscriptionStatus: SubscriptionStatus;
+  TeamAccess: TeamAccess;
   Vault: Vault;
   VaultCreate: VaultCreate;
   VaultEnded: VaultEnded;

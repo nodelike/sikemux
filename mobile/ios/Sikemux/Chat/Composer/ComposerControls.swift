@@ -85,11 +85,12 @@ struct YoloToggle: View {
                 Text(working.label.uppercased())
                     .font(Theme.ui(11, .semibold))
                     .tracking(0.9)
-                    .fixedSize()
+                    .lineLimit(1)
+                    .frame(maxWidth: 64)
                     .foregroundStyle(palette.accent)
             }
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 6)
         .frame(height: 34)
         .contentShape(Rectangle())
     }
@@ -144,50 +145,9 @@ enum ContextFill {
     }
 }
 
-/// How much of the context window the chat has used, as the Mac's composer rings it. A tap opens the settings sheet.
-/// While the chat is to be summarised before its next message, it turns the accent and says how many tokens that covers.
-struct ContextRing: View {
-    @Environment(\.palette) private var palette
-    let usage: ContextUsage
-    let provider: String
-    var summarising: Int?
-    let onPress: () -> Void
-
-    private static let ring: CGFloat = 14
-    private static let stroke: CGFloat = 1.8
-
-    var body: some View {
-        let share = ContextFill.share(usage)
-        Button(action: onPress) {
-            HStack(spacing: 5) {
-                ZStack {
-                    Circle().stroke(palette.border, lineWidth: Self.stroke)
-                    Circle()
-                        .trim(from: 0, to: share)
-                        .stroke(
-                            summarising != nil
-                                ? palette.accent : ContextFill.color(usage, provider: provider, palette: palette),
-                            style: StrokeStyle(lineWidth: Self.stroke, lineCap: .round)
-                        )
-                        .rotationEffect(.degrees(-90))
-                }
-                .frame(width: Self.ring - Self.stroke, height: Self.ring - Self.stroke)
-                if let summarising {
-                    Text(Format.tokens(summarising)).font(Theme.mono(12)).foregroundStyle(palette.accent)
-                }
-            }
-            .padding(.horizontal, summarising != nil ? 10 : 0)
-            .frame(minWidth: 34, minHeight: 34)
-            .contentShape(Capsule())
-        }
-        .buttonStyle(ActiveFill(radius: 17))
-        .accessibilityLabel("Context window \(Int((share * 100).rounded()))% used")
-    }
-}
-
-/// Whether the first message starts the chat in a new git worktree on its own branch, beside the project it works in.
 struct WorktreeSwitch: View {
     @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reducedMotion
     let on: Bool
     let disabled: Bool
     let onFlip: () -> Void
@@ -197,15 +157,28 @@ struct WorktreeSwitch: View {
             Haptics.select()
             onFlip()
         } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
                 IconView(icon: Icons.git, size: 12).foregroundStyle(on ? palette.accent : palette.tertiary)
-                Text("worktree").font(Theme.ui(12)).foregroundStyle(on ? palette.ink : palette.tertiary)
+                Text("Worktree")
+                    .font(Theme.ui(12, .medium))
+                    .foregroundStyle(on ? palette.ink : palette.tertiary)
+                ZStack(alignment: on ? .trailing : .leading) {
+                    Capsule()
+                        .fill(on ? palette.accent : palette.sunken)
+                        .overlay(Capsule().strokeBorder(on ? palette.accent : palette.borderStrong, lineWidth: 1))
+                        .frame(width: 34, height: 18)
+                    Circle()
+                        .fill(on ? palette.ground : palette.tertiary)
+                        .frame(width: 12, height: 12)
+                        .padding(3)
+                }
+                .animation(reducedMotion ? nil : .easeOut(duration: 0.16), value: on)
             }
-            .padding(.horizontal, 8)
-            .frame(height: 26)
-            .contentShape(Rectangle())
+            .padding(.horizontal, 4)
+            .frame(minHeight: 32)
+            .contentShape(Capsule())
         }
-        .buttonStyle(ActiveFill(radius: 13))
+        .buttonStyle(PressFade())
         .disabled(disabled)
         .opacity(disabled ? 0.55 : 1)
         .accessibilityLabel("Worktree")
@@ -215,9 +188,12 @@ struct WorktreeSwitch: View {
     }
 }
 
-/// An issue, pull request or other item handed over with a message, by its number and title rather than its whole
-/// text.
+/// An issue, pull request, call, skill or other item handed over with a message, by its number and title rather than
+/// its whole text.
 struct ContextChips: View {
+    private static let artifactUri = "sikemux://artifact/"
+    private static let callUri = "sikemux://call/"
+    private static let skillUri = "sikemux://skill/"
     @Environment(\.palette) private var palette
     let items: [SentContext]
 
@@ -225,14 +201,14 @@ struct ContextChips: View {
         FlowRight(spacing: 6) {
             ForEach(items, id: \.uri) { item in
                 let tracked = item.tracked
-                let issue = tracked?.kind == .issue
+                let look = look(item)
                 HStack(spacing: 6) {
-                    IconView(icon: tracked == nil ? Icons.file : issue ? Icons.issue : Icons.pullRequest, size: 14)
+                    IconView(icon: look.icon, size: 14)
                         .foregroundStyle(tracked == nil ? palette.inkFaint : palette.live)
                     if let number = tracked?.number {
                         Text("#\(number)").font(Theme.ui(12, .medium)).foregroundStyle(palette.ink)
                     }
-                    Text(tracked?.title ?? item.title).font(Theme.ui(12)).foregroundStyle(palette.inkDim).lineLimit(1)
+                    Text(look.title).font(Theme.ui(12)).foregroundStyle(palette.inkDim).lineLimit(1)
                 }
                 .padding(.vertical, 7)
                 .padding(.horizontal, 10)
@@ -242,15 +218,32 @@ struct ContextChips: View {
                     RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(palette.border, lineWidth: 1)
                 )
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel(
-                    tracked.map {
-                        issue
-                            ? String(localized: "Issue #\($0.number) \($0.title)")
-                            : String(localized: "Pull request #\($0.number) \($0.title)")
-                    } ?? String(localized: "Context \(item.title)"))
+                .accessibilityLabel(look.spoken)
             }
         }
         .padding(.bottom, 6)
+    }
+
+    private func look(_ item: SentContext) -> (icon: IconDef, title: String, spoken: String) {
+        if let tracked = item.tracked {
+            return tracked.kind == .issue
+                ? (Icons.issue, tracked.title, String(localized: "Issue #\(tracked.number) \(tracked.title)"))
+                : (
+                    Icons.pullRequest, tracked.title,
+                    String(localized: "Pull request #\(tracked.number) \(tracked.title)")
+                )
+        }
+        if item.uri.hasPrefix(Self.skillUri) {
+            let name = String(item.uri.dropFirst(Self.skillUri.count))
+            return (Icons.book, name, String(localized: "Skill \(name)"))
+        }
+        if item.uri.hasPrefix(Self.callUri) {
+            return (Icons.bell, item.title, String(localized: "Call \(item.title)"))
+        }
+        if item.uri.hasPrefix(Self.artifactUri) {
+            return (Icons.presentation, item.title, String(localized: "Artifact \(item.title)"))
+        }
+        return (Icons.file, item.title, String(localized: "Context \(item.title)"))
     }
 }
 

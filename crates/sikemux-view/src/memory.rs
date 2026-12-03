@@ -50,6 +50,30 @@ pub struct MemoryRule {
     /// Who last moved it between the person's store and a project's, when, and from where.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moved: Option<Moved>,
+    /// Always carried in Tier 1 briefs regardless of recency or cap.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    /// Earlier rule id this rule replaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<u64>,
+    /// Newer rule id that replaced this rule; superseded rules stay out of active briefs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<u64>,
+    /// Stable cross-host sync identifier for personal entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_id: Option<String>,
+    /// Last modification timestamp in Unix milliseconds for cross-host sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<u64>,
+    /// Repository-relative paths anchored to this entry (agent notes only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anchored_paths: Vec<String>,
+    /// Git HEAD SHA when `anchored_paths` were last verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchored_sha: Option<String>,
+    /// Why an agent-noted rule is no longer known to hold; user rules are never marked stale by dreaming.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale: Option<Stale>,
 }
 
 /// The person moved an entry between their own store and a project's.
@@ -86,6 +110,27 @@ pub struct Knowledge {
     /// Who last moved it between the person's store and a project's, when, and from where.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moved: Option<Moved>,
+    /// Always carried in Tier 1 briefs regardless of recency or cap.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    /// Earlier rule id this rule replaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<u64>,
+    /// Newer rule id that replaced this rule; superseded rules stay out of active briefs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<u64>,
+    /// Stable cross-host sync identifier for personal entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_id: Option<String>,
+    /// Last modification timestamp in Unix milliseconds for cross-host sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<u64>,
+    /// Repository-relative paths anchored to this entry (agent notes only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anchored_paths: Vec<String>,
+    /// Git HEAD SHA when `anchored_paths` were last verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchored_sha: Option<String>,
 }
 
 /// What the core can test about knowledge by itself.
@@ -139,6 +184,12 @@ pub enum Stale {
     /// Someone said it no longer holds without knowing what does. It holds
     /// again only once corrected.
     Disputed { why: String, by: Learned },
+    /// One or more code-anchored paths changed in git since `anchored_sha`.
+    CodeChanged {
+        since: u64,
+        paths: Vec<String>,
+        sha: String,
+    },
 }
 
 /// A rule as the memory view lists it, with whether it can move into the

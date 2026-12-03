@@ -58,6 +58,8 @@ pub enum ChatDriver {
         modes: Option<AcpModes>,
         /// The agent's own name for the command that compacts its session.
         compact: &'static str,
+        /// Whether it is known to ask the person before a tool server's tool runs.
+        asks_before_tools: bool,
     },
 }
 
@@ -65,6 +67,17 @@ impl ChatDriver {
     /// Whether a chat of it picks a reasoning effort, even on a model that names none.
     pub fn offers_effort(&self) -> bool {
         !matches!(self, Self::Acp { .. } | Self::Opencode)
+    }
+
+    /// Whether the agent itself asks the person before a tool of Sikemux's runs a command, in
+    /// a mode where it asks before its own.
+    pub fn asks_before_tools(&self) -> bool {
+        match self {
+            Self::Acp {
+                asks_before_tools, ..
+            } => *asks_before_tools,
+            _ => true,
+        }
     }
 }
 
@@ -168,6 +181,9 @@ pub struct AgentEntry {
     pub relocatable_sessions: bool,
     /// Whether a resumed chat shows its saved history before its agent starts.
     pub history_before_start: bool,
+    /// Whether the person alone chooses its accounts, as its maker does not support software
+    /// that switches between them.
+    pub accounts_by_hand: bool,
     pub bypass: bool,
     /// Whether it has Auto: its own reviewer approves what is safe and asks the person the rest.
     pub auto: bool,
@@ -178,8 +194,10 @@ pub struct AgentEntry {
     pub careful_model: Option<&'static str>,
     /// The reasoning efforts the CLI's own flag takes.
     pub efforts: &'static [&'static str],
-    /// Its official install command, which puts it where its own updater expects.
+    /// Its official install command on Unix, which puts it where its own updater expects.
     pub install: Option<&'static str>,
+    /// Its official PowerShell install command on Windows.
+    pub install_windows: Option<&'static str>,
     /// The arguments that start its own sign-in.
     pub login: Option<&'static [&'static str]>,
     /// The arguments of its own updater; without one, its installer updates it.
@@ -217,19 +235,16 @@ pub const AGENTS: &[AgentEntry] = &[
         resumes_by_path: false,
         relocatable_sessions: true,
         history_before_start: true,
+        accounts_by_hand: false,
         bypass: true,
         auto: true,
         commit_models: &[
-            "haiku",
-            "sonnet",
-            "opus",
-            "opusplan",
-            "sonnet[1m]",
-            "default",
+            "haiku", "sonnet", "opus", "opusplan", "sonnet[1m]", "default",
         ],
         careful_model: Some("opus"),
         efforts: &["low", "medium", "high", "xhigh", "max"],
         install: Some("curl -fsSL https://claude.ai/install.sh | bash"),
+        install_windows: Some("irm https://claude.ai/install.ps1 | iex"),
         login: Some(&["auth", "login"]),
         update: Some(&["update"]),
         models_since: &[
@@ -264,22 +279,9 @@ pub const AGENTS: &[AgentEntry] = &[
             within: None,
             sessions: Some("projects"),
             account_links: Some(AccountLinks::Only(&[
-                "projects",
-                "settings.json",
-                "CLAUDE.md",
-                "agents",
-                "commands",
-                "skills",
-                "plugins",
-                "hooks",
-                "output-styles",
-                "todos",
-                "plans",
-                "file-history",
-                "history.jsonl",
-                "keybindings.json",
-                "session-env",
-                "shell-snapshots",
+                "projects", "settings.json", "CLAUDE.md", "agents", "commands", "skills", "plugins",
+                "hooks", "output-styles", "todos", "plans", "file-history", "history.jsonl",
+                "keybindings.json", "session-env", "shell-snapshots",
             ])),
             private: None,
         }),
@@ -313,19 +315,16 @@ pub const AGENTS: &[AgentEntry] = &[
         resumes_by_path: false,
         relocatable_sessions: true,
         history_before_start: false,
+        accounts_by_hand: false,
         bypass: true,
         auto: true,
         commit_models: &[
-            "gpt-5.5",
-            "gpt-5.1-codex-max",
-            "gpt-5.1-codex",
-            "gpt-5.1-codex-mini",
-            "gpt-5.1",
-            "gpt-5",
+            "gpt-6-luna", "gpt-6-sol", "gpt-6-astra", "gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6",
         ],
         careful_model: None,
         efforts: &["minimal", "low", "medium", "high", "xhigh", "max"],
         install: Some("curl -fsSL https://chatgpt.com/codex/install.sh | sh"),
+        install_windows: Some("irm https://chatgpt.com/codex/install.ps1 | iex"),
         login: Some(&["login"]),
         update: None,
         models_since: &[
@@ -355,23 +354,14 @@ pub const AGENTS: &[AgentEntry] = &[
             within: None,
             sessions: Some("sessions"),
             account_links: Some(AccountLinks::AllBut(&[
-                "auth.json",
-                "models_cache.json",
-                "log",
-                "memories",
-                "tmp",
+                "auth.json", "models_cache.json", "log", "memories", "tmp",
             ])),
             private: None,
         }),
         terminal: Terminal {
             normal: &["--sandbox", "workspace-write"],
             bypass: Some(&["--dangerously-bypass-approvals-and-sandbox"]),
-            auto: Some(&[
-                "--sandbox",
-                "workspace-write",
-                "-c",
-                "approvals_reviewer=\"auto_review\"",
-            ]),
+            auto: Some(&["--sandbox", "workspace-write", "-c", "approvals_reviewer=\"auto_review\""]),
             effort: Some(["--config", "model_reasoning_effort=\"{}\""]),
             resume: Resume::Subcommand("resume"),
             with_choices: &[],
@@ -398,20 +388,19 @@ pub const AGENTS: &[AgentEntry] = &[
         resumes_by_path: false,
         relocatable_sessions: false,
         history_before_start: false,
+        accounts_by_hand: false,
         bypass: true,
         auto: false,
         commit_models: &[
-            "openai/gpt-5.5",
-            "openai/gpt-5.1",
-            "anthropic/claude-sonnet-4.6",
-            "anthropic/claude-opus-4.1",
-            "google/gemini-2.5-pro",
+            "openai/gpt-5.5", "openai/gpt-5.1", "anthropic/claude-sonnet-4.6",
+            "anthropic/claude-opus-4.1", "google/gemini-2.5-pro",
         ],
         careful_model: None,
         efforts: &[
             "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
         ],
         install: Some("curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash"),
+        install_windows: Some("irm https://hermes-agent.nousresearch.com/install.ps1 | iex"),
         login: Some(&["model"]),
         update: Some(&["update"]),
         models_since: &[],
@@ -448,6 +437,7 @@ pub const AGENTS: &[AgentEntry] = &[
                 bypass: "dont_ask",
             }),
             compact: "compress",
+            asks_before_tools: false,
         }),
         providers: None,
         routed: None,
@@ -467,12 +457,14 @@ pub const AGENTS: &[AgentEntry] = &[
         resumes_by_path: true,
         relocatable_sessions: false,
         history_before_start: false,
+        accounts_by_hand: false,
         bypass: true,
         auto: false,
         commit_models: &[],
         careful_model: None,
         efforts: &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
         install: Some("curl -fsSL https://pi.dev/install.sh | sh"),
+        install_windows: Some("irm https://pi.dev/install.ps1 | iex"),
         login: None,
         update: Some(&["update", "self"]),
         models_since: &[],
@@ -515,16 +507,18 @@ pub const AGENTS: &[AgentEntry] = &[
         resumes_by_path: false,
         relocatable_sessions: false,
         history_before_start: true,
+        accounts_by_hand: false,
         bypass: true,
         auto: false,
         commit_models: &[],
         careful_model: None,
         efforts: &[],
-        install: Some("curl -fsSL https://opencode.ai/install | bash"),
+        install: Some("curl -fsSL https://opencode.ai/v2/install | bash"),
+        install_windows: Some("$d=\"$env:USERPROFILE\\.opencode\\bin\"; New-Item -ItemType Directory -Force -Path $d | Out-Null; $a=if($env:PROCESSOR_ARCHITECTURE -eq 'ARM64'){'arm64'}else{'x64'}; $z=\"$env:TEMP\\opencode-$a.zip\"; Write-Host \"Downloading OpenCode ($a)...\"; irm -Uri \"https://opencode.ai/update/api/latest/cli/opencode/opencode-windows-$a.zip\" -OutFile $z; Write-Host \"Extracting OpenCode to $d...\"; Import-Module Microsoft.PowerShell.Archive -ErrorAction SilentlyContinue; Expand-Archive -Force $z $d; Remove-Item -Force $z; $p=[Environment]::GetEnvironmentVariable('Path','User'); if(($p -split ';') -notcontains $d){[Environment]::SetEnvironmentVariable('Path',$(if($p){\"$d;$p\"}else{$d}),'User')}; Write-Host \"Installed OpenCode to $d.\""),
         login: Some(&["auth", "login"]),
         update: Some(&["upgrade"]),
         models_since: &[],
-        latest: Some(Latest::Npm("opencode-ai")),
+        latest: Some(Latest::Npm("@opencode/cli")),
         probe: &["--version"],
         install_paths: &["~/.opencode/bin/opencode"],
         git_shim_args: &[],
@@ -559,12 +553,14 @@ pub const AGENTS: &[AgentEntry] = &[
         resumes_by_path: true,
         relocatable_sessions: false,
         history_before_start: true,
+        accounts_by_hand: false,
         bypass: true,
         auto: false,
         commit_models: &[],
         careful_model: None,
         efforts: &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
         install: Some("curl -fsSL https://omp.sh/install | sh"),
+        install_windows: Some("irm https://omp.sh/install.ps1 | iex"),
         login: Some(&["login"]),
         update: Some(&["update"]),
         models_since: &[],
@@ -585,6 +581,7 @@ pub const AGENTS: &[AgentEntry] = &[
             args: &["acp"],
             modes: None,
             compact: "compact",
+            asks_before_tools: false,
         }),
         providers: Some(ProviderUse::Reads),
         routed: Some(Routed {
@@ -607,12 +604,14 @@ pub const AGENTS: &[AgentEntry] = &[
         resumes_by_path: false,
         relocatable_sessions: false,
         history_before_start: false,
+        accounts_by_hand: false,
         bypass: true,
         auto: false,
         commit_models: &[],
         careful_model: None,
         efforts: &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
         install: Some("curl -fsSL https://x.ai/cli/install.sh | bash"),
+        install_windows: Some("irm https://x.ai/cli/install.ps1 | iex"),
         login: Some(&["login"]),
         update: Some(&["update"]),
         models_since: &[],
@@ -649,6 +648,7 @@ pub const AGENTS: &[AgentEntry] = &[
             args: &["agent", "--no-leader", "stdio"],
             modes: None,
             compact: "compact",
+            asks_before_tools: true,
         }),
         providers: None,
         routed: None,
@@ -661,19 +661,21 @@ pub const AGENTS: &[AgentEntry] = &[
         brand: "#4285f4",
         maker: Some("Google"),
         featured: false,
-        accounts: false,
+        accounts: true,
         usage: true,
         free_models: false,
         deletable_chats: false,
         resumes_by_path: false,
         relocatable_sessions: false,
         history_before_start: false,
+        accounts_by_hand: true,
         bypass: true,
         auto: false,
         commit_models: &[],
         careful_model: None,
-        efforts: &[],
+        efforts: &["low", "medium", "high", "xhigh"],
         install: Some("curl -fsSL https://antigravity.google/cli/install.sh | bash"),
+        install_windows: Some("irm https://antigravity.google/cli/install.ps1 | iex"),
         login: Some(&["acp", "--login"]),
         update: Some(&["update"]),
         models_since: &[],
@@ -681,7 +683,19 @@ pub const AGENTS: &[AgentEntry] = &[
         probe: &["--version"],
         install_paths: &["~/.local/bin/agy"],
         git_shim_args: &[],
-        home: None,
+        home: Some(Home {
+            variable: "SIKEMUX_ANTIGRAVITY_HOME",
+            dir: ".gemini",
+            within: None,
+            sessions: Some("antigravity-cli/conversations"),
+            account_links: Some(AccountLinks::Only(&[
+                "settings.json", "config", "GEMINI.md", "AGENTS.md", "skills",
+                "antigravity-cli/conversations", "antigravity-cli/brain",
+                "antigravity-cli/conversation_summaries.db", "antigravity-cli/annotations",
+                "antigravity-cli/implicit",
+            ])),
+            private: None,
+        }),
         terminal: Terminal {
             normal: &["--mode", "accept-edits"],
             bypass: Some(&["--dangerously-skip-permissions"]),
@@ -694,6 +708,7 @@ pub const AGENTS: &[AgentEntry] = &[
             args: &["acp"],
             modes: None,
             compact: "compact",
+            asks_before_tools: false,
         }),
         providers: Some(ProviderUse::Routed),
         routed: Some(Routed {
@@ -716,12 +731,14 @@ pub const AGENTS: &[AgentEntry] = &[
         resumes_by_path: false,
         relocatable_sessions: false,
         history_before_start: false,
+        accounts_by_hand: false,
         bypass: true,
         auto: false,
         commit_models: &[],
         careful_model: None,
         efforts: &["minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
         install: None,
+        install_windows: None,
         login: None,
         update: None,
         models_since: &[],
@@ -750,6 +767,20 @@ pub const AGENTS: &[AgentEntry] = &[
         routed: None,
     },
 ];
+
+impl AgentEntry {
+    /// Its official install command for the host's operating system.
+    pub const fn install_command(&self) -> Option<&'static str> {
+        #[cfg(windows)]
+        {
+            self.install_windows
+        }
+        #[cfg(not(windows))]
+        {
+            self.install
+        }
+    }
+}
 
 impl AgentKind {
     pub const ALL: [AgentKind; 9] = [
@@ -782,5 +813,16 @@ impl AgentKind {
 }
 
 pub fn agent(name: &str) -> Option<&'static AgentEntry> {
-    AGENTS.iter().find(|entry| entry.kind == name)
+    AGENTS
+        .iter()
+        .find(|entry| entry.kind == name)
+        .or_else(|| crate::custom_agents::agent(name))
+}
+
+/// The built-in agents, then the ones the person added.
+pub fn all() -> Vec<&'static AgentEntry> {
+    AGENTS
+        .iter()
+        .chain(crate::custom_agents::entries())
+        .collect()
 }

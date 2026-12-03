@@ -23,14 +23,14 @@ import { caller, emptyTables, migratedDatabase } from "./accounts.ts";
 import { body, log, testApp } from "./support.ts";
 import { sessionToken } from "./tokens.ts";
 
-const PRO: PlanFeature[] = [
+const FREE: PlanFeature[] = [
   "sync",
   "move_work",
   "history_search",
   "own_triggers",
 ];
 const TEAM: PlanFeature[] = [
-  ...PRO,
+  ...FREE,
   "org_hosts",
   "org_shared_setup",
   "org_model_keys",
@@ -205,35 +205,27 @@ async function invoices(token: string) {
 }
 
 describe("what each plan allows", () => {
-  it("allows Free nothing a plan pays for, and Pro its features", async () => {
+  it("gives Free its solo features and Team its org features", async () => {
     const ada = await person("user_ada");
-    expect((await overview(ada)).allowance).toMatchObject({
-      plan: "free",
-      features: [],
-      boxes: [],
-    });
-    await buy(ada, "pro");
-    const { allowance, subscriptions } = await overview(ada);
-    expect(allowance.plan).toBe("pro");
-    expect(allowance.features.toSorted()).toEqual(PRO.toSorted());
-    expect(subscriptions).toMatchObject([
-      { product: "pro", quantity: 1, status: "active" },
-    ]);
+    const { allowance } = await overview(ada);
+    expect(allowance.plan).toBe("free");
+    expect(allowance.features.toSorted()).toEqual(FREE.toSorted());
+    expect(allowance.boxes).toEqual([]);
     const account = await body(await call("/v1/account", ada), "Account");
-    expect(account.plan).toBe("pro");
+    expect(account.plan).toBe("free");
   });
 
   it("shows the card a payer pays with and nothing for a payer without one", async () => {
     const ada = await person("user_ada");
     expect((await overview(ada)).card).toBeUndefined();
-    await buy(ada, "pro");
+    await buy(ada, "shed");
     expect((await overview(ada)).card).toMatchObject({
       brand: "visa",
       last4: "4242",
     });
   });
 
-  it("gives Team's features, Pro's among them, to everyone holding a seat", async () => {
+  it("gives Team's features to everyone holding a seat", async () => {
     const owner = await person("user_owner");
     const member = await person("user_member", { staff: false });
     const orgId = await org("user_owner", ["user_member"]);
@@ -246,7 +238,7 @@ describe("what each plan allows", () => {
     const seat = (await overview(member)).allowance;
     expect(seat.plan).toBe("team");
     expect(seat.seatOrgs).toEqual([orgId]);
-    expect(seat.features).toEqual(expect.arrayContaining(PRO));
+    expect(seat.features.toSorted()).toEqual(TEAM.toSorted());
     const account = await body(await call("/v1/account", member), "Account");
     expect(account.plan).toBe("team");
   });
@@ -289,37 +281,53 @@ describe("what each plan allows", () => {
 
 describe("refunds", () => {
   it("refunds a first payment in full and ends the plan", async () => {
-    const ada = await person("user_ada");
-    await buy(ada, "pro");
-    const [first] = await invoices(ada);
+    const owner = await person("user_owner");
+    const orgId = await org("user_owner");
+    await buy(owner, "team", { quantity: 1, orgId });
+    const orgInvoices = async () =>
+      (
+        await body(
+          await call(`/v1/billing/invoices?org=${orgId}`, owner),
+          "InvoiceList",
+        )
+      ).invoices;
+    const [first] = await orgInvoices();
     expect(first).toMatchObject({
       status: "paid",
-      total: { amount: 800, currency: "usd" },
+      total: { amount: 2000, currency: "usd" },
     });
     expect(first?.refundableUntil).toBeDefined();
 
     const response = await call(
       `/v1/billing/invoices/${first?.id}/refund`,
-      ada,
+      owner,
       { method: "POST" },
     );
     expect(response.status).toBe(200);
     expect(await body(response, "Invoice")).toMatchObject({
       status: "refunded",
-      total: { amount: 800 },
+      total: { amount: 2000 },
     });
-    const { allowance, subscriptions } = await overview(ada);
+    const { allowance, subscriptions } = await overview(owner, orgId);
     expect(allowance.plan).toBe("free");
     expect(subscriptions[0]?.status).toBe("ended");
   });
 
   it("waits for a provider that approves refunds later", async () => {
     provider.holdRefunds = true;
-    const ada = await person("user_ada");
-    await buy(ada, "pro");
-    const [first] = await invoices(ada);
+    const owner = await person("user_owner");
+    const orgId = await org("user_owner");
+    await buy(owner, "team", { quantity: 1, orgId });
+    const orgInvoices = async () =>
+      (
+        await body(
+          await call(`/v1/billing/invoices?org=${orgId}`, owner),
+          "InvoiceList",
+        )
+      ).invoices;
+    const [first] = await orgInvoices();
     const refund = () =>
-      call(`/v1/billing/invoices/${first?.id}/refund`, ada, {
+      call(`/v1/billing/invoices/${first?.id}/refund`, owner, {
         method: "POST",
       });
     const asked = await body(await refund(), "Invoice");
@@ -327,18 +335,21 @@ describe("refunds", () => {
     expect(asked.refundRequestedAt).toBeDefined();
     expect(asked.refundableUntil).toBeUndefined();
     expect((await refund()).status).toBe(200);
-    expect((await overview(ada)).allowance.plan).toBe("pro");
+    expect((await overview(owner, orgId)).allowance.plan).toBe("team");
 
     await provider.approveRefunds();
-    const [after] = await invoices(ada);
-    expect(after).toMatchObject({ status: "refunded", total: { amount: 800 } });
+    const [after] = await orgInvoices();
+    expect(after).toMatchObject({
+      status: "refunded",
+      total: { amount: 2000 },
+    });
     expect(after?.refundRequestedAt).toBeUndefined();
-    expect((await overview(ada)).allowance.plan).toBe("free");
+    expect((await overview(owner, orgId)).allowance.plan).toBe("free");
   });
 
   it("refuses a plan's refund 7 days after its first payment", async () => {
     const ada = await person("user_ada");
-    await buy(ada, "pro");
+    await buy(ada, "shed");
     const [subscription] = (await overview(ada)).subscriptions;
     const changed = await call(
       `/v1/billing/subscriptions/${subscription?.id}`,
@@ -358,27 +369,37 @@ describe("refunds", () => {
       .execute();
     expect((await refund(later ?? "")).status).toBe(409);
     expect((await refund(first ?? "")).status).toBe(409);
-    expect((await overview(ada)).allowance.plan).toBe("pro");
+    expect((await overview(ada)).subscriptions[0]?.status).toBe("active");
   });
 
   it("ends a plan resumed while its refund waits, once the refund is paid", async () => {
     provider.holdRefunds = true;
-    const ada = await person("user_ada");
-    await buy(ada, "pro");
-    const [first] = await invoices(ada);
-    const [held] = (await overview(ada)).subscriptions;
-    const refund = await call(`/v1/billing/invoices/${first?.id}/refund`, ada, {
-      method: "POST",
-    });
+    const owner = await person("user_owner");
+    const orgId = await org("user_owner");
+    await buy(owner, "team", { quantity: 1, orgId });
+    const [first] = (
+      await body(
+        await call(`/v1/billing/invoices?org=${orgId}`, owner),
+        "InvoiceList",
+      )
+    ).invoices;
+    const [held] = (await overview(owner, orgId)).subscriptions;
+    const refund = await call(
+      `/v1/billing/invoices/${first?.id}/refund`,
+      owner,
+      {
+        method: "POST",
+      },
+    );
     expect(refund.status).toBe(200);
     const resumed = await call(
       `/v1/billing/subscriptions/${held?.id}/resume`,
-      ada,
+      owner,
       { method: "POST" },
     );
     await provider.approveRefunds();
 
-    const after = await overview(ada);
+    const after = await overview(owner, orgId);
     expect(after.allowance.plan).toBe("free");
     expect(after.subscriptions[0]?.status).toBe("ended");
     const lastWord = delivered
@@ -394,7 +415,7 @@ describe("refunds", () => {
         lastWord.subscription.cancelAtPeriodEnd);
     const cancel = await call(
       `/v1/billing/subscriptions/${held?.id}/cancel`,
-      ada,
+      owner,
       { method: "POST" },
     );
     expect({
@@ -434,7 +455,7 @@ describe("refunds", () => {
     const ada = await person("user_ada");
     const statuses: number[] = [];
     for (let round = 0; round < 2; round += 1) {
-      await buy(ada, "pro");
+      await buy(ada, "shed");
       const first = (await invoices(ada)).find(
         (invoice) => invoice.status === "paid",
       );
@@ -493,7 +514,7 @@ describe("refunds", () => {
   it("refuses someone else's invoice as if it were not there", async () => {
     const ada = await person("user_ada");
     const bob = await person("user_bob");
-    await buy(ada, "pro");
+    await buy(ada, "shed");
     const [invoice] = await invoices(ada);
     const response = await call(
       `/v1/billing/invoices/${invoice?.id}/refund`,
@@ -513,8 +534,9 @@ describe("refunds", () => {
 
 describe("the provider's events", () => {
   it("keeps a plan paid when its lapse notice arrives after the payment that cured it", async () => {
-    const ada = await person("user_ada");
-    await buy(ada, "pro");
+    const owner = await person("user_owner");
+    const orgId = await org("user_owner");
+    await buy(owner, "team", { quantity: 1, orgId });
     const sub = await database.db
       .selectFrom("subscriptions")
       .select("provider_subscription_id")
@@ -523,9 +545,9 @@ describe("the provider's events", () => {
     const paidAt = new Date(Date.now() + 120_000);
     const payment = {
       providerSubscriptionId: sub.provider_subscription_id,
-      lines: [{ product: "pro" as const, quantity: 1 }],
+      lines: [{ product: "team" as const, quantity: 1 }],
       reason: "renewal" as const,
-      total: { amount: 800, currency: "usd" },
+      total: { amount: 2000, currency: "usd" },
     };
     await applyProviderEvents(
       database.db,
@@ -554,7 +576,7 @@ describe("the provider's events", () => {
       ],
       log,
     );
-    expect((await overview(ada)).allowance.plan).toBe("pro");
+    expect((await overview(owner, orgId)).allowance.plan).toBe("team");
   });
 
   it("changes nothing when an event comes again", async () => {
@@ -610,9 +632,6 @@ describe("the provider's events", () => {
         eventRetrySpanMs: provider.eventRetrySpanMs,
         cancel: noCall,
         refund: noCall,
-        pause: noCall,
-        resumeOn: noCall,
-        keepPaused: noCall,
       },
       [
         {
@@ -678,8 +697,9 @@ describe("the provider's events", () => {
   });
 
   it("still ends a second plan when the API stopped before telling the provider", async () => {
-    const ada = await person("user_ada");
-    await buy(ada, "pro");
+    const owner = await person("user_owner");
+    const orgId = await org("user_owner");
+    await buy(owner, "team", { quantity: 1, orgId });
     const held = await database.db
       .selectFrom("billing_customers")
       .select(["id", "provider_customer_id"])
@@ -688,9 +708,9 @@ describe("the provider's events", () => {
       "stand-in",
       "chk_second",
       held.id,
-      "user_ada",
+      "user_owner",
       held.provider_customer_id ?? "",
-      "pro",
+      "team",
     );
     const at = new Date();
     const second = {
@@ -702,7 +722,7 @@ describe("the provider's events", () => {
       providerCustomerId: held.provider_customer_id ?? "",
       subscription: {
         providerSubscriptionId: "sub_second",
-        items: [{ product: "pro" as const, quantity: 1 }],
+        items: [{ product: "team" as const, quantity: 1 }],
         interval: "month" as const,
         currentPeriodEnd: new Date(at.getTime() + 30 * DAY_MS),
         cancelAtPeriodEnd: false,
@@ -715,9 +735,6 @@ describe("the provider's events", () => {
           name: "stand-in",
           eventRetrySpanMs: provider.eventRetrySpanMs,
           refund: noCall,
-          pause: noCall,
-          resumeOn: noCall,
-          keepPaused: noCall,
           cancel: () => {
             stopped();
             return new Promise<void>(() => {});
@@ -735,9 +752,6 @@ describe("the provider's events", () => {
         name: "stand-in",
         eventRetrySpanMs: provider.eventRetrySpanMs,
         refund: noCall,
-        pause: noCall,
-        resumeOn: noCall,
-        keepPaused: noCall,
         cancel,
       },
       [second],
@@ -747,8 +761,9 @@ describe("the provider's events", () => {
   });
 
   it("keeps a payment that arrives a day late, ahead of its subscription", async () => {
-    const ada = await person("user_ada");
-    await buy(ada, "pro");
+    const owner = await person("user_owner");
+    const orgId = await org("user_owner");
+    await buy(owner, "team", { quantity: 1, orgId });
     const held = await database.db
       .selectFrom("billing_customers")
       .select(["id", "provider_customer_id"])
@@ -758,9 +773,9 @@ describe("the provider's events", () => {
       "stand-in",
       "chk_late",
       held.id,
-      "user_ada",
+      "user_owner",
       held.provider_customer_id ?? "",
-      "pro",
+      "team",
     );
     const at = new Date(Date.now() - 25 * 60 * 60_000);
     const paid = {
@@ -769,9 +784,9 @@ describe("the provider's events", () => {
       type: "payment.made" as const,
       providerPaymentId: "pay_late",
       providerSubscriptionId: "sub_late",
-      lines: [{ product: "pro" as const, quantity: 1 }],
+      lines: [{ product: "team" as const, quantity: 1 }],
       reason: "first_payment" as const,
-      total: { amount: 800, currency: "usd" },
+      total: { amount: 2000, currency: "usd" },
     };
     await expect(
       applyProviderEvents(database.db, provider, [paid], log),
@@ -789,7 +804,7 @@ describe("the provider's events", () => {
           providerCustomerId: held.provider_customer_id ?? "",
           subscription: {
             providerSubscriptionId: "sub_late",
-            items: [{ product: "pro", quantity: 1 }],
+            items: [{ product: "team", quantity: 1 }],
             interval: "month",
             currentPeriodEnd: new Date(at.getTime() + 30 * DAY_MS),
             cancelAtPeriodEnd: false,
@@ -799,10 +814,16 @@ describe("the provider's events", () => {
       ],
       log,
     );
+    const orgInvoices = (
+      await body(
+        await call(`/v1/billing/invoices?org=${orgId}`, owner),
+        "InvoiceList",
+      )
+    ).invoices;
     expect({
-      plan: (await overview(ada)).allowance.plan,
-      invoices: (await invoices(ada)).length,
-    }).toEqual({ plan: "pro", invoices: 1 });
+      plan: (await overview(owner, orgId)).allowance.plan,
+      invoices: orgInvoices.length,
+    }).toEqual({ plan: "team", invoices: 1 });
   });
 
   it("ends a subscription that did not come from the app's checkout, and answers its event", async () => {
@@ -817,9 +838,6 @@ describe("the provider's events", () => {
         eventRetrySpanMs: provider.eventRetrySpanMs,
         cancel,
         refund,
-        pause: noCall,
-        resumeOn: noCall,
-        keepPaused: noCall,
       },
       refs.map((providerCheckoutId, index) => ({
         eventId: `evt_stray_${index}`,
@@ -877,7 +895,7 @@ describe("prices", () => {
     const ada = await person("user_ada");
     const response = await call("/v1/billing/checkout", ada, {
       method: "POST",
-      json: { product: "pro", interval: "month", quantity: 1, amount: 1 },
+      json: { product: "shed", interval: "month", quantity: 1, amount: 1 },
     });
     expect(response.status).toBe(400);
   });

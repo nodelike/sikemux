@@ -1,37 +1,105 @@
-import { useSignIn, useSignUp } from "@clerk/react";
+import { useClerk, useSignIn, useSignUp } from "@clerk/react";
 import {
   explain,
   signInFlow,
   type CodePurpose,
   type SignInStep,
 } from "@shared/account/account";
-import { IconBack, IconEye, IconEyeOff } from "@shared/ui/Icons";
+import { IconArrowLeft, IconEye, IconEyeOff } from "@shared/ui/Icons";
 import {
   useEffect,
   useEffectEvent,
   useRef,
   useState,
+  type ReactNode,
   type SubmitEvent,
 } from "react";
 
-import { AppleMark, GitHubMark, GoogleMark, Logo } from "./icons.tsx";
+import { Gate, GateActions } from "./Frame.tsx";
+import "./gate.css";
+import { AppleMark, GitHubMark, GoogleMark, MicrosoftMark } from "./icons.tsx";
 import { useInviteOrg } from "./invite.ts";
+import { brandMark, iconMark } from "./marks.ts";
 import {
+  DELETE_ACCOUNT,
   HOST,
+  isPagePath,
   isSharePath,
   JOIN,
   noteSignUpReason,
   rememberReturn,
+  takeSignInProblem,
 } from "./navigation.ts";
+import { Btn, Problem, Txt } from "./ui.tsx";
 
-type Provider = "oauth_apple" | "oauth_google" | "oauth_github";
+type ClerkEnvironment = {
+  __internal_environment?: {
+    userSettings?: {
+      authenticatableSocialStrategies?: readonly string[];
+      socialProviderStrategies?: readonly string[];
+    };
+  };
+};
 
-type Action = "apple" | "google" | "github" | "submit";
+export function socialStrategies(
+  clerk: unknown,
+  kind: "signIn" | "connect",
+): readonly string[] | undefined {
+  const settings = (clerk as ClerkEnvironment | null | undefined)
+    ?.__internal_environment?.userSettings;
+  return kind === "signIn"
+    ? settings?.authenticatableSocialStrategies
+    : settings?.socialProviderStrategies;
+}
+
+type Provider =
+  "oauth_apple" | "oauth_google" | "oauth_github" | "oauth_microsoft";
+
+type Action = "apple" | "google" | "github" | "microsoft" | "submit" | "resend";
+
+const DEFAULT_PROVIDERS: readonly Provider[] = [
+  "oauth_apple",
+  "oauth_google",
+  "oauth_github",
+];
+
+const PROVIDERS: readonly {
+  strategy: Provider;
+  action: Action;
+  label: string;
+  mark: ReactNode;
+}[] = [
+  {
+    strategy: "oauth_apple",
+    action: "apple",
+    label: "Continue with Apple",
+    mark: <AppleMark />,
+  },
+  {
+    strategy: "oauth_google",
+    action: "google",
+    label: "Continue with Google",
+    mark: <GoogleMark />,
+  },
+  {
+    strategy: "oauth_github",
+    action: "github",
+    label: "Continue with GitHub",
+    mark: <GitHubMark />,
+  },
+  {
+    strategy: "oauth_microsoft",
+    action: "microsoft",
+    label: "Continue with Microsoft",
+    mark: <MicrosoftMark />,
+  },
+];
 
 const ACTIONS: Record<Provider, Action> = {
   oauth_apple: "apple",
   oauth_google: "google",
   oauth_github: "github",
+  oauth_microsoft: "microsoft",
 };
 
 const CODE_DETAIL: Record<CodePurpose, string> = {
@@ -40,25 +108,62 @@ const CODE_DETAIL: Record<CodePurpose, string> = {
   reset: "so you can choose a new password",
 };
 
-/** On a shared chat's page or an invite a finished sign-in stays there, where the chat or the invite then opens, instead of going to the account pages. */
+export const UNSUPPORTED_SIGN_IN = {
+  signIn: "This account needs a sign-in step this page does not do yet.",
+  signUp: "The account needs more than this page asks for; try again.",
+};
+
+/** On a shared chat's or page's page or an invite a finished sign-in stays there, where what was shared or the invite then opens, instead of going to the account pages. */
 function staying() {
   return isSharePath(location.pathname) ||
+    isPagePath(location.pathname) ||
     location.pathname === HOST ||
     location.pathname === JOIN
     ? { navigate: () => undefined }
     : undefined;
 }
 
-export function SignIn({ ready }: { ready: boolean }) {
+export function SignIn({
+  ready,
+  intro,
+  notice,
+  resume,
+}: {
+  ready: boolean;
+  intro?: { title: string; lede: ReactNode };
+  notice?: ReactNode;
+  resume?: {
+    purpose: "verify" | "trust";
+    email: string;
+    done: () => void;
+    back: () => void;
+  };
+}) {
+  const clerk = useClerk();
   const { signIn } = useSignIn();
   const { signUp } = useSignUp();
-  const [step, setStep] = useState<SignInStep>({ kind: "email" });
+  const enabledStrategies = ready
+    ? socialStrategies(clerk, "signIn")
+    : undefined;
+  const providers = enabledStrategies?.length
+    ? PROVIDERS.filter((provider) =>
+        enabledStrategies.includes(provider.strategy),
+      )
+    : PROVIDERS.filter((provider) =>
+        DEFAULT_PROVIDERS.includes(provider.strategy),
+      );
+  const [step, setStep] = useState<SignInStep>(() =>
+    resume ? { kind: "code", purpose: resume.purpose } : { kind: "email" },
+  );
   useEffect(() => noteSignUpReason(), []);
-  const [email, setEmail] = useState("");
+  const [email, setEmail] = useState(() => resume?.email ?? "");
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState<Action>();
-  const [problem, setProblem] = useState<string>();
+  const [problem, setProblem] = useState<string | undefined>(() =>
+    resume ? undefined : takeSignInProblem(),
+  );
+  const [resent, setResent] = useState(false);
   const queued = useRef<{ action: Action; work: () => Promise<void> }>(null);
   const [inviteToken] = useState(() =>
     location.pathname === JOIN ? location.hash.slice(1) : "",
@@ -69,6 +174,7 @@ export function SignIn({ ready }: { ready: boolean }) {
     setProblem(undefined);
     setPassword("");
     setCode("");
+    setResent(false);
     setStep(next);
   };
 
@@ -93,7 +199,9 @@ export function SignIn({ ready }: { ready: boolean }) {
 
   /** A sign-in left from an earlier visit, such as an abandoned provider page, would make the provider buttons do nothing. */
   const dropStale = useEffectEvent(() => {
+    if (resume) return;
     if (signIn.id) void signIn.reset();
+    if (signUp.id) void signUp.reset();
   });
   useEffect(() => {
     if (ready) dropStale();
@@ -110,11 +218,9 @@ export function SignIn({ ready }: { ready: boolean }) {
     signIn,
     signUp,
     go,
-    finalize: staying,
-    unsupported: {
-      signIn: "This account needs a sign-in step this page does not do yet.",
-      signUp: "The account needs more than this page asks for; try again.",
-    },
+    finalize: resume ? () => ({ navigate: () => undefined }) : staying,
+    done: resume?.done,
+    unsupported: UNSUPPORTED_SIGN_IN,
   });
 
   const withProvider = (strategy: Provider) =>
@@ -141,6 +247,18 @@ export function SignIn({ ready }: { ready: boolean }) {
 
   const forgot = () => attempt("submit", flow.forgot);
 
+  const resend = (purpose: CodePurpose) =>
+    attempt("resend", async () => {
+      const answer =
+        purpose === "trust"
+          ? await signIn.mfa.sendEmailCode()
+          : purpose === "reset"
+            ? await signIn.resetPasswordEmailCode.sendCode()
+            : await signUp.verifications.sendEmailCode();
+      if (answer.error) throw answer.error;
+      setResent(true);
+    });
+
   const submitCode = (purpose: CodePurpose, typed: string) =>
     attempt("submit", async () => {
       try {
@@ -159,6 +277,8 @@ export function SignIn({ ready }: { ready: boolean }) {
 
   const back = () => {
     void signIn.reset();
+    void signUp.reset();
+    if (resume) return resume.back();
     go({ kind: "email" });
   };
 
@@ -171,115 +291,45 @@ export function SignIn({ ready }: { ready: boolean }) {
     if (step.kind === "new-password") return submitNewPassword();
   };
 
-  if (step.kind === "email")
-    return (
-      <section className="panel">
-        <div className="brand">
-          <Logo size={22} />
-          <span>Sikemux</span>
-        </div>
-        {joining ? (
-          <>
-            <h1>Sign in to join {joining}</h1>
-            <p className="lede">
-              Already use Sikemux? Sign in the way you always do. The invite
-              works with any account, so you don&rsquo;t need your {joining}{" "}
-              address.
-            </p>
-          </>
-        ) : (
-          <>
-            <h1>Sign in to Sikemux</h1>
-            <p className="lede">
-              One account for every device you use with Sikemux. Sign in on
-              each, and they find each other.
-            </p>
-          </>
-        )}
-        <div className="providers">
-          <button
-            type="button"
-            className="button"
-            onClick={() => withProvider("oauth_apple")}
-            disabled={busy !== undefined}
-            data-busy={busy === "apple" || undefined}
-          >
-            <AppleMark />
-            Continue with Apple
-          </button>
-          <button
-            type="button"
-            className="button"
-            onClick={() => withProvider("oauth_google")}
-            disabled={busy !== undefined}
-            data-busy={busy === "google" || undefined}
-          >
-            <GoogleMark />
-            Continue with Google
-          </button>
-          <button
-            type="button"
-            className="button"
-            onClick={() => withProvider("oauth_github")}
-            disabled={busy !== undefined}
-            data-busy={busy === "github" || undefined}
-          >
-            <GitHubMark />
-            Continue with GitHub
-          </button>
-        </div>
-        <div className="divider" role="separator">
-          <span>or</span>
-        </div>
-        <form className="form" onSubmit={submit}>
-          <input
-            className="field"
-            type="email"
-            value={email}
-            onChange={(event) => setEmail(event.target.value)}
-            placeholder="you@example.com"
-            autoComplete="email"
-            aria-label="Email"
-            required
-          />
-          {problem ? <p className="problem">{problem}</p> : null}
-          <button
-            type="submit"
-            className="button primary"
-            disabled={busy !== undefined}
-            data-busy={busy === "submit" || undefined}
-          >
-            Continue with email
-          </button>
-        </form>
-      </section>
-    );
-
-  if (step.kind === "code")
-    return (
-      <section className="panel">
-        <BackLink onClick={back} />
-        <h1>Check your email</h1>
-        <p className="lede">
-          Sikemux sent a code to <span className="ink">{email}</span>,{" "}
-          {CODE_DETAIL[step.purpose]}.
-        </p>
-        <CodeEntry
-          code={code}
-          onChange={typeCode}
-          disabled={busy !== undefined}
-          failed={problem !== undefined && code.length === 0}
-        />
-        {problem ? <p className="problem">{problem}</p> : null}
-      </section>
-    );
-
   const title =
-    step.kind === "password"
-      ? "Enter your password"
-      : step.kind === "create"
-        ? "Choose a password"
-        : "Choose a new password";
+    step.kind === "email"
+      ? (intro?.title ??
+        (joining ? `Sign in to join ${joining}` : "Sign in to Sikemux"))
+      : step.kind === "code"
+        ? "Check your email"
+        : step.kind === "password"
+          ? "Enter your password"
+          : step.kind === "create"
+            ? "Choose a password"
+            : "Choose a new password";
+
+  const lede =
+    step.kind === "email" ? (
+      joining && !intro ? (
+        <>
+          Already use Sikemux? Sign in the way you always do. The invite works
+          with any account, so you don&rsquo;t need your {joining} address.
+        </>
+      ) : (
+        (intro?.lede ??
+        "One account for every device you use with Sikemux. Sign in on each, and they find each other.")
+      )
+    ) : step.kind === "code" ? (
+      email ? (
+        <>
+          Sikemux sent a code to <b>{email}</b>, {CODE_DETAIL[step.purpose]}.
+        </>
+      ) : (
+        <>Sikemux sent a code to your email, {CODE_DETAIL[step.purpose]}.</>
+      )
+    ) : step.kind === "create" ? (
+      <>
+        A new account for <b>{email}</b>. At least 15 characters.
+      </>
+    ) : (
+      email
+    );
+
   const action =
     step.kind === "password"
       ? "Sign in"
@@ -287,67 +337,159 @@ export function SignIn({ ready }: { ready: boolean }) {
         ? "Create account"
         : "Save password";
 
-  return (
-    <section className="panel">
-      <BackLink onClick={back} />
-      <h1>{title}</h1>
-      <p className="lede">
-        {step.kind === "create" ? (
-          <>
-            A new account for <span className="ink">{email}</span>. At least 15
-            characters; a password found in a known breach is refused.
-          </>
-        ) : (
-          <span className="ink">{email}</span>
-        )}
-      </p>
-      <form className="form" onSubmit={submit}>
-        <input
-          type="email"
-          value={email}
-          autoComplete="username"
-          readOnly
-          hidden
-        />
-        <PasswordField
-          key={step.kind}
-          value={password}
-          onChange={setPassword}
-          autoComplete={
-            step.kind === "password" ? "current-password" : "new-password"
-          }
-        />
-        {step.kind === "create" ? <div id="clerk-captcha" /> : null}
-        {problem ? <p className="problem">{problem}</p> : null}
-        <button
-          type="submit"
-          className="button primary"
-          disabled={busy !== undefined}
-          data-busy={busy === "submit" || undefined}
-        >
-          {action}
-        </button>
-        {step.kind === "password" ? (
-          <button
-            type="button"
-            className="link"
-            onClick={forgot}
-            disabled={busy !== undefined}
-          >
-            Forgot your password?
-          </button>
-        ) : null}
-      </form>
-    </section>
-  );
-}
+  const mark =
+    step.kind === "code"
+      ? iconMark("mail")
+      : step.kind !== "email"
+        ? iconMark("key")
+        : location.pathname === DELETE_ACCOUNT
+          ? iconMark("warning")
+          : location.pathname === HOST
+            ? iconMark("laptop")
+            : brandMark;
 
-function BackLink({ onClick }: { onClick: () => void }) {
   return (
-    <button type="button" className="back" onClick={onClick}>
-      <IconBack />
-      Back
-    </button>
+    <Gate
+      title={title}
+      lede={lede}
+      mark={mark}
+      scene={joining ? "blue" : location.pathname === HOST ? "teal" : "sign"}
+      tone={
+        busy !== undefined
+          ? "waiting"
+          : problem !== undefined
+            ? "failed"
+            : undefined
+      }
+      back={
+        step.kind === "email" ? undefined : (
+          <Txt className="gback" onClick={back}>
+            <IconArrowLeft size={14} />
+            Back
+          </Txt>
+        )
+      }
+      say={
+        step.kind === "create"
+          ? "A password found in a known breach is refused."
+          : undefined
+      }
+    >
+      {step.kind === "email" ? (
+        <>
+          {notice}
+          <div className="ways">
+            {providers.map((provider, index) => (
+              <Btn
+                key={provider.strategy}
+                quiet={
+                  busy !== undefined ? busy !== provider.action : index !== 0
+                }
+                onClick={() => withProvider(provider.strategy)}
+                disabled={busy !== undefined}
+                busy={busy === provider.action}
+              >
+                {busy === provider.action ? null : provider.mark}
+                {provider.label}
+              </Btn>
+            ))}
+          </div>
+          <div className="orl" role="separator">
+            <span>or</span>
+          </div>
+          <form onSubmit={submit}>
+            <label className={problem ? "gf bad" : "gf"}>
+              <span className="gfi">
+                <input
+                  type="email"
+                  value={email}
+                  onChange={(event) => {
+                    setEmail(event.target.value);
+                    if (problem) setProblem(undefined);
+                  }}
+                  placeholder="you@example.com"
+                  autoComplete="email"
+                  aria-label="Email"
+                  required
+                />
+              </span>
+            </label>
+            <Problem>{problem}</Problem>
+            <Btn
+              quiet={busy !== "submit"}
+              className="wide"
+              type="submit"
+              disabled={busy !== undefined}
+              busy={busy === "submit"}
+            >
+              Continue with email
+            </Btn>
+          </form>
+        </>
+      ) : step.kind === "code" ? (
+        <>
+          <CodeEntry
+            code={code}
+            onChange={typeCode}
+            disabled={busy !== undefined}
+            failed={problem !== undefined && code.length === 0}
+          />
+          <Problem>{problem}</Problem>
+          <GateActions>
+            <Txt
+              disabled={busy !== undefined}
+              onClick={() => resend(step.purpose)}
+            >
+              {busy === "resend"
+                ? "Sending…"
+                : resent
+                  ? "Code sent"
+                  : "Resend code"}
+            </Txt>
+          </GateActions>
+        </>
+      ) : (
+        <form onSubmit={submit}>
+          <input
+            type="email"
+            value={email}
+            autoComplete="username"
+            readOnly
+            hidden
+          />
+          <PasswordField
+            key={step.kind}
+            value={password}
+            onChange={(next) => {
+              setPassword(next);
+              if (problem) setProblem(undefined);
+            }}
+            autoComplete={
+              step.kind === "password" ? "current-password" : "new-password"
+            }
+            bad={problem !== undefined}
+          />
+          {step.kind === "create" ? <div id="clerk-captcha" /> : null}
+          <Problem>{problem}</Problem>
+          <GateActions>
+            <Btn
+              type="submit"
+              disabled={busy !== undefined}
+              busy={busy === "submit"}
+            >
+              {busy === "submit" && step.kind === "create"
+                ? "Creating"
+                : action}
+            </Btn>
+            {step.kind === "password" ? (
+              <Txt onClick={forgot} disabled={busy !== undefined}>
+                Forgot your password?
+              </Txt>
+            ) : null}
+          </GateActions>
+        </form>
+      )}
+    </Gate>
   );
 }
 
@@ -355,34 +497,38 @@ export function PasswordField({
   value,
   onChange,
   autoComplete,
+  label = "Password",
+  bad,
 }: {
   value: string;
   onChange: (value: string) => void;
   autoComplete: string;
+  label?: string;
+  bad?: boolean;
 }) {
   const [shown, setShown] = useState(false);
   return (
-    <div className="password">
-      <input
-        className="field"
-        type={shown ? "text" : "password"}
-        value={value}
-        onChange={(event) => onChange(event.target.value)}
-        placeholder="Password"
-        autoComplete={autoComplete}
-        aria-label="Password"
-        autoFocus
-        required
-      />
-      <button
-        type="button"
-        className="reveal"
-        onClick={() => setShown((was) => !was)}
-        aria-label={shown ? "Hide password" : "Show password"}
-      >
-        {shown ? <IconEyeOff size={18} /> : <IconEye size={18} />}
-      </button>
-    </div>
+    <label className={bad ? "gf bad" : "gf"}>
+      {label ? <span>{label}</span> : null}
+      <span className="gfi">
+        <input
+          type={shown ? "text" : "password"}
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+          autoComplete={autoComplete}
+          aria-label={label || "Password"}
+          autoFocus
+          required
+        />
+        <button
+          type="button"
+          onClick={() => setShown((was) => !was)}
+          aria-label={shown ? "Hide password" : "Show password"}
+        >
+          {shown ? <IconEyeOff size={15} /> : <IconEye size={15} />}
+        </button>
+      </span>
+    </label>
   );
 }
 
@@ -400,7 +546,19 @@ export function CodeEntry({
 }) {
   const [focused, setFocused] = useState(true);
   return (
-    <label className="code" data-failed={failed || undefined}>
+    <label className={`tiles${failed ? " bad" : ""}${disabled ? " off" : ""}`}>
+      {Array.from({ length: 6 }, (_, index) => (
+        <span
+          key={index}
+          className={
+            focused && !disabled && index === Math.min(code.length, 5)
+              ? "cur"
+              : undefined
+          }
+        >
+          {code[index] ?? ""}
+        </span>
+      ))}
       <input
         value={code}
         onChange={(event) =>
@@ -410,23 +568,11 @@ export function CodeEntry({
         onBlur={() => setFocused(false)}
         inputMode="numeric"
         autoComplete="one-time-code"
-        aria-label="Code"
+        aria-label="Six digit code"
         maxLength={6}
         disabled={disabled}
         autoFocus
       />
-      {Array.from({ length: 6 }, (_, index) => (
-        <span
-          key={index}
-          className="tile"
-          data-current={
-            (focused && !disabled && index === Math.min(code.length, 5)) ||
-            undefined
-          }
-        >
-          {code[index] ?? ""}
-        </span>
-      ))}
     </label>
   );
 }

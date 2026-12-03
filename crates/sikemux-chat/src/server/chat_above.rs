@@ -4,12 +4,11 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use serde_json::Value;
-use sikemux_drivers::server::chat::native::session::ShipHeld;
 use sikemux_view::chat::FailureKind;
 use sikemux_view::questions::QuestionChoice;
 use sikemux_view::slice::Decision;
@@ -34,9 +33,6 @@ type Doing<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// be picked by their id.
 type AccountWithRoom = fn(&Core, &str, &ChatLaunch, bool, &dyn Fn(&str) -> bool) -> Option<String>;
 
-/// An agent, a shell command, what its launch set in its environment, and where it runs.
-type ShipHeldFor = fn(Arc<Core>, String, String, BTreeMap<String, String>, PathBuf) -> ShipHeld;
-
 /// The agent, the person's words and files, and the ask they reply on, to the ask they are.
 pub type PersonAsked = fn(&Core, &str, &str, &[String], Option<u64>) -> Option<u64>;
 
@@ -51,9 +47,13 @@ pub struct ChatAbove {
     pub start_new: for<'a> fn(&'a Arc<Core>, ChatChoice) -> Doing<'a, CoreResult<String>>,
     /// Gives a launch a home of its own for agents that keep one; whether it changed.
     pub own_home: for<'a> fn(&'a Core, &'a mut ChatLaunch) -> Doing<'a, bool>,
+    /// The Sikemux tool instructions for `provider` in `cwd`.
+    pub tool_instructions: for<'a> fn(&'a Core, &'a str, &'a str, &'a Path) -> Doing<'a, String>,
     /// What an agent's turn starts with: a chief's digest of what happened since its last turn,
     /// and any lead's calm reports from the agents it started.
     pub turn_digest: for<'a> fn(&'a Arc<Core>, &'a str) -> Doing<'a, Vec<ChatContext>>,
+    /// Reports whether the turn carrying `turn_digest` was delivered to the backend.
+    pub turn_digest_result: fn(&Core, &str, bool),
     /// How a turn of a chat on `account` ended: answered, or refused for the account's sign-in
     /// or unpaid plan, which keeps that account off new chats.
     pub agent_accounts_turn_ended:
@@ -115,6 +115,8 @@ pub struct ChatAbove {
     /// Closes the question on `agent_id`'s dialog `only`, or on all its dialogs,
     /// when they no longer wait.
     pub questions_withdraw_dialogs: fn(&Core, &str, Option<&str>),
+    /// Puts the messages waiting for the chat in its feed, as it starts or wakes.
+    pub messages_seed: fn(&Core, &Feed, &str),
     /// Puts the chat's triggers in its feed, as it starts or wakes.
     pub triggers_seed: fn(&Core, &Feed, &str),
     /// How old a reading may grow before it says so: three of the app's reads missed.
@@ -124,15 +126,18 @@ pub struct ChatAbove {
     /// The project's decisions still standing that were made since `since`, newest first, at
     /// most `most`: every goal's, and those made on no goal.
     pub board_standing_since: fn(&Core, &str, u64, usize) -> Vec<Decision>,
-    /// What Sikemux keeps for the agent, for after its task in the same letter.
-    /// Knowledge is picked by the words of `task`, a lead's own, when given, and
-    /// of the agent's card.
-    pub memory_brief: fn(&Core, &str, Option<&str>) -> Option<String>,
+    /// Project and goal rules kept for the agent after a compaction, without repeating
+    /// decisions, knowledge or agent notes already sent at launch.
+    pub memory_after_compaction: fn(&Core, &str) -> Option<String>,
     /// What a chat the person starts in `cwd` is handed as it begins: the
     /// project's rules and the knowledge that names nothing in particular. A
     /// goal's rules and decisions, and knowledge about what its work names, come
     /// later through `memory_list`.
     pub memory_for_chat: fn(&Core, &Path) -> Option<String>,
+    /// Current global memory revision counter (rules, knowledge, decisions).
+    pub memory_revision: fn(&Core) -> u64,
+    /// Compact cache-safe diff of memory updates for `project` since `since_rev`.
+    pub memory_delta: fn(&Core, &str, u64) -> (u64, Option<String>),
     /// Asks the person something a dialog in `agent_id`'s process is blocked on.
     pub questions_ask_for_dialog: AskForDialog,
     /// How `agent_id`'s turn stands, worked out now from its own facts alone.
@@ -152,9 +157,6 @@ pub struct ChatAbove {
     pub permit_elsewhere: fn(&Core, &str, &str, Option<String>) -> bool,
     /// What a checkout in this folder gives the programs started in it.
     pub checkout_environment: fn(&Core, &Path) -> Vec<(String, String)>,
-    /// What an agent is told in place of running a shell command, when something the command
-    /// sends off this machine past the shim on its PATH is held for the person.
-    pub ship_held: ShipHeldFor,
     /// Finds a saved session by its id, of this CLI when given.
     pub locate_saved: fn(&Core, &str, Option<&str>) -> Result<Saved, String>,
     /// The note for an agent on a linked host.
@@ -164,6 +166,8 @@ pub struct ChatAbove {
     /// The calls open to the person in the chat's project, what the chat waits on, and where
     /// each of its workers stands.
     pub open_work: fn(&Core, &str) -> Vec<String>,
+    /// Files modified by this chat in `project`, relative to `cwd`, noting uncommitted ones.
+    pub handoff_files: fn(&Core, &str, &str, &Path) -> Vec<String>,
     /// Everything that follows an agent hears what it just did.
     pub note_activity: fn(&Core, &str, Activity<'_>),
     /// A turn, or the agent, ended this way.
@@ -182,6 +186,8 @@ pub struct ChatAbove {
     pub inbox_failed: fn(&Core, &str, &str, Fault, Option<FailureKind>),
     /// A letter the agent did not read goes back to wait for it.
     pub letter_returned: fn(&Core, &str, String),
+    /// Whether an agent stopped this one, which waits since for someone that may start it.
+    pub stopped_by_agent: fn(&Core, &str) -> bool,
     /// A tool call of the chat moved on: the line, collisions and edits hear of it.
     pub tool_updated: fn(&Core, &Chat, &Value),
     /// What a new chat keeps of its tool calls' edits that have not finished, for `tool_updated`.

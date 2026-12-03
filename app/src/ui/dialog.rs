@@ -7,7 +7,7 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     div, px, AnyElement, App, Div, Entity, FocusHandle, FontWeight, Hsla, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, Pixels, RenderOnce, Role, SharedString,
-    StatefulInteractiveElement, Styled, Window,
+    StatefulInteractiveElement, Styled, Subscription, Window,
 };
 
 use super::{icon, text};
@@ -29,8 +29,8 @@ pub(crate) fn sheet(
     foot: Div,
     yes: Answer,
     no: Answer,
-    cx: &mut App,
-) -> AlertDialog {
+    cx: &App,
+) -> Floating {
     sheet_of(px(440.), title, body, foot, yes, no, cx)
 }
 
@@ -73,8 +73,8 @@ pub(crate) fn sheet_of(
     foot: Div,
     yes: Answer,
     no: Answer,
-    cx: &mut App,
-) -> AlertDialog {
+    cx: &App,
+) -> Floating {
     let head = head(None, title, cx);
     framed(width, head, body, foot, yes, no, cx)
 }
@@ -103,8 +103,8 @@ pub(crate) fn marked_sheet(
     foot: Div,
     yes: Answer,
     no: Answer,
-    cx: &mut App,
-) -> AlertDialog {
+    cx: &App,
+) -> Floating {
     let head = head(Some(tile.into()), title, cx);
     framed(px(440.), head, body, foot, yes, no, cx)
 }
@@ -214,8 +214,8 @@ fn framed(
     foot: Div,
     yes: Answer,
     no: Answer,
-    cx: &mut App,
-) -> AlertDialog {
+    cx: &App,
+) -> Floating {
     let t = Tokens::get(cx).clone();
     let content = div().flex().flex_col().child(head).child(body).child(
         foot.flex()
@@ -231,28 +231,125 @@ fn framed(
             .border_color(t.border)
             .bg(t.surface_sunken),
     );
-    floating(width, content, yes, no, cx)
+    floating(width, content, yes, no)
+}
+
+/// Whether a box has yet to take the keyboard: as it opens, or once what held it is gone.
+struct Loose {
+    focus: FocusHandle,
+    loose: bool,
+    _lost: Subscription,
 }
 
 /// A dialog drawn wholly by what it shows, with no title or foot of the sheet's: the scrim,
 /// the float, and Escape and Enter answering it as a sheet's do.
+#[derive(IntoElement)]
+pub(crate) struct Floating {
+    width: Pixels,
+    content: AnyElement,
+    yes: Answer,
+    no: Answer,
+    inner: Option<FocusHandle>,
+    focus: Option<FocusHandle>,
+    flat: bool,
+}
+
+impl Floating {
+    /// What inside it takes the keys in place of the box, Escape and Enter too while it holds
+    /// them.
+    pub(crate) fn keys_to(mut self, inner: Option<FocusHandle>) -> Self {
+        self.inner = inner;
+        self
+    }
+
+    /// Strictly flat surface with 1px hairline border and no drop shadow.
+    pub(crate) fn flat(mut self) -> Self {
+        self.flat = true;
+        self
+    }
+
+    /// The box on a keyboard its caller already holds.
+    fn focus_handle(mut self, focus: FocusHandle) -> Self {
+        self.focus = Some(focus);
+        self
+    }
+}
+
 pub(crate) fn floating(
     width: Pixels,
     content: impl IntoElement,
     yes: Answer,
     no: Answer,
+) -> Floating {
+    Floating {
+        width,
+        content: content.into_any_element(),
+        yes,
+        no,
+        inner: None,
+        focus: None,
+        flat: false,
+    }
+}
+
+impl RenderOnce for Floating {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let inner_holds = (self.inner.as_ref()).is_some_and(|inner| inner.is_focused(window));
+        let dialog = float(self.width, self.content, self.yes, self.no, self.flat, cx)
+            .close_on_escape(!inner_holds);
+        if let Some(focus) = self.focus {
+            return dialog.focus_handle(focus);
+        }
+        let state = window.use_keyed_state("floating-focus", cx, |window, cx| Loose {
+            focus: cx.focus_handle(),
+            loose: true,
+            _lost: cx.on_focus_lost(window, |state: &mut Loose, _, cx| {
+                state.loose = true;
+                cx.notify();
+            }),
+        });
+        let focus = state.read(cx).focus.clone();
+        let hands_on = self.inner.is_some() && focus.is_focused(window);
+        if state.read(cx).loose || hands_on {
+            let focus = focus.clone();
+            let inner = self.inner;
+            window.defer(cx, move |window, cx| {
+                state.update(cx, |state, _| state.loose = false);
+                // A field the box opened with may hold it already.
+                if focus.is_focused(window) || !focus.contains_focused(window, cx) {
+                    inner.as_ref().unwrap_or(&focus).focus(window, cx);
+                }
+            });
+        }
+        dialog.focus_handle(focus)
+    }
+}
+
+fn float(
+    width: Pixels,
+    content: impl IntoElement,
+    yes: Answer,
+    no: Answer,
+    flat: bool,
     cx: &mut App,
 ) -> AlertDialog {
     let t = Tokens::get(cx).clone();
-    AlertDialog::new(cx)
-        .open(true)
-        .close_on_escape(true)
-        .backdrop(div().size_full().bg(Hsla {
+    let scrim = if flat {
+        Hsla {
+            a: 0.62,
+            ..t.surface_sunken
+        }
+    } else {
+        Hsla {
             h: 0.,
             s: 0.,
             l: 0.,
             a: 0.55,
-        }))
+        }
+    };
+    AlertDialog::new(cx)
+        .open(true)
+        .backdrop(div().size_full().bg(scrim))
         .on_cancel(move |_, window, cx| {
             no(window, cx);
             true
@@ -272,47 +369,102 @@ pub(crate) fn floating(
                 .border(crate::theme::border())
                 .border_color(t.border)
                 .rounded(radius_4())
-                .shadow(t.shadow_float())
+                .when(!flat, |popup| popup.shadow(t.shadow_float()))
                 .child(content),
         )
 }
 
 /// A dialog's button: the plain one, or the filled one that answers yes.
+#[derive(IntoElement)]
+pub(crate) struct DialogButton {
+    id: &'static str,
+    label: SharedString,
+    fill: Option<Hsla>,
+    answer: Answer,
+    disabled: bool,
+    busy: bool,
+}
+
+impl DialogButton {
+    pub(crate) fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub(crate) fn busy(mut self, busy: bool) -> Self {
+        self.busy = busy;
+        self
+    }
+}
+
+impl RenderOnce for DialogButton {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = Tokens::get(cx).clone();
+        let blocked = self.disabled || self.busy;
+        let answer = self.answer;
+        let ink = match self.fill {
+            Some(_) => t.on_accent,
+            None => t.text_secondary,
+        };
+        BaseButton::new(self.id)
+            .accessibility_label(self.label.clone())
+            .disabled(blocked)
+            .h(px(30.))
+            .px(SPACE_3)
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(SPACE_1H)
+            .rounded(radius_2())
+            .border(crate::theme::border())
+            .text_size(crate::theme::ui_text(TEXT_SM))
+            .font_weight(FontWeight::MEDIUM)
+            .when(!blocked, |button| {
+                button
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| answer(window, cx))
+            })
+            .when(self.disabled && !self.busy, |button| button.opacity(0.5))
+            .when(self.busy, |button| button.opacity(0.75))
+            .map(|button| match self.fill {
+                Some(fill) => button
+                    .border_color(gpui_kit::transparent_black())
+                    .bg(fill)
+                    .text_color(t.on_accent)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(!blocked, |button| button.hover(|style| style.opacity(0.92))),
+                None => button
+                    .border_color(t.border)
+                    .bg(t.surface_raised)
+                    .text_color(t.text_secondary)
+                    .when(!blocked, |button| {
+                        button.hover(move |style| {
+                            style
+                                .text_color(t.text_primary)
+                                .border_color(t.border_strong)
+                        })
+                    }),
+            })
+            .children(self.busy.then(|| super::working(12., ink)))
+            .child(self.label)
+    }
+}
+
 pub(crate) fn button(
     id: &'static str,
     label: SharedString,
     fill: Option<Hsla>,
     answer: Answer,
-    cx: &App,
-) -> impl IntoElement {
-    let t = Tokens::get(cx).clone();
-    BaseButton::new(id)
-        .accessibility_label(label.clone())
-        .h(px(30.))
-        .px(SPACE_3)
-        .rounded(radius_2())
-        .border(crate::theme::border())
-        .text_size(crate::theme::ui_text(TEXT_SM))
-        .font_weight(FontWeight::MEDIUM)
-        .on_click(move |_, window, cx| answer(window, cx))
-        .map(|button| match fill {
-            Some(fill) => button
-                .border_color(gpui_kit::transparent_black())
-                .bg(fill)
-                .text_color(t.on_accent)
-                .font_weight(FontWeight::SEMIBOLD)
-                .hover(|style| style.opacity(0.92)),
-            None => button
-                .border_color(t.border)
-                .bg(t.surface_raised)
-                .text_color(t.text_secondary)
-                .hover(move |style| {
-                    style
-                        .text_color(t.text_primary)
-                        .border_color(t.border_strong)
-                }),
-        })
-        .child(label)
+    _: &App,
+) -> DialogButton {
+    DialogButton {
+        id,
+        label,
+        fill,
+        answer,
+        disabled: false,
+        busy: false,
+    }
 }
 
 /// A question asked before something goes ahead: what it is, what it does, and the word
