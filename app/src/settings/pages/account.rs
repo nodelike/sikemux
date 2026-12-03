@@ -736,7 +736,7 @@ fn orgs_section(
         .flex_col()
         .children(orgs.iter().map(|org| {
             rows::row_with(
-                Some(ui::org_mark(&org.name, &org.id, 24.).into_any_element()),
+                Some(ui::org_mark(&org.name, &org.id, 24., cx).into_any_element()),
                 org.name.clone(),
                 Some(ui::org_role_name(org.role).into()),
                 plan_state(org, cx),

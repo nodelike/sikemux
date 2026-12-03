@@ -12,6 +12,11 @@ pub struct AccountPictureParams {
     pub hash: String,
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct OrgLogoParams {
+    pub logo: String,
+}
+
 /// Where the browser goes to sign in.
 #[derive(Serialize, Deserialize)]
 pub struct SignInPage {

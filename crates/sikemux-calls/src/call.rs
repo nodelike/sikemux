@@ -86,6 +86,7 @@ crate::calls! {
     "vaultKeepNew" VaultKeepNew (crate::vault::KeepNewParams) -> ();
     "themeFromPixels" ThemeFromPixels (crate::wallpaper::PixelsParams) -> sikemux_view::theme::Theme;
     "accountPicture" AccountPicture (crate::account::AccountPictureParams) -> Option<crate::remote_image::PictureData>;
+    "orgLogo" OrgLogo (crate::account::OrgLogoParams) -> Option<crate::remote_image::PictureData>;
     "lsp.claim" LspClaim (crate::lsp::LspClaim) -> Vec<String>;
     "lsp.install" LspInstall (crate::lsp::LspLanguage) -> String;
     "lsp.start" LspStart (crate::lsp::LspServer) -> ();

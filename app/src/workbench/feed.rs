@@ -1,5 +1,6 @@
 //! What a core sent: one path per update, whichever core it came from, and what follows it.
 
+use sikemux_calls::account::OrgLogoParams;
 use sikemux_calls::activity_log::ActivitySummaryParams;
 use sikemux_calls::call;
 use sikemux_calls::drafts::DraftsParams;
@@ -414,7 +415,7 @@ impl Workbench {
             crate::notifications::badge(self);
             crate::notifications::kept_running(self, cx);
             self.note_place();
-            self.watch_picture();
+            self.watch_picture(cx);
             self.settle_add_account(cx);
         }
         // This host's view says which host is in front, so it can move what the front shows.
@@ -733,11 +734,40 @@ impl Workbench {
         }
     }
 
-    /// Asks for the account's picture when it is one this window has not got.
-    pub(crate) fn watch_picture(&mut self) {
-        let hash = self
-            .this_view()
-            .and_then(|view| view.account.as_ref()?.picture_hash.clone());
+    /// Asks for the account's picture and org logos when this window does not hold them yet.
+    pub(crate) fn watch_picture(&mut self, cx: &mut Context<Self>) {
+        let account = self.this_view().and_then(|view| view.account.as_deref());
+        let hash = account.and_then(|account| account.picture_hash.clone());
+        let orgs = account.map_or(&[][..], |account| account.orgs.as_slice());
+        let fetch = cx.default_global::<crate::picture::OrgLogos>().follow(orgs);
         self.picture.follow(hash, &self.asks);
+        for logo in fetch {
+            let asked = Target::here(&self.asks)
+                .request_typed::<call::OrgLogo>(OrgLogoParams { logo: logo.clone() });
+            cx.spawn(async move |this, cx| {
+                let fetched = asked.await.ok().flatten();
+                let image = match fetched {
+                    Some(picture) => {
+                        cx.background_executor()
+                            .spawn(
+                                async move { crate::picture::decode(&picture.mime, &picture.data) },
+                            )
+                            .await
+                    }
+                    None => None,
+                };
+                let _ = this.update(cx, |bench, cx| {
+                    if cx
+                        .default_global::<crate::picture::OrgLogos>()
+                        .finish(&logo, image)
+                    {
+                        bench
+                            .parts
+                            .redraw_set(PartSet::SIDE | PartSet::STAGE | PartSet::OVER, cx);
+                    }
+                });
+            })
+            .detach();
+        }
     }
 }

@@ -373,6 +373,7 @@ calls! { core, client, method, params;
     "account": Watch => answer(core.account().shown()),
     "remoteImage" = RemoteImage: Watch => super::remote_image::fetch(core.remote_images(), params).await?,
     "accountPicture" = AccountPicture: Watch => super::account::picture(&core, &params.hash).await,
+    "orgLogo" = OrgLogo: Watch => super::account::org_logo(&core, &params.logo).await,
     "accountSignIn" = AccountSignIn: Owner, signs("Sign this computer in to your Sikemux account.") => super::account::sign_in(&core, client.peer.clone()).await?,
     "accountSignInByCode" = AccountSignInByCode: NoDevice, until(signed), signs("Sign this computer in to your Sikemux account.") => super::account::sign_in_by_code(&core, client.peer.clone()).await?,
     "accountSignInFinish" = AccountSignInFinish: Owner, until(signed) => super::account::sign_in_finished(&core).await?,

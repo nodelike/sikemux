@@ -53,8 +53,8 @@ use std::f32::consts::TAU;
 
 use gpui_kit::{
     canvas, div, img, point, px, svg, AnyElement, App, Context, Div, ElementId, FontWeight,
-    HighlightStyle, Hsla, InteractiveElement, IntoElement, ParentElement, PathBuilder, Render,
-    SharedString, Stateful, Styled, StyledText, Svg, Window,
+    HighlightStyle, Hsla, InteractiveElement, IntoElement, ObjectFit, ParentElement, PathBuilder,
+    Render, SharedString, Stateful, Styled, StyledImage, StyledText, Svg, Window,
 };
 
 use sikemux_view::workspace::AgentFace;
@@ -292,8 +292,24 @@ fn hue_of(key: &str) -> f32 {
     (hash % 360) as f32 / 360.
 }
 
-/// An org's first letter in a rounded square tinted a colour of its own, picked by its id.
-pub fn org_mark(name: &str, id: &str, size: f32) -> Div {
+/// An org's logo in a rounded square, or its first letter tinted by its id when it has none.
+pub fn org_mark(name: &str, id: &str, size: f32, cx: &App) -> Div {
+    if let Some(logo) = cx
+        .try_global::<crate::picture::OrgLogos>()
+        .and_then(|logos| logos.image(id))
+    {
+        return div()
+            .size(px(size))
+            .flex_none()
+            .rounded(theme::radius_2())
+            .overflow_hidden()
+            .child(
+                img(logo)
+                    .size_full()
+                    .rounded(theme::radius_2())
+                    .object_fit(ObjectFit::Cover),
+            );
+    }
     let hue = hue_of(id);
     let letter: String = name.chars().take(1).flat_map(char::to_uppercase).collect();
     div()

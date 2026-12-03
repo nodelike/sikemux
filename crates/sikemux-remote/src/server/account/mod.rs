@@ -334,6 +334,14 @@ pub async fn picture(core: &Core, hash: &str) -> Option<PictureData> {
     })
 }
 
+pub async fn org_logo(core: &Core, id: &str) -> Option<PictureData> {
+    let (mime, bytes) = orgs::logo(&folder(core)?, id).await?;
+    Some(PictureData {
+        mime: mime.to_string(),
+        data: STANDARD.encode(bytes),
+    })
+}
+
 fn authorize_url(redirect: &str, state: &str, challenge: &str) -> String {
     let query = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("client_id", CLIENT_ID)

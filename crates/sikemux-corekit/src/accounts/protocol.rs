@@ -1413,6 +1413,9 @@ pub struct OrgMembership {
     /// Only true: the host keeps what it holds of the org and shows nothing of it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hidden: Option<bool>,
+    /// Only when the org has a logo, which GET /v1/orgs/{orgId}/logo answers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logo: Option<OrgLogoId>,
 }
 
 /// The orgs the account is in, oldest first. orgs.changed says when to read it again.

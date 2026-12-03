@@ -2153,8 +2153,8 @@
       "get": {
         "operationId": "getOrgLogo",
         "summary": "An org's logo, as anyone in it",
-        "security": [{ "session": [] }],
-        "description": "Only the phone's and the web app's sign-ins.",
+        "security": [{ "session": [] }, { "host": [] }],
+        "description": "The phone's or the web app's sign-in, or a request signed by a host on the account.",
         "parameters": [
           {
             "name": "orgId",
@@ -9566,6 +9566,10 @@
           "hidden": {
             "description": "Only true: the host keeps what it holds of the org and shows nothing of it.",
             "type": "boolean"
+          },
+          "logo": {
+            "description": "Only when the org has a logo, which GET /v1/orgs/{orgId}/logo answers.",
+            "$ref": "#/components/schemas/OrgLogoId"
           }
         },
         "required": ["id", "name", "role", "plan", "policy"],

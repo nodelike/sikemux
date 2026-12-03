@@ -217,6 +217,7 @@ impl Host {
             active: true,
             preview: false,
             hidden: false,
+            logo: None,
         };
         Host { core, secret, org }
     }

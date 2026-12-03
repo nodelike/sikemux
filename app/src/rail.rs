@@ -953,7 +953,7 @@ fn project_tree(
             .as_ref()
     });
     let mark = match shared.filter(|shared| !shared.name.is_empty()) {
-        Some(shared) => ui::org_mark(&shared.name, &shared.org, 14.).into_any_element(),
+        Some(shared) => ui::org_mark(&shared.name, &shared.org, 14., cx).into_any_element(),
         None => project_glyph(13., cx).into_any_element(),
     };
     let status = rollup(bench, folded, cx);
@@ -2164,7 +2164,7 @@ fn orgs_menu_block(orgs: &[AccountOrg], cx: &App) -> Div {
                 .items_center()
                 .gap(SPACE_2)
                 .py(px(3.))
-                .child(ui::org_mark(&org.name, &org.id, 18.))
+                .child(ui::org_mark(&org.name, &org.id, 18., cx))
                 .child(
                     div()
                         .flex_1()

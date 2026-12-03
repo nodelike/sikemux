@@ -189,6 +189,8 @@ pub struct AccountOrg {
     /// This host keeps what it holds of the org and shows nothing of it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
 }
 
 /// What a member may do in an org. owner: everything, billing and deleting the org included.

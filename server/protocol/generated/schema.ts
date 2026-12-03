@@ -2411,6 +2411,11 @@ export const schema = {
             "Only true: the host keeps what it holds of the org and shows nothing of it.",
           type: "boolean",
         },
+        logo: {
+          description:
+            "Only when the org has a logo, which GET /v1/orgs/{orgId}/logo answers.",
+          $ref: "#/$defs/OrgLogoId",
+        },
       },
       required: ["id", "name", "role", "plan", "policy"],
       additionalProperties: false,
