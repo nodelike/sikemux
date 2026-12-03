@@ -83,6 +83,8 @@ export async function backlog(
     };
     if (row.subject && row.type.startsWith("stash."))
       event.stashId = row.subject;
+    else if (row.subject && row.type === "orgs.changed")
+      event.foldId = row.subject;
     else if (row.subject) event.key = row.subject;
     if (row.subject_role) event.role = row.subject_role;
     if (row.reason) event.reason = row.reason;

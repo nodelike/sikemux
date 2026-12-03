@@ -673,9 +673,9 @@ fn orgs_section(
             let copy_this = this.clone();
             let cancel_this = this.clone();
             let status = if state.busy {
-                t!("Starting sign-in…")
+                t!("Opening browser…")
             } else {
-                t!("Waiting for sign-in…")
+                t!("Waiting to link seat…")
             };
             div()
                 .flex()

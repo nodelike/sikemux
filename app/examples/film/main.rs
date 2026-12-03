@@ -390,6 +390,7 @@ fn main() -> anyhow::Result<()> {
                 flags: Vec::new(),
                 features: None,
                 orgs: Vec::new(),
+                last_fold_id: None,
             }),
         compositor,
         output: (output_width, output_height),

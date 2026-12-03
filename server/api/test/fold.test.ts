@@ -5,9 +5,16 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { addressHash } from "../src/account/proofs.ts";
 import { seatsHeld } from "../src/billing/seats.ts";
 import type { Database } from "../src/db.ts";
+import { backlog } from "../src/events/backlog.ts";
 import { RateLimiter } from "../src/limits.ts";
 import { inviteTokenHash } from "../src/orgs/shared.ts";
-import { caller, emptyTables, migratedDatabase } from "./accounts.ts";
+import {
+  caller,
+  emptyTables,
+  hostAuthorization,
+  migratedDatabase,
+  registered,
+} from "./accounts.ts";
 import { teamPlan } from "./billing.ts";
 import { FakeClerk } from "./clerk.ts";
 import { body, testApp } from "./support.ts";
@@ -328,5 +335,83 @@ describe("seat fold with pending email invites", () => {
       .where("id", "=", invite.id)
       .executeTakeFirstOrThrow();
     expect(inviteRow.accepted_at).toBeNull();
+  });
+
+  it("marks host-started seat folds as fromApp and notifies the host with the fold id", async () => {
+    const orgId = await createOrgWithPlan(PERSONAL, "SwishX", 4);
+    const workEmail = "owner@swishx.example";
+    await createEmailInvite(orgId, PERSONAL, workEmail, "owner");
+    setSignUp(WORK, workEmail);
+
+    const host = await registered(app, PERSONAL, "host");
+    const startBody = JSON.stringify({ why: "seat" });
+    const startResponse = await app.request("/v1/account/folds", {
+      method: "POST",
+      headers: {
+        authorization: hostAuthorization(
+          host,
+          "POST",
+          "/v1/account/folds",
+          startBody,
+        ),
+        "content-type": "application/json",
+      },
+      body: startBody,
+    });
+    expect(startResponse.status).toBe(201);
+    const intent = await body(startResponse, "FoldIntent");
+
+    const previewResponse = await call(
+      `/v1/account/folds/${intent.id}/preview`,
+      await verified(WORK),
+      { method: "POST", json: { secret: intent.secret } },
+    );
+    expect(previewResponse.status).toBe(200);
+    const preview = await body(previewResponse, "FoldPreview");
+    expect(preview.fromApp).toBe(true);
+    expect(preview.doneTitle).toBe("Seat linked");
+    expect(preview.doneWords).toContain("Return to Sikemux");
+    expect(preview.doneWords.toLowerCase()).not.toContain("deleted");
+    expect(preview.words.toLowerCase()).not.toContain("deleted");
+
+    const confirmResponse = await call(
+      `/v1/account/folds/${intent.id}/confirm`,
+      await verified(WORK),
+      { method: "POST", json: { secret: intent.secret } },
+    );
+    expect(confirmResponse.status).toBe(204);
+
+    const hostEvents = await backlog(database.db, {
+      userId: PERSONAL,
+      role: "host",
+      key: host.key,
+      after: 0,
+      limit: 50,
+    });
+    expect(hostEvents).toContainEqual(
+      expect.objectContaining({
+        type: "orgs.changed",
+        foldId: intent.id,
+      }),
+    );
+  });
+
+  it("leaves fromApp unset for web-started seat folds", async () => {
+    const orgId = await createOrgWithPlan(PERSONAL, "SwishX", 4);
+    const workEmail = "owner@swishx.example";
+    await createEmailInvite(orgId, PERSONAL, workEmail, "owner");
+    setSignUp(WORK, workEmail);
+
+    const intent = await startSeatFold(PERSONAL);
+    const previewResponse = await call(
+      `/v1/account/folds/${intent.id}/preview`,
+      await verified(WORK),
+      { method: "POST", json: { secret: intent.secret } },
+    );
+    expect(previewResponse.status).toBe(200);
+    const preview = await body(previewResponse, "FoldPreview");
+    expect(preview.fromApp).toBeUndefined();
+    expect(preview.doneWords).toContain("Sign in");
+    expect(preview.doneWords.toLowerCase()).not.toContain("deleted");
   });
 });

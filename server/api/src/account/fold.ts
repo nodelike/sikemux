@@ -13,7 +13,7 @@ import type { Services } from "../app.ts";
 import { audit } from "../audit.ts";
 import { requireIdentity, requireRecentSignIn, type AuthEnv } from "../auth.ts";
 import type { Tables } from "../db.ts";
-import { appendEvent } from "../events/log.ts";
+import { appendEvent, appendEvents } from "../events/log.ts";
 import {
   ApiFailure,
   conflict,
@@ -241,6 +241,7 @@ async function fold(
       trx,
       side,
       locked.why === "seat" && email ? normalizeEmail(email) : null,
+      locked.id,
     );
     if (locked.why === "seat" && seats.length === 0)
       throw conflict(
@@ -408,6 +409,7 @@ async function moveSeats(
   trx: Transaction<Tables>,
   { from, into }: Side,
   inviteEmail: string | null,
+  foldId: string,
 ) {
   const memberOrgs = await trx
     .selectFrom("org_users")
@@ -584,7 +586,13 @@ async function moveSeats(
     });
   }
 
-  if (seats.length) await seatsChanged(trx, [from, into]);
+  if (seats.length) {
+    await seatsChanged(trx, [from]);
+    await appendEvents(trx, [
+      { userId: into, type: "plan.changed" },
+      { userId: into, type: "orgs.changed", subject: foldId },
+    ]);
+  }
   return { seats, blockedInvite };
 }
 
@@ -592,6 +600,7 @@ type IntentRow = {
   id: string;
   from_user: string | null;
   into_user: string | null;
+  started_session: string | null;
   why: FoldWhy;
   org_id: string | null;
   done_at: Date | null;
@@ -607,7 +616,15 @@ async function openIntent(
   if (!/^[0-9a-f-]{36}$/.test(foldId)) throw notFound(NO_FOLD);
   const intent = await db
     .selectFrom("account_folds")
-    .select(["id", "from_user", "into_user", "why", "org_id", "done_at"])
+    .select([
+      "id",
+      "from_user",
+      "into_user",
+      "started_session",
+      "why",
+      "org_id",
+      "done_at",
+    ])
     .where("id", "=", foldId)
     .where("secret_hash", "=", secretHash(secret))
     .where((eb) =>
@@ -891,6 +908,7 @@ export function foldRoutes({
         if (intent.why === "seat" && seatNames.length === 0)
           throw conflict(blockedInvite ? NO_FREE_SEAT : NO_SEATS);
         const named = await orgName(db, intent.org_id);
+        const fromApp = intent.started_session === null;
         const body: FoldPreview = {
           why: intent.why,
           address,
@@ -898,11 +916,13 @@ export function foldRoutes({
           ...(kept?.email ? { keptAddress: kept.email } : {}),
           orgName: named,
           seats: seatNames,
+          ...(fromApp ? { fromApp: true } : {}),
           ...previewWords({
             why: intent.why,
             kept: kept?.email ?? kept?.name ?? null,
             orgName: named,
             seats: seatNames,
+            fromApp,
           }),
         };
         return c.json(body);

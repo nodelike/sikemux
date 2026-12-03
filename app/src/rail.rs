@@ -2221,9 +2221,9 @@ fn add_account_bar(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<Any
     let state = bench.adding_account.as_ref()?;
     let t = Tokens::get(cx).clone();
     let label = if state.busy {
-        t!("Starting sign-in…")
+        t!("Opening browser…")
     } else {
-        t!("Waiting for sign-in…")
+        t!("Waiting to link seat…")
     };
     let has_link = state.link.is_some();
     let copied = state.copied;

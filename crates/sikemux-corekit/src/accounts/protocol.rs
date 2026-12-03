@@ -72,6 +72,9 @@ pub struct AccountEvent {
     /// The stash item the event is about. On stash events but stash.seen, which is about the whole stash.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stash_id: Option<StashItemId>,
+    /// The fold that finished, on orgs.changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fold_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -574,6 +577,9 @@ pub struct FoldPreview {
     pub done_title: String,
     /// What the confirmation screen says once the fold is done.
     pub done_words: String,
+    /// True when the fold was started from the Sikemux app rather than the web app.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_app: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

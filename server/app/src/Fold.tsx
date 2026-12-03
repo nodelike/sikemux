@@ -26,7 +26,7 @@ import {
 } from "./navigation.ts";
 import { RestoreAccount } from "./RestoreAccount.tsx";
 import { useReverified } from "./Reverify.tsx";
-import { Btn, Problem, Txt, useToast } from "./ui.tsx";
+import { Btn, btnClass, Problem, Txt, useToast } from "./ui.tsx";
 
 const WAITING_KEY = "sikemux.fold";
 const SIGNED_IN_HERE_KEY = "sikemux.signedInHere";
@@ -376,7 +376,7 @@ type Read =
   | { state: "loading" }
   | { state: "failed"; problem: string; sameAccount: boolean; gone: boolean }
   | { state: "loaded"; preview: FoldPreview }
-  | { state: "done"; title: string; words: string };
+  | { state: "done"; title: string; words: string; fromApp: boolean };
 
 function ConfirmFold({
   waiting,
@@ -504,15 +504,22 @@ function ConfirmFold({
         mark={brandMark}
         scene="sign"
         tone="worked"
+        say={read.fromApp ? "You can close this tab." : undefined}
       >
         <GateActions>
-          <Btn
-            onClick={() =>
-              seatComing ? void signOut({ redirectUrl: "/team" }) : onDone()
-            }
-          >
-            {seatComing ? "Sign in" : "Continue"}
-          </Btn>
+          {read.fromApp ? (
+            <a className={btnClass({})} href="sikemux://">
+              Back to Sikemux
+            </a>
+          ) : (
+            <Btn
+              onClick={() =>
+                seatComing ? void signOut({ redirectUrl: "/team" }) : onDone()
+              }
+            >
+              {seatComing ? "Sign in" : "Continue"}
+            </Btn>
+          )}
         </GateActions>
       </Gate>
     );
@@ -530,6 +537,7 @@ function ConfirmFold({
         state: "done",
         title: preview.doneTitle,
         words: preview.doneWords,
+        fromApp: Boolean(preview.fromApp),
       });
     } catch (error) {
       setBusy(false);
@@ -592,7 +600,7 @@ function ConfirmFold({
       <Problem>{problem}</Problem>
       <GateActions>
         <Btn busy={busy} onClick={() => void bring()}>
-          {seatComing ? "Move the seat" : "Bring it here"}
+          {seatComing ? "Link seat" : "Bring it here"}
         </Btn>
         <Btn quiet disabled={busy} onClick={onCancel}>
           Cancel

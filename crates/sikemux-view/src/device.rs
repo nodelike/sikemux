@@ -171,6 +171,9 @@ pub struct AccountInfo {
     /// The orgs the account holds a seat in, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub orgs: Vec<AccountOrg>,
+    /// The id of the most recent seat fold this host heard complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_fold_id: Option<String>,
 }
 
 /// An org the account is in, and its own role there.

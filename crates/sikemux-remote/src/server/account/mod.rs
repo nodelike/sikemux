@@ -113,6 +113,7 @@ pub struct Account {
     /// The orgs in what clients are sent are what the account answered, not empty because this
     /// host has not heard.
     orgs_heard: AtomicBool,
+    last_fold_id: Mutex<Option<String>>,
     flight: Mutex<Option<Flight>>,
     profile_tried: Mutex<Option<Instant>>,
 }
@@ -206,6 +207,10 @@ pub async fn show(core: &Core) {
         }
         saved = None;
     }
+    if owner.is_none() {
+        *core.account().last_fold_id.locked() = None;
+    }
+    let last_fold_id = core.account().last_fold_id.locked().clone();
     let mut orgs_heard = false;
     let shown = match (owner, folder(core)) {
         (None, _) => None,
@@ -237,6 +242,7 @@ pub async fn show(core: &Core) {
                 features: allowance
                     .map(|allowance| allowance.features.into_iter().map(feature_name).collect()),
                 orgs: orgs.unwrap_or_default(),
+                last_fold_id,
             })
         }
         (Some(_), None) => Some(AccountInfo {
@@ -247,6 +253,7 @@ pub async fn show(core: &Core) {
             flags: Vec::new(),
             features: None,
             orgs: Vec::new(),
+            last_fold_id,
         }),
     };
     let changed = {
@@ -436,10 +443,16 @@ pub fn cancel_sign_in(core: &Core) {
 /// online. Paired devices stay: they are the host's own list, approved one by
 /// one.
 pub async fn sign_out(core: &Arc<Core>, peer: &Peer) -> CoreResult<()> {
+    *core.account().last_fold_id.locked() = None;
     remote::set_owner(core, None, peer).await?;
     forget(core).await?;
     show(core).await;
     Ok(())
+}
+
+pub async fn note_fold_done(core: &Core, fold_id: String) {
+    *core.account().last_fold_id.locked() = Some(fold_id);
+    show(core).await;
 }
 
 pub async fn start_seat_fold(core: &Core) -> CoreResult<SeatFoldLink> {
@@ -456,6 +469,7 @@ pub async fn start_seat_fold(core: &Core) -> CoreResult<SeatFoldLink> {
         intent.secret
     );
     Ok(SeatFoldLink {
+        id: intent.id,
         url,
         expires_at: intent.expires_at,
     })

@@ -305,10 +305,16 @@ pub fn apply_events(core: &Core, events: &[AccountEvent]) {
     let mut plan_changed = false;
     let mut orgs_changed = false;
     let mut shares_changed = false;
+    let mut completed_fold: Option<String> = None;
     for event in events {
         match event.r#type {
             AccountEventType::PlanChanged => plan_changed = true,
-            AccountEventType::OrgsChanged => orgs_changed = true,
+            AccountEventType::OrgsChanged => {
+                orgs_changed = true;
+                if let Some(fold_id) = &event.fold_id {
+                    completed_fold = Some(fold_id.clone());
+                }
+            }
             AccountEventType::SharesChanged => shares_changed = true,
             AccountEventType::DeviceRevoked => match event.key.as_deref() {
                 Some(key) if Some(key) == own.as_deref() => released = Some(event.reason),
@@ -351,6 +357,9 @@ pub fn apply_events(core: &Core, events: &[AccountEvent]) {
         tokio::spawn(async move {
             if orgs_changed {
                 crate::server::account::refresh_orgs(&core).await;
+            }
+            if let Some(fold_id) = completed_fold {
+                crate::server::account::note_fold_done(&core, fold_id).await;
             }
             let registry = crate::server::account::shares::refresh(&core).await;
             (core.remote_above().shares_heard)(&core, registry);

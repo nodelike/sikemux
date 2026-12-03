@@ -97,6 +97,11 @@ export const schema = {
             "The stash item the event is about. On stash events but stash.seen, which is about the whole stash.",
           $ref: "#/$defs/StashItemId",
         },
+        foldId: {
+          description: "The fold that finished, on orgs.changed.",
+          type: "string",
+          pattern: "^[0-9a-f-]{36}$",
+        },
       },
       required: ["id", "type", "at"],
       additionalProperties: false,
@@ -692,6 +697,11 @@ export const schema = {
           description:
             "What the confirmation screen says once the fold is done.",
           type: "string",
+        },
+        fromApp: {
+          description:
+            "True when the fold was started from the Sikemux app rather than the web app.",
+          type: "boolean",
         },
       },
       required: [
