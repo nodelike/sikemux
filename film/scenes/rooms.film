@@ -29,6 +29,8 @@ settle 2
 click "3 tool calls"
 settle 2
 snap chat-room-rows
+click "Rooms"
+settle 1
 click "#latency"
 settle 3
 snap scored-room

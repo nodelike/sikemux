@@ -1458,6 +1458,45 @@ fn surfaces(
         .child(playbook)
 }
 
+const TREE_ROW_HEIGHT: f32 = 25.;
+const ROOM_ROW_HEIGHT: f32 = 23.;
+const TREE_BRANCH_WIDTH: f32 = 9.;
+const TREE_ELBOW_RADIUS: f32 = 4.;
+const TREE_ICON_SLOT: f32 = 16.;
+const NESTED_SPINE_X: f32 = TREE_BRANCH_WIDTH + 8. + TREE_ICON_SLOT / 2. - 0.5;
+const ROOM_ROW_INSET: f32 = NESTED_SPINE_X + TREE_BRANCH_WIDTH + 2.5;
+
+fn tree_branch(left: f32, row_height: f32, tail: bool, t: &Tokens) -> Vec<AnyElement> {
+    let mid = (row_height - 1.) / 2.;
+    let spine = div().absolute().left(px(left)).top_0();
+    if tail {
+        vec![spine
+            .w(px(TREE_BRANCH_WIDTH))
+            .h(px(mid + 1.))
+            .border_l(crate::theme::border())
+            .border_b(crate::theme::border())
+            .border_color(t.tree_spine)
+            .rounded_bl(px(TREE_ELBOW_RADIUS))
+            .into_any_element()]
+    } else {
+        vec![
+            spine
+                .bottom_0()
+                .w(px(1.))
+                .bg(t.tree_spine)
+                .into_any_element(),
+            div()
+                .absolute()
+                .left(px(left))
+                .top(px(mid))
+                .w(px(TREE_BRANCH_WIDTH))
+                .h(px(1.))
+                .bg(t.tree_tick)
+                .into_any_element(),
+        ]
+    }
+}
+
 /// Collapsible `Rooms` section under the active project in the left rail (Option 1).
 fn rooms_section(
     workbench: &Workbench,
@@ -1476,7 +1515,7 @@ fn rooms_section(
         .map(|project| project.path.to_string_lossy().into_owned())
         .unwrap_or_default();
     let place = workbench.place();
-    let collapsed = workbench.rooms.is_collapsed(&project_id);
+    let expanded = workbench.rooms.is_expanded(&project_id);
     let front_topic = (front == Some(PaneKind::Room))
         .then(|| workbench.front_room_topic())
         .flatten();
@@ -1490,7 +1529,7 @@ fn rooms_section(
 
     let toggle_id = project_id.clone();
     let toggle_bench = bench.clone();
-    let header_lit = front == Some(PaneKind::Room) && collapsed;
+    let header_lit = front == Some(PaneKind::Room) && !expanded;
     let header = tree_row(
         "surface-rooms".into(),
         Icon::Message,
@@ -1500,21 +1539,35 @@ fn rooms_section(
         None,
         cx,
     )
+    .role(gpui::Role::Button)
+    .aria_label(t!("Rooms"))
+    .test_support()
+    .when(expanded, |row| {
+        row.child(
+            div()
+                .absolute()
+                .left(px(NESTED_SPINE_X))
+                .top(px(21.))
+                .bottom_0()
+                .w(px(1.))
+                .bg(t.tree_spine),
+        )
+    })
     .child(
         div()
             .ml_auto()
             .flex()
             .items_center()
             .gap(SPACE_1H)
-            .when(collapsed && any_unread, |tail| {
+            .when(!expanded && any_unread, |tail| {
                 tail.child(div().size(px(6.)).rounded_full().bg(t.accent))
             })
             .child(
                 ui::icon(
-                    if collapsed {
-                        Icon::Chevron
-                    } else {
+                    if expanded {
                         Icon::ChevronDown
+                    } else {
+                        Icon::Chevron
                     },
                     10.,
                 )
@@ -1525,13 +1578,13 @@ fn rooms_section(
     .clicks(move |_, _, cx| {
         let project_id = toggle_id.clone();
         let _ = toggle_bench.update(cx, |bench, cx| {
-            bench.rooms.toggle_collapsed(&project_id);
+            bench.rooms.toggle_expanded(&project_id);
             bench.parts.redraw(&bench.parts.side, cx);
         });
     });
     let header = keyed.row("surface-rooms", t!("Rooms"), header, cx);
 
-    let children: Vec<AnyElement> = if collapsed {
+    let children: Vec<AnyElement> = if !expanded {
         Vec::new()
     } else if summaries.is_empty() {
         let topic = "#general".to_owned();
@@ -1543,10 +1596,12 @@ fn rooms_section(
             false,
             false,
             None,
+            true,
             bench.clone(),
             cx,
         )]
     } else {
+        let last = summaries.len().saturating_sub(1);
         summaries
             .iter()
             .enumerate()
@@ -1567,6 +1622,7 @@ fn rooms_section(
                     unread,
                     room.paused,
                     score,
+                    ix == last,
                     bench.clone(),
                     cx,
                 )
@@ -1589,6 +1645,7 @@ fn room_tree_row(
     unread: bool,
     paused: bool,
     score: Option<String>,
+    tail: bool,
     bench: gpui_kit::WeakEntity<Workbench>,
     cx: &Context<Workbench>,
 ) -> AnyElement {
@@ -1609,23 +1666,11 @@ fn room_tree_row(
     };
     let label = SharedString::from(topic.to_owned());
     div()
-        .id(id)
-        .role(gpui::Role::Button)
-        .aria_label(label)
-        .test_support()
         .relative()
-        .h(px(23.))
-        .pl(px(25.))
-        .pr(SPACE_2)
+        .h(px(ROOM_ROW_HEIGHT))
+        .pl(px(ROOM_ROW_INSET))
         .flex()
         .items_center()
-        .gap(px(6.))
-        .rounded(radius_2())
-        .cursor_pointer()
-        .when(active, |row| row.bg(t.surface_chosen))
-        .when(!active, |row| {
-            row.hover(move |style| style.bg(t.surface_hover).text_color(t.text_primary))
-        })
         .child(
             div()
                 .absolute()
@@ -1635,49 +1680,71 @@ fn room_tree_row(
                 .w(px(1.))
                 .bg(t.tree_spine),
         )
-        .child(
-            ui::text("#", TEXT_XS_H, FontWeight::MEDIUM)
-                .font_family(crate::theme::mono_font())
-                .text_color(hash_color)
-                .flex_none(),
-        )
+        .children(tree_branch(NESTED_SPINE_X, ROOM_ROW_HEIGHT, tail, &t))
         .child(
             div()
+                .id(id)
+                .role(gpui::Role::Button)
+                .aria_label(label)
+                .test_support()
                 .flex_1()
                 .min_w_0()
-                .truncate()
-                .text_size(crate::theme::ui_text(TEXT_XS_H))
-                .font_weight(if active || unread {
-                    FontWeight::MEDIUM
-                } else {
-                    FontWeight::NORMAL
+                .h_full()
+                .pl(px(5.))
+                .pr(SPACE_2)
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .rounded(radius_2())
+                .cursor_pointer()
+                .when(active, |row| row.bg(t.surface_chosen))
+                .when(!active, |row| {
+                    row.hover(move |style| style.bg(t.surface_hover).text_color(t.text_primary))
                 })
-                .text_color(name_color)
-                .child(display),
-        )
-        .when(paused, |row| {
-            row.child(ui::icon(Icon::Pause, 10.).text_color(t.warn).flex_none())
-        })
-        .when(!paused, |row| {
-            row.when_some(score, |row, score| {
-                row.child(
-                    div()
-                        .flex_none()
+                .child(
+                    ui::text("#", TEXT_XS_H, FontWeight::MEDIUM)
                         .font_family(crate::theme::mono_font())
-                        .font_features(crate::theme::tabular())
-                        .text_size(crate::theme::ui_text(TEXT_3XS))
-                        .text_color(if active { t.accent } else { t.text_secondary })
-                        .child(score),
+                        .text_color(hash_color)
+                        .flex_none(),
                 )
-            })
-            .when(unread, |row| {
-                row.child(div().flex_none().size(px(6.)).rounded_full().bg(t.accent))
-            })
-        })
-        .clicks(move |_, _, cx| {
-            let topic = open_topic.clone();
-            let _ = bench.update(cx, |bench, cx| bench.open_room(&topic, cx));
-        })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(crate::theme::ui_text(TEXT_XS_H))
+                        .font_weight(if active || unread {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(name_color)
+                        .child(display),
+                )
+                .when(paused, |row| {
+                    row.child(ui::icon(Icon::Pause, 10.).text_color(t.warn).flex_none())
+                })
+                .when(!paused, |row| {
+                    row.when_some(score, |row, score| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .font_family(crate::theme::mono_font())
+                                .font_features(crate::theme::tabular())
+                                .text_size(crate::theme::ui_text(TEXT_3XS))
+                                .text_color(if active { t.accent } else { t.text_secondary })
+                                .child(score),
+                        )
+                    })
+                    .when(unread, |row| {
+                        row.child(div().flex_none().size(px(6.)).rounded_full().bg(t.accent))
+                    })
+                })
+                .clicks(move |_, _, cx| {
+                    let topic = open_topic.clone();
+                    let _ = bench.update(cx, |bench, cx| bench.open_room(&topic, cx));
+                }),
+        )
         .into_any_element()
 }
 
@@ -1692,11 +1759,10 @@ fn tree_row(
     cx: &Context<Workbench>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let t = Tokens::get(cx).clone();
-    let spine = div().absolute().left_0().top_0();
     div()
         .id(id)
         .relative()
-        .h(px(25.))
+        .h(px(TREE_ROW_HEIGHT))
         .pr(SPACE_2)
         .flex()
         .items_center()
@@ -1706,31 +1772,10 @@ fn tree_row(
         .when(!lit, |row| {
             row.hover(move |style| style.text_color(t.text_primary))
         })
-        .child(if tail {
-            spine
-                .w(px(9.))
-                .h(px(13.))
-                .border_l(crate::theme::border())
-                .border_b(crate::theme::border())
-                .border_color(t.tree_spine)
-                .rounded_bl(px(4.))
-        } else {
-            spine.bottom_0().w(px(1.)).bg(t.tree_spine)
-        })
-        .when(!tail, |row| {
-            row.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top(px(12.))
-                    .w(px(9.))
-                    .h(px(1.))
-                    .bg(t.tree_tick),
-            )
-        })
-        .child(div().w(px(9.)).flex_none())
+        .children(tree_branch(0., TREE_ROW_HEIGHT, tail, &t))
+        .child(div().w(px(TREE_BRANCH_WIDTH)).flex_none())
         .child(ui::mark_box(
-            16.,
+            TREE_ICON_SLOT,
             ui::icon(glyph, 13.).text_color(if lit { t.live } else { t.text_tertiary }),
         ))
         .child(ui::text(crate::i18n::tr(label), TEXT_XS_H, FontWeight::MEDIUM).letter_spacing(0.01))

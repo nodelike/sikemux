@@ -105,20 +105,20 @@ impl Default for RoomState {
 /// Client state for all project rooms across hosts.
 #[derive(Default)]
 pub struct Rooms {
-    collapsed: HashSet<String>,
+    expanded: HashSet<String>,
     seen_seq: HashMap<RoomKey, u64>,
     owners: HashMap<String, RoomKey>,
     pub(crate) panes: HashMap<RoomKey, RoomState>,
 }
 
 impl Rooms {
-    pub fn is_collapsed(&self, project_id: &str) -> bool {
-        self.collapsed.contains(project_id)
+    pub fn is_expanded(&self, project_id: &str) -> bool {
+        self.expanded.contains(project_id)
     }
 
-    pub fn toggle_collapsed(&mut self, project_id: &str) {
-        if !self.collapsed.remove(project_id) {
-            self.collapsed.insert(project_id.to_owned());
+    pub fn toggle_expanded(&mut self, project_id: &str) {
+        if !self.expanded.remove(project_id) {
+            self.expanded.insert(project_id.to_owned());
         }
     }
 
