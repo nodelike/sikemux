@@ -488,7 +488,7 @@ mod tests {
     }
 
     fn stand_in() -> StandIn {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let script: String = (0..1200).map(|line| format!("echo {line}\n")).collect();
         let job = Arc::new(Mutex::new(json!({
             "id": JOB, "uuid": JOB, "name": "greet", "group": "demo", "project": "toys",

@@ -24,7 +24,7 @@ zstd = { version = "0.14.3", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
-tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "aws-lc-rs"] }
 
 [lints]
 workspace = true

@@ -72,7 +72,7 @@ async fn offer(
 async fn an_older_signed_build_is_not_an_update() {
     use Channel::{Nightly, Stable};
     use Product::{AppImage, MacApp};
-    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     for (claimed, running, channel, signed) in [
         ("0.6.3", "0.6.2", Stable, NEWER),

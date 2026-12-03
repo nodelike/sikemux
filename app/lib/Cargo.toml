@@ -37,7 +37,7 @@ gpui-transcript = { path = "../crates/gpui-transcript" }
 lsp-types = "0.97"
 mermaid-svg = "0.7"
 latex-rust = { version = "3.0.3", default-features = false, features = ["std"] }
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum"] }
 percent-encoding = "2"
 # Already in the build through GPUI's SVG drawing.
 resvg = { version = "0.46", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }

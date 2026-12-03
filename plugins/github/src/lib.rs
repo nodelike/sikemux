@@ -275,7 +275,7 @@ mod live {
 
     fn env(name: &str) -> Option<String> {
         // The app installs this at start-up; a test has to do it for itself.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         std::env::var(name).ok().filter(|value| !value.is_empty())
     }
 

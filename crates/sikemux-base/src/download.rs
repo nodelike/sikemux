@@ -235,7 +235,7 @@ mod tests {
     async fn a_download_cut_off_halfway_carries_on_from_where_it_stopped() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
         let body: Vec<u8> = (0..64 * 1024).map(|index| (index % 251) as u8).collect();
         let half = body.len() / 2;
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))

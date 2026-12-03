@@ -82,7 +82,7 @@ impl TestCore {
             data_dir: Some(dir.path().join("data")),
             ..ServerConfig::new(socket.clone())
         };
-        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
         let thread = std::thread::spawn(move || server::run(config));
         let deadline = Instant::now() + WAIT;
         while probe(&socket, Duration::from_secs(1)).is_err() {
