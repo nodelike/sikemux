@@ -39,3 +39,16 @@ pub struct SeatFoldLink {
     pub url: String,
     pub expires_at: String,
 }
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JoinOrgParams {
+    pub token: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JoinedOrg {
+    pub id: String,
+    pub name: String,
+}

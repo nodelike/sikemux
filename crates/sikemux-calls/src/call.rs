@@ -188,6 +188,7 @@ crate::calls! {
     "accountSignInCancel" AccountSignInCancel (crate::params::NoParams) -> ();
     "accountSignOut" AccountSignOut (crate::params::NoParams) -> ();
     "accountBringSeat" AccountBringSeat (crate::params::NoParams) -> crate::account::SeatFoldLink;
+    "accountJoinOrg" AccountJoinOrg (crate::account::JoinOrgParams) -> crate::account::JoinedOrg;
     "sshHosts" SshHosts (crate::params::NoParams) -> Vec<crate::ssh::SshHost>;
     "cancelResume" CancelResume (crate::agent_accounts::ChatAccountsParams) -> ();
     "forgetAgentStatus" ForgetAgentStatus (crate::agent_accounts::Forget) -> ();

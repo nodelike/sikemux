@@ -9,6 +9,7 @@
 //! `sikemux://ask/<number>` opens one of the person's asks, as its card on the board does.
 //! `sikemux://install-mod?repo=<owner>/<name>` asks the person to install a mod from GitHub.
 //! `sikemux://theme?data=<base64url>` asks the person to save and wear a theme from the web editor.
+//! `sikemux://join#<token>` accepts an org invite on the signed-in account.
 
 use std::path::PathBuf;
 
@@ -88,6 +89,24 @@ fn artifact_link(link: &str) -> Option<(String, Option<String>)> {
     Some((page.to_owned(), ask.map(|(_, ask)| ask.into_owned())))
 }
 
+/// The invite token a `sikemux://join#<token>` (or `?token=`) link carries.
+fn join_link(link: &str) -> Option<String> {
+    let url = Url::parse(link).ok()?;
+    if url.scheme() != "sikemux" || url.host_str() != Some("join") {
+        return None;
+    }
+    let raw = url
+        .fragment()
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            url.query_pairs()
+                .find(|(key, _)| key == "token")
+                .map(|(_, value)| value.into_owned())
+        })?;
+    crate::pairing::valid_invite_token(&raw).then_some(raw)
+}
+
 /// Takes what the system hands this app to open: each `sikemux://` link, such as one clicked
 /// in another app, brings the window to the front for it, and files and folders, such as
 /// from Finder's Open With, open as `sikemux open` would; a start with nothing to open, as
@@ -139,6 +158,9 @@ pub fn follow(bench: &mut Workbench, link: &str, cx: &mut Context<Workbench>) {
             Some(ask) => bench.open_call_page_on_its_desk(&ask, &page, cx),
             None => bench.open_page(&page, None, bench.target(), cx),
         };
+    }
+    if let Some(token) = join_link(link) {
+        return bench.join_org_by_token(token, cx);
     }
     if let Some(repo) = crate::mod_install::link(link) {
         return bench.offer_repo_mod(repo, cx);

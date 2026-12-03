@@ -318,6 +318,9 @@ pub struct SpaceInfo {
     /// Optional default browser profile id for projects in this space.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_profile: Option<String>,
+    /// Optional org id bound to this space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
 }
 
 /// A saved chat kept at the top of the list, open or closed.

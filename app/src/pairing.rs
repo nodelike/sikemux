@@ -16,7 +16,7 @@ use gpui_kit::{
     InteractiveElement, IntoElement, KeyBinding, ParentElement, SharedString, Styled, Window,
 };
 use serde_json::Value;
-use sikemux_calls::account::SeatFoldLink;
+use sikemux_calls::account::{JoinOrgParams, SeatFoldLink};
 use sikemux_calls::call;
 use sikemux_calls::outside::OutsideAnswer;
 use sikemux_calls::outside::OutsideWaiting;
@@ -696,6 +696,62 @@ impl Workbench {
         Target::here(&self.asks).call_typed::<call::AccountSignOut>(NoParams {});
     }
 
+    pub fn prompt_join_org(&mut self, cx: &mut Context<Self>) {
+        self.prompt(
+            t!("Join org"),
+            "",
+            move |bench, entered, _, cx| {
+                let Some(token) = extract_invite_token(&entered) else {
+                    bench.notify(
+                        crate::toast::error(t!(
+                            "Paste a full org invite link, including what follows the #."
+                        )),
+                        cx,
+                    );
+                    return;
+                };
+                bench.join_org_by_token(token, cx);
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn join_org_by_token(&mut self, token: String, cx: &mut Context<Self>) {
+        if self
+            .this_view()
+            .and_then(|view| view.account.as_deref())
+            .is_none()
+        {
+            self.notify(
+                crate::toast::error(t!("Sign in to Sikemux first to join an org.")),
+                cx,
+            );
+            return;
+        }
+        let asked =
+            Target::here(&self.asks).request_typed::<call::AccountJoinOrg>(JoinOrgParams { token });
+        cx.spawn(async move |this, cx| {
+            let result = asked.await;
+            let _ = this.update(cx, |bench, cx| match result {
+                Ok(joined) => {
+                    bench.notify(
+                        crate::toast::success(t!("Joined {org}", org = joined.name)),
+                        cx,
+                    );
+                    bench.redraw(
+                        crate::workbench::PartSet::SIDE | crate::workbench::PartSet::STAGE,
+                        cx,
+                    );
+                }
+                Err(error) => {
+                    bench.notify(crate::toast::error(error), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn start_add_account(&mut self, cx: &mut Context<Self>) {
         if self.adding_account.as_ref().is_some_and(|state| state.busy) {
             return;
@@ -841,6 +897,35 @@ impl Workbench {
         })
         .detach();
     }
+}
+
+pub(crate) fn valid_invite_token(token: &str) -> bool {
+    token.len() == 43
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+fn extract_invite_token(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if valid_invite_token(trimmed) {
+        return Some(trimmed.to_owned());
+    }
+    if let Some((_, fragment)) = trimmed.rsplit_once('#') {
+        let candidate = fragment.trim();
+        if valid_invite_token(candidate) {
+            return Some(candidate.to_owned());
+        }
+    }
+    if let Ok(url) = url::Url::parse(trimmed) {
+        if let Some((_, value)) = url.query_pairs().find(|(key, _)| key == "token") {
+            let candidate = value.trim();
+            if valid_invite_token(candidate) {
+                return Some(candidate.to_owned());
+            }
+        }
+    }
+    None
 }
 
 static ADD_ACCOUNT_GEN: AtomicU64 = AtomicU64::new(1);

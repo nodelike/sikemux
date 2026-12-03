@@ -72,8 +72,14 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
     row(
         Account,
         "Orgs",
-        "Link work email",
-        "add account org seat another work email fold link merge",
+        "Join org",
+        "join org invite link token team",
+    ),
+    row(
+        Account,
+        "Orgs",
+        "Bring seat from another account",
+        "add account org seat another work email fold bring merge",
     ),
     section(Account, "Delete account", "delete account… remove web"),
 ];
@@ -675,7 +681,7 @@ fn orgs_section(
             let status = if state.busy {
                 t!("Opening browser…")
             } else {
-                t!("Waiting to link seat…")
+                t!("Waiting to bring seat…")
             };
             div()
                 .flex()
@@ -721,16 +727,19 @@ fn orgs_section(
             let start_this = this.clone();
             ui::Button::new(
                 "account-add-account",
-                t!("Link work email"),
+                t!("Bring seat"),
                 ui::Variant::Outline,
             )
-            .icon(Icon::Plus)
             .on_click(move |_, _, cx| {
                 start_this.update(cx, |bench, cx| bench.start_add_account(cx))
             })
             .into_any_element()
         }
     };
+    let join_this = this.clone();
+    let join_button = ui::Button::new("account-join-org", t!("Join org"), ui::Variant::Outline)
+        .icon(Icon::Plus)
+        .on_click(move |_, _, cx| join_this.update(cx, |bench, cx| bench.prompt_join_org(cx)));
     let body = div()
         .flex()
         .flex_col()
@@ -744,9 +753,17 @@ fn orgs_section(
             )
         }))
         .child(rows::row(
-            t!("Link work email"),
+            t!("Join org"),
             Some(t!(
-                "Bring a work email and its org seats into your account."
+                "Paste an org invite link to add its seat to this account."
+            )),
+            join_button,
+            cx,
+        ))
+        .child(rows::row(
+            t!("Bring seat from another account"),
+            Some(t!(
+                "Move an org seat from another Sikemux account into this one."
             )),
             add_control,
             cx,

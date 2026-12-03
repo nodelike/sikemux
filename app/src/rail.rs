@@ -1849,8 +1849,13 @@ fn space_switch(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
             });
         match id {
             Some(space) => {
+                let orgs: Vec<AccountOrg> = sikemux_corekit::accounts::shown_orgs(
+                    bench.this_view().and_then(|view| view.account.as_deref()),
+                )
+                .cloned()
+                .collect();
                 let bench = cx.entity();
-                let (icon, name, profile) = spaces
+                let (icon, name, profile, org_id) = spaces
                     .iter()
                     .find(|known| known.id == space)
                     .map(|known| {
@@ -1858,6 +1863,7 @@ fn space_switch(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                             known.icon.clone(),
                             known.name.clone(),
                             known.browser_profile.clone(),
+                            known.org_id.clone(),
                         )
                     })
                     .unwrap_or_default();
@@ -1871,6 +1877,8 @@ fn space_switch(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                         &name,
                         &icon,
                         profile.as_deref(),
+                        org_id.as_deref(),
+                        &orgs,
                     )
                 }))
                 .into_any_element()
@@ -1935,6 +1943,8 @@ fn space_menu(
     space_name: &str,
     icon: &str,
     profile_id: Option<&str>,
+    org_id: Option<&str>,
+    orgs: &[AccountOrg],
 ) -> PopupMenu {
     let item = |label: &'static str,
                 icon: Icon,
@@ -1988,14 +1998,61 @@ fn space_menu(
             bench.set_space_icon(&space, "")
         }));
     }
-    popup
-        .submenu_with_icon(
-            Some(Icon::Globe.into()),
-            t!("Browser Profile"),
+    popup = popup.submenu_with_icon(
+        Some(Icon::Globe.into()),
+        t!("Browser Profile"),
+        window,
+        cx,
+        ui::menu(profiles),
+    );
+    if !orgs.is_empty() {
+        let org_choices = {
+            let (bench, space_id, current, orgs) = (
+                bench.downgrade(),
+                space.to_owned(),
+                org_id.map(str::to_owned),
+                orgs.to_vec(),
+            );
+            move |mut submenu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+                let clear_bench = bench.clone();
+                let clear_space = space_id.clone();
+                submenu = submenu.item(
+                    PopupMenuItem::new(t!("None"))
+                        .checked(current.is_none())
+                        .on_click(move |_, _, cx| {
+                            let _ = clear_bench.update(cx, |bench, cx| {
+                                bench.set_space_org(&clear_space, None, cx);
+                            });
+                        }),
+                );
+                submenu = submenu.separator();
+                for org in &orgs {
+                    let pick_bench = bench.clone();
+                    let pick_space = space_id.clone();
+                    let pick_id = org.id.clone();
+                    submenu = submenu.item(
+                        PopupMenuItem::new(org.name.clone())
+                            .icon(Icon::Building)
+                            .checked(current.as_deref() == Some(org.id.as_str()))
+                            .on_click(move |_, _, cx| {
+                                let _ = pick_bench.update(cx, |bench, cx| {
+                                    bench.set_space_org(&pick_space, Some(pick_id.clone()), cx);
+                                });
+                            }),
+                    );
+                }
+                submenu
+            }
+        };
+        popup = popup.submenu_with_icon(
+            Some(Icon::Building.into()),
+            t!("Org"),
             window,
             cx,
-            ui::menu(profiles),
-        )
+            ui::menu(org_choices),
+        );
+    }
+    popup
         .separator()
         .item(item(t!("New Space…"), Icon::Plus, |bench, _, cx| {
             bench.new_space(None, cx)
@@ -2078,7 +2135,7 @@ fn account(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
         ),
     ];
     let sign_out = act(|bench, _, _| bench.sign_out());
-    let add_account = act(|bench, _, cx| bench.start_add_account(cx));
+    let join_org = act(|bench, _, cx| bench.prompt_join_org(cx));
     let orgs: Vec<AccountOrg> = sikemux_corekit::accounts::shown_orgs(Some(account))
         .cloned()
         .collect();
@@ -2095,11 +2152,10 @@ fn account(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
                     PopupMenuItem::element(move |_, cx| orgs_menu_block(&orgs, cx)).disabled(true),
                 );
             }
-            let add_account = add_account.clone();
+            let join_org = join_org.clone();
             popup = popup
                 .item(
-                    add_account_item()
-                        .on_click(move |event, window, cx| add_account(event, window, cx)),
+                    join_org_item().on_click(move |event, window, cx| join_org(event, window, cx)),
                 )
                 .separator();
             for (label, icon, trailing, act) in items.iter().cloned() {
@@ -2192,12 +2248,12 @@ fn orgs_menu_block(orgs: &[AccountOrg], cx: &App) -> Div {
         }))
 }
 
-fn add_account_item() -> PopupMenuItem {
+fn join_org_item() -> PopupMenuItem {
     PopupMenuItem::element(|_, cx| {
         let t = Tokens::get(cx);
         div()
-            .id("add-account")
-            .aria_label(t!("Link work email"))
+            .id("join-org")
+            .aria_label(t!("Join org"))
             .flex_1()
             .min_w_0()
             .flex()
@@ -2207,13 +2263,7 @@ fn add_account_item() -> PopupMenuItem {
             .text_size(crate::theme::ui_text(TEXT_SM))
             .text_color(t.text_primary)
             .child(ui::icon(Icon::Plus, 15.).text_color(t.accent))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .child(t!("Link work email")),
-            )
+            .child(div().flex_1().min_w_0().truncate().child(t!("Join org…")))
     })
 }
 
@@ -2223,7 +2273,7 @@ fn add_account_bar(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<Any
     let label = if state.busy {
         t!("Opening browser…")
     } else {
-        t!("Waiting to link seat…")
+        t!("Waiting to bring seat…")
     };
     let has_link = state.link.is_some();
     let copied = state.copied;

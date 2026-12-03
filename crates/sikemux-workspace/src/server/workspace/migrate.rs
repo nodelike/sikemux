@@ -144,6 +144,7 @@ fn from_app(saved: &mut Saved, app: &Value, earlier: &Earlier) {
                 name: text(space, "name").unwrap_or_default(),
                 icon: text(space, "icon").unwrap_or_default(),
                 browser_profile: text(space, "browserProfile"),
+                org_id: text(space, "orgId"),
             })
         })
         .collect();

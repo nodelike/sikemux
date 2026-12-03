@@ -441,6 +441,7 @@ impl Workbench {
                     name,
                     icon: "folder".into(),
                     browser_profile: None,
+                    org_id: None,
                 });
                 crate::core::Target::here(&bench.asks)
                     .call_typed::<call::SetSpaces>(SpacesParams { spaces });
@@ -491,6 +492,36 @@ impl Workbench {
                 space.icon = icon.to_owned();
             }
         });
+    }
+
+    /// Binds a space to an org, or clears the binding when `org_id` is None.
+    pub fn set_space_org(&mut self, id: &str, org_id: Option<String>, cx: &mut Context<Self>) {
+        let space_name = self
+            .this_view()
+            .and_then(|view| view.workspace.spaces.iter().find(|space| space.id == id))
+            .map(|space| space.name.clone())
+            .unwrap_or_default();
+        let org_name = org_id.as_deref().and_then(|wanted| {
+            sikemux_corekit::accounts::shown_orgs(
+                self.this_view().and_then(|view| view.account.as_deref()),
+            )
+            .find(|org| org.id == wanted)
+            .map(|org| org.name.clone())
+        });
+        self.edit_spaces(|spaces| {
+            if let Some(space) = spaces.iter_mut().find(|space| space.id == id) {
+                space.org_id = org_id.clone();
+            }
+        });
+        let note = match org_name {
+            Some(org) => t!(
+                "Space {space} linked to {org}",
+                space = space_name,
+                org = org
+            ),
+            None => t!("Cleared org for {space}", space = space_name),
+        };
+        self.notify(crate::toast::success(note), cx);
     }
 
     /// Deletes the space once the person agrees; its projects stay open and show under All.

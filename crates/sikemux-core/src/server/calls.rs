@@ -380,6 +380,7 @@ calls! { core, client, method, params;
     "accountSignInCancel" = AccountSignInCancel: Owner => super::account::cancel_sign_in(&core),
     "accountSignOut" = AccountSignOut: Owner => super::account::sign_out(&core, &client.peer).await?,
     "accountBringSeat" = AccountBringSeat: Owner => super::account::start_seat_fold(&core).await?,
+    "accountJoinOrg" = AccountJoinOrg: Owner => super::account::join_org(&core, params.token).await?,
     "sshHosts" = SshHosts: Watch, any_program => {
         let reading = core.clone();
         blocking(move || Ok(super::ssh::hosts(&reading))).await?

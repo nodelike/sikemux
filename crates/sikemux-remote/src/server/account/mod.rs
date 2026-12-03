@@ -26,7 +26,7 @@ pub use allowance::refresh as refresh_allowance;
 pub use code::sign_in_by_code;
 pub use orgs::{policy as org_policy, refresh as refresh_orgs, OrgPolicy};
 pub use sikemux_calls::account::AccountPictureParams;
-pub use sikemux_calls::account::{SeatFoldLink, SignInCode, SignInPage};
+pub use sikemux_calls::account::{JoinedOrg, SeatFoldLink, SignInCode, SignInPage};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,7 +43,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::accounts::protocol::{
     AccountProfile, Device, FoldIntent, FoldStart, FoldWhy, MacSignIn, MacSignInFinish,
-    MacSignInState,
+    MacSignInState, Org, OrgJoin,
 };
 use sikemux_view::device::{AccountInfo, AccountOrg};
 use sikemux_wire::protocol::HostRegistration;
@@ -472,6 +472,17 @@ pub async fn start_seat_fold(core: &Core) -> CoreResult<SeatFoldLink> {
         id: intent.id,
         url,
         expires_at: intent.expires_at,
+    })
+}
+
+pub async fn join_org(core: &Core, token: String) -> CoreResult<JoinedOrg> {
+    let body = serde_json::to_value(OrgJoin { token })?;
+    let org: Org = as_host(core, Method::POST, "/v1/orgs/join", Some(body)).await?;
+    orgs::refresh(core).await;
+    allowance::refresh(core).await;
+    Ok(JoinedOrg {
+        id: org.id,
+        name: org.name,
     })
 }
 
