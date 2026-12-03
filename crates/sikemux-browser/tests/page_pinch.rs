@@ -77,7 +77,7 @@ mod mac {
         }
         fn download_finished(&self, _: String, _: bool) {}
         fn dialog(&self, _: Option<PageDialog>) {}
-        fn upload(&self) -> Option<Vec<PathBuf>> {
+        fn upload(&self, _cross_origin_frame: bool) -> Option<Vec<PathBuf>> {
             None
         }
         fn document(&self, _: DocumentEvent) {}

@@ -203,12 +203,18 @@ pub(crate) struct RetainedStagedUpload {
     _files: StagedFilesGuard,
 }
 
+pub(crate) struct UploadOffer {
+    pub(crate) paths: Vec<PathBuf>,
+    pub(crate) taken: bool,
+    pub(crate) cross_origin_frame: bool,
+}
+
 /// What the engine has told about one tab, which goes when the tab closes.
 #[derive(Default)]
 pub(crate) struct TabFacts {
     pub(crate) dialog: Option<PageDialog>,
     /// Files offered to the tab's file choosers, and whether one took them yet.
-    pub(crate) upload: Option<(Vec<PathBuf>, bool)>,
+    pub(crate) upload: Option<UploadOffer>,
     pub(crate) documents: documents::DocumentLog,
     pub(crate) stall: Option<TabStall>,
     /// Incremented whenever a top-level provisional navigation starts in this tab.
@@ -1159,7 +1165,11 @@ impl BrowserManager {
             .locked()
             .entry(tab_id.to_owned())
             .or_default()
-            .upload = Some((paths, false));
+            .upload = Some(UploadOffer {
+            paths,
+            taken: false,
+            cross_origin_frame: false,
+        });
     }
 
     /// Whether no chooser has taken the offered files yet.
@@ -1168,15 +1178,25 @@ impl BrowserManager {
             .locked()
             .get(tab_id)
             .and_then(|facts| facts.upload.as_ref())
-            .is_some_and(|(_, taken)| !taken)
+            .is_some_and(|offer| !offer.taken)
+    }
+
+    /// Whether a chooser opened inside a cross-origin frame took the offered files.
+    pub fn upload_cross_origin(&self, tab_id: &str) -> bool {
+        self.tabs
+            .locked()
+            .get(tab_id)
+            .and_then(|facts| facts.upload.as_ref())
+            .is_some_and(|offer| offer.taken && offer.cross_origin_frame)
     }
 
     /// `None` when nothing is offered.
-    pub fn take_upload(&self, tab_id: &str) -> Option<Vec<PathBuf>> {
+    pub fn take_upload(&self, tab_id: &str, cross_origin_frame: bool) -> Option<Vec<PathBuf>> {
         let mut tabs = self.tabs.locked();
-        let (paths, taken) = tabs.get_mut(tab_id)?.upload.as_mut()?;
-        *taken = true;
-        Some(paths.clone())
+        let offer = tabs.get_mut(tab_id)?.upload.as_mut()?;
+        offer.taken = true;
+        offer.cross_origin_frame |= cross_origin_frame;
+        Some(offer.paths.clone())
     }
 
     pub fn withdraw_upload(&self, tab_id: &str) {

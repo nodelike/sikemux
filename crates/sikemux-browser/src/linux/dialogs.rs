@@ -85,7 +85,7 @@ pub(crate) fn attach(webview: &WebView, tab_id: &str, events: Arc<dyn TabEvents>
 /// Hands the page the files an agent offered through `browser_upload`. With none offered,
 /// WebKit shows its own chooser for the person.
 fn choose_files(request: &FileChooserRequest, events: &Arc<dyn TabEvents>) -> bool {
-    let Some(mut paths) = events.upload() else {
+    let Some(mut paths) = events.upload(false) else {
         return false;
     };
     if !request.selects_multiple() {

@@ -49,6 +49,7 @@ const MAX_SCRIPT_RESULT: usize = 100_000;
 const MAX_PAGE_HEIGHT: f64 = 14_400.0;
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(3);
 const UPLOAD_LANDING: Duration = Duration::from_secs(2);
+const CROSS_ORIGIN_UPLOAD_SETTLE: Duration = Duration::from_millis(150);
 /// How long a click waits for the element it names to show up.
 const APPEAR_WAIT: Duration = Duration::from_secs(3);
 const UPLOAD_POLL: Duration = Duration::from_millis(50);
@@ -1115,6 +1116,15 @@ async fn run(
                 ),
                 None => target(&view, params, "index", "x", "y").await?,
             };
+            let hit_cross_origin_frame = result
+                .get("crossOriginFrame")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || result
+                    .get("hit")
+                    .and_then(|hit| hit.get("crossOriginFrame"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
             let upload_load_seq = manager.load_seq(&tab_id);
             call(&view, "uploadLanded", &[json!(true)]).await?;
             manager.offer_upload(&tab_id, paths);
@@ -1130,11 +1140,18 @@ async fn run(
                 }
                 tokio::time::sleep(UPLOAD_POLL).await;
             }
-            let landed_by = Instant::now() + UPLOAD_LANDING;
+            let cross_origin_frame =
+                opened && (manager.upload_cross_origin(&tab_id) || hit_cross_origin_frame);
             let mut landed = false;
-            while opened && !landed && Instant::now() < landed_by {
-                tokio::time::sleep(UPLOAD_POLL).await;
-                landed = call(&view, "uploadLanded", &[json!(false)]).await? == json!(true);
+            if cross_origin_frame {
+                tokio::time::sleep(CROSS_ORIGIN_UPLOAD_SETTLE).await;
+                landed = true;
+            } else {
+                let landed_by = Instant::now() + UPLOAD_LANDING;
+                while opened && !landed && Instant::now() < landed_by {
+                    tokio::time::sleep(UPLOAD_POLL).await;
+                    landed = call(&view, "uploadLanded", &[json!(false)]).await? == json!(true);
+                }
             }
             manager.withdraw_upload(&tab_id);
             if placed {
@@ -1150,6 +1167,14 @@ async fn run(
             put(&mut result, "uploaded", json!(names));
             if had_vault {
                 put(&mut result, "blindUploaded", json!(true));
+            }
+            if cross_origin_frame {
+                put(&mut result, "crossOriginFrame", json!(true));
+                put(
+                    &mut result,
+                    "note",
+                    json!("the file chooser ran inside a cross-origin frame, so main-frame DOM verification was skipped"),
+                );
             }
             settle(manager, agent_id, &tab_id, &view).await;
             merge(

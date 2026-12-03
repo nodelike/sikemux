@@ -62,7 +62,7 @@ fn main() {
         }
         fn download_finished(&self, _url: String, _saved: bool) {}
         fn dialog(&self, _dialog: Option<PageDialog>) {}
-        fn upload(&self) -> Option<Vec<PathBuf>> {
+        fn upload(&self, _cross_origin_frame: bool) -> Option<Vec<PathBuf>> {
             None
         }
         fn document(&self, event: DocumentEvent) {
