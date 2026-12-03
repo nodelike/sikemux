@@ -891,6 +891,50 @@ fn tab_takeover_state(
     }
 }
 
+fn normalized_web_site(raw: &str) -> Option<(String, Option<u16>)> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let host = host
+        .strip_prefix("www.")
+        .filter(|rest| rest.contains('.'))
+        .unwrap_or(&host)
+        .to_owned();
+    (!host.is_empty()).then_some((host, parsed.port()))
+}
+
+fn same_site_url(a: &str, b: &str) -> bool {
+    match (normalized_web_site(a), normalized_web_site(b)) {
+        (Some(site_a), Some(site_b)) => site_a == site_b,
+        _ => a.trim() == b.trim(),
+    }
+}
+
+fn same_site_as_tab(tab: &CallTab, live_url: Option<&str>, link_url: &str) -> bool {
+    same_site_url(&tab.url, link_url)
+        || live_url
+            .filter(|url| !url.trim().is_empty())
+            .is_some_and(|url| same_site_url(url, link_url))
+}
+
+fn live_tab_url(tab: &CallTab, through: Through, cx: &App) -> Option<String> {
+    if !matches!(through.target.place(), Place::This) {
+        return None;
+    }
+    let workbench = through.bench.upgrade()?;
+    let live = workbench
+        .read(cx)
+        .desks
+        .read(cx)
+        .live_tab(&tab.agent_id, &tab.tab_id)?;
+    (!live.url.is_empty()).then(|| live.url.clone())
+}
+
 fn tab_host_label(url: &str) -> String {
     url::Url::parse(url)
         .ok()
@@ -2791,5 +2835,78 @@ mod tests {
 
         cards.toggle(&gate, "allow");
         assert!(cards.chosen(&gate).is_empty());
+    }
+
+    #[test]
+    fn same_site_as_tab_dedupes_same_host_variants_and_preserves_different_sites() {
+        let tab = |url: &str| CallTab {
+            agent_id: "worker".into(),
+            tab_id: "tab-1".into(),
+            profile_id: None,
+            url: url.into(),
+        };
+
+        assert!(same_site_as_tab(
+            &tab("https://developer.apple.com/"),
+            None,
+            "https://developer.apple.com/contact/file-upload/?case=123#submit",
+        ));
+        assert!(same_site_as_tab(
+            &tab("https://developer.apple.com/contact/file-upload"),
+            None,
+            "https://developer.apple.com/contact/file-upload/",
+        ));
+        assert!(same_site_as_tab(
+            &tab("http://WWW.Developer.Apple.com:80/account"),
+            None,
+            "https://developer.apple.com:443/contact/file-upload",
+        ));
+        assert!(same_site_as_tab(
+            &tab("https://www.apple.com/support"),
+            None,
+            "https://apple.com/",
+        ));
+        assert!(same_site_as_tab(
+            &tab("http://localhost:3000/login"),
+            None,
+            "http://localhost:3000/dashboard?tab=billing",
+        ));
+
+        assert!(same_site_as_tab(
+            &tab("https://idmsa.apple.com/IDMSWebAuth/signin"),
+            Some("https://developer.apple.com/contact/file-upload/?step=2"),
+            "https://developer.apple.com/contact/file-upload/",
+        ));
+        assert!(same_site_as_tab(
+            &tab("https://developer.apple.com/contact/file-upload/"),
+            Some("https://idmsa.apple.com/IDMSWebAuth/signin"),
+            "https://developer.apple.com/contact/file-upload/",
+        ));
+
+        assert!(!same_site_as_tab(
+            &tab("https://developer.apple.com/contact/file-upload/"),
+            None,
+            "https://github.com/nodelike/sikemux",
+        ));
+        assert!(!same_site_as_tab(
+            &tab("https://app.sikemux.com/billing"),
+            None,
+            "https://docs.sikemux.com/billing",
+        ));
+        assert!(!same_site_as_tab(
+            &tab("http://localhost:3000/login"),
+            None,
+            "http://localhost:5173/docs",
+        ));
+        assert!(!same_site_as_tab(
+            &tab("https://developer.apple.com/"),
+            None,
+            "sikemux://settings/vault",
+        ));
+        assert!(!same_site_as_tab(
+            &tab("https://www.com/"),
+            None,
+            "https://com/",
+        ));
     }
 }

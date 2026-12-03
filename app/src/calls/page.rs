@@ -776,7 +776,12 @@ fn question(
         ))
     });
     let link = (call.link.as_ref())
-        .filter(|link| !call.tab.as_ref().is_some_and(|tab| tab.url == link.url))
+        .filter(|link| {
+            !call.tab.as_ref().is_some_and(|tab| {
+                let live_url = live_tab_url(tab, through, cx);
+                same_site_as_tab(tab, live_url.as_deref(), &link.url)
+            })
+        })
         .map(|link| div().mt(px(16.)).child(link_tile(call, link, through, &t)));
     let pages = SharedString::from(format!("call-page-pages-{}", call.id));
     let page =
