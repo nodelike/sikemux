@@ -130,6 +130,9 @@ impl Workbench {
         };
         let mut folded: Vec<Folded> = Vec::new();
         for project in &view.workspace.projects {
+            if project.space_home {
+                continue;
+            }
             let here = HostCopy {
                 place: Place::This,
                 project: project.id.clone(),
@@ -163,13 +166,23 @@ impl Workbench {
                 }),
             }
         }
-        let elsewhere = view.workspace.elsewhere.iter().map(|project| Folded {
-            name: project.name.clone(),
-            identity: project.identity.clone(),
-            own: None,
-            clones: Vec::new(),
-            copies: project.copies.iter().map(copy_of).collect(),
-        });
+        let elsewhere = view
+            .workspace
+            .elsewhere
+            .iter()
+            .filter(|project| {
+                !project
+                    .identity
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("ws:space:"))
+            })
+            .map(|project| Folded {
+                name: project.name.clone(),
+                identity: project.identity.clone(),
+                own: None,
+                clones: Vec::new(),
+                copies: project.copies.iter().map(copy_of).collect(),
+            });
         folded.extend(elsewhere);
         let order = &self.preferences().project_order;
         if self.project_sort() == ProjectSort::Manual && !order.is_empty() {

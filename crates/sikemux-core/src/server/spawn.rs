@@ -452,6 +452,7 @@ fn start(
         return Ok(Opened::AlreadyOpen(agent_id, name));
     }
     let (lead, lead_cwd) = lead_of(core, &lead_id, &request.project)?;
+    let (target_cwd, target_project) = target_project_cwd(core, &lead_id, request, lead_cwd)?;
     let was = resume.and_then(|saved| {
         let agent_id = (core.names()).returning_id(Some(&saved.cli), &saved.session_id, open(core));
         core.workspaces().closed_agent(&agent_id)
@@ -463,7 +464,7 @@ fn start(
         .transpose()?;
     let cwd = resumed
         .as_ref()
-        .map_or(lead_cwd, |resumed| resumed.cwd.clone());
+        .map_or(target_cwd, |resumed| resumed.cwd.clone());
     let (mut checkout, cwd) = if own {
         let branch = match branch {
             Some(branch) => branch.to_owned(),
@@ -534,7 +535,7 @@ fn start(
         saved::same_account(&provider, &launch, saved)?;
     }
     launch.resume_id = resume.map(|saved| saved.session_id.clone());
-    let project = super::caller::project_of(core, request);
+    let project = target_project;
     let (agent_id, named) = match hired {
         Some(hired) => {
             let named = core.names().adopt(
@@ -623,6 +624,79 @@ fn start(
     })))
 }
 
+/// Resolves the target `(cwd, project_path)` for `agent_spawn`. When a Space `@Chief` passes
+/// `project` (by id, path, or name), delegation targets that project if and only if it belongs
+/// to the chief's Space.
+fn target_project_cwd(
+    core: &Core,
+    lead_id: &str,
+    request: &HarnessRequest,
+    lead_cwd: PathBuf,
+) -> Result<(PathBuf, String), String> {
+    let default_project = super::caller::project_of(core, request);
+    let Some(raw) = text_param(&request.params, "project", MAX_REPO_BYTES)?.map(str::trim) else {
+        return Ok((lead_cwd, default_project));
+    };
+    if raw.is_empty() {
+        return Ok((lead_cwd, default_project));
+    }
+    let resolved_raw =
+        sikemux_process::files::real_path(Path::new(raw)).unwrap_or_else(|_| PathBuf::from(raw));
+    if let Some(space) = core.workspaces().space_of_chief(lead_id) {
+        let roots = core.preferences().get().project_roots;
+        let members = core.workspaces().projects_in_space(&space.id, &roots);
+        if let Some(exact) = members.iter().find(|project| {
+            project.id == raw
+                || project.path == Path::new(raw)
+                || project.path == resolved_raw
+                || project.path.to_string_lossy() == raw
+        }) {
+            return Ok((
+                exact.path.clone(),
+                exact.path.to_string_lossy().into_owned(),
+            ));
+        }
+        let by_name: Vec<_> = members
+            .iter()
+            .filter(|project| project.name.eq_ignore_ascii_case(raw))
+            .collect();
+        return match by_name.as_slice() {
+            [only] => Ok((only.path.clone(), only.path.to_string_lossy().into_owned())),
+            [] => Err(format!(
+                "Project \"{raw}\" is not in the {} space; Space @Chief can only spawn workers in projects belonging to its space.",
+                space.name
+            )),
+            many => {
+                let paths: Vec<String> = many
+                    .iter()
+                    .map(|p| p.path.to_string_lossy().into_owned())
+                    .collect();
+                Err(format!(
+                    "More than one project in {} is named \"{raw}\": {}. Pass its path or project id.",
+                    space.name,
+                    paths.join(", ")
+                ))
+            }
+        };
+    }
+    let own = core.workspaces().projects().into_iter().find(|project| {
+        project.path.to_string_lossy() == default_project
+            && (project.id == raw
+                || project.path == Path::new(raw)
+                || project.path == resolved_raw
+                || project.name.eq_ignore_ascii_case(raw))
+    });
+    match own {
+        Some(project) => Ok((
+            project.path.clone(),
+            project.path.to_string_lossy().into_owned(),
+        )),
+        None => {
+            Err("Only a Space @Chief can pass project to spawn a worker in another project.".into())
+        }
+    }
+}
+
 /// Moves a new worker off the account it took from its lead when smart accounts would place it
 /// elsewhere, or when that account is unpaid, signed out, kept from the project or full.
 fn place_worker(
@@ -709,6 +783,7 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
         && text_param(&request.params, "mode", 32)? != Some("terminal")
         && text_param(&request.params, "provider", 64)?.is_none()
         && text_param(&request.params, "repo", MAX_REPO_BYTES)?.is_none()
+        && text_param(&request.params, "project", MAX_REPO_BYTES)?.is_none()
         && super::hosts::place::should_auto_burst(core);
     if let Some(host) = explicit_host.or(auto_burst.then_some("auto")) {
         if explicit_host.is_some()
@@ -891,8 +966,8 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
                 explicit_provider.clone(),
             );
             let resolved = blocking(move || {
-                let (lead, cwd) = lead_of(&core, &lead_id, &request.project)?;
-                let project = super::caller::project_of(&core, &request);
+                let (lead, lead_cwd) = lead_of(&core, &lead_id, &request.project)?;
+                let (cwd, project) = target_project_cwd(&core, &lead_id, &request, lead_cwd)?;
                 super::role_routing::resolve(
                     &core,
                     super::role_routing::RoleRequest {

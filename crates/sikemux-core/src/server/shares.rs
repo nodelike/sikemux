@@ -154,6 +154,7 @@ pub(crate) fn project_identities(core: &Core, path: &Path) -> Option<ProjectIden
     if let Some(known) = (core.workspaces().projects().into_iter())
         .find(|known| known.path == path)
         .and_then(|known| known.identity)
+        .filter(|id| !sikemux_view::workspace::is_workspace_identity(id))
     {
         return Some(ProjectIdentities::Single(known));
     }
@@ -236,6 +237,7 @@ fn cached_identities(core: &Core, path: &Path) -> Option<ProjectIdentities> {
     (core.workspaces().projects().into_iter())
         .find(|known| known.path == path)
         .and_then(|known| known.identity)
+        .filter(|id| !sikemux_view::workspace::is_workspace_identity(id))
         .map(ProjectIdentities::Single)
 }
 

@@ -145,6 +145,8 @@ fn from_app(saved: &mut Saved, app: &Value, earlier: &Earlier) {
                 icon: text(space, "icon").unwrap_or_default(),
                 browser_profile: text(space, "browserProfile"),
                 org_id: text(space, "orgId"),
+                chief: None,
+                overlap_spaces: Vec::new(),
             })
         })
         .collect();
@@ -200,6 +202,7 @@ fn from_app(saved: &mut Saved, app: &Value, earlier: &Earlier) {
                 cloning: None,
                 shared: None,
                 browser_profile: None,
+                space_home: false,
             })
         })
         .filter(|project| project.path.is_absolute())

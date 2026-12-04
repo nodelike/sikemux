@@ -13,6 +13,8 @@ crate::calls! {
     "goalReports" GoalReports (crate::board::GoalReportsParams) -> Vec<sikemux_view::slice::GoalReport>;
     "chatGoalUndo" ChatGoalUndo (crate::board::ChatGoalParams) -> ();
     "openChief" OpenChief (crate::chief::OpenChiefParams) -> crate::chief::OpenedChief;
+    "openSpaceChief" OpenSpaceChief (crate::chief::OpenSpaceChiefParams) -> crate::chief::OpenedSpaceChief;
+    "ensureSpaceHome" EnsureSpaceHome (crate::chief::OpenSpaceChiefParams) -> crate::chief::SpaceHome;
     "takeOverChief" TakeOverChief (crate::chief::OpenChiefParams) -> crate::chief::OpenedChief;
     "runCustomCommand" RunCustomCommand (crate::custom_command::RunCustomParams) -> crate::custom_command::CommandRan;
     "hostDiagnosis" HostDiagnosis (crate::diagnosis::DiagnosisParams) -> sikemux_view::host_stats::HostDiagnosis;

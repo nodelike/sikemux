@@ -214,6 +214,8 @@ calls! { core, client, method, params;
     "resumeSession" = ResumeSession: Full, counted => super::launching::resume_session(&core, params).await?,
     "reopenAgent" = ReopenAgent: Full, counted => super::launching::person_reopens(&core, params.agent_id).await?,
     "openChief" = OpenChief: Full, counted => super::chief::open(&core, params).await?,
+    "openSpaceChief" = OpenSpaceChief: Full, counted => super::chief::open_space(&core, params).await?,
+    "ensureSpaceHome" = EnsureSpaceHome: Full, counted => super::chief::ensure_space_home(&core, params)?,
     "takeOverChief" = TakeOverChief: Full, counted => super::hosts::rehome::take_over_here(&core, params).await?,
     "handOff" = HandOff: Full, counted => super::chat::handoff::hand_off(&core, params).await?,
     "dropHandoff" = DropHandoff: Full => super::chat::handoff::drop_handoff(&core, params)?,
@@ -276,9 +278,19 @@ calls! { core, client, method, params;
     "newProject" = NewProject: Owner, counted => super::new_project::create(&core, params).await?,
     "cloneProject" = CloneProject: Owner, counted => super::new_project::clone(&core, params).await?,
     "removeProject" = RemoveProject: Owner => workspace::remove_project(&core, params)?,
-    "updateProject" = UpdateProject: Owner => workspace::update_project(&core, params)?,
+    "updateProject" = UpdateProject: Owner => {
+        let space_changed = params.patch.contains_key("space");
+        let updated = workspace::update_project(&core, params)?;
+        if space_changed {
+            super::memory::rekey(&core, &[]);
+        }
+        updated
+    },
     "moveProject" = MoveProject: Owner => workspace::move_project(&core, params)?,
-    "setSpaces" = SetSpaces: Owner, counted => workspace::set_spaces(&core, params)?,
+    "setSpaces" = SetSpaces: Owner, counted => {
+        workspace::set_spaces(&core, params)?;
+        super::memory::rekey(&core, &[]);
+    },
     "setPinnedChats" = SetPinnedChats: Owner => workspace::set_pinned_chats(&core, params)?,
     "pinChat" = PinChat: Owner, counted => workspace::pin_chat(&core, params)?,
     "snoozeAgents" = SnoozeAgents: Full, counted => super::settling::snooze(&core, params)?,

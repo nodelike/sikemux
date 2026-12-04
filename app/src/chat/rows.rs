@@ -1264,6 +1264,12 @@ fn kept_rule(notice: &AgentNotice, looks: &Drawn) -> AnyElement {
         (false, None, sikemux_view::memory::Store::Personal, false, _) => {
             t!("Kept for all projects").to_owned()
         }
+        (false, None, sikemux_view::memory::Store::Space, true, _) => {
+            t!("Kept privately for this space").to_owned()
+        }
+        (false, None, sikemux_view::memory::Store::Space, false, _) => {
+            t!("Kept for this space").to_owned()
+        }
         (false, None, _, true, _) => t!("Kept privately for {project}", project = project),
         (false, None, _, false, _) => t!("Kept for {project}", project = project),
     };

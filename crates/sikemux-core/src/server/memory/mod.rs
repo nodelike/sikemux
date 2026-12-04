@@ -74,12 +74,18 @@ pub(crate) use waiting::{answered as waiting_answered, pending_org_approvals};
 const FOLDER: &str = "memory";
 const MAX_STORES: usize = 256;
 const PERSONAL: &str = "personal";
+const SPACE_PREFIX: &str = "space:";
 const MAX_ENTRIES: usize = 200;
 const MAX_TEXT_CHARS: usize = 1000;
 const MAX_ABOUT: usize = 12;
 const MAX_ABOUT_CHARS: usize = 200;
 const MAX_CHECK_CHARS: usize = 1000;
 const NOT_SHARED: &str = "This project is not shared with an org";
+const NOT_IN_SPACE: &str = "This project is not in a Space; assign it to a Space first or use scope \"project\" or \"personal\"";
+
+pub(super) fn space_key(space_id: &str) -> String {
+    format!("{SPACE_PREFIX}{space_id}")
+}
 const MAX_CHANGES: usize = 128;
 const MAX_DELTA_LINES: usize = 12;
 const MAX_DELTA_CHARS: usize = 1_400;
@@ -273,6 +279,16 @@ struct State {
     held: BTreeMap<String, Held>,
     /// Each project folder's store key, as [`rekey`] last found them.
     keys: HashMap<String, String>,
+    /// Each project folder's effective Space id (including inherited spaces and Space homes).
+    spaces: HashMap<String, String>,
+    /// Display names of spaces by space id.
+    space_names: HashMap<String, String>,
+    /// Org bindings of spaces by space id.
+    space_orgs: HashMap<String, Option<String>>,
+    /// Allowed read-only non-org overlap space ids per space id.
+    space_overlaps: HashMap<String, Vec<String>>,
+    /// Project folders that are core-managed Space entourage homes.
+    space_homes: HashSet<String>,
     files: HashMap<String, Arc<Kept>>,
     /// Knowledge being tested now.
     checking: HashSet<u64>,
@@ -316,9 +332,34 @@ impl State {
         (self.keys.get(project).cloned()).unwrap_or_else(|| project.to_owned())
     }
 
+    fn space_id_of(&self, project: &str) -> Option<&str> {
+        self.spaces.get(project).map(String::as_str)
+    }
+
+    fn space_key_of(&self, project: &str) -> Option<String> {
+        self.space_id_of(project).map(space_key)
+    }
+
+    fn space_name_of(&self, project: &str) -> Option<&str> {
+        let id = self.space_id_of(project)?;
+        self.space_names.get(id).map(String::as_str)
+    }
+
+    fn is_space_home(&self, project: &str) -> bool {
+        self.space_homes.contains(project)
+    }
+
     fn key_for(&self, project: &str, store: Store) -> String {
         match store {
-            Store::Project => self.key_of(project),
+            Store::Project => {
+                if self.is_space_home(project) {
+                    self.space_key_of(project)
+                        .unwrap_or_else(|| self.key_of(project))
+                } else {
+                    self.key_of(project)
+                }
+            }
+            Store::Space => self.space_key_of(project).unwrap_or_default(),
             Store::Personal => PERSONAL.to_owned(),
             Store::Org => self.org_key(project).unwrap_or_default(),
         }
@@ -389,17 +430,26 @@ impl State {
             .ok_or_else(|| format!("'{target}' is not a shared child repository in this project"))
     }
 
-    /// The stores whose entries apply to `project`: its own, its org's (one per shared child repo
-    /// on polyrepo folders), then the person's.
+    /// The stores whose entries apply to `project`: its own (unless it is a Space home), its
+    /// Space entourage store, its org's (one per shared child repo on polyrepo folders), then
+    /// the person's.
     fn applying<'a>(&'a self, project: &str) -> impl Iterator<Item = &'a Held> + 'a {
-        let own = self.held.get(&self.key_of(project));
-        let orgs: Vec<&'a Held> = self
-            .org_shared(project)
-            .iter()
-            .filter_map(|shared| self.held.get(&shared.key()))
-            .collect();
+        let own = (!self.is_space_home(project))
+            .then(|| self.held.get(&self.key_of(project)))
+            .flatten();
+        let space = self
+            .space_key_of(project)
+            .and_then(|key| self.held.get(&key));
+        let orgs: Vec<&'a Held> = if self.is_space_home(project) {
+            Vec::new()
+        } else {
+            self.org_shared(project)
+                .iter()
+                .filter_map(|shared| self.held.get(&shared.key()))
+                .collect()
+        };
         let personal = self.held.get(PERSONAL);
-        own.into_iter().chain(orgs).chain(personal)
+        own.into_iter().chain(space).chain(orgs).chain(personal)
     }
 
     /// The project's own store.
@@ -428,6 +478,16 @@ impl State {
     fn folder_of_store(&self, held: &Held) -> Option<PathBuf> {
         match held.store {
             Store::Personal => std::env::var_os("HOME").map(PathBuf::from),
+            Store::Space => held
+                .key
+                .strip_prefix(SPACE_PREFIX)
+                .and_then(|space_id| {
+                    self.spaces
+                        .iter()
+                        .find(|(_, sid)| sid.as_str() == space_id)
+                        .map(|(folder, _)| PathBuf::from(folder))
+                })
+                .or_else(|| std::env::var_os("HOME").map(PathBuf::from)),
             Store::Project => self.folder_of(&held.key).map(PathBuf::from),
             Store::Org => {
                 let mut child_path = None;
@@ -456,9 +516,14 @@ impl State {
         }
     }
 
-    /// Whether the store is the person's own, or a project's or its org's open on this host.
+    /// Whether the store is the person's own, an active space's, or a project's or its org's open on this host.
     fn in_use(&self, held: &Held) -> bool {
         held.store == Store::Personal
+            || (held.store == Store::Space
+                && held
+                    .key
+                    .strip_prefix(SPACE_PREFIX)
+                    .is_some_and(|id| self.space_names.contains_key(id)))
             || self.keys.values().any(|key| *key == held.key)
             || self
                 .shared
@@ -576,6 +641,7 @@ impl Memory {
         let held = held.get_mut(key)?;
         match held.store {
             Store::Project => drop(saved.insert(key.to_owned())),
+            Store::Space => {}
             Store::Org => {
                 if let Some(shared) = shared
                     .values()
@@ -640,15 +706,53 @@ fn keyed_by_store(mut value: Value) -> Value {
 /// Keys each project's store by what the project is known by now, moving a store kept by its
 /// folder, or by what it was known by before, to that key.
 pub(crate) fn rekey(core: &Core, renamed: &[(String, String)]) {
-    let keys: HashMap<String, String> = (core.workspaces().projects().into_iter())
-        .map(|project| {
-            let folder = project.path.to_string_lossy().into_owned();
-            let key = project.identity.unwrap_or_else(|| folder.clone());
-            (folder, key)
+    let roots = core.preferences().get().project_roots;
+    let mut projects = core.workspaces().projects();
+    core.workspaces().reaches.follow(&mut projects, &roots);
+    let mut keys = HashMap::new();
+    let mut project_spaces = HashMap::new();
+    let mut space_homes = HashSet::new();
+    for project in projects {
+        let folder = project.path.to_string_lossy().into_owned();
+        let key = project.identity.unwrap_or_else(|| folder.clone());
+        keys.insert(folder.clone(), key);
+        if let Some(space_id) = project.space {
+            project_spaces.insert(folder.clone(), space_id);
+        }
+        if project.space_home {
+            space_homes.insert(folder);
+        }
+    }
+    let all_spaces = core.workspaces().spaces();
+    let space_names: HashMap<String, String> = all_spaces
+        .iter()
+        .map(|s| (s.id.clone(), s.name.clone()))
+        .collect();
+    let space_orgs: HashMap<String, Option<String>> = all_spaces
+        .iter()
+        .map(|s| (s.id.clone(), s.org_id.clone()))
+        .collect();
+    let space_overlaps: HashMap<String, Vec<String>> = all_spaces
+        .iter()
+        .map(|s| {
+            let allowed = s
+                .overlap_spaces
+                .iter()
+                .filter(|other| {
+                    **other != s.id && space_orgs.get(other.as_str()).is_some_and(Option::is_none)
+                })
+                .cloned()
+                .collect();
+            (s.id.clone(), allowed)
         })
         .collect();
     let memory = core.memory();
     let mut state = memory.state.locked();
+    state.spaces = project_spaces;
+    state.space_names = space_names;
+    state.space_orgs = space_orgs;
+    state.space_overlaps = space_overlaps;
+    state.space_homes = space_homes;
     let renames: Vec<(String, String)> = (keys.iter())
         .filter(|(folder, key)| folder != key)
         .map(|(folder, key)| (folder.clone(), key.clone()))
@@ -749,17 +853,19 @@ pub(crate) fn delta_since(core: &Core, project: &str, since_rev: u64) -> (u64, O
     if since_rev == 0 || since_rev >= now {
         return (now, None);
     }
-    let key = core.memory().state.locked().key_of(project);
+    let (key, space_key_val) = {
+        let state = core.memory().state.locked();
+        (state.key_of(project), state.space_key_of(project))
+    };
     let lines: Vec<String> = {
         let changes = core.memory().changes.locked();
         changes
             .iter()
             .filter(|change| {
                 change.rev > since_rev
-                    && change
-                        .project
-                        .as_deref()
-                        .is_none_or(|owner| owner == key || owner == project)
+                    && change.project.as_deref().is_none_or(|owner| {
+                        owner == key || owner == project || space_key_val.as_deref() == Some(owner)
+                    })
             })
             .map(|change| format!("- {}", change.line))
             .collect()
@@ -1023,12 +1129,12 @@ fn holding_or_personal<'a>(state: &'a mut State, key: &str, store: Store) -> &'a
 /// reaches it only by the person's move.
 fn add(core: &Core, project: &str, new: NewMemory, learned: Learned) -> Result<u64, String> {
     let learned = moving::named(core, learned);
-    let (text, store) = match &new {
+    let (text, raw_store) = match &new {
         NewMemory::Rule { text, store, .. } | NewMemory::Knowledge { text, store, .. } => {
             (to_keep(text, "text", MAX_TEXT_CHARS)?, *store)
         }
     };
-    if store == Store::Org {
+    if raw_store == Store::Org {
         return Err(
             "A new rule can't go straight to the org's rules: add it to the project, \
             then move it there"
@@ -1036,9 +1142,47 @@ fn add(core: &Core, project: &str, new: NewMemory, learned: Learned) -> Result<u
         );
     }
     let mut state = core.memory().state.locked();
+    let store = if raw_store == Store::Project && state.is_space_home(project) {
+        Store::Space
+    } else {
+        raw_store
+    };
+    if let Some(agent_id) = learned.agent.as_deref() {
+        let caller_space = state.space_id_of(project).map(str::to_owned);
+        let caller_org = caller_space
+            .as_deref()
+            .and_then(|sid| state.space_orgs.get(sid).cloned().flatten())
+            .or_else(|| state.org_shared(project).first().map(|s| s.org.clone()));
+        let target = match store {
+            Store::Personal => crate::server::space::taint::WriteTarget::Personal,
+            Store::Space => {
+                let sid = caller_space.as_deref().unwrap_or("");
+                let org = state.space_orgs.get(sid).and_then(|o| o.as_deref());
+                crate::server::space::taint::WriteTarget::Space {
+                    space_id: sid,
+                    org_id: org,
+                }
+            }
+            Store::Project => crate::server::space::taint::WriteTarget::Project {
+                org_id: caller_org.as_deref(),
+            },
+            Store::Org => crate::server::space::taint::WriteTarget::Org {
+                org_id: caller_org.as_deref().unwrap_or(""),
+            },
+        };
+        core.space().taint().check_space_boundary_write(
+            Some(agent_id),
+            caller_space.as_deref(),
+            caller_org.as_deref(),
+            target,
+        )?;
+    }
     let key = state.key_for(project, store);
     if key.is_empty() {
-        return Err(NOT_SHARED.into());
+        return Err(match store {
+            Store::Space => NOT_IN_SPACE.into(),
+            _ => NOT_SHARED.into(),
+        });
     }
     let held = holding(&mut state, &key, store)?;
     if held.len() >= MAX_ENTRIES {
@@ -1775,12 +1919,21 @@ pub(crate) fn for_playbook(core: &Core, project: &str, peer: &Peer) -> (Vec<Entr
         .filter_map(|shared| shared.child_rel.clone())
         .collect();
     let (mut rules, mut notes) = (Vec::new(), Vec::new());
+    let space_display = state.space_name_of(project).map(str::to_owned);
     for held in state.applying(project) {
         let shared = state
             .org_shared_for_key(project, &held.key)
             .or(first_shared);
         let repo = (held.store == Store::Org)
             .then(|| shared.and_then(|shared| shared.child_name.clone()))
+            .flatten();
+        let entry_space = (held.store == Store::Space)
+            .then(|| {
+                held.key
+                    .strip_prefix(SPACE_PREFIX)
+                    .and_then(|id| state.space_names.get(id).cloned())
+                    .or_else(|| space_display.clone())
+            })
             .flatten();
         let entry_targets = if held.store == Store::Project {
             org_targets.clone()
@@ -1810,10 +1963,14 @@ pub(crate) fn for_playbook(core: &Core, project: &str, peer: &Peer) -> (Vec<Entr
                 .flatten()
         };
         let org_of = |id: u64| {
-            (org.clone())
-                .filter(|_| held.store != Store::Personal || held.refused.contains_key(&id))
+            (org.clone()).filter(|_| {
+                !matches!(held.store, Store::Personal | Store::Space)
+                    || held.refused.contains_key(&id)
+            })
         };
-        let org = org.clone().filter(|_| held.store != Store::Personal);
+        let org = org
+            .clone()
+            .filter(|_| !matches!(held.store, Store::Personal | Store::Space));
         let local = held.store == Store::Project && org.is_some();
         let asks = local && shared.is_some_and(|shared| !shared.writes);
         let refused = |id: u64, sensitive: bool, text: &str| {
@@ -1864,6 +2021,7 @@ pub(crate) fn for_playbook(core: &Core, project: &str, peer: &Peer) -> (Vec<Entr
                 shut: local && shut.is_some(),
                 repo: repo.clone(),
                 org_targets: entry_targets.clone(),
+                space: entry_space.clone(),
             };
             match rule.learned.agent {
                 None => rules.push(kept),
@@ -1900,6 +2058,7 @@ pub(crate) fn for_playbook(core: &Core, project: &str, peer: &Peer) -> (Vec<Entr
                 shut: local && shut.is_some(),
                 repo: repo.clone(),
                 org_targets: entry_targets.clone(),
+                space: entry_space.clone(),
             };
             match known.learned.agent {
                 None => rules.push(kept),
@@ -1952,7 +2111,7 @@ pub(crate) fn stale(core: &Core) -> Vec<StaleKnowledge> {
                 }
             };
             let project = match held.store {
-                Store::Project | Store::Org => match state.folder_of_store(held) {
+                Store::Project | Store::Org | Store::Space => match state.folder_of_store(held) {
                     Some(folder) => Some(folder),
                     None => continue,
                 },
@@ -1979,6 +2138,7 @@ fn params<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, String> {
 enum ToolScope {
     #[default]
     Project,
+    Space,
     Personal,
 }
 
@@ -1986,6 +2146,7 @@ impl ToolScope {
     fn store(self) -> Store {
         match self {
             ToolScope::Project => Store::Project,
+            ToolScope::Space => Store::Space,
             ToolScope::Personal => Store::Personal,
         }
     }
@@ -2386,7 +2547,7 @@ pub(super) fn say_kept(
     let Some(start) = chat.feed.start() else {
         return true;
     };
-    let (org, waiting) = if store == Store::Personal {
+    let (org, waiting) = if matches!(store, Store::Personal | Store::Space) {
         (None, false)
     } else {
         kept_for_org(core, project, id)
@@ -2497,6 +2658,9 @@ fn renumbered_once(core: &Core, agent: &str, project: &str, id: u64) -> Result<(
             || "the org's rules".to_owned(),
             |shared| shared.name.clone(),
         ),
+        Store::Space => state
+            .space_name_of(project)
+            .map_or_else(|| "this space".to_owned(), |name| format!("{name} space")),
         Store::Project => "this project".to_owned(),
         Store::Personal => "your own rules".to_owned(),
     };
@@ -2566,9 +2730,9 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
         .get("scope")
         .and_then(Value::as_str)
         .unwrap_or("all");
-    if !matches!(scope, "all" | "project" | "personal" | "org") {
+    if !matches!(scope, "all" | "project" | "space" | "personal" | "org") {
         return Err(format!(
-            "scope must be one of all, project, personal, org (got {scope})"
+            "scope must be one of all, project, space, personal, org (got {scope})"
         ));
     }
     let pinned_only = request
@@ -2613,6 +2777,7 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
     };
     let matches_scope = |store: Store| match scope {
         "project" => store == Store::Project,
+        "space" => store == Store::Space,
         "personal" => store == Store::Personal,
         "org" => store == Store::Org,
         _ => true,
@@ -2637,9 +2802,36 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
             }
             let scope_name = match held.store {
                 Store::Project => "project",
+                Store::Space => "space",
                 Store::Personal => "personal",
                 Store::Org => "org",
             };
+            if held.store == Store::Org && (!held.rules.is_empty() || !held.knowledge.is_empty()) {
+                if let Some(shared) = state.org_shared_for_key(&project, &held.key) {
+                    core.space().taint().mark_org(&agent, &shared.org);
+                }
+            }
+            if held.store == Store::Space && (!held.rules.is_empty() || !held.knowledge.is_empty())
+            {
+                if let Some(space_id) = held.key.strip_prefix(SPACE_PREFIX) {
+                    let org_id = state.space_orgs.get(space_id).and_then(|o| o.as_deref());
+                    core.space().taint().mark_space(&agent, space_id, org_id);
+                }
+            }
+            if held.store == Store::Personal {
+                let has_vault_ref = held.rules.iter().any(|r| {
+                    r.superseded_by.is_none() && (r.sensitive || r.text.contains("vault:vlt_"))
+                }) || held.knowledge.iter().any(|k| {
+                    k.superseded_by.is_none()
+                        && k.stale.is_none()
+                        && (k.sensitive || k.text.contains("vault:vlt_"))
+                });
+                if has_vault_ref {
+                    core.space()
+                        .taint()
+                        .mark_personal_vault(&agent, "memory:personal/vault");
+                }
+            }
             if want_rules {
                 for rule in &held.rules {
                     if !include_superseded && rule.superseded_by.is_some() {

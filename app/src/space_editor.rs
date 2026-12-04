@@ -442,6 +442,8 @@ impl Workbench {
                     icon: "folder".into(),
                     browser_profile: None,
                     org_id: None,
+                    chief: None,
+                    overlap_spaces: Vec::new(),
                 });
                 crate::core::Target::here(&bench.asks)
                     .call_typed::<call::SetSpaces>(SpacesParams { spaces });
@@ -520,6 +522,63 @@ impl Workbench {
                 org = org
             ),
             None => t!("Cleared org for {space}", space = space_name),
+        };
+        self.notify(crate::toast::success(note), cx);
+    }
+
+    /// Toggles read-only context overlap from `source_id` (a non-org space) into `id`.
+    pub fn toggle_space_overlap(&mut self, id: &str, source_id: &str, cx: &mut Context<Self>) {
+        let (space_name, source_name, added) = {
+            let spaces = self
+                .this_view()
+                .map_or(&[][..], |view| view.workspace.spaces.as_slice());
+            let target = spaces.iter().find(|s| s.id == id);
+            let source = spaces.iter().find(|s| s.id == source_id);
+            let (Some(target), Some(source)) = (target, source) else {
+                return;
+            };
+            if source.org_id.is_some() {
+                self.notify(
+                    crate::toast::error(t!("Org-bound spaces cannot be shared via overlap.")),
+                    cx,
+                );
+                return;
+            }
+            let will_add = !target
+                .overlap_spaces
+                .iter()
+                .any(|existing| existing == source_id);
+            (target.name.clone(), source.name.clone(), will_add)
+        };
+        self.edit_spaces(|spaces| {
+            if let Some(space) = spaces.iter_mut().find(|space| space.id == id) {
+                if added {
+                    if !space
+                        .overlap_spaces
+                        .iter()
+                        .any(|existing| existing == source_id)
+                    {
+                        space.overlap_spaces.push(source_id.to_owned());
+                    }
+                } else {
+                    space
+                        .overlap_spaces
+                        .retain(|existing| existing != source_id);
+                }
+            }
+        });
+        let note = if added {
+            t!(
+                "{space} now reads {source} context (read-only)",
+                space = space_name,
+                source = source_name
+            )
+        } else {
+            t!(
+                "Removed {source} overlap from {space}",
+                source = source_name,
+                space = space_name
+            )
         };
         self.notify(crate::toast::success(note), cx);
     }

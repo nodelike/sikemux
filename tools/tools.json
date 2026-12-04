@@ -1952,6 +1952,12 @@
           "minLength": 1,
           "maxLength": 4096
         },
+        "project": {
+          "description": "Target project inside this Space (Space @Chief only)",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
         "resume": {
           "description": "sessionId, or a closed linked-host worker",
           "type": "string",
@@ -2516,6 +2522,7 @@
           "type": "string",
           "enum": [
             "project",
+            "space",
             "personal"
           ]
         },
@@ -2632,7 +2639,7 @@
         },
         "scope": {
           "type": "string",
-          "enum": ["all", "project", "personal", "org"]
+          "enum": ["all", "project", "space", "personal", "org"]
         },
         "pinned": {
           "type": "boolean"
@@ -2869,7 +2876,12 @@
         },
         "scope": {
           "type": "string",
-          "enum": ["personal", "project", "org"]
+          "enum": ["personal", "space", "project", "org"]
+        },
+        "spaceId": {
+          "description": "Space id or name (defaults to caller's Space; read-only for opt-in overlap)",
+          "type": "string",
+          "maxLength": 128
         },
         "orgId": {
           "description": "Org id (defaults to shared org)",

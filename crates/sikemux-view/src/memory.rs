@@ -219,14 +219,14 @@ pub enum Stays {
     LinkedAway,
 }
 
-/// Whose rules and knowledge these are: the project's, which every agent on its repository reads
-/// wherever it is open, the person's own, which follow them to every project, or those of the org
-/// the project is shared with, which its members' agents read too.
+/// Whose rules and knowledge these are: the project's, its space's entourage tier, the
+/// person's own (all projects), or those of the org the project is shared with.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Store {
     #[default]
     Project,
+    Space,
     Personal,
     Org,
 }
@@ -236,11 +236,11 @@ impl Store {
         *self == Store::Project
     }
 
-    /// The store an entry of this one moves to.
+    /// The store an entry of this one moves to by default.
     pub fn other(self) -> Store {
         match self {
             Store::Project => Store::Personal,
-            Store::Personal | Store::Org => Store::Project,
+            Store::Space | Store::Personal | Store::Org => Store::Project,
         }
     }
 }

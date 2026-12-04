@@ -512,17 +512,37 @@ fn set_identities(
     discovered: Vec<(PathBuf, Option<crate::git::remote::ProjectIdentities>)>,
 ) {
     use crate::git::remote::ProjectIdentities;
+    let existing_projects = core.workspaces().projects();
     let identities: Vec<(PathBuf, Option<String>)> = discovered
         .iter()
         .map(|(path, found)| {
+            let existing = existing_projects
+                .iter()
+                .find(|project| &project.path == path);
+            if let Some(project) = existing.filter(|project| project.space_home) {
+                let id = project
+                    .space
+                    .as_deref()
+                    .map(sikemux_view::workspace::space_home_identity)
+                    .or_else(|| project.identity.clone());
+                return (path.clone(), id);
+            }
             let single = match found {
                 Some(ProjectIdentities::Single(id)) => Some(id.clone()),
-                _ => None,
+                _ => existing
+                    .and_then(|project| project.identity.as_deref())
+                    .filter(|id| sikemux_view::workspace::is_workspace_identity(id))
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        Some(sikemux_view::workspace::new_workspace_identity(
+                            &uuid::Uuid::new_v4().to_string(),
+                        ))
+                    }),
             };
             (path.clone(), single)
         })
         .collect();
-    let renamed: Vec<(String, String)> = (core.workspaces().projects().into_iter())
+    let renamed: Vec<(String, String)> = (existing_projects.into_iter())
         .filter_map(|project| {
             let old = project.identity?;
             let (_, new) = identities.iter().find(|(path, _)| *path == project.path)?;
@@ -531,7 +551,14 @@ fn set_identities(
         })
         .collect();
     let (child_renamed, polyrepo_changed) = super::shares::set_identities(core, &discovered);
-    let mut all_renamed = renamed.clone();
+    let mut all_renamed: Vec<(String, String)> = renamed
+        .iter()
+        .filter(|(old, new)| {
+            !sikemux_view::workspace::is_workspace_identity(old)
+                && !sikemux_view::workspace::is_workspace_identity(new)
+        })
+        .cloned()
+        .collect();
     for pair in child_renamed {
         if !all_renamed.contains(&pair) {
             all_renamed.push(pair);

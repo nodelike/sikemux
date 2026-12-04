@@ -23,6 +23,11 @@ const AFTER_COMPACT_HEADING: &str = "Project rules after compaction";
 const AFTER_COMPACT_NOTE: &str = "Follow these; memory_list has knowledge and decisions.";
 const NOTE: &str = "Follow these. Fix a wrong one with memory_update (goal: true for a goal's rule) or decide for a decision; memory_list has full notes and decision rationales.";
 const MAX_PERSONAL_FACTS: usize = 8;
+const MAX_SPACE_RULES: usize = 12;
+const MAX_SPACE_FACTS: usize = 8;
+const MAX_SPACE_CHARS: usize = 1_400;
+const MAX_OVERLAP_FACTS: usize = 4;
+const MAX_OVERLAP_CHARS: usize = 600;
 const MAX_KNOWLEDGE: usize = 12;
 const MAX_FTS_KNOWLEDGE: usize = 4;
 const MAX_AGENT_NOTES: usize = 42;
@@ -162,6 +167,193 @@ fn collect_personal(state: &State, fresh_since: Option<u64>, include_vault: bool
     block
 }
 
+struct SpaceBlock {
+    name: String,
+    lines: Vec<String>,
+    agent_notes: Vec<String>,
+    testing: Vec<u64>,
+    dropped_non_pinned: usize,
+}
+
+/// Compact entourage rules and facts for the Space this project belongs to.
+fn collect_space(
+    state: &State,
+    project: &str,
+    fresh_since: Option<u64>,
+    include_vault: bool,
+) -> Option<SpaceBlock> {
+    let space_id = state.space_id_of(project)?;
+    let name = state
+        .space_names
+        .get(space_id)
+        .cloned()
+        .unwrap_or_else(|| space_id.to_owned());
+    let held = state.held.get(&super::space_key(space_id))?;
+    let mut lines = Vec::new();
+    let mut agent_notes = Vec::new();
+    let mut testing = Vec::new();
+    let mut dropped_non_pinned = 0usize;
+    let mut used_chars = 0usize;
+    let mut non_pinned_rules = 0usize;
+
+    let ordered_rules = held
+        .rules
+        .iter()
+        .filter(|rule| rule.pinned)
+        .chain(held.rules.iter().filter(|rule| !rule.pinned));
+    for rule in ordered_rules {
+        if rule.superseded_by.is_some()
+            || (rule.learned.agent.is_some() && !rule.pinned && rule.stale.is_some())
+            || (!include_vault && is_personal_vault_card(&rule.text))
+        {
+            continue;
+        }
+        if rule.learned.agent.is_some() && !rule.pinned {
+            if agent_notes.len() < MAX_AGENT_NOTES {
+                agent_notes.push(agent_note(rule.id, &rule.text, &rule.learned));
+            } else {
+                dropped_non_pinned += 1;
+            }
+            continue;
+        }
+        let formatted = format_binding_rule(rule.id, &rule.text, rule.pinned, &rule.learned, None);
+        if !rule.pinned {
+            let add = formatted.chars().count() + usize::from(!lines.is_empty());
+            if non_pinned_rules >= MAX_SPACE_RULES
+                || (!lines.is_empty() && used_chars + add > MAX_SPACE_CHARS)
+            {
+                dropped_non_pinned += 1;
+                continue;
+            }
+            non_pinned_rules += 1;
+            used_chars += add;
+        } else {
+            used_chars += formatted.chars().count() + usize::from(!lines.is_empty());
+        }
+        lines.push(formatted);
+    }
+
+    let ordered_facts =
+        held.knowledge
+            .iter()
+            .filter(|known| known.pinned)
+            .chain(held.knowledge.iter().filter(|known| {
+                !known.pinned && known.learned.agent.is_none() && known.about.is_empty()
+            }));
+    let mut non_pinned_facts = 0usize;
+    for known in ordered_facts {
+        if known.superseded_by.is_some()
+            || known.stale.is_some()
+            || (!include_vault && is_personal_vault_card(&known.text))
+        {
+            continue;
+        }
+        let pin = if known.pinned { " [pinned]" } else { "" };
+        let formatted = format!(
+            "- #{}{pin} {}",
+            known.id,
+            crate::text::one_line(&known.text)
+        );
+        if !known.pinned {
+            let add = formatted.chars().count() + usize::from(!lines.is_empty());
+            if non_pinned_facts >= MAX_SPACE_FACTS
+                || (!lines.is_empty() && used_chars + add > MAX_SPACE_CHARS)
+            {
+                dropped_non_pinned += 1;
+                continue;
+            }
+            non_pinned_facts += 1;
+            used_chars += add;
+        } else {
+            used_chars += formatted.chars().count() + usize::from(!lines.is_empty());
+        }
+        lines.push(formatted);
+        if let Some(fresh_since) = fresh_since {
+            let fresh = known
+                .checked
+                .as_ref()
+                .is_some_and(|checked| checked.at >= fresh_since);
+            if known.check.is_some() && !fresh {
+                testing.push(known.id);
+            }
+        }
+    }
+
+    if lines.is_empty() && agent_notes.is_empty() {
+        return None;
+    }
+    Some(SpaceBlock {
+        name,
+        lines,
+        agent_notes,
+        testing,
+        dropped_non_pinned,
+    })
+}
+
+/// Read-only, non-sensitive, non-vault context from opt-in non-org overlap spaces.
+/// Never reads from org-bound spaces so work org rules and secrets never leak into personal.
+fn collect_space_overlaps(state: &State, project: &str) -> Vec<(String, Vec<String>)> {
+    let Some(space_id) = state.space_id_of(project) else {
+        return Vec::new();
+    };
+    let Some(overlaps) = state.space_overlaps.get(space_id) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for other_id in overlaps {
+        if other_id == space_id {
+            continue;
+        }
+        if !state
+            .space_orgs
+            .get(other_id.as_str())
+            .is_some_and(Option::is_none)
+        {
+            continue;
+        }
+        let Some(held) = state.held.get(&super::space_key(other_id)) else {
+            continue;
+        };
+        let mut lines = Vec::new();
+        let mut used_chars = 0usize;
+        for known in held
+            .knowledge
+            .iter()
+            .filter(|k| k.pinned)
+            .chain(held.knowledge.iter().filter(|k| !k.pinned))
+        {
+            if known.superseded_by.is_some()
+                || known.stale.is_some()
+                || known.sensitive
+                || known.learned.agent.is_some()
+                || is_personal_vault_card(&known.text)
+            {
+                continue;
+            }
+            if lines.len() >= MAX_OVERLAP_FACTS {
+                break;
+            }
+            let line = format!("- #{} {}", known.id, crate::text::one_line(&known.text));
+            let add = line.chars().count() + usize::from(!lines.is_empty());
+            if !lines.is_empty() && used_chars + add > MAX_OVERLAP_CHARS {
+                break;
+            }
+            used_chars += add;
+            lines.push(line);
+        }
+        if !lines.is_empty() {
+            let name = state
+                .space_names
+                .get(other_id.as_str())
+                .cloned()
+                .unwrap_or_else(|| other_id.clone());
+            out.push((name, lines));
+        }
+    }
+    out
+}
+
 /// Who wrote an entry, for one an agent wrote.
 fn written_by(learned: &Learned) -> String {
     match (&learned.agent, &learned.name) {
@@ -276,13 +468,18 @@ pub(crate) fn after_compaction(core: &Core, agent_id: &str) -> Option<String> {
     let mut rules = Vec::new();
     let mut notes = Vec::new();
     let mut dropped_items = 0usize;
-    let personal_lines = {
+    let (personal_lines, space_section) = {
         let state = core.memory().state.locked();
         let personal = collect_personal(&state, None, is_chief);
         dropped_items += personal.dropped_non_pinned;
         notes.extend(personal.agent_notes);
+        let space_section = collect_space(&state, &project, None, is_chief).map(|space| {
+            dropped_items += space.dropped_non_pinned;
+            notes.extend(space.agent_notes);
+            (space.name, space.lines)
+        });
         for held in state.applying(&project) {
-            if held.store == Store::Personal {
+            if matches!(held.store, Store::Personal | Store::Space) {
                 continue;
             }
             let repo = (held.store == Store::Org)
@@ -320,7 +517,7 @@ pub(crate) fn after_compaction(core: &Core, agent_id: &str) -> Option<String> {
                 }
             }
         }
-        personal.lines
+        (personal.lines, space_section)
     };
     let mut sections = Vec::new();
     if !personal_lines.is_empty() {
@@ -328,6 +525,15 @@ pub(crate) fn after_compaction(core: &Core, agent_id: &str) -> Option<String> {
             "{PERSONAL_HEADING}:\n{}",
             personal_lines.join("\n")
         ));
+    }
+    if let Some((space_name, space_lines)) = space_section {
+        if !space_lines.is_empty() {
+            sections.push(format!(
+                "Space ({}):\n{}",
+                crate::text::one_line(&space_name),
+                space_lines.join("\n")
+            ));
+        }
     }
     if !rules.is_empty() {
         sections.push(format!("Rules:\n{}", rules.join("\n")));
@@ -641,14 +847,25 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
     let mut general_notes = Vec::new();
     let mut dropped_items = 0usize;
     let include_vault = is_chief || task_mentions_vault(&read);
-    let personal_lines = {
+    let (personal_lines, space_section, overlap_sections) = {
         let state = core.memory().state.locked();
         let personal = collect_personal(&state, Some(fresh_since), include_vault);
         dropped_items += personal.dropped_non_pinned;
         priority_notes.extend(personal.agent_notes);
         testing.extend(personal.testing);
+        let space_section =
+            collect_space(&state, &project, Some(fresh_since), include_vault).map(|space| {
+                dropped_items += space.dropped_non_pinned;
+                priority_notes.extend(space.agent_notes);
+                testing.extend(space.testing);
+                (space.name, space.lines)
+            });
+        let overlap_sections = collect_space_overlaps(&state, &project);
         let included_personal_knowledge = personal.included_knowledge;
         for held in state.applying(&project) {
+            if held.store == Store::Space {
+                continue;
+            }
             let repo = (held.store == Store::Org)
                 .then(|| {
                     state
@@ -743,7 +960,7 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
                 }
             }
         }
-        personal.lines
+        (personal.lines, space_section, overlap_sections)
     };
     want(core, testing);
     let mut sections = Vec::new();
@@ -752,6 +969,24 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
             "{PERSONAL_HEADING}:\n{}",
             personal_lines.join("\n")
         ));
+    }
+    if let Some((space_name, space_lines)) = space_section {
+        if !space_lines.is_empty() {
+            sections.push(format!(
+                "Space ({}):\n{}",
+                crate::text::one_line(&space_name),
+                space_lines.join("\n")
+            ));
+        }
+    }
+    for (other_name, overlap_lines) in overlap_sections {
+        if !overlap_lines.is_empty() {
+            sections.push(format!(
+                "Shared from {} space (read-only):\n{}",
+                crate::text::one_line(&other_name),
+                overlap_lines.join("\n")
+            ));
+        }
     }
     sections.extend(on_board);
     if !rules.is_empty() {

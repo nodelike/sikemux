@@ -27,6 +27,12 @@ pub struct Playbook {
     /// Semantic worker role routing table (project overrides merged over defaults).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub role_routes: Vec<RoleRoute>,
+    /// Name of the Space this project or Space home belongs to, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_name: Option<String>,
+    /// True when this Playbook is opened directly for a Space entourage home.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub space_home: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,6 +146,9 @@ pub struct Entry {
     /// For a polyrepo project entry, the shared child repositories it may be moved to.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub org_targets: Vec<String>,
+    /// Display name of the Space that owns this entry when `store == Store::Space`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

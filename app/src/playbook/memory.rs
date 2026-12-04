@@ -34,6 +34,7 @@ const MEM_ROW: &str = "home-mem-row";
 pub(super) enum MemoryScope {
     #[default]
     Project,
+    Space,
     Yours,
     All,
 }
@@ -47,7 +48,7 @@ pub(super) enum Inspector {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct DraftMemory {
     pub(super) knowledge: bool,
-    pub(super) personal: bool,
+    pub(super) store: Store,
     pub(super) pinned: bool,
     pub(super) sensitive: bool,
 }
@@ -95,10 +96,12 @@ fn entry_matches(entry: &Entry, query: &str) -> bool {
         || (entry.pinned && "pinned".contains(query))
 }
 
-fn scope_matches(entry: &Entry, scope: MemoryScope) -> bool {
+fn scope_matches(entry: &Entry, scope: MemoryScope, space_home: bool) -> bool {
     match scope {
         MemoryScope::All => true,
-        MemoryScope::Project => entry.store != Store::Personal,
+        MemoryScope::Project if space_home => entry.store == Store::Space,
+        MemoryScope::Project => matches!(entry.store, Store::Project | Store::Org),
+        MemoryScope::Space => entry.store == Store::Space,
         MemoryScope::Yours => entry.store == Store::Personal,
     }
 }
@@ -121,12 +124,26 @@ pub(super) fn page(
             .into_any_element()];
     };
 
-    let project_name = crate::ui::path::file_name(std::path::Path::new(folder));
+    let project_name = if playbook.space_home {
+        playbook
+            .space_name
+            .clone()
+            .unwrap_or_else(|| crate::ui::path::file_name(std::path::Path::new(folder)))
+    } else {
+        crate::ui::path::file_name(std::path::Path::new(folder))
+    };
     let entries: Vec<&Entry> = all_entries(playbook).collect();
-    let project_count = entries
-        .iter()
-        .filter(|e| e.store != Store::Personal)
-        .count();
+    let space_home = playbook.space_home;
+    let space_name = playbook.space_name.as_deref();
+    let project_count = if space_home {
+        entries.iter().filter(|e| e.store == Store::Space).count()
+    } else {
+        entries
+            .iter()
+            .filter(|e| matches!(e.store, Store::Project | Store::Org))
+            .count()
+    };
+    let space_count = entries.iter().filter(|e| e.store == Store::Space).count();
     let yours_count = entries
         .iter()
         .filter(|e| e.store == Store::Personal)
@@ -137,7 +154,9 @@ pub(super) fn page(
 
     let bar = toolbar(
         settings,
-        (project_count, yours_count, all_count),
+        (project_count, space_count, yours_count, all_count),
+        space_home,
+        space_name,
         pinned_count,
         stale_count,
         folder,
@@ -146,7 +165,7 @@ pub(super) fn page(
     );
 
     let matches_filters = |entry: &&Entry| {
-        scope_matches(entry, settings.mem_scope)
+        scope_matches(entry, settings.mem_scope, space_home)
             && (!settings.mem_pinned_only || entry.pinned)
             && (!settings.mem_stale_only || entry.stale)
             && entry_matches(entry, query)
@@ -168,9 +187,10 @@ pub(super) fn page(
         .collect();
     knowledge.sort_by_key(|e| std::cmp::Reverse(e.learned.at));
 
-    let has_project_rules = entries
-        .iter()
-        .any(|e| is_rule(e) && e.store != Store::Personal);
+    let has_project_rules = !space_home
+        && entries
+            .iter()
+            .any(|e| is_rule(e) && matches!(e.store, Store::Project | Store::Org));
     let plain = query.is_empty() && !settings.mem_pinned_only && !settings.mem_stale_only;
 
     let mut out = vec![bar];
@@ -319,7 +339,9 @@ pub(super) fn page(
 #[allow(clippy::too_many_arguments)]
 fn toolbar(
     settings: &PlaybookTab,
-    (project_n, yours_n, all_n): (usize, usize, usize),
+    (project_n, space_n, yours_n, all_n): (usize, usize, usize, usize),
+    space_home: bool,
+    space_name: Option<&str>,
     pinned_n: usize,
     stale_n: usize,
     folder: &str,
@@ -327,15 +349,57 @@ fn toolbar(
     cx: &App,
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
-    let active_idx = match settings.mem_scope {
-        MemoryScope::Project => 0,
-        MemoryScope::Yours => 1,
-        MemoryScope::All => 2,
-    };
-    let scope_seg = {
-        let (this, folder) = (this.clone(), folder.to_owned());
-        Segmented::words(
-            "home-mem-scope",
+    let show_space_tab = !space_home && (space_name.is_some() || space_n > 0);
+    let space_label = space_name.unwrap_or(t!("Space"));
+    let (segments, active_idx, scopes) = if space_home {
+        (
+            vec![
+                (
+                    SharedString::from(format!("{space_label} {project_n}")),
+                    None,
+                ),
+                (
+                    SharedString::from(format!("{} {yours_n}", t!("Yours"))),
+                    None,
+                ),
+                (SharedString::from(format!("{} {all_n}", t!("All"))), None),
+            ],
+            match settings.mem_scope {
+                MemoryScope::Project | MemoryScope::Space => 0,
+                MemoryScope::Yours => 1,
+                MemoryScope::All => 2,
+            },
+            vec![MemoryScope::Project, MemoryScope::Yours, MemoryScope::All],
+        )
+    } else if show_space_tab {
+        (
+            vec![
+                (
+                    SharedString::from(format!("{} {project_n}", t!("Project"))),
+                    None,
+                ),
+                (SharedString::from(format!("{space_label} {space_n}")), None),
+                (
+                    SharedString::from(format!("{} {yours_n}", t!("Yours"))),
+                    None,
+                ),
+                (SharedString::from(format!("{} {all_n}", t!("All"))), None),
+            ],
+            match settings.mem_scope {
+                MemoryScope::Project => 0,
+                MemoryScope::Space => 1,
+                MemoryScope::Yours => 2,
+                MemoryScope::All => 3,
+            },
+            vec![
+                MemoryScope::Project,
+                MemoryScope::Space,
+                MemoryScope::Yours,
+                MemoryScope::All,
+            ],
+        )
+    } else {
+        (
             vec![
                 (
                     SharedString::from(format!("{} {project_n}", t!("Project"))),
@@ -347,14 +411,18 @@ fn toolbar(
                 ),
                 (SharedString::from(format!("{} {all_n}", t!("All"))), None),
             ],
-            active_idx,
+            match settings.mem_scope {
+                MemoryScope::Project | MemoryScope::Space => 0,
+                MemoryScope::Yours => 1,
+                MemoryScope::All => 2,
+            },
+            vec![MemoryScope::Project, MemoryScope::Yours, MemoryScope::All],
         )
-        .on_select(move |at, _, cx| {
-            let scope = match *at {
-                0 => MemoryScope::Project,
-                1 => MemoryScope::Yours,
-                _ => MemoryScope::All,
-            };
+    };
+    let scope_seg = {
+        let (this, folder) = (this.clone(), folder.to_owned());
+        Segmented::words("home-mem-scope", segments, active_idx).on_select(move |at, _, cx| {
+            let scope = scopes.get(*at).copied().unwrap_or(MemoryScope::All);
             let folder = folder.clone();
             this.update(cx, |bench, cx| {
                 if let Some(tab) = bench.settings_of(&folder) {
@@ -622,6 +690,9 @@ fn entry_row(
     }
     if entry.store == Store::Personal && settings.mem_scope != MemoryScope::Yours {
         meta.push(small_tag(t!("Yours"), t.text_tertiary, t.surface_hover));
+    } else if entry.store == Store::Space && settings.mem_scope != MemoryScope::Space {
+        let label = entry.space.as_deref().unwrap_or(t!("Space"));
+        meta.push(small_tag(label, t.accent, t.accent.opacity(0.11)));
     }
     meta.push(
         div()
@@ -928,26 +999,65 @@ pub(super) fn inspector(
                 })
             };
 
-            let scope_seg = {
-                let (this, folder) = (this.clone(), folder.to_owned());
-                Segmented::words(
-                    "home-mem-new-scope",
+            let space_home = playbook.is_some_and(|p| p.space_home);
+            let space_name = playbook.and_then(|p| p.space_name.clone());
+            let (scope_words, scope_stores, cur_idx) = if space_home {
+                let label = space_name.clone().unwrap_or_else(|| t!("Space").to_owned());
+                (
+                    vec![
+                        (SharedString::from(label), None),
+                        (SharedString::from(t!("Yours")), None),
+                    ],
+                    vec![Store::Space, Store::Personal],
+                    usize::from(draft.store == Store::Personal),
+                )
+            } else if let Some(ref sname) = space_name {
+                (
+                    vec![
+                        (SharedString::from(project_name.clone()), None),
+                        (SharedString::from(sname.clone()), None),
+                        (SharedString::from(t!("Yours")), None),
+                    ],
+                    vec![Store::Project, Store::Space, Store::Personal],
+                    match draft.store {
+                        Store::Space => 1,
+                        Store::Personal => 2,
+                        _ => 0,
+                    },
+                )
+            } else {
+                (
                     vec![
                         (SharedString::from(project_name.clone()), None),
                         (SharedString::from(t!("Yours")), None),
                     ],
-                    usize::from(draft.personal),
+                    vec![Store::Project, Store::Personal],
+                    usize::from(draft.store == Store::Personal),
                 )
-                .on_select(move |at, _, cx| {
-                    let folder = folder.clone();
-                    let personal = *at == 1;
-                    this.update(cx, |bench, cx| {
-                        if let Some(tab) = bench.settings_of(&folder) {
-                            tab.mem_draft.personal = personal;
-                        }
-                        bench.parts.redraw_stage(cx);
-                    });
-                })
+            };
+            let scope_seg = {
+                let (this, folder) = (this.clone(), folder.to_owned());
+                Segmented::words("home-mem-new-scope", scope_words, cur_idx)
+                    .on_select(move |at, _, cx| {
+                        let folder = folder.clone();
+                        let picked = scope_stores.get(*at).copied().unwrap_or(Store::Project);
+                        this.update(cx, |bench, cx| {
+                            if let Some(tab) = bench.settings_of(&folder) {
+                                tab.mem_draft.store = picked;
+                            }
+                            bench.parts.redraw_stage(cx);
+                        });
+                    })
+                    .on_select(move |at, _, cx| {
+                        let folder = folder.clone();
+                        let personal = *at == 1;
+                        this.update(cx, |bench, cx| {
+                            if let Some(tab) = bench.settings_of(&folder) {
+                                tab.mem_draft.personal = personal;
+                            }
+                            bench.parts.redraw_stage(cx);
+                        });
+                    })
             };
 
             let pin_sw = {
@@ -1020,13 +1130,20 @@ pub(super) fn inspector(
                         .child(prop_row(
                             t!("Scope"),
                             scope_seg.into_any_element(),
-                            Some(if draft.personal {
-                                t!("It follows you to every project.").to_owned()
-                            } else {
-                                t!(
+                            Some(match draft.store {
+                                Store::Personal => t!("It follows you to every project.").to_owned(),
+                                Store::Space => t!(
+                                    "Shared across every project in {space}.",
+                                    space = space_name.as_deref().unwrap_or(t!("this space"))
+                                ),
+                                _ if space_home => t!(
+                                    "Shared across every project in {space}.",
+                                    space = space_name.as_deref().unwrap_or(t!("this space"))
+                                ),
+                                _ => t!(
                                     "Every agent on {project} follows it.",
                                     project = project_name
-                                )
+                                ),
                             }),
                             cx,
                         ))
@@ -1340,21 +1457,49 @@ pub(super) fn inspector(
             } else {
                 let (this_sc, folder_sc) = (this.clone(), folder.to_owned());
                 let cur_store = entry.store;
-                let cur = usize::from(cur_store == Store::Personal);
+                let space_home = playbook.is_some_and(|p| p.space_home);
+                let space_name = playbook.and_then(|p| p.space_name.clone());
+                let (words, stores, cur) = if space_home {
+                    let label = space_name.unwrap_or_else(|| t!("Space").to_owned());
+                    (
+                        vec![
+                            (SharedString::from(label), None),
+                            (SharedString::from(t!("Yours")), None),
+                        ],
+                        vec![Store::Space, Store::Personal],
+                        usize::from(cur_store == Store::Personal),
+                    )
+                } else if let Some(sname) = space_name {
+                    (
+                        vec![
+                            (SharedString::from(project_name.clone()), None),
+                            (SharedString::from(sname), None),
+                            (SharedString::from(t!("Yours")), None),
+                        ],
+                        vec![Store::Project, Store::Space, Store::Personal],
+                        match cur_store {
+                            Store::Space => 1,
+                            Store::Personal => 2,
+                            _ => 0,
+                        },
+                    )
+                } else {
+                    (
+                        vec![
+                            (SharedString::from(project_name.clone()), None),
+                            (SharedString::from(t!("Yours")), None),
+                        ],
+                        vec![Store::Project, Store::Personal],
+                        usize::from(cur_store == Store::Personal),
+                    )
+                };
                 Segmented::words(
                     SharedString::from(format!("home-mem-insp-scope-{id}")),
-                    vec![
-                        (SharedString::from(project_name.clone()), None),
-                        (SharedString::from(t!("Yours")), None),
-                    ],
+                    words,
                     cur,
                 )
                 .on_select(move |at, _, cx| {
-                    let to = if *at == 1 {
-                        Store::Personal
-                    } else {
-                        Store::Project
-                    };
+                    let to = stores.get(*at).copied().unwrap_or(Store::Project);
                     if to != cur_store {
                         let folder = folder_sc.clone();
                         this_sc.update(cx, |bench, cx| {
@@ -1768,6 +1913,7 @@ fn offer_box(
 fn store_name(store: Store, project: &str, org: Option<&str>) -> String {
     match (store, org) {
         (Store::Personal, _) => t!("Yours").to_owned(),
+        (Store::Space, _) => t!("Space").to_owned(),
         (Store::Org, Some(org)) => org.to_owned(),
         _ => project.to_owned(),
     }
@@ -1867,11 +2013,7 @@ fn create_entry(bench: &mut Workbench, folder: &str, cx: &mut Context<Workbench>
         return;
     }
     let draft = tab.mem_draft;
-    let store = if draft.personal {
-        Store::Personal
-    } else {
-        Store::Project
-    };
+    let store = draft.store;
     let entry = if draft.knowledge {
         NewMemory::Knowledge {
             text,

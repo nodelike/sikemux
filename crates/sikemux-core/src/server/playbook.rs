@@ -14,6 +14,7 @@ use super::access::Peer;
 use super::board::project_at;
 use super::changed::{ChangedCore, What};
 use super::connection::blocking;
+use super::workspace_state::WorkspaceParts;
 use super::Core;
 
 pub(crate) async fn read(
@@ -123,6 +124,17 @@ pub(crate) fn playbook_view(core: &Core, project: &str, peer: &Peer) -> Playbook
             })
         })
         .collect();
+    let roots = core.preferences().get().project_roots;
+    let project_info = core
+        .workspaces()
+        .projects()
+        .into_iter()
+        .find(|p| p.path.to_string_lossy() == project);
+    let space_home = project_info.as_ref().is_some_and(|p| p.space_home);
+    let space_name = core
+        .workspaces()
+        .space_of_path(std::path::Path::new(project), &roots)
+        .map(|space| space.name);
     Playbook {
         rules,
         notes,
@@ -135,5 +147,7 @@ pub(crate) fn playbook_view(core: &Core, project: &str, peer: &Peer) -> Playbook
         spec_digest,
         graduation_candidates,
         role_routes: super::role_routing::routes_for(core, project, None),
+        space_name,
+        space_home,
     }
 }

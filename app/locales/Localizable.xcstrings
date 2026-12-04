@@ -833,6 +833,7 @@
         }
       }
     },
+    "1 ask today": {},
     "1 background task": {
       "localizations": {
         "fr": {
@@ -3798,6 +3799,7 @@
         }
       }
     },
+    "@{agent} was not told": {},
     "@{name} needs you signed in": {
       "localizations": {
         "fr": {
@@ -3902,6 +3904,7 @@
         }
       }
     },
+    "@{name} was not told.": {},
     "@{name} went on without an answer": {
       "localizations": {
         "fr": {
@@ -12586,6 +12589,7 @@
         }
       }
     },
+    "Allow {name}": {},
     "Allow {name} to make changes and reach the internet?": {
       "localizations": {
         "fr": {
@@ -12742,9 +12746,12 @@
         }
       }
     },
+    "Allowed": {},
+    "Allowed across connected projects": {},
     "Allowed by {org}": {},
     "Allowed by {org} ({slug})": {},
     "Allowed repos": {},
+    "Allowed {name}": {},
     "Already sent": {
       "localizations": {
         "fr": {
@@ -13941,6 +13948,7 @@
         }
       }
     },
+    "Answer": {},
     "Answer kept, sent with the rest": {
       "localizations": {
         "fr": {
@@ -16541,6 +16549,7 @@
         }
       }
     },
+    "Asked about this chat": {},
     "Asked by teammates": {
       "localizations": {
         "fr": {
@@ -16593,6 +16602,7 @@
         }
       }
     },
+    "Asked by {name} · {age}": {},
     "Asked {agent}:": {
       "localizations": {
         "fr": {
@@ -16749,6 +16759,8 @@
         }
       }
     },
+    "Asking is paused for this project by {name}.": {},
+    "Asking revoked by {name}.": {},
     "Asking was not changed": {
       "localizations": {
         "fr": {
@@ -19041,6 +19053,8 @@
         }
       }
     },
+    "Board": {},
+    "Board facts only": {},
     "Branch": {
       "localizations": {
         "fr": {
@@ -34193,6 +34207,8 @@
     },
     "Could not update auto-connect: {error}": {},
     "Could not update connection: {error}": {},
+    "Could not update teammate access": {},
+    "Could not update teammate access: {error}": {},
     "Could not update: {error}": {
       "localizations": {
         "fr": {
@@ -48130,6 +48146,7 @@
         }
       }
     },
+    "First-time request": {},
     "Fit": {
       "localizations": {
         "fr": {
@@ -64355,6 +64372,7 @@
         }
       }
     },
+    "Kept for this space": {},
     "Kept for {project}": {
       "localizations": {
         "fr": {
@@ -64771,6 +64789,7 @@
         }
       }
     },
+    "Kept privately for this space": {},
     "Kept privately for {project}": {
       "localizations": {
         "fr": {
@@ -77460,6 +77479,7 @@
         }
       }
     },
+    "No answer returned.": {},
     "No app has signed in yet. When one does, Sikemux asks you whether to let it in.": {
       "localizations": {
         "fr": {
@@ -80738,6 +80758,7 @@
         }
       }
     },
+    "No teammate asks yet.": {},
     "No terminals in {project} on {host}": {
       "localizations": {
         "fr": {
@@ -87344,6 +87365,7 @@
         }
       }
     },
+    "Open @Chief": {},
     "Open Changes": {
       "localizations": {
         "fr": {
@@ -92597,6 +92619,7 @@
         }
       }
     },
+    "Org-bound spaces cannot be shared via overlap.": {},
     "Organization": {
       "localizations": {
         "fr": {
@@ -95301,6 +95324,7 @@
         }
       }
     },
+    "Pause all": {},
     "Paused": {
       "localizations": {
         "fr": {
@@ -95353,6 +95377,7 @@
         }
       }
     },
+    "Paused: teammates get nothing from this project": {},
     "Payments": {
       "localizations": {
         "fr": {
@@ -101438,6 +101463,7 @@
         }
       }
     },
+    "Read only": {},
     "Read the whole brief": {
       "localizations": {
         "fr": {
@@ -101594,6 +101620,7 @@
         }
       }
     },
+    "Read-only Overlap": {},
     "Reading": {
       "localizations": {
         "fr": {
@@ -106118,6 +106145,7 @@
         }
       }
     },
+    "Removed {source} overlap from {space}": {},
     "Removed “{title}” from Vault": {
       "localizations": {
         "fr": {
@@ -107158,6 +107186,7 @@
         }
       }
     },
+    "Requested access · {age}": {},
     "Requested by {who}": {
       "localizations": {
         "fr": {
@@ -108770,6 +108799,7 @@
         }
       }
     },
+    "Resume all": {},
     "Resumed": {
       "localizations": {
         "fr": {
@@ -110226,6 +110256,12 @@
         }
       }
     },
+    "Revoke": {},
+    "Revoke {name}": {},
+    "Revoked": {},
+    "Revoked {name}": {},
+    "Revoked · 1 past ask": {},
+    "Revoked · {count} past asks": {},
     "Roll back": {
       "localizations": {
         "fr": {
@@ -119171,6 +119207,7 @@
         }
       }
     },
+    "Shared across every project in {space}.": {},
     "Shared projects lose their rules. Each member keeps the rules they wrote, as Only you on a host that still has them, and can share them again with a tap. What members already sent stays waiting.": {
       "localizations": {
         "fr": {
@@ -126661,6 +126698,8 @@
         }
       }
     },
+    "Space Playbook": {},
+    "Space Playbook did not open: {error}": {},
     "Space {space} linked to {org}": {
       "localizations": {
         "fr": {
@@ -130457,58 +130496,6 @@
         }
       }
     },
-    "Stop everyone": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Arrêter tout le monde"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Detener a todos"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Alle stoppen"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "停止所有队友"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "全員を停止"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "팀원 모두 중지"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Остановить всех"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Parar todos"
-          }
-        }
-      }
-    },
     "Stop it": {
       "localizations": {
         "fr": {
@@ -133889,58 +133876,9 @@
         }
       }
     },
-    "Teammates can't ask about this project": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Les coéquipiers ne peuvent pas poser de questions sur ce projet"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Los compañeros no pueden preguntar por este proyecto"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Teammates können zu diesem Projekt nichts fragen"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "队友无法询问此项目"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "チームメイトはこのプロジェクトについて問い合わせできません"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "팀원이 이 프로젝트에 대해 물어볼 수 없음"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Коллеги не могут спрашивать об этом проекте"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Colegas de equipe não podem perguntar sobre este projeto"
-          }
-        }
-      }
-    },
+    "Teammate asks answered from this chat": {},
+    "Teammate asks are paused on this project": {},
+    "Teammates": {},
     "Teammates read the tasks; their agents can ask yours about one. Nobody else's project is connected by this.": {},
     "Tell @Chief what you want": {
       "localizations": {
@@ -139039,6 +138977,7 @@
         }
       }
     },
+    "This agent was not told.": {},
     "This build does not update itself. Download each new release from GitHub.": {
       "localizations": {
         "fr": {
@@ -142467,58 +142406,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Desativados"
-          }
-        }
-      }
-    },
-    "Turned on": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Activé"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Activado"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Eingeschaltet"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已开启"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "オンにしました"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "켜짐"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Включено"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ativado"
           }
         }
       }
@@ -147099,6 +146986,7 @@
         }
       }
     },
+    "View in Tasks": {},
     "View rule": {
       "localizations": {
         "fr": {
@@ -147827,6 +147715,7 @@
         }
       }
     },
+    "Waiting for {name} to accept your first request.": {},
     "Waiting for {what}": {
       "localizations": {
         "fr": {
@@ -150635,6 +150524,7 @@
         }
       }
     },
+    "When a teammate's agent asks yours for the first time, their request appears here.": {},
     "When a turn ends": {
       "localizations": {
         "fr": {
@@ -156667,6 +156557,7 @@
         }
       }
     },
+    "asking paused": {},
     "asleep": {
       "localizations": {
         "fr": {
@@ -157391,58 +157282,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "por @{name}"
-          }
-        }
-      }
-    },
-    "can't ask about this project": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ne peut pas poser de question sur ce projet"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "no puede preguntar sobre este proyecto"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "zu diesem Projekt kann nichts gefragt werden"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法就此项目提问"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "このプロジェクトについては質問できません"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "이 프로젝트에 대해 물을 수 없음"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "об этом проекте спрашивать нельзя"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "não pode perguntar sobre este projeto"
           }
         }
       }
@@ -162491,6 +162330,7 @@
         }
       }
     },
+    "host unreachable": {},
     "https://mcp.example.com/mcp": {
       "localizations": {
         "fr": {
@@ -166963,6 +166803,7 @@
         }
       }
     },
+    "nothing was read from {name}'s agents": {},
     "notifications aren't reaching it": {
       "localizations": {
         "fr": {
@@ -167951,58 +167792,7 @@
         }
       }
     },
-    "on {title} · nobody held it, so only the board's facts went back": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "sur {title} · personne ne le tenait, seuls les faits du tableau sont revenus"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "en {title} · nadie lo tenía, así que solo volvieron los datos del tablero"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "zu {title} · niemand hielt es, daher gingen nur die Fakten des Boards zurück"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "关于 {title} · 无人负责，所以只返回了看板上的事实"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{title} · 保持者がいないため、ボードの事実だけを返しました"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{title} 관련 · 맡은 사람이 없어 보드의 사실만 돌려보냄"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "по {title} · никто его не держал, поэтому вернулись только факты с доски"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "em {title} · ninguém o assumiu, então só voltaram os fatos do quadro"
-          }
-        }
-      }
-    },
+    "on {title} · board facts only": {},
     "one run for all {count}": {
       "localizations": {
         "fr": {
@@ -169875,6 +169665,7 @@
         }
       }
     },
+    "revoked": {},
     "rocket": {
       "localizations": {
         "fr": {
@@ -172059,6 +171850,7 @@
         }
       }
     },
+    "summarized on {name}'s Mac from the work of": {},
     "superseded by {title}": {
       "localizations": {
         "fr": {
@@ -173879,6 +173671,7 @@
         }
       }
     },
+    "this space": {},
     "three": {
       "localizations": {
         "fr": {
@@ -175803,6 +175596,7 @@
         }
       }
     },
+    "waiting for {name} to accept": {},
     "waits {left}": {
       "localizations": {
         "fr": {
@@ -180433,6 +180227,7 @@
         }
       }
     },
+    "{count} asks today": {},
     "{count} background tasks": {
       "localizations": {
         "fr": {
@@ -184490,6 +184285,10 @@
         }
       }
     },
+    "{count} · just now": {},
+    "{count} · last from {who}, just now": {},
+    "{count} · last from {who}, {age} ago": {},
+    "{count} · {age} ago": {},
     "{count}d": {
       "localizations": {
         "fr": {
@@ -190264,6 +190063,7 @@
         }
       }
     },
+    "{name} revoked": {},
     "{name} speaks Anthropic's API, which Claude Code uses.": {
       "localizations": {
         "fr": {
@@ -191148,6 +190948,7 @@
         }
       }
     },
+    "{name}'s host is unreachable right now.": {},
     "{name}'s, an admin": {
       "localizations": {
         "fr": {
@@ -194428,6 +194229,7 @@
         }
       }
     },
+    "{space} now reads {source} context (read-only)": {},
     "{summary} · hidden": {
       "localizations": {
         "fr": {
@@ -196042,6 +195844,7 @@
         }
       }
     },
+    "{who}'s first question: “{q}”": {},
     "{who}'s note for {repo}": {
       "localizations": {
         "fr": {

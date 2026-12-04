@@ -1173,6 +1173,54 @@ impl Workbench {
         self.show_chief(target, project, opening, cx);
     }
 
+    /// Opens the top-level entourage `@Chief` for `space`, creating its managed folder if needed.
+    pub fn open_space_chief(&self, space: &str, cx: &mut Context<Self>) {
+        let target = self.target();
+        let opening = target.request_typed::<call::OpenSpaceChief>(
+            sikemux_calls::chief::OpenSpaceChiefParams {
+                space: space.to_owned(),
+            },
+        );
+        cx.spawn(async move |bench, cx| match opening.await {
+            Ok(opened) => {
+                target.call_typed::<call::OpenTab>(OpenTab::new(
+                    At::project(&opened.project),
+                    PaneKind::Agent,
+                    opened.agent_id,
+                ));
+            }
+            Err(error) => {
+                let note = toast::error(t!("@Chief did not open: {error}", error = error));
+                let _ = bench.update(cx, |bench, cx| bench.notify(note, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Opens the Playbook (entourage memory, goals, and rules) for `space`.
+    pub fn open_space_playbook(&self, space: &str, cx: &mut Context<Self>) {
+        let target = self.target();
+        let ensuring = target.request_typed::<call::EnsureSpaceHome>(
+            sikemux_calls::chief::OpenSpaceChiefParams {
+                space: space.to_owned(),
+            },
+        );
+        cx.spawn(async move |bench, cx| match ensuring.await {
+            Ok(home) => {
+                target.call_typed::<call::OpenTab>(OpenTab::new(
+                    At::project(&home.project),
+                    PaneKind::ProjectSettings,
+                    home.path,
+                ));
+            }
+            Err(error) => {
+                let note = toast::error(t!("Space Playbook did not open: {error}", error = error));
+                let _ = bench.update(cx, |bench, cx| bench.notify(note, cx));
+            }
+        })
+        .detach();
+    }
+
     /// Takes the chief of `project` over on this host while the host it lives on is out of
     /// reach, and opens it.
     pub fn take_over_chief(&self, project: &str, cx: &mut Context<Self>) {

@@ -41,7 +41,9 @@ impl Workspaces {
                 space_parent: None,
                 space_followed: false,
                 code_hosts: Default::default(),
-                identity: None,
+                identity: Some(sikemux_view::workspace::new_workspace_identity(
+                    &uuid::Uuid::new_v4().to_string(),
+                )),
                 copies: Vec::new(),
                 git: None,
                 launcher: None,
@@ -57,6 +59,7 @@ impl Workspaces {
                 cloning: None,
                 shared: None,
                 browser_profile: None,
+                space_home: false,
             };
             check_project(&project, saved)?;
             saved.projects.push(project.clone());
@@ -74,8 +77,166 @@ impl Workspaces {
                 .ok_or_else(|| CoreError::from("that project is not on this host"))?;
             project.chief = Some(agent_id.to_owned());
             project.chief_count = count;
+            if project.space_home {
+                if let Some(space_id) = project.space.as_deref() {
+                    if let Some(space) = saved.spaces.iter_mut().find(|s| s.id == space_id) {
+                        space.chief = Some(agent_id.to_owned());
+                    }
+                }
+            }
             Ok(())
         })
+    }
+
+    /// Managed directory for a Space entourage (`data_dir/spaces/<space_id>`).
+    pub fn space_dir(&self, space_id: &str) -> PathBuf {
+        let safe: String = space_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let slug = if safe.is_empty() {
+            "space".to_owned()
+        } else {
+            safe
+        };
+        match &self.data_dir {
+            Some(dir) => dir.join("spaces").join(slug),
+            None => std::env::temp_dir().join("sikemux-spaces").join(slug),
+        }
+    }
+
+    /// Ensures the managed non-git entourage home folder and backing `ProjectInfo` exist for
+    /// `space_id`, returning the Space's managed `ProjectInfo`.
+    pub fn ensure_space_home(&self, space_id: &str) -> CoreResult<ProjectInfo> {
+        let space = self
+            .space_info(space_id)
+            .ok_or_else(|| CoreError::from("that space is not on this host"))?;
+        let dir = self.space_dir(space_id);
+        std::fs::create_dir_all(&dir)
+            .map_err(|error| CoreError::from(format!("could not create space folder: {error}")))?;
+        let path = sikemux_process::files::real_path(&dir).unwrap_or(dir);
+        let project_id = sikemux_view::workspace::space_home_project_id(space_id);
+        let identity = sikemux_view::workspace::space_home_identity(space_id);
+        self.change(|saved| {
+            if let Some(existing) = saved
+                .projects
+                .iter_mut()
+                .find(|project| project.id == project_id || project.path == path)
+            {
+                existing.name = space.name.clone();
+                existing.space = Some(space.id.clone());
+                existing.space_home = true;
+                existing.identity = Some(identity.clone());
+                if existing.chief.is_none() && space.chief.is_some() {
+                    existing.chief = space.chief.clone();
+                }
+                return Ok(existing.clone());
+            }
+            let project = ProjectInfo {
+                id: project_id,
+                name: space.name.clone(),
+                path,
+                pinned: false,
+                added_at: epoch_ms(),
+                space: Some(space.id.clone()),
+                space_parent: None,
+                space_followed: false,
+                code_hosts: Default::default(),
+                identity: Some(identity),
+                copies: Vec::new(),
+                git: None,
+                launcher: None,
+                code_host: None,
+                worktree_default: false,
+                saved_chats: BTreeMap::new(),
+                chief: space.chief.clone(),
+                chief_count: 0,
+                chief_home: None,
+                agents: 0,
+                standing: Default::default(),
+                calls: 0,
+                cloning: None,
+                shared: None,
+                browser_profile: None,
+                space_home: true,
+            };
+            saved.projects.push(project.clone());
+            Ok(project)
+        })
+    }
+
+    pub fn spaces(&self) -> Vec<SpaceInfo> {
+        self.published.locked().saved.spaces.clone()
+    }
+
+    pub fn space_info(&self, id: &str) -> Option<SpaceInfo> {
+        self.published
+            .locked()
+            .saved
+            .spaces
+            .iter()
+            .find(|space| space.id == id)
+            .cloned()
+    }
+
+    pub fn space_of_chief(&self, agent_id: &str) -> Option<SpaceInfo> {
+        let published = self.published.locked();
+        if let Some(space) = published
+            .saved
+            .spaces
+            .iter()
+            .find(|space| space.chief.as_deref() == Some(agent_id))
+        {
+            return Some(space.clone());
+        }
+        let project = published
+            .saved
+            .projects
+            .iter()
+            .find(|project| project.space_home && project.chief.as_deref() == Some(agent_id))?;
+        let space_id = project.space.as_deref()?;
+        published
+            .saved
+            .spaces
+            .iter()
+            .find(|space| space.id == space_id)
+            .cloned()
+    }
+
+    /// Resolves the effective Space for a project folder path, accounting for inherited spaces.
+    pub fn space_of_path(
+        &self,
+        path: &Path,
+        roots: &[sikemux_view::prefs::ProjectRoot],
+    ) -> Option<SpaceInfo> {
+        let mut projects = self.projects();
+        self.reaches.follow(&mut projects, roots);
+        let resolved = self.project_of(path);
+        let project = projects
+            .iter()
+            .find(|p| p.path == path || p.path.to_string_lossy() == resolved || p.id == resolved)?;
+        let space_id = project.space.as_deref()?;
+        self.space_info(space_id)
+    }
+
+    /// Every non-space-home project belonging to `space_id` (including inherited spaces).
+    pub fn projects_in_space(
+        &self,
+        space_id: &str,
+        roots: &[sikemux_view::prefs::ProjectRoot],
+    ) -> Vec<ProjectInfo> {
+        let mut projects = self.projects();
+        self.reaches.follow(&mut projects, roots);
+        projects
+            .into_iter()
+            .filter(|project| !project.space_home && project.space.as_deref() == Some(space_id))
+            .collect()
     }
 
     /// The project no longer has a chief of its own, because another host's outranks it. Its
@@ -220,7 +381,7 @@ impl Workspaces {
     }
 
     /// Replaces the spaces; a project in one that is gone has none of its own.
-    pub(super) fn set_spaces(&self, spaces: Vec<SpaceInfo>) -> CoreResult<()> {
+    pub(super) fn set_spaces(&self, mut spaces: Vec<SpaceInfo>) -> CoreResult<()> {
         let oversized = spaces.iter().any(|space| {
             too_long(&space.id, MAX_FIELD_CHARS)
                 || too_long(&space.name, MAX_TITLE_CHARS)
@@ -229,12 +390,63 @@ impl Workspaces {
                     .browser_profile
                     .as_deref()
                     .is_some_and(|id| too_long(id, MAX_FIELD_CHARS))
+                || space.overlap_spaces.len() > MAX_SPACES
         });
         if spaces.len() > MAX_SPACES || oversized {
             return Err("more spaces than the core keeps".into());
         }
+        let non_org_ids: HashSet<String> = spaces
+            .iter()
+            .filter(|space| space.org_id.is_none())
+            .map(|space| space.id.clone())
+            .collect();
         self.change(|saved| {
+            let existing_chiefs: HashMap<String, Option<String>> = saved
+                .spaces
+                .iter()
+                .map(|space| (space.id.clone(), space.chief.clone()))
+                .collect();
+            for space in &mut spaces {
+                if space.chief.is_none() {
+                    if let Some(chief) = existing_chiefs.get(&space.id).cloned().flatten() {
+                        space.chief = Some(chief);
+                    }
+                }
+                let self_id = space.id.clone();
+                let mut seen = HashSet::new();
+                space.overlap_spaces.retain(|other| {
+                    *other != self_id && non_org_ids.contains(other) && seen.insert(other.clone())
+                });
+            }
+            let gone_homes: HashSet<String> = saved
+                .projects
+                .iter()
+                .filter(|project| {
+                    project.space_home
+                        && project
+                            .space
+                            .as_ref()
+                            .is_some_and(|space| !spaces.iter().any(|kept| &kept.id == space))
+                })
+                .map(|project| project.id.clone())
+                .collect();
+            saved
+                .projects
+                .retain(|project| !gone_homes.contains(&project.id));
+            saved
+                .agents
+                .retain(|kept| !gone_homes.contains(&kept.agent.project));
             for project in &mut saved.projects {
+                if project.space_home {
+                    if let Some(space) = project
+                        .space
+                        .as_deref()
+                        .and_then(|id| spaces.iter().find(|kept| kept.id == id))
+                    {
+                        project.name = space.name.clone();
+                    }
+                    continue;
+                }
                 let gone = project
                     .space
                     .as_ref()
@@ -286,14 +498,23 @@ impl Workspaces {
     }
 
     pub fn chiefs(&self) -> HashSet<String> {
-        (self.published.locked().saved.projects.iter())
+        let published = self.published.locked();
+        (published.saved.projects.iter())
             .filter_map(|project| project.chief.clone())
+            .chain(
+                published
+                    .saved
+                    .spaces
+                    .iter()
+                    .filter_map(|space| space.chief.clone()),
+            )
             .collect()
     }
 
     pub fn is_chief(&self, agent_id: &str) -> bool {
-        (self.published.locked().saved.projects.iter())
-            .any(|project| project.chief.as_deref() == Some(agent_id))
+        let published = self.published.locked();
+        (published.saved.projects.iter()).any(|project| project.chief.as_deref() == Some(agent_id))
+            || (published.saved.spaces.iter()).any(|space| space.chief.as_deref() == Some(agent_id))
     }
 
     /// This host's projects, as kept.

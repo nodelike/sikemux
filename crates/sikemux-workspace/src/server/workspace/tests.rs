@@ -65,6 +65,7 @@ fn project() -> ProjectInfo {
         cloning: None,
         shared: None,
         browser_profile: None,
+        space_home: false,
     }
 }
 

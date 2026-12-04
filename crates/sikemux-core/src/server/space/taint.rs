@@ -19,8 +19,29 @@ pub(crate) struct TaintState {
     pub(crate) untrusted_sources: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) allowed_origins: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) read_spaces: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) read_orgs: Vec<String>,
+    #[serde(default)]
+    pub(crate) read_personal_vault: bool,
     #[serde(default)]
     pub(crate) updated_at: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriteTarget<'a> {
+    Personal,
+    Space {
+        space_id: &'a str,
+        org_id: Option<&'a str>,
+    },
+    Project {
+        org_id: Option<&'a str>,
+    },
+    Org {
+        org_id: &'a str,
+    },
 }
 
 impl TaintState {
@@ -42,8 +63,151 @@ impl TaintRegistry {
         let mut sessions = self.sessions.locked();
         let entry = sessions.entry(agent_id.to_owned()).or_default();
         entry.read_private = true;
+        if source.starts_with("vault:") {
+            entry.read_personal_vault = true;
+        }
         push_unique(&mut entry.private_sources, source);
         entry.updated_at = epoch_ms();
+    }
+
+    pub(crate) fn mark_personal_vault(&self, agent_id: &str, source: &str) {
+        if agent_id.is_empty() {
+            return;
+        }
+        let mut sessions = self.sessions.locked();
+        let entry = sessions.entry(agent_id.to_owned()).or_default();
+        entry.read_private = true;
+        entry.read_personal_vault = true;
+        push_unique(&mut entry.private_sources, source);
+        entry.updated_at = epoch_ms();
+    }
+
+    pub(crate) fn mark_space(&self, agent_id: &str, space_id: &str, org_id: Option<&str>) {
+        if agent_id.is_empty() || space_id.trim().is_empty() {
+            return;
+        }
+        let mut sessions = self.sessions.locked();
+        let entry = sessions.entry(agent_id.to_owned()).or_default();
+        push_unique(&mut entry.read_spaces, space_id);
+        if let Some(org) = org_id {
+            push_unique(&mut entry.read_orgs, org);
+        }
+        entry.updated_at = epoch_ms();
+    }
+
+    pub(crate) fn mark_org(&self, agent_id: &str, org_id: &str) {
+        if agent_id.is_empty() || org_id.trim().is_empty() {
+            return;
+        }
+        let mut sessions = self.sessions.locked();
+        let entry = sessions.entry(agent_id.to_owned()).or_default();
+        push_unique(&mut entry.read_orgs, org_id);
+        entry.updated_at = epoch_ms();
+    }
+
+    /// Enforces airtight Home/Work and cross-space isolation on writes to Memory or Shared Space.
+    pub(crate) fn check_space_boundary_write(
+        &self,
+        agent_id: Option<&str>,
+        caller_space_id: Option<&str>,
+        caller_org_id: Option<&str>,
+        target: WriteTarget<'_>,
+    ) -> Result<(), String> {
+        let state = agent_id.map(|id| self.state(id)).unwrap_or_default();
+        let mut orgs: Vec<&str> = state.read_orgs.iter().map(String::as_str).collect();
+        if let Some(org) = caller_org_id.filter(|org| !org.is_empty()) {
+            if !orgs.contains(&org) {
+                orgs.push(org);
+            }
+        }
+        let has_personal_private = state.read_private || state.read_personal_vault;
+        match target {
+            WriteTarget::Personal => {
+                if !orgs.is_empty() {
+                    return Err(format!(
+                        "Home/Work boundary guard refused write to personal scope: session holds work org context ({}).",
+                        orgs.join(", ")
+                    ));
+                }
+            }
+            WriteTarget::Space { space_id, org_id } => {
+                if caller_space_id.is_some_and(|caller| caller != space_id) {
+                    return Err(
+                        "Cross-space write refused: read-only space overlap never permits writing into another space."
+                            .into(),
+                    );
+                }
+                match org_id {
+                    None => {
+                        if !orgs.is_empty() {
+                            return Err(format!(
+                                "Home/Work boundary guard refused write to personal space '{space_id}': session holds work org context ({}).",
+                                orgs.join(", ")
+                            ));
+                        }
+                    }
+                    Some(target_org) => {
+                        if has_personal_private {
+                            return Err(format!(
+                                "Home/Work boundary guard refused write to org-bound space '{space_id}': session read private personal or vault data ({}). Ask the person to approve promoting it.",
+                                state.private_sources.join(", ")
+                            ));
+                        }
+                        if let Some(other_org) = orgs.iter().find(|org| **org != target_org) {
+                            return Err(format!(
+                                "Org boundary guard refused write to space '{space_id}' (org {target_org}) from session holding org {other_org} context."
+                            ));
+                        }
+                    }
+                }
+                if let Some(other_space) = state
+                    .read_spaces
+                    .iter()
+                    .find(|read_space| read_space.as_str() != space_id)
+                {
+                    return Err(format!(
+                        "Space boundary guard paused write to space '{space_id}': session read context from another space ('{other_space}'). Ask the person to approve promoting it."
+                    ));
+                }
+            }
+            WriteTarget::Project { org_id } => match org_id {
+                None => {
+                    if !state.read_orgs.is_empty() {
+                        return Err(format!(
+                            "Home/Work boundary guard refused write to non-org project: session read work org data ({}).",
+                            state.read_orgs.join(", ")
+                        ));
+                    }
+                }
+                Some(target_org) => {
+                    if has_personal_private {
+                        return Err(format!(
+                            "Home/Work boundary guard refused write to org-shared project: session read private personal or vault data ({}). Ask the person to approve promoting it.",
+                            state.private_sources.join(", ")
+                        ));
+                    }
+                    if let Some(other_org) = orgs.iter().find(|org| **org != target_org) {
+                        return Err(format!(
+                            "Org boundary guard refused cross-org write into {target_org} from session holding {other_org} context."
+                        ));
+                    }
+                }
+            },
+            WriteTarget::Org { org_id: target_org } => {
+                if has_personal_private {
+                    return Err(format!(
+                        "Home/Work boundary guard refused write to org '{target_org}': session read private personal or vault data ({}). Ask the person to approve promoting it.",
+                        state.private_sources.join(", ")
+                    ));
+                }
+                if let Some(other_org) = orgs.iter().find(|org| **org != target_org) {
+                    return Err(format!(
+                        "Org boundary guard refused cross-org write into {target_org} from session holding {other_org} context."
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn mark_untrusted(&self, agent_id: &str, source: &str) {
@@ -245,5 +409,105 @@ mod tests {
         assert!(taint
             .check_shared_promotion(None, &mixed_payload, &mixed_payload, "project", known)
             .is_err());
+    }
+
+    #[test]
+    fn home_work_boundary_blocks_org_to_personal_and_personal_vault_to_org() {
+        let taint = TaintRegistry::default();
+
+        // Work org caller cannot write into personal space or personal global scope.
+        assert!(taint
+            .check_space_boundary_write(
+                Some("work-chief"),
+                Some("work"),
+                Some("org-acme"),
+                WriteTarget::Personal,
+            )
+            .is_err());
+        assert!(taint
+            .check_space_boundary_write(
+                Some("work-chief"),
+                Some("work"),
+                Some("org-acme"),
+                WriteTarget::Space {
+                    space_id: "personal",
+                    org_id: None,
+                },
+            )
+            .is_err());
+
+        // Session tainted by reading org data cannot write into personal space even from personal space.
+        taint.mark_org("leaky-agent", "org-acme");
+        assert!(taint
+            .check_space_boundary_write(
+                Some("leaky-agent"),
+                Some("personal"),
+                None,
+                WriteTarget::Space {
+                    space_id: "personal",
+                    org_id: None,
+                },
+            )
+            .is_err());
+
+        // Session tainted by personal vault cannot write into work org space or org scope.
+        taint.mark_personal_vault("home-agent", "vault:passport");
+        assert!(taint
+            .check_space_boundary_write(
+                Some("home-agent"),
+                Some("work"),
+                Some("org-acme"),
+                WriteTarget::Space {
+                    space_id: "work",
+                    org_id: Some("org-acme"),
+                },
+            )
+            .is_err());
+        assert!(taint
+            .check_space_boundary_write(
+                Some("home-agent"),
+                Some("work"),
+                Some("org-acme"),
+                WriteTarget::Org { org_id: "org-acme" },
+            )
+            .is_err());
+
+        // Opt-in overlap read from personal into work blocks unapproved writes into work space.
+        taint.mark_space("overlap-agent", "personal", None);
+        assert!(taint
+            .check_space_boundary_write(
+                Some("overlap-agent"),
+                Some("work"),
+                Some("org-acme"),
+                WriteTarget::Space {
+                    space_id: "work",
+                    org_id: Some("org-acme"),
+                },
+            )
+            .is_err());
+
+        // Clean same-space writes succeed.
+        assert!(taint
+            .check_space_boundary_write(
+                Some("clean-home"),
+                Some("personal"),
+                None,
+                WriteTarget::Space {
+                    space_id: "personal",
+                    org_id: None,
+                },
+            )
+            .is_ok());
+        assert!(taint
+            .check_space_boundary_write(
+                Some("clean-work"),
+                Some("work"),
+                Some("org-acme"),
+                WriteTarget::Space {
+                    space_id: "work",
+                    org_id: Some("org-acme"),
+                },
+            )
+            .is_ok());
     }
 }

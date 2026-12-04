@@ -214,6 +214,7 @@ async fn move_across(
             }
         }
         Store::Org => return Err("the project's home moves entries to its org".into()),
+        Store::Space => return Err("move entries to a space on the host holding it".into()),
         Store::Personal => {
             let here = match kept {
                 true => memory::line_entry(core, folder, id, None)?,

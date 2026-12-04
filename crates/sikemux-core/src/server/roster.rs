@@ -272,12 +272,16 @@ pub(crate) async fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         let now = super::now::text_of_path(&core, &project, full);
         let hosts = hosts_summary(&core, full);
         let org = shared_org_summary(&core, &project);
+        let space_summary = space_chief_summary(&core, &caller);
         let teammates =
             super::peer::teammates_summary(&core, (!all).then_some(project.as_str()), full);
         if !full {
             let lines: Vec<String> = rows.iter().map(line).collect();
             let mut out = json!({ "project": project, "now": now, "agents": lines });
             if let Some(fields) = out.as_object_mut() {
+                if let Some(space) = space_summary {
+                    fields.insert("space".into(), space);
+                }
                 if let Some(org) = org {
                     fields.insert("org".into(), org);
                 }
@@ -316,6 +320,9 @@ pub(crate) async fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             "agents": rows,
         });
         if let Some(fields) = out.as_object_mut() {
+            if let Some(space) = space_summary {
+                fields.insert("space".into(), space);
+            }
             if let Some(org) = org {
                 fields.insert("org".into(), org);
             }
@@ -950,7 +957,8 @@ fn teammates_work(core: &Core, project: &str, wanted: &str) -> Option<String> {
 }
 
 /// Whether a bare name from `caller` may mean `agent`: it works in the
-/// caller's project, or on the caller's team on any host.
+/// caller's project, on the caller's team on any host, or in any project inside the caller's
+/// Space when `caller` is that Space's top-level `@Chief`.
 pub(crate) fn reaches(core: &Core, agent: &Listed, project: &str, caller: &str) -> bool {
     if agent.project == project {
         return true;
@@ -958,11 +966,47 @@ pub(crate) fn reaches(core: &Core, agent: &Listed, project: &str, caller: &str) 
     if caller.is_empty() {
         return false;
     }
+    if let Some(space) = core.workspaces().space_of_chief(caller) {
+        let roots = core.preferences().get().project_roots;
+        if core
+            .workspaces()
+            .space_of_path(std::path::Path::new(&agent.project), &roots)
+            .is_some_and(|other| other.id == space.id)
+        {
+            return true;
+        }
+    }
     let top = match (&agent.reach, &agent.parent) {
         (Reach::Remote, Some(parent)) => core.names().team_of(parent),
         _ => core.names().team_of(&agent.agent_id),
     };
     top == core.names().team_of(caller) || started_by(core, &agent.agent_id, caller)
+}
+
+fn space_chief_summary(core: &Core, caller: &str) -> Option<Value> {
+    if caller.is_empty() {
+        return None;
+    }
+    let space = core.workspaces().space_of_chief(caller)?;
+    let roots = core.preferences().get().project_roots;
+    let projects: Vec<Value> = core
+        .workspaces()
+        .projects_in_space(&space.id, &roots)
+        .into_iter()
+        .map(|project| {
+            json!({
+                "id": project.id,
+                "name": project.name,
+                "path": project.path.to_string_lossy(),
+                "chief": project.chief,
+            })
+        })
+        .collect();
+    Some(json!({
+        "id": space.id,
+        "name": space.name,
+        "projects": projects,
+    }))
 }
 
 #[cfg(test)]

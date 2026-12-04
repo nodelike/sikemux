@@ -292,12 +292,21 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let space_home = self
+            .playbook_of(folder)
+            .is_some_and(|playbook| playbook.space_home);
         if let Some(settings) = self.settings_of(folder) {
             settings.mem_inspector = Some(Inspector::New);
             settings.mem_editing = false;
+            let store = match settings.mem_scope {
+                MemoryScope::Yours => sikemux_view::memory::Store::Personal,
+                MemoryScope::Space => sikemux_view::memory::Store::Space,
+                _ if space_home => sikemux_view::memory::Store::Space,
+                _ => sikemux_view::memory::Store::Project,
+            };
             settings.mem_draft = DraftMemory {
                 knowledge: false,
-                personal: settings.mem_scope == MemoryScope::Yours,
+                store,
                 pinned: false,
                 sensitive: false,
             };

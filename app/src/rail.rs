@@ -223,12 +223,16 @@ pub const SIDE_RAIL: RailWidth = RailWidth {
 
 pub fn side_rail(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
     let space = bench.space();
+    let has_spaces = bench
+        .this_view()
+        .is_some_and(|view| !view.workspace.spaces.is_empty());
     let listed = bench.folded();
     let projects: Vec<_> = (listed.iter())
         .filter(|folded| space.is_none_or(|space| bench.space_of(folded) == Some(&space.id)))
         .filter(|folded| !bench.left_off_rail(folded))
         .map(|folded| project_tree(bench, folded, cx).into_any_element())
         .collect();
+    let space_entry = space.map(|active_space| space_chief_row(bench, active_space, cx));
     let empty = match space {
         Some(space) => t!("no projects in {space}", space = space.name),
         None => t!("no projects").to_owned(),
@@ -272,7 +276,14 @@ pub fn side_rail(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoEle
                                     cx,
                                 )),
                         )
-                        .toolbar((!listed.is_empty()).then(|| space_switch(bench, cx)))
+                        .toolbar((!listed.is_empty() || has_spaces).then(|| {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(space_switch(bench, cx))
+                                .children(space_entry)
+                                .into_any_element()
+                        }))
                         .children(projects),
                 )
                 .child(
@@ -1597,7 +1608,11 @@ fn space_switch(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                 .cloned()
                 .collect();
                 let bench = cx.entity();
-                let (icon, name, profile, org_id) = spaces
+                let all_spaces: Vec<(String, String, bool)> = spaces
+                    .iter()
+                    .map(|known| (known.id.clone(), known.name.clone(), known.org_id.is_some()))
+                    .collect();
+                let (icon, name, profile, org_id, overlaps) = spaces
                     .iter()
                     .find(|known| known.id == space)
                     .map(|known| {
@@ -1606,6 +1621,7 @@ fn space_switch(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                             known.name.clone(),
                             known.browser_profile.clone(),
                             known.org_id.clone(),
+                            known.overlap_spaces.clone(),
                         )
                     })
                     .unwrap_or_default();
@@ -1620,6 +1636,8 @@ fn space_switch(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                         &icon,
                         profile.as_deref(),
                         org_id.as_deref(),
+                        &overlaps,
+                        &all_spaces,
                         &orgs,
                     )
                 }))
@@ -1674,6 +1692,62 @@ fn space_switch(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
         .into_any_element()
 }
 
+/// Calm top-level entry for the active Space's entourage `@Chief` and Space Playbook.
+fn space_chief_row(
+    bench: &Workbench,
+    space: &sikemux_view::workspace::SpaceInfo,
+    cx: &mut Context<Workbench>,
+) -> AnyElement {
+    let t = Tokens::get(cx).clone();
+    let home_id = sikemux_view::workspace::space_home_project_id(&space.id);
+    let active = !bench.settings.read(cx).is_open()
+        && bench.strip() == Some(Strip::Project(home_id.clone()));
+    let status = bench.this_view().and_then(|view| {
+        let key = format!("space-chief:{}", space.id);
+        let rolled = view.inbox.projects.get(&home_id)?;
+        if rolled.working {
+            ui::status_mark(&key, AgentStatus::Working, cx)
+        } else if rolled.group == AgentGroup::Done {
+            ui::status_mark(&key, AgentStatus::Done, cx)
+        } else {
+            None
+        }
+    });
+    let space_id_chief = space.id.clone();
+    let space_id_playbook = space.id.clone();
+    let playbook_btn = IconButton::new(
+        SharedString::from(format!("space-playbook-{}", space.id)),
+        Icon::Home,
+        t!("Space Playbook"),
+    )
+    .small()
+    .on_click(cx.listener(move |bench, _, _, cx| {
+        cx.stop_propagation();
+        bench.open_space_playbook(&space_id_playbook, cx);
+    }));
+    let row = Row::new(
+        SharedString::from(format!("space-chief-{}", space.id)),
+        crate::agents::rows::CHIEF.to_owned(),
+    )
+    .mark(16., ui::chief_mark(15.))
+    .quiet()
+    .bold(active)
+    .chosen(active)
+    .detail(space.name.clone())
+    .status(status)
+    .child(div().ml_auto().flex_none().child(playbook_btn))
+    .on_click(cx.listener(move |bench, _, _, cx| {
+        bench.open_space_chief(&space_id_chief, cx);
+    }));
+    div()
+        .mb(SPACE_1)
+        .pb(SPACE_1)
+        .border_b(crate::theme::border())
+        .border_color(t.border)
+        .child(row)
+        .into_any_element()
+}
+
 /// What a right click on a space offers, as the Mac's space switch does.
 #[allow(clippy::too_many_arguments)]
 fn space_menu(
@@ -1686,6 +1760,8 @@ fn space_menu(
     icon: &str,
     profile_id: Option<&str>,
     org_id: Option<&str>,
+    overlaps: &[String],
+    all_spaces: &[(String, String, bool)],
     orgs: &[AccountOrg],
 ) -> PopupMenu {
     let item = |label: &'static str,
@@ -1725,6 +1801,15 @@ fn space_menu(
         }
     };
     let mut popup = popup
+        .item(item(t!("Open @Chief"), Icon::User, |bench, space, cx| {
+            bench.open_space_chief(&space, cx)
+        }))
+        .item(item(
+            t!("Space Playbook"),
+            Icon::Home,
+            |bench, space, cx| bench.open_space_playbook(&space, cx),
+        ))
+        .separator()
         .item(item(t!("Rename…"), Icon::Pencil, |bench, space, cx| {
             bench.rename_space(space, cx)
         }))
@@ -1747,6 +1832,45 @@ fn space_menu(
         cx,
         ui::menu(profiles),
     );
+    let overlap_candidates: Vec<(String, String)> = all_spaces
+        .iter()
+        .filter(|(id, _, has_org)| id != space && !*has_org)
+        .map(|(id, name, _)| (id.clone(), name.clone()))
+        .collect();
+    if !overlap_candidates.is_empty() {
+        let overlap_choices = {
+            let (bench, space_id, current, candidates) = (
+                bench.downgrade(),
+                space.to_owned(),
+                overlaps.to_vec(),
+                overlap_candidates,
+            );
+            move |mut submenu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+                for (cand_id, cand_name) in &candidates {
+                    let pick_bench = bench.clone();
+                    let pick_space = space_id.clone();
+                    let pick_source = cand_id.clone();
+                    submenu = submenu.item(
+                        PopupMenuItem::new(cand_name.clone())
+                            .checked(current.iter().any(|existing| existing == cand_id))
+                            .on_click(move |_, _, cx| {
+                                let _ = pick_bench.update(cx, |bench, cx| {
+                                    bench.toggle_space_overlap(&pick_space, &pick_source, cx);
+                                });
+                            }),
+                    );
+                }
+                submenu
+            }
+        };
+        popup = popup.submenu_with_icon(
+            Some(Icon::Stack.into()),
+            t!("Read-only Overlap"),
+            window,
+            cx,
+            ui::menu(overlap_choices),
+        );
+    }
     if !orgs.is_empty() {
         let org_choices = {
             let (bench, space_id, current, orgs) = (

@@ -13,7 +13,9 @@ use crate::server::device_view::DeviceViewCore;
 use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
 use crate::server::workspace_state::{WorkspaceCore, WorkspaceParts};
-pub use sikemux_calls::chief::{OpenChiefParams, OpenedChief};
+pub use sikemux_calls::chief::{
+    OpenChiefParams, OpenSpaceChiefParams, OpenedChief, OpenedSpaceChief, SpaceHome,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -60,9 +62,38 @@ pub(crate) const SEAT: &str = "You are @Chief, this project's chief in Sikemux. 
 - Never report work as done unless Sikemux's state line for that work says so.";
 
 /// What the chief is handed as it starts: kernel contract, editable `sikemux-chief` skill, then
-/// the project's rules and knowledge.
+/// the project's or space's rules and knowledge.
 pub(crate) fn brief(core: &Core, cwd: &std::path::Path) -> String {
-    let mut parts = vec![SEAT.to_owned()];
+    let mut parts = if let Some(space) = space_for_home_cwd(core, cwd) {
+        let roots = core.preferences().get().project_roots;
+        let projects = core.workspaces().projects_in_space(&space.id, &roots);
+        let project_list = if projects.is_empty() {
+            "Projects in this space: none yet (you can handle folderless tasks directly here)."
+                .to_owned()
+        } else {
+            let items: Vec<String> = projects
+                .iter()
+                .map(|p| format!("{} ({})", crate::text::one_line(&p.name), p.path.display()))
+                .collect();
+            format!("Projects in this space: {}.", items.join(", "))
+        };
+        vec![
+            format!(
+                "You are @Chief, the {} entourage chief in Sikemux. The person talks to you; you oversee and coordinate across all projects in the {} space.\n\n\
+                 - Use agent_list to inspect agents across all projects in this space, agent_send to message any of them, and agent_spawn (passing project: \"<name or path>\" to target a specific project in this space) to delegate work.\n\
+                 - Keep space-level goals, preferences, style, and resources in memory (scope: \"space\") and shared space artifacts (scope: \"space\").\n\
+                 - Never leak org-bound work rules or secrets into personal spaces, or personal vault secrets into work org shares.\n\
+                 - Never ask the person for a blocker, credential, access, manual step, or decision in plain chat prose: use vault_request for missing credentials, secrets, or details (never tell them to open Settings -> Vault or paste secrets), sign_in for connector sign-ins, and ask (<=80 visible words / 520 chars; link detail in page) for decisions or manual steps only they can do.\n\
+                 - Pass work: true on agent_spawn or agent_send only when starting work the person asked for in this turn.\n\
+                 - Never report work as done unless Sikemux's state line for that work says so.",
+                crate::text::one_line(&space.name),
+                crate::text::one_line(&space.name),
+            ),
+            project_list,
+        ]
+    } else {
+        vec![SEAT.to_owned()]
+    };
     if let Some(playbook) = crate::skills::default_skill_body(
         core.config().data_dir.as_deref(),
         crate::skills::CHIEF_SKILL,
@@ -73,6 +104,15 @@ pub(crate) fn brief(core: &Core, cwd: &std::path::Path) -> String {
         parts.push(kept);
     }
     parts.join("\n\n")
+}
+
+fn space_for_home_cwd(core: &Core, cwd: &Path) -> Option<sikemux_view::workspace::SpaceInfo> {
+    let resolved = core.workspaces().project_of(cwd);
+    let project = core.workspaces().projects().into_iter().find(|project| {
+        project.space_home && (project.path == cwd || project.path.to_string_lossy() == resolved)
+    })?;
+    let space_id = project.space.as_deref()?;
+    core.workspaces().space_info(space_id)
 }
 
 struct PendingDigest {
@@ -241,12 +281,21 @@ pub(crate) fn seated(core: &Core) -> HashMap<String, String> {
         .collect()
 }
 
-/// The chief over `agent_id`, when its project has one open other than the agent itself.
+/// The chief over `agent_id`, when its project (or its space entourage) has one open other than
+/// the agent itself.
 pub(crate) fn chief_over(core: &Core, agent_id: &str) -> Option<String> {
-    let project = core.workspaces().agent(agent_id)?.project;
-    seated(core)
-        .remove(&project)
+    let agent = core.workspaces().agent(agent_id)?;
+    let mut open = seated(core);
+    if let Some(chief) = open
+        .remove(&agent.project)
         .filter(|chief| chief != agent_id)
+    {
+        return Some(chief);
+    }
+    let roots = core.preferences().get().project_roots;
+    let space = core.workspaces().space_of_path(&agent.cwd, &roots)?;
+    let home_id = sikemux_view::workspace::space_home_project_id(&space.id);
+    open.remove(&home_id).filter(|chief| chief != agent_id)
 }
 
 fn project_of_chief(core: &Core, chief: &str) -> Option<ProjectInfo> {
@@ -316,6 +365,40 @@ pub(crate) async fn open(core: &Arc<Core>, params: OpenChiefParams) -> CoreResul
         }
     }
     Ok(OpenedChief { agent_id })
+}
+
+/// Ensures the managed non-git entourage home directory and backing project exist for a Space.
+pub(crate) fn ensure_space_home(
+    core: &Core,
+    params: OpenSpaceChiefParams,
+) -> CoreResult<SpaceHome> {
+    let home = core.workspaces().ensure_space_home(&params.space)?;
+    super::memory::rekey(core, &[]);
+    Ok(SpaceHome {
+        project: home.id,
+        path: home.path.to_string_lossy().into_owned(),
+    })
+}
+
+/// Opens a Space's top-level entourage `@Chief`, creating its managed folder (`data_dir/spaces/<id>`)
+/// and backing Space home if needed.
+pub(crate) async fn open_space(
+    core: &Arc<Core>,
+    params: OpenSpaceChiefParams,
+) -> CoreResult<OpenedSpaceChief> {
+    let home = ensure_space_home(core, params)?;
+    let opened = open(
+        core,
+        OpenChiefParams {
+            project: home.project.clone(),
+        },
+    )
+    .await?;
+    Ok(OpenedSpaceChief {
+        project: home.project,
+        path: home.path,
+        agent_id: opened.agent_id,
+    })
 }
 
 /// Opens the project's chief here after its home host was lost, with `standing`, what its home
@@ -420,16 +503,21 @@ fn greeting(core: &Core, project: &ProjectInfo, chief: &str) -> Option<String> {
     let now = epoch_ms();
     let turns = super::turn_state::all(core);
     let calls = super::person_calls::shown(core);
+    let (watched_ids, watched_paths): (HashSet<String>, HashSet<String>) =
+        scope_projects_of_chief(core, project);
+    let project_names = core.workspaces().project_names();
     let open: Vec<String> = (core.workspaces().agent_projects().into_iter())
-        .filter(|(agent, id)| *id == project.id && agent != chief)
-        .map(|(agent, _)| {
+        .filter(|(agent, id)| watched_ids.contains(id) && agent != chief)
+        .map(|(agent, id)| {
             let title = core.workspaces().title(&agent).unwrap_or_default();
             let stands = turns.get(&agent).map_or_else(
                 || "not started".to_owned(),
                 |turn| super::chat::cap::standing(turn, now),
             );
             let asks: Vec<String> = (calls.iter())
-                .filter(|call| call.project == path && call.state == CallState::Open)
+                .filter(|call| {
+                    watched_paths.contains(&call.project) && call.state == CallState::Open
+                })
                 .filter(|call| call.asker.agent_id == agent)
                 .map(|call| format!("asks the person {}", quoted(&call.question)))
                 .collect();
@@ -437,28 +525,62 @@ fn greeting(core: &Core, project: &ProjectInfo, chief: &str) -> Option<String> {
                 true => String::new(),
                 false => format!("; {}", asks.join("; ")),
             };
+            let proj_tag = if project.space_home && id != project.id {
+                project_names
+                    .get(&id)
+                    .map(|name| format!(" [{}]", crate::text::one_line(name)))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             format!(
-                "- {}, titled {}: {}{asks}",
+                "- {}{proj_tag}, titled {}: {}{asks}",
                 called(core, &agent),
                 quoted(&title),
                 quoted(&stands)
             )
         })
         .collect();
+    let _ = path;
+    let role_label = if project.space_home {
+        format!(
+            "@Chief of the {} space",
+            crate::text::one_line(&project.name)
+        )
+    } else {
+        format!("@Chief of {}", crate::text::one_line(&project.name))
+    };
     Some(format!(
-        "The person has opened you, @Chief of {}, for the first time. Write them your first message: \
+        "The person has opened you, {role_label}, for the first time. Write them your first message: \
          say who you are, how many chats are open here and how they stand, what waits on them \
          first in the words of what was asked, then one line for each of the rest. Ask nothing you \
          could decide, close nobody's chat, and say their chats stay where they are and that they \
          can still talk to any of them. The open chats, as Sikemux has them, each chat's title and \
          state quoted as its agent wrote them:\n{}",
-        crate::text::one_line(&project.name),
         if open.is_empty() {
             "- none".to_owned()
         } else {
             open.join("\n")
         }
     ))
+}
+
+fn scope_projects_of_chief(
+    core: &Core,
+    project: &ProjectInfo,
+) -> (HashSet<String>, HashSet<String>) {
+    let mut ids = HashSet::from([project.id.clone()]);
+    let mut paths = HashSet::from([project.path.to_string_lossy().into_owned()]);
+    if project.space_home {
+        if let Some(space_id) = project.space.as_deref() {
+            let roots = core.preferences().get().project_roots;
+            for member in core.workspaces().projects_in_space(space_id, &roots) {
+                ids.insert(member.id);
+                paths.insert(member.path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    (ids, paths)
 }
 
 /// `text` an agent or the person wrote, on one line, cut, in quotes: never a line of its own.
@@ -916,9 +1038,9 @@ fn digest_now(core: &Core, chief: &str) -> Option<ChatContext> {
         );
         (since, feeds, wrote, notes)
     };
-    let path = project.path.to_string_lossy().into_owned();
+    let (watched_ids, watched_paths) = scope_projects_of_chief(core, &project);
     let agents: Vec<String> = (core.workspaces().agent_projects().into_iter())
-        .filter(|(agent, id)| *id == project.id && agent != chief)
+        .filter(|(agent, id)| watched_ids.contains(id) && agent != chief)
         .map(|(agent, _)| agent)
         .collect();
     let mut agent_lines = Vec::new();
@@ -945,7 +1067,12 @@ fn digest_now(core: &Core, chief: &str) -> Option<ChatContext> {
     }
     let mut person_lines = Vec::new();
     let mut quoted_answers: HashSet<(String, String)> = HashSet::new();
-    let calls = super::person_calls::history(core, &path).unwrap_or_default();
+    let mut calls = Vec::new();
+    for watched in &watched_paths {
+        if let Some(history) = super::person_calls::history(core, watched) {
+            calls.extend(history);
+        }
+    }
     let asked_by_chief = |call: &PersonCall| {
         call.asker.agent_id == chief || call.joined.iter().any(|joined| joined.agent_id == chief)
     };

@@ -223,7 +223,7 @@ impl<'a> Offers<'a> {
                     elsewhere: elsewhere.clone(),
                 })
             }
-            Store::Org => None,
+            Store::Space | Store::Org => None,
         }
     }
 }
@@ -321,7 +321,10 @@ pub(super) fn move_to(
         _ => state.key_for(project, to),
     };
     if to_key.is_empty() {
-        return Err(super::NOT_SHARED.into());
+        return Err(match to {
+            Store::Space => super::NOT_IN_SPACE.into(),
+            _ => super::NOT_SHARED.into(),
+        });
     }
     if by.agent.is_none() {
         if let Some(listed) =
@@ -466,6 +469,7 @@ pub(super) fn move_to(
     let kind_label = if is_knowledge { "Knowledge" } else { "Rule" };
     let scope_label = match to {
         Store::Personal => "personal (all projects)",
+        Store::Space => "space",
         Store::Project => "project",
         Store::Org => "org",
     };
