@@ -474,6 +474,169 @@ pub(crate) async fn create_baton(
     Ok(baton)
 }
 
+pub(crate) struct ChatSnapshotBundle {
+    pub project_folder: String,
+    pub project_name: String,
+    pub title: String,
+    pub agent_name: String,
+    pub model: Option<String>,
+    pub exchanges: Vec<(String, String)>,
+    pub baton: SharedBaton,
+    pub transcript_tail: Option<String>,
+}
+
+/// Builds a secret-scrubbed chat snapshot and baton packet (without mutating git refs)
+/// for direct E2EE delivery to a teammate.
+pub(crate) fn snapshot_chat_for_teammate(
+    core: &Core,
+    agent_id: &str,
+) -> CoreResult<ChatSnapshotBundle> {
+    let agent = core.workspaces().agent_or_gone(agent_id)?;
+    let project = project_for_agent(core, &agent);
+    let project_folder = project
+        .as_ref()
+        .map(|p| p.path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| agent.cwd.to_string_lossy().into_owned());
+    let project_name = project
+        .as_ref()
+        .map(|p| p.name.clone())
+        .or_else(|| {
+            agent
+                .cwd
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "Workspace".to_owned());
+    let extracted = handoff::extract_for_baton(core, &agent);
+    let title = scrub_one_line(&agent.title, MAX_TITLE_CHARS)
+        .or_else(|| {
+            extracted
+                .exchanges
+                .first()
+                .and_then(|(ask, _)| scrub_one_line(ask, MAX_TITLE_CHARS))
+        })
+        .unwrap_or_else(|| "Shared chat".to_owned());
+    let touched_files = scrub_list(extracted.modified_files.clone(), MAX_TOUCHED_FILES, 220);
+    let goal = extracted
+        .exchanges
+        .first()
+        .and_then(|(ask, _)| scrub_text(ask, MAX_GOAL_CHARS));
+    let summary = auto_summary(&agent, &extracted, &touched_files, None);
+    let next_steps = scrub_list(extracted.open_work.clone(), MAX_NEXT_STEPS, 260);
+    let decisions = scrub_list(extracted.decisions.clone(), MAX_DECISIONS, 260);
+    let verifications: Vec<SharedBatonVerification> =
+        collect_verifications(core, &project_folder, &agent.id)
+            .into_iter()
+            .map(|v| SharedBatonVerification {
+                kind: v.kind,
+                summary: v.summary,
+                passed: v.passed,
+                commit: v.commit,
+                at: v.at,
+            })
+            .collect();
+    let transcript_tail = build_transcript_tail(&extracted.exchanges);
+    let scrubbed_exchanges: Vec<(String, String)> = extracted
+        .exchanges
+        .iter()
+        .filter_map(|(asked, answered)| {
+            let asked = scrub_text(asked, 2_400).unwrap_or_default();
+            let answered = scrub_text(answered, 4_800).unwrap_or_default();
+            if asked.is_empty() && answered.is_empty() {
+                None
+            } else {
+                Some((asked, answered))
+            }
+        })
+        .collect();
+    let source_agent_name = agent.name.clone().or_else(|| core.names().name(&agent.id));
+    let agent_name = source_agent_name
+        .clone()
+        .unwrap_or_else(|| agent.provider.clone());
+    let model = extracted.model_label.or(agent.model.clone());
+    let raw_uuid = uuid::Uuid::new_v4().simple().to_string();
+    let short_id = raw_uuid.get(..12).unwrap_or(&raw_uuid);
+    let baton = SharedBaton {
+        id: format!("chat-{short_id}"),
+        title: title.clone(),
+        created_at: epoch_ms(),
+        source_agent_name,
+        source_provider: agent.provider.clone(),
+        source_model: model.clone(),
+        branch: None,
+        base_commit: None,
+        dirty: false,
+        goal,
+        summary,
+        touched_files,
+        next_steps,
+        decisions,
+        verifications,
+    };
+    Ok(ChatSnapshotBundle {
+        project_folder,
+        project_name,
+        title,
+        agent_name,
+        model,
+        exchanges: scrubbed_exchanges,
+        baton,
+        transcript_tail,
+    })
+}
+
+/// Persists a received teammate chat snapshot as a local BatonPacket so 1-click "Continue here"
+/// forks a fresh local chat pre-loaded with the snapshot context.
+pub(crate) fn store_received_chat_baton(
+    core: &Core,
+    shared: SharedBaton,
+    transcript_tail: Option<String>,
+    from: sikemux_view::teammates::Teammate,
+    project_folder: &str,
+    project_name: &str,
+) -> String {
+    let id = shared.id.clone();
+    let packet = BatonPacket {
+        id: id.clone(),
+        title: shared.title,
+        project: project_folder.to_owned(),
+        project_name: project_name.to_owned(),
+        workspace_identity: None,
+        created_at: shared.created_at,
+        source_agent_id: None,
+        source_agent_name: shared.source_agent_name,
+        source_provider: shared.source_provider,
+        source_model: shared.source_model,
+        source_host: None,
+        reason: BatonReason::Handoff,
+        git: None,
+        goal: shared.goal,
+        summary: shared.summary,
+        touched_files: shared.touched_files,
+        next_steps: shared.next_steps,
+        decisions: shared.decisions,
+        verifications: shared
+            .verifications
+            .into_iter()
+            .map(|v| BatonVerification {
+                kind: v.kind,
+                summary: v.summary,
+                passed: v.passed,
+                commit: v.commit,
+                at: v.at,
+            })
+            .collect(),
+        transcript_tail,
+        shared: false,
+        from_teammate: Some(from),
+        resumed_agent_id: None,
+        resumed_at: None,
+    };
+    core.batons().insert(packet);
+    core.changed(What::ReadIn(Topic::Batons, Some(project_folder), None));
+    id
+}
+
 fn matches_project(baton: &BatonPacket, query: &str, resolved: Option<&ProjectInfo>) -> bool {
     if baton.project == query {
         return true;

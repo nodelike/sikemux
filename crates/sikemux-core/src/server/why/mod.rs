@@ -476,6 +476,10 @@ fn call_fact(call: &PersonCall) -> Option<Fact> {
     let typed = answer.note.iter().chain(&answer.words).cloned();
     let said: Vec<String> = picked.chain(typed).collect();
     let how = match (&answer.by, said.is_empty()) {
+        (CallClient::Teammate { name, .. }, true) => format!("{name} answered"),
+        (CallClient::Teammate { name, .. }, false) => {
+            format!("{name} answered (forwarded by you): {}", said.join("; "))
+        }
         (_, true) => "you answered".to_owned(),
         (CallClient::Chat, false) => format!("you answered in the chat: {}", said.join("; ")),
         (_, false) => format!("you answered: {}", said.join("; ")),

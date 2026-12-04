@@ -172,4 +172,14 @@ pub struct RepoAbove {
     pub teammate_trust_call_answered: fn(&Arc<Core>, &PersonCall, &str),
     /// Flags narrowly anchored memory entries whose files changed in a landed diff.
     pub memory_land_diff: fn(&Core, &str, &[String], &str),
+    /// Delivers a teammate's answer or Send-back action for a forwarded ask back to the sender's host.
+    pub peer_reply_forwarded_ask: for<'a> fn(
+        &'a Arc<Core>,
+        String,
+        String,
+        String,
+        sikemux_corekit::peer::ForwardedAskAction,
+    ) -> Done<'a>,
+    /// Notifies a teammate's host that a forwarded ask was reclaimed or settled on the sender's host.
+    pub peer_cancel_forwarded_ask: fn(&Arc<Core>, String, String, String),
 }

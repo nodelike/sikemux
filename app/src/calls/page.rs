@@ -63,6 +63,13 @@ pub(crate) fn snoozed_on_desk(bench: &Workbench, agent: &str) -> Vec<PersonCall>
         .collect()
 }
 
+/// The forwarded calls waiting on teammates in agent `agent`'s chat.
+pub(crate) fn forwarded_on_desk(bench: &Workbench, agent: &str) -> Vec<PersonCall> {
+    (bench.forwarded_calls(&bench.place(), agent).into_iter())
+        .cloned()
+        .collect()
+}
+
 /// The Calls page of one agent's desk: queue list -> Story Deck card view with progress segments,
 /// hero-first previews, inline Why/Against drawer, 0.8s hold-to-confirm on gated asks, and All clear.
 pub struct Page {
@@ -80,6 +87,7 @@ pub struct Page {
     snooze_time: usize,
     hold: Option<HoldState>,
     snoozed_open: bool,
+    waiting_open: bool,
     list_scroll: ScrollHandle,
     scroll: ScrollHandle,
     focus: FocusHandle,
@@ -120,6 +128,7 @@ impl Page {
                 snooze_time: 0,
                 hold: None,
                 snoozed_open: false,
+                waiting_open: true,
                 list_scroll: ScrollHandle::new(),
                 scroll: ScrollHandle::new(),
                 focus: cx.focus_handle(),
@@ -365,11 +374,12 @@ impl Render for Page {
         let Some(bench) = self.bench.upgrade() else {
             return div().into_any_element();
         };
-        let (all_calls, snoozed, target, vault_cards) = {
+        let (all_calls, snoozed, forwarded, target, vault_cards) = {
             let read = bench.read(cx);
             (
                 on_desk(read, &self.agent),
                 snoozed_on_desk(read, &self.agent),
+                forwarded_on_desk(read, &self.agent),
                 read.target(),
                 crate::chat::vault_cards::cards_for(read, &self.agent, bench.downgrade(), cx),
             )
@@ -447,7 +457,15 @@ impl Render for Page {
         if detail_view.is_none() && self.deck_done {
             let outcomes = self.cards.read(cx).session_outcomes().to_vec();
             if !outcomes.is_empty() {
-                return all_clear_view(&outcomes, &this, &self.bench, &t, cx);
+                return all_clear_view(
+                    &outcomes,
+                    &forwarded,
+                    self.waiting_open,
+                    &this,
+                    &self.bench,
+                    &t,
+                    cx,
+                );
             }
             self.deck_done = false;
         }
@@ -457,9 +475,20 @@ impl Render for Page {
             self.select.clear();
             let has_vault = !vault_cards.is_empty();
             let header = list_header(calls.len() + vault_cards.len(), &t, cx);
-            let show_list = !calls.is_empty() || !snoozed.is_empty() || !has_vault;
-            let list = show_list
-                .then(|| queue_list(&calls, &snoozed, self.snoozed_open, &this, through, cx));
+            let show_list =
+                !calls.is_empty() || !snoozed.is_empty() || !forwarded.is_empty() || !has_vault;
+            let list = show_list.then(|| {
+                queue_list(
+                    &calls,
+                    &snoozed,
+                    &forwarded,
+                    self.snoozed_open,
+                    self.waiting_open,
+                    &this,
+                    through,
+                    cx,
+                )
+            });
             return div()
                 .size_full()
                 .flex()
@@ -695,6 +724,40 @@ fn detail_header(
                     })
                     .child(icon)
             };
+            let send_btn = call.can_forward().then(|| {
+                let bench_send = bench.clone();
+                let call_id = call.id.clone();
+                let call_project = (!call.project.is_empty()).then(|| call.project.clone());
+                let asker_name = call.asker.name.clone();
+                BaseButton::new("calls-detail-send-teammate")
+                    .h(px(24.))
+                    .px(px(8.))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(5.))
+                    .rounded(radius_2())
+                    .text_size(theme::ui_text(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text_secondary)
+                    .hover(move |s| s.bg(hover).text_color(ink))
+                    .tooltip(ui::tooltip(t!("Send to teammate")))
+                    .on_click(move |_, window, cx| {
+                        let _ = bench_send.update(cx, |bench, cx| {
+                            bench.open_send_to_teammate(
+                                crate::send_to::SendSubject::Ask {
+                                    id: call_id.clone(),
+                                    project: call_project.clone(),
+                                    asker_name: asker_name.clone(),
+                                },
+                                window,
+                                cx,
+                            );
+                        });
+                    })
+                    .child(ui::icon(Icon::Share, 12.5).text_color(t.text_tertiary))
+                    .child(t!("Send"))
+            });
             let page_snz = page.clone();
             let snz_btn = BaseButton::new("calls-detail-snooze-trigger")
                 .h(px(24.))
@@ -743,6 +806,7 @@ fn detail_header(
                     false,
                     t!("Next ask"),
                 ))
+                .children(send_btn)
                 .child(snz_btn)
                 .into_any_element()
         }
@@ -1143,6 +1207,8 @@ fn snooze_dropdown(
 
 fn all_clear_view(
     outcomes: &[DeckOutcome],
+    forwarded: &[PersonCall],
+    waiting_open: bool,
     page: &WeakEntity<Page>,
     bench: &WeakEntity<Workbench>,
     t: &Tokens,
@@ -1313,6 +1379,15 @@ fn all_clear_view(
                         .flex_col()
                         .children(rows),
                 )
+                .children(waiting_on_teammates_tray(
+                    "calls-clear-waiting",
+                    forwarded,
+                    waiting_open,
+                    page,
+                    bench,
+                    t,
+                    cx,
+                ))
                 .child(
                     div().pt(px(8.)).child(
                         Button::new("calls-clear-done", t!("Back to Asks"), Variant::Ghost)
@@ -1326,10 +1401,13 @@ fn all_clear_view(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn queue_list(
     calls: &[PersonCall],
     snoozed: &[PersonCall],
+    forwarded: &[PersonCall],
     snoozed_open: bool,
+    waiting_open: bool,
     page: &WeakEntity<Page>,
     through: Through,
     cx: &App,
@@ -1348,6 +1426,16 @@ fn queue_list(
     let Some(bench) = through.bench.upgrade() else {
         return div();
     };
+    let t = Tokens::get(cx);
+    let waiting = waiting_on_teammates_tray(
+        "call-list-waiting",
+        forwarded,
+        waiting_open,
+        page,
+        through.bench,
+        t,
+        cx,
+    );
     let content = list::AsksList::new(
         "call-list",
         calls,
@@ -1358,7 +1446,7 @@ fn queue_list(
         list::snooze_on_bench(through.bench),
     )
     .snoozed(snoozed, snoozed_open, on_toggle)
-    .empty_state(true)
+    .empty_state(forwarded.is_empty())
     .render(cx);
 
     div()
@@ -1369,6 +1457,166 @@ fn queue_list(
         .pt(px(4.))
         .pb(px(40.))
         .child(content)
+        .children(waiting)
+}
+
+fn waiting_on_teammates_tray(
+    id_prefix: &'static str,
+    forwarded: &[PersonCall],
+    open: bool,
+    page: &WeakEntity<Page>,
+    bench: &WeakEntity<Workbench>,
+    t: &Tokens,
+    cx: &App,
+) -> Option<AnyElement> {
+    if forwarded.is_empty() {
+        return None;
+    }
+    let hover = t.surface_hover;
+    let ink = t.text_primary;
+    let page_toggle = page.clone();
+    let head = BaseButton::new(SharedString::from(format!("{id_prefix}-toggle")))
+        .w_full()
+        .h(px(30.))
+        .px(px(2.))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .on_click(move |_, _, cx| {
+            let _ = page_toggle.update(cx, |page, cx| {
+                page.waiting_open = !page.waiting_open;
+                cx.notify();
+            });
+        })
+        .child(
+            div()
+                .text_size(theme::ui_text(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text_tertiary)
+                .child(t!("WAITING ON TEAMMATES")),
+        )
+        .child(
+            div()
+                .text_size(theme::ui_text(11.))
+                .font_features(theme::tabular())
+                .text_color(t.text_secondary)
+                .child(forwarded.len().to_string()),
+        )
+        .child(div().flex_1().h(theme::border()).bg(t.border))
+        .child(
+            ui::icon(Icon::Chevron, 11.)
+                .text_color(t.text_tertiary)
+                .when(open, |ic| {
+                    ic.with_transformation(gpui_kit::Transformation::rotate(gpui_kit::Radians(
+                        std::f32::consts::FRAC_PI_2,
+                    )))
+                }),
+        );
+
+    let read = bench.upgrade();
+    let rows: Vec<AnyElement> = if open {
+        forwarded
+            .iter()
+            .map(|call| {
+                let Some(fwd) = &call.forwarded else {
+                    return div().into_any_element();
+                };
+                let face = read
+                    .as_ref()
+                    .map(|b| crate::task_list::face(&fwd.to, 18., &b.read(cx).asks, cx))
+                    .unwrap_or_else(|| {
+                        ui::initials(&fwd.to.name, &fwd.to.member, 18., cx).into_any_element()
+                    });
+                let first = fwd
+                    .to
+                    .name
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or(&fwd.to.name);
+                let sub = if fwd.queued {
+                    t!("queued for {who}, host asleep", who = first)
+                } else {
+                    t!(
+                        "with {who} · {age}",
+                        who = first,
+                        age = ui::time::age(fwd.at)
+                    )
+                };
+                let (bench_take, call_id, tm_name) =
+                    (bench.clone(), call.id.clone(), fwd.to.name.clone());
+                let take =
+                    BaseButton::new(SharedString::from(format!("{id_prefix}-take-{}", call.id)))
+                        .h(px(22.))
+                        .px(px(8.))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .rounded(radius_2())
+                        .border(theme::border())
+                        .border_color(t.border)
+                        .text_size(theme::ui_text(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_primary)
+                        .hover(move |s| s.bg(hover).text_color(ink))
+                        .on_click(move |_, _, cx| {
+                            let _ = bench_take.update(cx, |bench, cx| {
+                                bench.reclaim_forwarded_ask(&call_id, &tm_name, cx);
+                            });
+                        })
+                        .child(t!("Answer myself"));
+                div()
+                    .w_full()
+                    .min_h(px(36.))
+                    .px(px(4.))
+                    .border_b(theme::border())
+                    .border_color(t.line_soft)
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .child(
+                        div()
+                            .size(px(18.))
+                            .rounded_full()
+                            .overflow_hidden()
+                            .flex_none()
+                            .child(face),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(theme::ui_text(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_primary)
+                            .child(prose::plain_name(call)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(theme::ui_text(12.))
+                            .text_color(t.text_tertiary)
+                            .child(sub),
+                    )
+                    .child(take)
+                    .into_any_element()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    Some(
+        div()
+            .w_full()
+            .mt(px(12.))
+            .flex()
+            .flex_col()
+            .child(head)
+            .children(rows)
+            .into_any_element(),
+    )
 }
 
 /// The composer floating over the end of the artifact in front of an agent's desk, which writes
@@ -1794,18 +2042,172 @@ fn story_card(
             .child(tiles(call, &chosen, sending, through, &t))
     });
     let why = why_strip_and_drawer(call, why_open, page, through, prose, window, &t, cx);
+    let banner = forwarded_ask_banner(call, through, &t, cx);
 
     div()
         .flex_none()
         .pb(px(10.))
         .flex()
         .flex_col()
+        .children(banner)
         .child(who)
         .child(question)
         .children(hero)
         .children(link)
         .children(tiles)
         .children(why)
+}
+
+fn forwarded_ask_banner(
+    call: &PersonCall,
+    through: Through,
+    t: &Tokens,
+    cx: &App,
+) -> Option<AnyElement> {
+    let hover = t.surface_hover;
+    let ink = t.text_primary;
+    let read = through.bench.upgrade();
+    if let Some(sender) = &call.from_person {
+        let face = read
+            .as_ref()
+            .map(|b| crate::task_list::face(sender, 20., &b.read(cx).asks, cx))
+            .unwrap_or_else(|| {
+                ui::initials(&sender.name, &sender.member, 20., cx).into_any_element()
+            });
+        let project_name = Path::new(&call.project)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| call.project.clone());
+        let heading = if project_name.is_empty() {
+            t!(
+                "{who} sent you an ask · @{agent}",
+                who = sender.name,
+                agent = call.asker.name
+            )
+        } else {
+            t!(
+                "{who} sent you an ask · {project} · @{agent}",
+                who = sender.name,
+                project = project_name,
+                agent = call.asker.name
+            )
+        };
+        let (bench_back, call_id, sender_name) =
+            (through.bench.clone(), call.id.clone(), sender.name.clone());
+        let send_back = BaseButton::new(SharedString::from(format!("call-send-back-{}", call.id)))
+            .h(px(24.))
+            .px(px(8.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(5.))
+            .rounded(radius_2())
+            .border(theme::border())
+            .border_color(t.border_strong)
+            .text_size(theme::ui_text(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.text_primary)
+            .hover(move |s| s.bg(hover).text_color(ink))
+            .on_click(move |_, _, cx| {
+                let _ = bench_back.update(cx, |bench, cx| {
+                    bench.send_back_forwarded_ask(&call_id, &sender_name, cx);
+                });
+            })
+            .child(ui::icon(Icon::Reply, 12.).text_color(t.text_secondary))
+            .child(t!("Send back"));
+
+        return Some(
+            div()
+                .w_full()
+                .mb(px(14.))
+                .px(px(11.))
+                .py(px(9.))
+                .rounded(theme::radius_3())
+                .bg(t.surface_raised)
+                .border(theme::border())
+                .border_color(t.border)
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(9.))
+                        .child(
+                            div()
+                                .size(px(20.))
+                                .rounded_full()
+                                .overflow_hidden()
+                                .flex_none()
+                                .child(face),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(theme::ui_text(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text_primary)
+                                .child(heading),
+                        )
+                        .child(send_back),
+                )
+                .children(call.from_note.as_deref().map(|note| {
+                    div()
+                        .ml(px(29.))
+                        .pl(px(9.))
+                        .border_l(theme::border())
+                        .border_color(t.border_strong)
+                        .text_size(theme::ui_text(12.5))
+                        .text_color(t.text_secondary)
+                        .child(note.to_owned())
+                }))
+                .into_any_element(),
+        );
+    }
+
+    if let Some(by) = &call.returned_by {
+        let face = read
+            .as_ref()
+            .map(|b| crate::task_list::face(by, 18., &b.read(cx).asks, cx))
+            .unwrap_or_else(|| ui::initials(&by.name, &by.member, 18., cx).into_any_element());
+        return Some(
+            div()
+                .w_full()
+                .mb(px(12.))
+                .px(px(11.))
+                .py(px(8.))
+                .rounded(theme::radius_3())
+                .bg(t.surface_raised)
+                .border(theme::border())
+                .border_color(t.border)
+                .flex()
+                .items_center()
+                .gap(px(9.))
+                .child(
+                    div()
+                        .size(px(18.))
+                        .rounded_full()
+                        .overflow_hidden()
+                        .flex_none()
+                        .child(face),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(theme::ui_text(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_primary)
+                        .child(t!("{who} sent it back", who = by.name)),
+                )
+                .into_any_element(),
+        );
+    }
+    None
 }
 
 fn hero_preview(

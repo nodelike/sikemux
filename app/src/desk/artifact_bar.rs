@@ -711,12 +711,21 @@ fn share_button(
         false => t!("Share"),
     };
     let (share_id, share_title) = (id.to_owned(), title.to_owned());
+    let project = Some(listed.project.clone()).filter(|p| !p.is_empty());
     Some(
         IconButton::new("page-share", Icon::Share, share_tip)
             .glyph(13.)
             .when(shared, |button| button.tint(accent))
-            .on_click(cx.listener(move |bench, _, _, cx| {
-                bench.open_page_share(&share_id, &share_title, cx)
+            .on_click(cx.listener(move |bench, _, window, cx| {
+                bench.open_send_to_teammate(
+                    crate::send_to::SendSubject::Artifact {
+                        page_id: share_id.clone(),
+                        title: share_title.clone(),
+                        project: project.clone(),
+                    },
+                    window,
+                    cx,
+                );
             })),
     )
 }

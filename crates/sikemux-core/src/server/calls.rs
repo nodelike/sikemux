@@ -601,6 +601,15 @@ calls! { core, client, method, params;
         core.settling().notify();
         core.harness().questions.wake.now();
     },
+    "sendTargets" = SendTargets: Watch => super::peer_send::send_targets(&core, params),
+    "forwardAskToTeammate" = ForwardAskToTeammate: Full, counted => super::peer_send::forward_ask(&core, &client.peer, params).await?,
+    "reclaimForwardedAsk" = ReclaimForwardedAsk: Full, counted => super::peer_send::reclaim_ask(&core, &client.peer, params).await?,
+    "sendBackForwardedAsk" = SendBackForwardedAsk: Full, counted => super::peer_send::send_back_ask(&core, &client.peer, params).await?,
+    "sendArtifactToTeammate" = SendArtifactToTeammate: Full, counted => super::peer_send::send_artifact(&core, &client.peer, params).await?,
+    "sendChatToTeammate" = SendChatToTeammate: Full, counted => super::peer_send::send_chat(&core, &client.peer, params).await?,
+    "sendScreenshotToTeammate" = SendScreenshotToTeammate: Full, counted => super::peer_send::send_screenshot(&core, &client.peer, params).await?,
+    "cancelTeammateSend" = CancelTeammateSend: Full => super::peer_send::cancel_send(&core, &client.peer, params).await?,
+    "continueReceivedChat" = ContinueReceivedChat: Full, counted => super::peer_send::continue_received_chat(&core, params).await?,
     "attentionState" = AttentionState: Watch => super::attention_calls::state(&core).await?,
     "setAttentionPolicy" = SetAttentionPolicy: Owner, counted => super::attention_calls::set_policy(&core, params).await?,
     "flushDecisionDeck" = FlushDecisionDeck: Full, counted => super::attention_calls::flush_deck(&core, &client.peer, params).await?,

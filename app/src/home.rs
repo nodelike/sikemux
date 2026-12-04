@@ -463,7 +463,24 @@ fn agent_header(bench: &Workbench, agent: &AgentRow, cx: &mut Context<Workbench>
     let in_terminal = bench.in_terminal(&agent.id);
     let has_chat = bench.has_chat(&agent.provider);
     let shared = agent.id.clone();
-    let open_share = cx.listener(move |bench, _, window, cx| bench.open_share(&shared, window, cx));
+    let shared_project = bench
+        .projects()
+        .iter()
+        .find(|p| p.id == agent.project)
+        .map(|p| p.path.to_string_lossy().into_owned());
+    let open_share_dialog =
+        cx.listener(move |bench, _, window, cx| bench.open_share(&shared, window, cx));
+    let send_chat_agent = agent.id.clone();
+    let open_send_dropdown = cx.listener(move |bench, _, window, cx| {
+        bench.open_send_to_teammate(
+            crate::send_to::SendSubject::Chat {
+                agent_id: send_chat_agent.clone(),
+                project: shared_project.clone(),
+            },
+            window,
+            cx,
+        );
+    });
     let share = match bench.share_of(&agent.id) {
         Some(share) => {
             let viewers = share.viewers;
@@ -480,14 +497,14 @@ fn agent_header(bench: &Workbench, agent: &AgentRow, cx: &mut Context<Workbench>
                 .text_size(crate::theme::ui_text(TEXT_XS))
                 .text_color(t.live)
                 .tooltip(ui::tooltip(crate::share::watching(share)))
-                .clicks(open_share)
+                .clicks(open_share_dialog)
                 .child(ui::icon(Icon::Eye, 13.).text_color(t.live))
                 .when(viewers > 0, |button| button.child(viewers.to_string()))
                 .into_any_element()
         }
-        None => IconButton::new("agent-share", Icon::Share, t!("Share this chat read-only"))
+        None => IconButton::new("agent-share", Icon::Share, t!("Share or send to teammate"))
             .compact()
-            .on_click(open_share)
+            .on_click(open_send_dropdown)
             .into_any_element(),
     };
     let id = agent.id.clone();

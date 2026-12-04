@@ -185,9 +185,24 @@ pub enum CallClient {
     Device { id: String },
     /// Typed in the asker's chat.
     Chat,
+    /// Answered by a teammate after the person forwarded the ask.
+    Teammate { member: String, name: String },
     /// One from a later release.
     #[serde(other)]
     Unknown,
+}
+
+/// Forwarding state on an open ask currently waiting on a teammate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallForwarded {
+    pub to: crate::teammates::Teammate,
+    pub org: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub at: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queued: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -286,6 +301,15 @@ pub struct PersonCall {
     /// The teammate on the Team plan whose escalation brought this ask to you, when not yours.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_person: Option<crate::teammates::Teammate>,
+    /// Optional 1-line note from the teammate who forwarded this ask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_note: Option<String>,
+    /// Set on the sender's open ask while waiting on a teammate to answer it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarded: Option<CallForwarded>,
+    /// Set on the sender's open ask after a teammate pressed Send back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub returned_by: Option<crate::teammates::Teammate>,
     /// The page that shows what the call is about, such as the mockup of its choices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<CallPage>,
@@ -385,6 +409,27 @@ impl PersonCall {
     /// Whether the call is open and snoozed out of active asks.
     pub fn snoozed(&self) -> bool {
         self.state == CallState::Open && self.snoozed_until.is_some()
+    }
+
+    /// Whether the call is open and currently forwarded to a teammate.
+    pub fn is_forwarded(&self) -> bool {
+        self.state == CallState::Open && self.forwarded.is_some()
+    }
+
+    /// Whether this call was forwarded to you by a teammate.
+    pub fn is_from_teammate(&self) -> bool {
+        self.from_person.is_some()
+    }
+
+    /// Whether this call may be forwarded to a teammate.
+    /// Secrets, vault/db access, money, live browser tab takeovers, and received asks stay local.
+    pub fn can_forward(&self) -> bool {
+        self.state == CallState::Open
+            && !self.secret
+            && !matches!(self.kind, CallKind::Access | CallKind::Money)
+            && self.tab.is_none()
+            && self.from_person.is_none()
+            && self.forwarded.is_none()
     }
 }
 

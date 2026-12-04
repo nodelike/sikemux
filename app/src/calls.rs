@@ -49,10 +49,26 @@ pub(crate) fn listed_in(call: &PersonCall, agent: &str) -> bool {
 /// Of `calls`, those actively waiting on the person that agent `agent`'s chat lists, newest first.
 fn open_in<'a>(calls: &'a [PersonCall], agent: &str) -> Vec<&'a PersonCall> {
     let mut open: Vec<&PersonCall> = (calls.iter())
-        .filter(|call| call.state == CallState::Open && !call.snoozed() && listed_in(call, agent))
+        .filter(|call| {
+            call.state == CallState::Open
+                && !call.snoozed()
+                && !call.is_forwarded()
+                && listed_in(call, agent)
+        })
         .collect();
     open.sort_by_key(|call| std::cmp::Reverse(call.raised_at));
     open
+}
+
+/// Of `calls`, those forwarded to a teammate that agent `agent`'s chat lists, most recently sent first.
+fn forwarded_in<'a>(calls: &'a [PersonCall], agent: &str) -> Vec<&'a PersonCall> {
+    let mut forwarded: Vec<&PersonCall> = (calls.iter())
+        .filter(|call| call.is_forwarded() && listed_in(call, agent))
+        .collect();
+    forwarded.sort_by_key(|call| {
+        std::cmp::Reverse(call.forwarded.as_ref().map_or(call.raised_at, |fwd| fwd.at))
+    });
+    forwarded
 }
 
 /// Of `calls`, those snoozed out of active asks that agent `agent`'s chat lists, soonest to
@@ -597,7 +613,9 @@ impl Workbench {
         let mut open: Vec<(Place, &PersonCall)> = (self.reached_views())
             .flat_map(|(place, view)| {
                 (view.calls.iter())
-                    .filter(|call| call.state == CallState::Open && !call.snoozed())
+                    .filter(|call| {
+                        call.state == CallState::Open && !call.snoozed() && !call.is_forwarded()
+                    })
                     .map(move |call| (place.clone(), call))
             })
             .collect();
@@ -623,7 +641,7 @@ impl Workbench {
     fn count_everywhere(&self) -> usize {
         (self.reached_views())
             .flat_map(|(_, view)| &view.calls)
-            .filter(|call| call.state == CallState::Open && !call.snoozed())
+            .filter(|call| call.state == CallState::Open && !call.snoozed() && !call.is_forwarded())
             .count()
     }
 
@@ -676,6 +694,12 @@ impl Workbench {
             .map_or_else(Vec::new, |view| snoozed_in(&view.calls, agent))
     }
 
+    /// The forwarded calls on the host at `place` waiting on teammates that agent `agent`'s chat lists.
+    pub(crate) fn forwarded_calls(&self, place: &Place, agent: &str) -> Vec<&PersonCall> {
+        self.view_at(place)
+            .map_or_else(Vec::new, |view| forwarded_in(&view.calls, agent))
+    }
+
     /// The calls agent `agent`'s chat lists, as the core places them, newest first, and those
     /// answered since its chat's last row.
     pub(crate) fn calls_of(&self, place: &Place, agent: &str, last_row: u64) -> CallsOf {
@@ -685,7 +709,9 @@ impl Workbench {
         let mut of = CallsOf::default();
         for call in (view.calls.iter()).filter(|call| listed_in(call, agent)) {
             match call.state {
-                CallState::Open if !call.snoozed() => of.open.push(call.clone()),
+                CallState::Open if !call.snoozed() && !call.is_forwarded() => {
+                    of.open.push(call.clone())
+                }
                 CallState::Open => {}
                 _ if settled_at(call) >= last_row => of.settled.push(call.clone()),
                 _ => {}
@@ -702,8 +728,12 @@ impl Workbench {
     /// oldest, drawn nearest the composer.
     pub(crate) fn waiting_call(&self, place: &Place, agent: &str, cx: &App) -> Option<&PersonCall> {
         let opened = self.calls.read(cx).opened.clone();
-        let open = (self.view_at(place)?.calls.iter())
-            .filter(|call| call.state == CallState::Open && !call.snoozed() && waits(call, agent));
+        let open = (self.view_at(place)?.calls.iter()).filter(|call| {
+            call.state == CallState::Open
+                && !call.snoozed()
+                && !call.is_forwarded()
+                && waits(call, agent)
+        });
         answered_in_chat(open, opened.as_deref())
     }
 
@@ -718,6 +748,7 @@ impl Workbench {
             .filter(move |call| {
                 call.state == CallState::Open
                     && !call.snoozed()
+                    && !call.is_forwarded()
                     && (waits(call, agent) || listed_in(call, agent))
             })
     }
@@ -2215,6 +2246,12 @@ fn answer_words(call: &PersonCall, answer: &CallAnswer) -> String {
     let private = call.secret && picked.is_empty();
     match (&answer.by, picked.is_empty(), private) {
         (_, _, true) => t!("You answered, kept private").to_owned(),
+        (CallClient::Teammate { name, .. }, false, _) => t!(
+            "{who} chose {options}",
+            who = name,
+            options = picked.join(", ")
+        ),
+        (CallClient::Teammate { name, .. }, true, _) => t!("{who} answered", who = name),
         (CallClient::Chat, ..) => t!("You answered in the chat").to_owned(),
         (_, false, _) => t!("You chose {options}", options = picked.join(", ")),
         (_, true, _) => t!("You answered in your own words").to_owned(),

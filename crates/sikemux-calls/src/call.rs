@@ -274,6 +274,15 @@ crate::calls! {
     "questions" Questions (crate::params::NoParams) -> Vec<sikemux_view::questions::AgentQuestion>;
     "answerCall" AnswerCall (sikemux_view::calls::AnswerCallParams) -> ();
     "snoozeCall" SnoozeCall (sikemux_view::calls::SnoozeCallParams) -> ();
+    "sendTargets" SendTargets (crate::send_teammate::SendTargetsParams) -> Vec<crate::send_teammate::SendTeammateTarget>;
+    "forwardAskToTeammate" ForwardAskToTeammate (crate::send_teammate::ForwardAskParams) -> crate::send_teammate::SendDeliveryResult;
+    "reclaimForwardedAsk" ReclaimForwardedAsk (crate::send_teammate::ReclaimAskParams) -> ();
+    "sendBackForwardedAsk" SendBackForwardedAsk (crate::send_teammate::SendBackAskParams) -> ();
+    "sendArtifactToTeammate" SendArtifactToTeammate (crate::send_teammate::SendArtifactParams) -> crate::send_teammate::SendDeliveryResult;
+    "sendChatToTeammate" SendChatToTeammate (crate::send_teammate::SendChatParams) -> crate::send_teammate::SendDeliveryResult;
+    "sendScreenshotToTeammate" SendScreenshotToTeammate (crate::send_teammate::SendScreenshotParams) -> crate::send_teammate::SendDeliveryResult;
+    "cancelTeammateSend" CancelTeammateSend (crate::send_teammate::CancelSendParams) -> bool;
+    "continueReceivedChat" ContinueReceivedChat (crate::send_teammate::ContinueReceivedChatParams) -> crate::baton::BatonResumed;
     "attentionState" AttentionState (crate::params::NoParams) -> sikemux_view::attention::AttentionStateView;
     "setAttentionPolicy" SetAttentionPolicy (sikemux_view::attention::AttentionPolicy) -> sikemux_view::attention::AttentionStateView;
     "flushDecisionDeck" FlushDecisionDeck (crate::attention::FlushDeckParams) -> crate::attention::FlushDeckResult;

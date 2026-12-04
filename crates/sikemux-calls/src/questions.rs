@@ -24,6 +24,9 @@ pub struct AnswerParams {
     /// The person has none of what a question for a secret asks for.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub none: bool,
+    /// When a teammate answered a forwarded ask, their display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_by: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]

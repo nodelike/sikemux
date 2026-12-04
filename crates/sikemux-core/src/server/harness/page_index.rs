@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use sikemux_calls::harness::{ListedPage, PageLife, PageShare};
+use sikemux_calls::harness::{ListedPage, PageLife, PageSender, PageShare};
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 
@@ -20,6 +20,7 @@ const DATABASE: &str = "pages.sqlite3";
 const SCHEMA_VERSION: i64 = 2;
 const BACKFILLED_VERSION: i64 = 3;
 const PINNED_VERSION: i64 = 4;
+const FROM_TEAMMATE_VERSION: i64 = 5;
 const WAL_SIZE_LIMIT: i64 = 8 * 1024 * 1024;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const CALL_PAGE_STAYS_MS: u64 = DAY_MS;
@@ -121,6 +122,109 @@ impl PageIndex {
             )
             .map_err(|error| error.to_string())?;
             tx.commit().map_err(|error| error.to_string())
+        })
+    }
+
+    /// Indexes an artifact, chat snapshot, or screenshot received from a teammate.
+    pub(crate) fn add_received(&self, shown: &Shown, sender: &PageSender) -> Result<(), String> {
+        let now = epoch_ms() as i64;
+        let sender_json = serde_json::to_string(sender).map_err(|error| error.to_string())?;
+        self.with(|connection| {
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|error| error.to_string())?;
+            tx.execute(
+                "INSERT OR REPLACE INTO pages
+                    (id, title, project, agent, name, at, ask, seen, pinned, from_teammate)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?6, 0, ?7)",
+                params![
+                    shown.id,
+                    shown.title,
+                    shown.project,
+                    shown.agent,
+                    shown.name,
+                    now,
+                    sender_json,
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+            tx.commit().map_err(|error| error.to_string())
+        })
+    }
+
+    /// Marks a received item as read (clears the unread dot) when opened.
+    pub(crate) fn mark_received_read(&self, id: &str) -> Result<bool, String> {
+        self.with(|connection| {
+            let raw: Option<String> = connection
+                .query_row(
+                    "SELECT from_teammate FROM pages WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?
+                .flatten();
+            let Some(raw) = raw else {
+                return Ok(false);
+            };
+            let Ok(mut sender) = serde_json::from_str::<PageSender>(&raw) else {
+                return Ok(false);
+            };
+            if !sender.unread {
+                return Ok(false);
+            }
+            sender.unread = false;
+            let updated = serde_json::to_string(&sender).map_err(|error| error.to_string())?;
+            connection
+                .execute(
+                    "UPDATE pages SET from_teammate = ?2 WHERE id = ?1",
+                    params![id, updated],
+                )
+                .map_err(|error| error.to_string())?;
+            Ok(true)
+        })
+    }
+
+    /// Reads the `PageSender` metadata of a received page, if any.
+    pub(crate) fn sender_of(&self, id: &str) -> Option<PageSender> {
+        self.with(|connection| {
+            let raw: Option<String> = connection
+                .query_row(
+                    "SELECT from_teammate FROM pages WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?
+                .flatten();
+            Ok(raw.and_then(|json| serde_json::from_str::<PageSender>(&json).ok()))
+        })
+        .ok()
+        .flatten()
+    }
+
+    /// Removes a received page by id (used by 3s Undo), returning its sender metadata if present.
+    pub(crate) fn remove_received(&self, id: &str) -> Result<Option<PageSender>, String> {
+        self.with(|connection| {
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|error| error.to_string())?;
+            let raw: Option<String> = tx
+                .query_row(
+                    "SELECT from_teammate FROM pages WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?
+                .flatten();
+            let Some(raw) = raw else {
+                return Ok(None);
+            };
+            tx.execute("DELETE FROM pages WHERE id = ?1", [id])
+                .map_err(|error| error.to_string())?;
+            tx.commit().map_err(|error| error.to_string())?;
+            Ok(serde_json::from_str::<PageSender>(&raw).ok())
         })
     }
 
@@ -281,7 +385,7 @@ impl PageIndex {
             settle(connection, open_calls).map_err(|error| error.to_string())?;
             let mut sql = String::from(
                 "SELECT p.id, p.title, p.project, p.name, p.at, p.versions, p.pinned, p.call, p.settled,
-                    p.seen, s.id, s.key, s.problem, p.agent FROM (
+                    p.seen, s.id, s.key, s.problem, p.agent, p.from_teammate FROM (
                     SELECT *, COUNT(*) OVER version AS versions,
                         ROW_NUMBER() OVER (version ORDER BY at DESC, rowid DESC) AS newest
                     FROM pages WINDOW version AS (PARTITION BY agent, title)
@@ -292,7 +396,10 @@ impl PageIndex {
             let mut values: Vec<String> = Vec::new();
             if let Some(project) = project {
                 values.push(project.to_owned());
-                sql.push_str(&format!(" AND p.project = ?{}", values.len()));
+                sql.push_str(&format!(
+                    " AND (p.project = ?{} OR (p.from_teammate IS NOT NULL AND p.project = ''))",
+                    values.len()
+                ));
             }
             if let Some(agents) = agents {
                 let start = values.len() + 1;
@@ -343,7 +450,7 @@ impl PageIndex {
                     "SELECT p.id, p.title, p.project, p.name, p.at,
                         (SELECT COUNT(*) FROM pages AS v WHERE v.agent = p.agent AND v.title = p.title),
                         p.pinned, p.call, p.settled, p.seen,
-                        s.id, s.key, s.problem, p.agent
+                        s.id, s.key, s.problem, p.agent, p.from_teammate
                      FROM pages AS p
                      LEFT JOIN page_shares AS s
                          ON (s.agent, s.title) = (p.agent, p.title)
@@ -622,7 +729,7 @@ impl PageIndex {
                     let _ = insert.execute(params![id, title, at, now]);
                 }
             }
-            tx.execute_batch(&format!("PRAGMA user_version = {PINNED_VERSION};"))
+            tx.execute_batch(&format!("PRAGMA user_version = {FROM_TEAMMATE_VERSION};"))
                 .map_err(|error| error.to_string())?;
             tx.commit().map_err(|error| error.to_string())
         })
@@ -674,7 +781,8 @@ fn open(path: &Path) -> Result<Connection, String> {
                     kept INTEGER NOT NULL DEFAULT 0,
                     pinned INTEGER NOT NULL DEFAULT 0,
                     settled INTEGER,
-                    seen INTEGER NOT NULL DEFAULT 0
+                    seen INTEGER NOT NULL DEFAULT 0,
+                    from_teammate TEXT
                 );
                 CREATE INDEX IF NOT EXISTS pages_version ON pages(agent, title, at);
                 CREATE TABLE IF NOT EXISTS page_shares (
@@ -697,23 +805,45 @@ fn open(path: &Path) -> Result<Connection, String> {
         add_share_sync(&mut connection).map_err(failed)?;
         add_told(&mut connection).map_err(failed)?;
         add_pinned(&mut connection).map_err(failed)?;
+        add_from_teammate(&mut connection).map_err(failed)?;
         let next = if version == 1 {
-            PINNED_VERSION
+            FROM_TEAMMATE_VERSION
         } else {
             SCHEMA_VERSION
         };
         connection
             .execute_batch(&format!("PRAGMA user_version = {next};"))
             .map_err(failed)?;
-    } else if version < PINNED_VERSION {
-        add_pinned(&mut connection).map_err(failed)?;
+    } else if version < FROM_TEAMMATE_VERSION {
+        if version < PINNED_VERSION {
+            add_pinned(&mut connection).map_err(failed)?;
+        }
+        add_from_teammate(&mut connection).map_err(failed)?;
         if version >= BACKFILLED_VERSION {
             connection
-                .execute_batch(&format!("PRAGMA user_version = {PINNED_VERSION};"))
+                .execute_batch(&format!("PRAGMA user_version = {FROM_TEAMMATE_VERSION};"))
                 .map_err(failed)?;
         }
     }
     Ok(connection)
+}
+
+fn add_from_teammate(connection: &mut Connection) -> rusqlite::Result<()> {
+    let has = |connection: &Connection| {
+        connection.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('pages') WHERE name = 'from_teammate'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+    };
+    if has(connection)? > 0 {
+        return Ok(());
+    }
+    let adding = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if has(&adding)? == 0 {
+        adding.execute_batch("ALTER TABLE pages ADD COLUMN from_teammate TEXT;")?;
+    }
+    adding.commit()
 }
 
 fn add_pinned(connection: &mut Connection) -> rusqlite::Result<()> {
@@ -821,6 +951,9 @@ fn share_of_with(connection: &Connection, id: &str) -> Result<Option<Link>, Stri
 }
 
 fn listed_row(row: &rusqlite::Row) -> rusqlite::Result<ListedPage> {
+    let from_teammate = row
+        .get::<_, Option<String>>(14)?
+        .and_then(|json| serde_json::from_str::<PageSender>(&json).ok());
     Ok(ListedPage {
         id: row.get(0)?,
         title: row.get(1)?,
@@ -840,6 +973,7 @@ fn listed_row(row: &rusqlite::Row) -> rusqlite::Result<ListedPage> {
             }),
             None => None,
         },
+        from_teammate,
     })
 }
 
@@ -891,11 +1025,12 @@ fn settle(connection: &mut Connection, open_calls: &HashSet<String>) -> rusqlite
 /// file is gone. Answers how many rows went and whether any page files were removed.
 fn sweep(connection: &mut Connection, pages: &Path) -> Result<(usize, bool), String> {
     let now = epoch_ms();
-    let rows: Vec<(String, PageLife, bool)> = connection
+    let rows: Vec<(String, PageLife, bool, bool)> = connection
         .prepare_cached(
             "SELECT p.id, p.call, p.settled, p.seen,
                 EXISTS(SELECT 1 FROM page_shares AS s
-                       WHERE s.agent = p.agent AND s.title = p.title)
+                       WHERE s.agent = p.agent AND s.title = p.title),
+                p.pinned
              FROM pages AS p",
         )
         .and_then(|mut statement| {
@@ -905,6 +1040,7 @@ fn sweep(connection: &mut Connection, pages: &Path) -> Result<(usize, bool), Str
                         row.get::<_, String>(0)?,
                         life_of(row, 1)?,
                         row.get::<_, bool>(4)?,
+                        row.get::<_, bool>(5)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<_>>()
@@ -912,8 +1048,8 @@ fn sweep(connection: &mut Connection, pages: &Path) -> Result<(usize, bool), Str
         .map_err(|error| error.to_string())?;
     let mut gone = Vec::new();
     let mut removed_files = false;
-    for (id, life, is_shared) in rows {
-        let over = !is_shared && matches!(life, PageLife::Goes { at } if at <= now);
+    for (id, life, is_shared, is_pinned) in rows {
+        let over = !is_shared && !is_pinned && matches!(life, PageLife::Goes { at } if at <= now);
         if over {
             crate::pages::remove_page_files(pages, &id);
             removed_files = true;

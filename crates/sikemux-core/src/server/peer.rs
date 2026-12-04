@@ -66,6 +66,7 @@ pub(crate) struct Peer {
     members: Mutex<Members>,
     kept: Kept,
     pub(crate) shares: shares::Reconciling,
+    pub(crate) outbox: super::peer_send::Outbox,
 }
 
 impl Peer {
@@ -80,6 +81,7 @@ impl Peer {
             members: Mutex::default(),
             kept,
             shares: shares::Reconciling::new(data_dir),
+            outbox: super::peer_send::Outbox::new(data_dir),
         }
     }
 
@@ -122,13 +124,25 @@ impl Peer {
 impl super::part::Part for Peer {
     fn flush(&self) {
         self.kept.flush();
+        self.outbox.flush_file();
     }
 
     fn start(&self, core: &Arc<Core>) -> Vec<JoinHandle<()>> {
-        let core = core.clone();
-        vec![tokio::spawn(async move {
-            read_teammates(&core).await;
-        })]
+        let core_read = core.clone();
+        let core_outbox = core.clone();
+        vec![
+            tokio::spawn(async move {
+                read_teammates(&core_read).await;
+            }),
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(30));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    ticker.tick().await;
+                    super::peer_send::flush_outbox(&core_outbox, None, None).await;
+                }
+            }),
+        ]
     }
 }
 
@@ -199,7 +213,10 @@ pub(crate) fn note_registry(core: &Core, registry: ShareRegistry) {
 pub(crate) fn wake(core: &Core) {
     core.peer().wake.send_modify(|count| *count += 1);
     if let Some(core) = core.arc() {
-        tokio::spawn(async move { read_teammates(&core).await });
+        tokio::spawn(async move {
+            read_teammates(&core).await;
+            super::peer_send::flush_outbox(&core, None, None).await;
+        });
     }
 }
 
@@ -329,6 +346,33 @@ async fn answer(
                         };
                         let _ = answered.send(frame).await;
                     });
+                }
+                PeerSay::ForwardAsk { id, ask } => {
+                    let frame =
+                        super::peer_send::handle_forward_ask(core, &ticket, from, id, *ask).await;
+                    join::send(writer, &frame).await.ok()?;
+                }
+                PeerSay::CancelForwardedAsk { id, forward_id } => {
+                    let frame =
+                        super::peer_send::handle_cancel_forwarded_ask(core, &ticket, id, forward_id);
+                    join::send(writer, &frame).await.ok()?;
+                }
+                PeerSay::ForwardedAskReply { id, reply } => {
+                    let frame =
+                        super::peer_send::handle_forwarded_ask_reply(core, &ticket, id, reply)
+                            .await;
+                    join::send(writer, &frame).await.ok()?;
+                }
+                PeerSay::GiveItem { id, item } => {
+                    let frame =
+                        super::peer_send::handle_give_item(core, &ticket, id, *item).await;
+                    join::send(writer, &frame).await.ok()?;
+                }
+                PeerSay::CancelGivenItem { id, item_id } => {
+                    let frame =
+                        super::peer_send::handle_cancel_given_item(core, &ticket, id, item_id)
+                            .await;
+                    join::send(writer, &frame).await.ok()?;
                 }
             },
             Some(frame) = answers.recv() => {
@@ -811,9 +855,17 @@ async fn read_once(
             next = heard.recv() => match next {
                 None => return Ended::Lost { heard: got, why: "peer closed stream" },
                 Some(PeerHear::Board { board }) => {
+                    let was_connected = connected.swap(true, Ordering::AcqRel);
                     got = true;
-                    connected.store(true, Ordering::Release);
                     keep(core, open, person, board);
+                    if !was_connected {
+                        let core = core.clone();
+                        let org = open.org.clone();
+                        let member = person.member.clone();
+                        tokio::spawn(async move {
+                            super::peer_send::flush_outbox(&core, Some(&org), Some(&member)).await;
+                        });
+                    }
                 }
                 Some(PeerHear::Gone) => {
                     let short_host = open.host.get(..8).unwrap_or(&open.host);
@@ -842,6 +894,7 @@ async fn read_once(
                         let _ = answer.send(Err(reason));
                     }
                 }
+                Some(PeerHear::Ack { .. }) => {}
             },
             Some(asking) = asked.recv() => {
                 next_id += 1;
@@ -965,6 +1018,127 @@ pub(crate) fn teammate_of_host(core: &Core, host: &str) -> Option<Teammate> {
             you: false,
             ..copy.person.clone()
         })
+}
+
+/// Every host key known for `(org, member)` from live sessions and the org share registry,
+/// preferring currently connected hosts first.
+pub(crate) fn hosts_for_member(core: &Core, org: &str, member: &str) -> Vec<String> {
+    let mut hosts: Vec<String> = Vec::new();
+    {
+        let reading = core.peer().reading.locked();
+        for (open, session) in reading.iter() {
+            if open.org == org
+                && session.member == member
+                && !session.task.is_finished()
+                && session.connected.load(Ordering::Acquire)
+                && !hosts.contains(&open.host)
+            {
+                hosts.push(open.host.clone());
+            }
+        }
+        for (open, session) in reading.iter() {
+            if open.org == org && session.member == member && !hosts.contains(&open.host) {
+                hosts.push(open.host.clone());
+            }
+        }
+    }
+    if let Some(registry) = core.peer().registry.locked().as_ref() {
+        for list in &registry.orgs {
+            if list.org != org {
+                continue;
+            }
+            for share in &list.shares {
+                if share.member == member && !hosts.contains(&share.host) {
+                    hosts.push(share.host.clone());
+                }
+            }
+        }
+    }
+    hosts
+}
+
+/// Looks up a teammate's display name and picture from the org share registry or cached boards.
+pub(crate) fn member_teammate(core: &Core, org: &str, member: &str) -> Option<Teammate> {
+    if let Some(registry) = core.peer().registry.locked().as_ref() {
+        for list in &registry.orgs {
+            if list.org != org {
+                continue;
+            }
+            if let Some(found) = list.members.iter().find(|m| m.id == member && !m.you) {
+                return Some(Teammate {
+                    member: found.id.clone(),
+                    name: found.name.clone(),
+                    picture: found.image_url.clone(),
+                    you: false,
+                });
+            }
+        }
+    }
+    let copies = core.peer().copies.locked();
+    copies
+        .boards
+        .iter()
+        .find(|copy| copy.org == org && copy.person.member == member)
+        .map(|copy| Teammate {
+            you: false,
+            ..copy.person.clone()
+        })
+}
+
+/// Set of `(org, member)` pairs currently online on a live peer session.
+pub(crate) fn online_members(core: &Core) -> HashSet<(String, String)> {
+    let reading = core.peer().reading.locked();
+    reading
+        .iter()
+        .filter(|(_, session)| {
+            !session.task.is_finished() && session.connected.load(Ordering::Acquire)
+        })
+        .map(|(open, session)| (open.org.clone(), session.member.clone()))
+        .collect()
+}
+
+/// Every teammate across active, unhidden orgs in the share registry, plus whether they have at
+/// least one connected host key.
+pub(crate) fn registry_teammates(core: &Core) -> Vec<(String, String, Teammate, bool)> {
+    let Some(registry) = core.peer().registry.locked().clone() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for list in &registry.orgs {
+        if shares::hidden(core, &list.org) || !shares::active(core, &list.org) {
+            continue;
+        }
+        let org_name = shares::org_name(core, &list.org).unwrap_or_default();
+        for member in list.members.iter().filter(|m| !m.you) {
+            let has_host = list.shares.iter().any(|s| s.member == member.id);
+            out.push((
+                list.org.clone(),
+                org_name.clone(),
+                Teammate {
+                    member: member.id.clone(),
+                    name: member.name.clone(),
+                    picture: member.image_url.clone(),
+                    you: false,
+                },
+                has_host,
+            ));
+        }
+    }
+    out
+}
+
+/// Resolves a local project folder on this host matching `project_key` (either shared with `org`
+/// or checked out locally).
+pub(crate) fn local_folder_for_key(core: &Core, org: &str, project_key: &str) -> Option<String> {
+    if let Some((folder, _)) = shared_folder(core, org, project_key) {
+        return Some(folder);
+    }
+    for known in core.workspaces().projects() {
+        if shares::match_share_key(core, &known.path, project_key).is_some() {
+            return Some(known.path.to_string_lossy().into_owned());
+        }
+    }
+    None
 }
 
 /// Shared batons from connected teammates for the repository of the project at `folder`.

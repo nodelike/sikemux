@@ -840,12 +840,16 @@ pub(crate) async fn read_page(core: &Core, params: PageParams) -> CoreResult<Pag
     let index = core.harness().page_index.clone();
     let open_calls = core.harness().questions.open_ids();
     let id = params.id.clone();
-    let (shown, page) = blocking(move || {
+    let (shown, page, marked_read) = blocking(move || {
         let shown = index.shown_by(&id);
+        let marked_read = index.mark_received_read(&id).unwrap_or(false);
         let page = index.get(&id, &open_calls).ok().flatten();
-        Ok((shown, page))
+        Ok((shown, page, marked_read))
     })
     .await?;
+    if marked_read {
+        core.changed(What::Read(Topic::Pages));
+    }
     let desk = desk_for(core, params.agent, shown);
     blocking(move || {
         use base64::Engine as _;

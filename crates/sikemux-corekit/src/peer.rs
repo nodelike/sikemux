@@ -3,6 +3,7 @@
 //! of an org they share, over its own ALPN that carries nothing but these reads.
 
 use serde::{Deserialize, Serialize};
+use sikemux_view::calls::PersonCall;
 use sikemux_view::task_list::TaskRow;
 
 use crate::accounts::protocol::PeerTicket;
@@ -98,6 +99,22 @@ pub enum PeerSay {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cli: Option<String>,
     },
+    /// Forwards an open ask from the sender's Story Deck to this teammate's host.
+    ForwardAsk {
+        id: u64,
+        ask: Box<ForwardedAskPayload>,
+    },
+    /// Withdraws a previously forwarded ask because the sender reclaimed or settled it.
+    CancelForwardedAsk { id: u64, forward_id: String },
+    /// Sends a teammate's answer or Send-back action for a forwarded ask back to the sender's host.
+    ForwardedAskReply {
+        id: u64,
+        reply: ForwardedAskReplyPayload,
+    },
+    /// Delivers an artifact, read-only chat snapshot, or screenshot directly to a teammate's host.
+    GiveItem { id: u64, item: Box<GiveItemPayload> },
+    /// Withdraws a just-sent item (3s Undo) if still present on the teammate's host.
+    CancelGivenItem { id: u64, item_id: String },
 }
 
 /// What the answering host says back.
@@ -120,6 +137,102 @@ pub enum PeerHear {
         id: u64,
         reason: String,
     },
+    Ack {
+        id: u64,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardedPageBlob {
+    pub id: String,
+    pub title: String,
+    pub html: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardedPictureBlob {
+    pub name: String,
+    pub bytes_b64: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardedAskPayload {
+    pub forward_id: String,
+    pub sender_host: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project_key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project_name: String,
+    pub call: PersonCall,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<ForwardedPageBlob>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<ForwardedPictureBlob>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum ForwardedAskAction {
+    Answer {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        option: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        options: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        words: Option<String>,
+    },
+    SendBack {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardedAskReplyPayload {
+    pub forward_id: String,
+    pub action: ForwardedAskAction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GiveItemKind {
+    Artifact,
+    Chat,
+    Screenshot,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GiveItemPayload {
+    pub item_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project_key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project_name: String,
+    pub kind: GiveItemKind,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub html: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_baton: Option<SharedBaton>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_transcript_tail: Option<String>,
 }
 
 /// A shared project's board as a teammate reads it: no calls, task bodies, chat or rules.

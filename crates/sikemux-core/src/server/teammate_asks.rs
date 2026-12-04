@@ -495,6 +495,28 @@ fn check_trust_gate(
     }
 }
 
+/// Checks global per-teammate trust for a direct peer send (forwarded ask, artifact, chat, or screenshot).
+/// First contact raises the one-time Story Deck trust card; revoked teammates are rejected.
+pub(crate) fn check_peer_send_trust(
+    core: &Core,
+    asker: &Asker,
+    project: &str,
+    summary: &str,
+) -> Result<(), String> {
+    let owner = owner_name(core);
+    let now = epoch_ms();
+    let asks = &core.harness().mailbox.asks;
+    match asks.teammates.ensure_pending(asker, summary, now) {
+        TeammateTrustState::Allowed => Ok(()),
+        TeammateTrustState::Revoked => Err(format!("Sending revoked by {owner}.")),
+        TeammateTrustState::Pending => {
+            ensure_trust_call(core, project, asker);
+            core.changed(What::Read(Topic::Boards));
+            Err(format!("Waiting for {owner} to accept your first request."))
+        }
+    }
+}
+
 /// What `asker`'s agent is told in answer to `question` about task `task` of `project`.
 pub(crate) fn answer(
     core: &Core,

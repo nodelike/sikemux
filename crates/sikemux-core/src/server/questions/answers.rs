@@ -279,19 +279,24 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
             }),
             (None, ..) => Ok((text, None, false)),
         };
-        match told {
-            Ok((text, done, private)) => letters.push(Letter {
-                question,
-                text,
-                done,
-                paths: given.paths,
-                private,
-            }),
+        let (mut text, done, private) = match told {
+            Ok(res) => res,
             Err(error) => {
                 reopen_all(letters, question, remaining);
                 return Err(error);
             }
+        };
+        if let Some(teammate_name) = given.answered_by.as_deref() {
+            text = format!("{teammate_name} answered (forwarded by you): {text}");
         }
+        letters.push(Letter {
+            question,
+            text,
+            done,
+            paths: given.paths,
+            private,
+            answered_by: given.answered_by,
+        });
     }
     let mut askers: Vec<&str> = letters
         .iter()
@@ -323,13 +328,17 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
                     done,
                     paths,
                     private,
+                    answered_by,
                 } = letter;
-                let mut note = done.clone().unwrap_or_else(|| match &question.about {
-                    Some(about) if !question.holds.is_empty() => format!(
+                let mut note = done.clone().unwrap_or_else(|| match (answered_by.as_deref(), &question.about) {
+                    (Some(name), _) => format!(
+                        "{name} answered the question you asked (forwarded by you); go on with it."
+                    ),
+                    (None, Some(about)) if !question.holds.is_empty() => format!(
                         "The person answered the question you asked; @{} has the answer to its own question too. Go on with it.",
                         about.name
                     ),
-                    _ => "The person answered the question you asked; go on with it.".to_owned(),
+                    (None, _) => "The person answered the question you asked; go on with it.".to_owned(),
                 });
                 if let Some(call_tab) = &question.tab {
                     let live_url = released_by_tab
@@ -390,6 +399,7 @@ struct Letter {
     done: Option<String>,
     paths: Vec<String>,
     private: bool,
+    answered_by: Option<String>,
 }
 
 /// The labels of the choices picked in `given`, when it picked any.

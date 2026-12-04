@@ -4545,7 +4545,18 @@ fn pages_desk(
         .as_ref()
         .map(|pending| pending.id.clone())
         .or_else(|| bench.page_on_desk(agent, cx));
-    let foot = shown.as_ref().map(|_| page_foot(bench, agent, cx));
+    let received_sender = shown
+        .as_deref()
+        .and_then(|page_id| bench.pages.page(page_id))
+        .and_then(|page| page.from_teammate.clone())
+        .map(|sender| (shown.clone().unwrap_or_default(), sender));
+    let is_received_chat = received_sender
+        .as_ref()
+        .is_some_and(|(_, sender)| sender.kind == sikemux_calls::harness::ReceivedKind::Chat);
+    let foot = shown
+        .as_ref()
+        .filter(|_| !is_received_chat)
+        .map(|_| page_foot(bench, agent, cx));
     let asked = (shown.as_deref()).and_then(|page| bench.asked_about(page, agent, cx));
     let shown_front = front.filter(|_| opening.is_none());
     let is_projected = projected_front.is_some();
@@ -4600,7 +4611,13 @@ fn pages_desk(
     let ribbon = projected_front
         .as_ref()
         .filter(|_| opening.is_none())
-        .map(|item| takeover_ribbon(bench, item, cx));
+        .map(|item| takeover_ribbon(bench, item, cx))
+        .or_else(|| {
+            received_sender
+                .as_ref()
+                .filter(|_| opening.is_none())
+                .map(|(page_id, sender)| received_item_ribbon(bench, page_id, sender, cx))
+        });
     let borrowed_view = match (
         opening.is_none() && !no_pages,
         borrowed_target.as_deref(),
@@ -4698,6 +4715,101 @@ fn handover_tooltip(handle: Option<&str>) -> String {
         Some(who) => t!("Handed over by @{who}", who = who),
         None => t!("Handed over by an agent").to_owned(),
     }
+}
+
+/// Quiet inline attribution ribbon above an artifact or read-only chat snapshot sent by a teammate.
+fn received_item_ribbon(
+    bench: &Workbench,
+    page_id: &str,
+    sender: &sikemux_calls::harness::PageSender,
+    cx: &mut Context<Workbench>,
+) -> AnyElement {
+    let t = Tokens::get(cx).clone();
+    let face = crate::task_list::face(&sender.person, 18., &bench.asks, cx);
+    let heading = match sender.project_name.as_deref().filter(|p| !p.is_empty()) {
+        Some(project) => t!(
+            "{who} sent this · {project}",
+            who = sender.person.name,
+            project = project
+        ),
+        None => t!("{who} sent this", who = sender.person.name),
+    };
+    let is_chat = sender.kind == sikemux_calls::harness::ReceivedKind::Chat;
+    let continue_btn = is_chat.then(|| {
+        let id = page_id.to_owned();
+        ui::Button::new(
+            "received-chat-continue",
+            t!("Continue here"),
+            ui::Variant::Primary,
+        )
+        .sized(24., 10., 11.5)
+        .on_click(cx.listener(move |bench, _, _, cx| {
+            bench.continue_received_chat(&id, cx);
+        }))
+    });
+    let read_only = is_chat.then(|| {
+        div()
+            .flex_none()
+            .h(px(20.))
+            .px(px(6.))
+            .rounded(crate::theme::radius_1())
+            .border(crate::theme::border())
+            .border_color(t.border_strong)
+            .flex()
+            .items_center()
+            .text_size(crate::theme::ui_text(11.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.text_secondary)
+            .child(t!("Read only"))
+    });
+    div()
+        .flex_none()
+        .w_full()
+        .px(px(12.))
+        .py(px(8.))
+        .bg(t.surface_raised)
+        .border_b(crate::theme::border())
+        .border_color(t.border)
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .size(px(18.))
+                        .rounded_full()
+                        .overflow_hidden()
+                        .flex_none()
+                        .child(face),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(crate::theme::ui_text(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_primary)
+                        .child(heading),
+                )
+                .children(read_only)
+                .child(div().flex_1())
+                .children(continue_btn),
+        )
+        .children(sender.note.as_deref().map(|note| {
+            div()
+                .ml(px(26.))
+                .pl(px(8.))
+                .border_l(crate::theme::border())
+                .border_color(t.border_strong)
+                .text_size(crate::theme::ui_text(12.))
+                .text_color(t.text_secondary)
+                .child(note.to_owned())
+        }))
+        .into_any_element()
 }
 
 /// Option A · Quiet Inline Ribbon: slim 36px handover bar directly above a projected child tab.

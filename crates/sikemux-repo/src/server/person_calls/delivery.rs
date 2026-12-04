@@ -137,6 +137,10 @@ pub(super) async fn deliver(
             if ids.is_empty() {
                 return Err(GONE.into());
             }
+            let answered_by = match &answer.by {
+                CallClient::Teammate { name, .. } => Some(name.clone()),
+                _ => None,
+            };
             let mut failed = None;
             for id in ids {
                 let params = AnswerParams {
@@ -144,6 +148,7 @@ pub(super) async fn deliver(
                     answer: typed.clone(),
                     paths: paths.clone(),
                     choice: answer.option.as_ref().and_then(index),
+                    answered_by: answered_by.clone(),
                     ..AnswerParams::default()
                 };
                 if let Err(error) = (core.repo_above().questions_answer)(core, params).await {
@@ -153,6 +158,29 @@ pub(super) async fn deliver(
             if let Some(error) = failed {
                 return Err(error.into());
             }
+            core.person_calls().settle(&call.id, CallResult::Heard);
+        }
+        Source::Forwarded {
+            org,
+            host,
+            forward_id,
+            ..
+        } => {
+            let action = sikemux_corekit::peer::ForwardedAskAction::Answer {
+                option: answer.option.clone(),
+                options: answer.options.clone(),
+                note: answer.note.clone(),
+                words: answer.words.clone().or(typed),
+            };
+            (core.repo_above().peer_reply_forwarded_ask)(
+                core,
+                org.clone(),
+                host.clone(),
+                forward_id.clone(),
+                action,
+            )
+            .await
+            .map_err(crate::server::CoreError::from)?;
             core.person_calls().settle(&call.id, CallResult::Heard);
         }
         Source::Raised
@@ -190,7 +218,13 @@ async fn tell_askers(core: &Arc<Core>, call: &PersonCall, typed: Option<String>)
     let Some(said) = said(call, typed) else {
         return;
     };
-    let text = format!("The person answered \"{}\":\n{said}", call.question);
+    let text = match call.answer.as_ref().map(|answer| &answer.by) {
+        Some(CallClient::Teammate { name, .. }) => format!(
+            "{name} answered (forwarded by you) for \"{}\":\n{said}",
+            call.question
+        ),
+        _ => format!("The person answered \"{}\":\n{said}", call.question),
+    };
     tell(core, call, &text).await;
 }
 

@@ -571,6 +571,8 @@ pub(super) fn repo_above() -> RepoAbove {
         memory_call_answered: super::memory::waiting_answered,
         teammate_trust_call_answered: super::teammate_asks::trust_call_answered,
         memory_land_diff: memory::on_land_diff,
+        peer_reply_forwarded_ask: super::peer_send::reply_forwarded_ask,
+        peer_cancel_forwarded_ask: super::peer_send::cancel_forwarded_ask_async,
     }
 }
 

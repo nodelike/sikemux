@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sikemux_view::calls::{CallAnswer, CallAsker, CallOutcome, PersonCall};
+use sikemux_view::calls::{CallAnswer, CallAsker, CallForwarded, CallOutcome, PersonCall};
+use sikemux_view::teammates::Teammate;
 
 use super::{Also, Source};
 
@@ -62,6 +63,18 @@ pub enum Entry {
         until: Option<u64>,
         at: u64,
     },
+    /// The person forwarded this open call to a teammate.
+    #[serde(rename_all = "camelCase")]
+    Forwarded {
+        id: String,
+        forwarded: CallForwarded,
+    },
+    /// The person reclaimed a forwarded call back onto their own Story Deck.
+    #[serde(rename_all = "camelCase")]
+    Reclaimed { id: String, at: u64 },
+    /// A teammate pressed Send back on a forwarded call.
+    #[serde(rename_all = "camelCase")]
+    Returned { id: String, by: Teammate, at: u64 },
     /// What came of it; with no answer, it closes.
     #[serde(rename_all = "camelCase")]
     Came { id: String, outcome: CallOutcome },
@@ -77,6 +90,9 @@ impl Entry {
             | Entry::Left { id, .. }
             | Entry::Started { id, .. }
             | Entry::Snoozed { id, .. }
+            | Entry::Forwarded { id, .. }
+            | Entry::Reclaimed { id, .. }
+            | Entry::Returned { id, .. }
             | Entry::Came { id, .. } => id,
         }
     }

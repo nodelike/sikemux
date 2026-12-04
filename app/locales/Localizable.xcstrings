@@ -4373,6 +4373,7 @@
         }
       }
     },
+    "A copy goes to their host, sealed end to end. No link is made.": {},
     "A display without a notch gets a pill in its menu bar.": {
       "localizations": {
         "fr": {
@@ -7077,6 +7078,7 @@
         }
       }
     },
+    "Add a line (optional)": {},
     "Add a line or a pick": {
       "localizations": {
         "fr": {
@@ -9365,6 +9367,7 @@
         }
       }
     },
+    "Added screenshot to chat": {},
     "Added to memory": {
       "localizations": {
         "fr": {
@@ -14001,6 +14004,7 @@
         }
       }
     },
+    "Answer myself": {},
     "Answer or drop a screenshot · ⏎ sends and closes · ⌘⏎ keeps it open": {
       "localizations": {
         "fr": {
@@ -30309,6 +30313,7 @@
         }
       }
     },
+    "Continue here": {},
     "Continue with {agent}": {
       "localizations": {
         "fr": {
@@ -30777,6 +30782,7 @@
         }
       }
     },
+    "Copied image path for {name}": {},
     "Copied link": {
       "localizations": {
         "fr": {
@@ -32493,6 +32499,8 @@
         }
       }
     },
+    "Copy public link": {},
+    "Copy read-only link": {},
     "Copy reply": {
       "localizations": {
         "fr": {
@@ -50702,6 +50710,7 @@
         }
       }
     },
+    "From teammates": {},
     "From the name if empty": {
       "localizations": {
         "fr": {
@@ -56787,6 +56796,7 @@
         }
       }
     },
+    "Image copied": {},
     "Image {number}": {
       "localizations": {
         "fr": {
@@ -68283,6 +68293,7 @@
       }
     },
     "Loading team connections…": {},
+    "Loading teammates…": {},
     "Loading the notes for v{version}…": {
       "localizations": {
         "fr": {
@@ -80767,6 +80778,7 @@
       }
     },
     "No teammate asks yet.": {},
+    "No teammates connected yet. Connect a project in Settings to send to teammates.": {},
     "No terminals in {project} on {host}": {
       "localizations": {
         "fr": {
@@ -99239,6 +99251,7 @@
         }
       }
     },
+    "Public link copied": {},
     "Publish": {
       "localizations": {
         "fr": {
@@ -100539,6 +100552,7 @@
         }
       }
     },
+    "Queued for {who}, host asleep": {},
     "Queued…": {
       "localizations": {
         "fr": {
@@ -101633,6 +101647,7 @@
       }
     },
     "Read-only Overlap": {},
+    "Read-only link copied": {},
     "Reading": {
       "localizations": {
         "fr": {
@@ -112303,6 +112318,7 @@
         }
       }
     },
+    "SEND TO": {},
     "SSH hosts": {
       "localizations": {
         "fr": {
@@ -116674,6 +116690,7 @@
         }
       }
     },
+    "Send back": {},
     "Send code": {
       "localizations": {
         "fr": {
@@ -117090,6 +117107,8 @@
         }
       }
     },
+    "Send to teammate": {},
+    "Send undone": {},
     "Send with {label}": {
       "localizations": {
         "fr": {
@@ -117194,6 +117213,7 @@
         }
       }
     },
+    "Sending…": {},
     "Sends": {
       "localizations": {
         "fr": {
@@ -117402,6 +117422,7 @@
         }
       }
     },
+    "Sent back to {who}": {},
     "Sent to": {
       "localizations": {
         "fr": {
@@ -117662,6 +117683,7 @@
         }
       }
     },
+    "Sent to {who}": {},
     "Sent {p} pins to {to}": {
       "localizations": {
         "fr": {
@@ -118962,6 +118984,7 @@
         }
       }
     },
+    "Share or send to teammate": {},
     "Share this artifact": {
       "localizations": {
         "fr": {
@@ -133319,6 +133342,7 @@
         }
       }
     },
+    "Taken back from {who}": {},
     "Taken by Sikemux. Click one to try it live.": {
       "localizations": {
         "fr": {
@@ -137120,6 +137144,7 @@
         }
       }
     },
+    "The picture goes to their host, sealed end to end. No link is made.": {},
     "The picture or file could not be attached: {error}": {
       "localizations": {
         "fr": {
@@ -138264,6 +138289,7 @@
         }
       }
     },
+    "Their answer goes straight to @{asker}.": {},
     "Their unsaved changes are lost.": {
       "localizations": {
         "fr": {
@@ -138732,6 +138758,7 @@
         }
       }
     },
+    "They get the chat as it stands now, read only, secrets scrubbed.": {},
     "They land their own work once its checks pass": {
       "localizations": {
         "fr": {
@@ -147159,6 +147186,7 @@
         }
       }
     },
+    "WAITING ON TEAMMATES": {},
     "WHY": {
       "localizations": {
         "fr": {
@@ -154909,6 +154937,7 @@
         }
       }
     },
+    "Your own chat, on your host": {},
     "Your own dark, middle and light colour.": {
       "localizations": {
         "fr": {
@@ -155533,6 +155562,7 @@
         }
       }
     },
+    "a chat": {},
     "a device": {
       "localizations": {
         "fr": {
@@ -155689,6 +155719,7 @@
         }
       }
     },
+    "a screenshot": {},
     "a simulator": {
       "localizations": {
         "fr": {
@@ -156105,6 +156136,7 @@
         }
       }
     },
+    "an artifact": {},
     "and {count} more": {
       "localizations": {
         "fr": {
@@ -162346,6 +162378,7 @@
         }
       }
     },
+    "host asleep": {},
     "host unreachable": {},
     "https://mcp.example.com/mcp": {
       "localizations": {
@@ -166455,6 +166488,7 @@
         }
       }
     },
+    "not connected": {},
     "not installed": {
       "localizations": {
         "fr": {
@@ -167913,6 +167947,7 @@
         }
       }
     },
+    "online": {},
     "online now": {
       "localizations": {
         "fr": {
@@ -169265,6 +169300,7 @@
         }
       }
     },
+    "queued for {who}, host asleep": {},
     "read": {
       "localizations": {
         "fr": {
@@ -176081,6 +176117,7 @@
         }
       }
     },
+    "with {who} · {age}": {},
     "workflow": {
       "localizations": {
         "fr": {
@@ -195754,6 +195791,8 @@
         }
       }
     },
+    "{who} answered": {},
+    "{who} chose {options}": {},
     "{who} connected it": {},
     "{who} connected it to {org}": {},
     "{who} gets only a vault reference, never the file or raw values": {
@@ -195860,6 +195899,12 @@
         }
       }
     },
+    "{who} sent it back": {},
+    "{who} sent this": {},
+    "{who} sent this · {project}": {},
+    "{who} sent you an ask · @{agent}": {},
+    "{who} sent you an ask · {project} · @{agent}": {},
+    "{who} sent you {what}": {},
     "{who}'s first question: “{q}”": {},
     "{who}'s note for {repo}": {
       "localizations": {

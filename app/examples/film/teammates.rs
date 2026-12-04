@@ -284,7 +284,7 @@ impl Teammates {
         }
         let heard = loop {
             match join::receive::<PeerHear>(&mut reader, Duration::from_secs(120)).await? {
-                PeerHear::Board { .. } => {}
+                PeerHear::Board { .. } | PeerHear::Ack { .. } => {}
                 PeerHear::Answered { said, .. } => break Ok(said),
                 PeerHear::NotAnswered { reason, .. } | PeerHear::Refused { reason } => {
                     break Err(anyhow!("{name}'s ask was not answered: {reason}"))
