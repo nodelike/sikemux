@@ -49,13 +49,8 @@ class NotifyHooks(
         view: DeviceView,
         fresh: Boolean,
     ) {
-        view.inbox.glance?.let { glance ->
-            if (prefs.choice.value == NotifyChoice.ON &&
-                prefs.prefs.value.`when` != NotifyWhen.OFF &&
-                Notifier.allowed(context)
-            ) {
-                notifier.syncAgents(liveAgents.update(core, glance))
-            }
+        if (view.inbox.glance != null && shouldSyncLiveAgents()) {
+            notifier.syncAgents(liveAgents.update(core, view))
         }
         val pending = view.attentions.map { it.id }.toSet()
         val openCalls = view.calls.orEmpty().filter { it.waiting }.map { it.id }.toSet()
@@ -83,18 +78,20 @@ class NotifyHooks(
         views: Map<String, DeviceView>,
         repost: Boolean = false,
     ) {
-        if (prefs.choice.value != NotifyChoice.ON ||
-            prefs.prefs.value.`when` == NotifyWhen.OFF ||
-            !Notifier.allowed(context)
-        ) {
+        if (!shouldSyncLiveAgents()) {
             clearLiveAgents()
             return
         }
         views.forEach { (core, view) ->
-            view.inbox.glance?.let { glance -> liveAgents.update(core, glance) }
+            if (view.inbox.glance != null) liveAgents.update(core, view)
         }
         notifier.syncAgents(liveAgents.current(), repost = repost)
     }
+
+    private fun shouldSyncLiveAgents(): Boolean =
+        prefs.choice.value == NotifyChoice.ON &&
+            prefs.prefs.value.`when` != NotifyWhen.OFF &&
+            Notifier.allowed(context)
 
     fun clearLiveAgents() {
         liveAgents.clear()

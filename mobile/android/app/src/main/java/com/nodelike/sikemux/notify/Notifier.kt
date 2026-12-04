@@ -155,8 +155,9 @@ class Notifier(
         val builder =
             NotificationCompat
                 .Builder(context, LIVE_AGENTS)
-                .setSmallIcon(R.drawable.ic_launcher_monochrome)
-                .setColor(ContextCompat.getColor(context, R.color.notification_accent))
+                .setSmallIcon(R.drawable.ic_stat_sikemux)
+                .setLargeIcon(BrandNotificationIcon.bitmap(context))
+                .setColor(accentColor(state))
                 .setOngoing(true)
                 .setSilent(true)
                 .setOnlyAlertOnce(true)
@@ -168,10 +169,14 @@ class Notifier(
                 .setContentText(state.text)
                 .setTimeoutAfter(AGENTS_LIFE_MS)
                 .setContentIntent(actions.open(LIVE_AGENTS, state.url))
+                .addAction(
+                    NotificationCompat.Action
+                        .Builder(0, state.actionLabel, actions.open(LIVE_AGENTS_ACTION, state.actionUrl))
+                        .build(),
+                )
         state.subText?.let(builder::setSubText)
-        when {
-            state.needed == 0 && state.done > 0 -> builder.setProgress(state.working + state.done, state.done, false)
-            state.needed == 0 -> builder.setProgress(0, 0, true)
+        if (state.needed == 0) {
+            builder.setProgress(0, 0, true)
         }
         manager.notify(LIVE_AGENTS, AGENTS_ID, builder.build())
     }
@@ -188,11 +193,16 @@ class Notifier(
     @RequiresApi(Build.VERSION_CODES.BAKLAVA)
     private fun buildPromotedAgents(state: LiveAgentsState): Notification {
         val extras = Bundle().apply { putBoolean(EXTRA_REQUEST_PROMOTED_ONGOING, true) }
+        val action =
+            Notification.Action
+                .Builder(null, state.actionLabel, actions.open(LIVE_AGENTS_ACTION, state.actionUrl))
+                .build()
         val builder =
             Notification
                 .Builder(context, LIVE_AGENTS)
-                .setSmallIcon(R.drawable.ic_launcher_monochrome)
-                .setColor(ContextCompat.getColor(context, R.color.notification_accent))
+                .setSmallIcon(R.drawable.ic_stat_sikemux)
+                .setLargeIcon(BrandNotificationIcon.icon(context))
+                .setColor(accentColor(state))
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setShowWhen(true)
@@ -205,10 +215,13 @@ class Notifier(
                 .setStyle(progressStyle(state))
                 .setTimeoutAfter(AGENTS_LIFE_MS)
                 .setContentIntent(actions.open(LIVE_AGENTS, state.url))
+                .addAction(action)
                 .addExtras(extras)
         state.subText?.let(builder::setSubText)
         return builder.build()
     }
+
+    private fun accentColor(state: LiveAgentsState): Int = if (state.needed > 0) WARN_COLOR else ACCENT_COLOR
 
     @RequiresApi(Build.VERSION_CODES.BAKLAVA)
     private fun progressStyle(state: LiveAgentsState): Notification.ProgressStyle =
@@ -219,20 +232,19 @@ class Notifier(
                     addProgressSegment(Notification.ProgressStyle.Segment(needLength).setColor(WARN_COLOR))
                     if (state.working > 0) {
                         val workLength = state.working * PROGRESS_SCALE
-                        addProgressSegment(Notification.ProgressStyle.Segment(workLength).setColor(LIVE_COLOR))
+                        addProgressSegment(Notification.ProgressStyle.Segment(workLength).setColor(ACCENT_COLOR))
                     }
                     setStyledByProgress(false)
                     setProgress(needLength)
                 }
-                state.done > 0 -> {
-                    val totalLength = (state.working + state.done) * PROGRESS_SCALE
-                    addProgressSegment(Notification.ProgressStyle.Segment(totalLength).setColor(LIVE_COLOR))
-                    setStyledByProgress(true)
-                    setProgress(state.done * PROGRESS_SCALE)
+                state.working > 0 -> {
+                    addProgressSegment(Notification.ProgressStyle.Segment(PROGRESS_SCALE).setColor(ACCENT_COLOR))
+                    setProgressIndeterminate(true)
                 }
                 else -> {
-                    addProgressSegment(Notification.ProgressStyle.Segment(PROGRESS_SCALE).setColor(LIVE_COLOR))
-                    setProgressIndeterminate(true)
+                    addProgressSegment(Notification.ProgressStyle.Segment(PROGRESS_SCALE).setColor(DONE_COLOR))
+                    setStyledByProgress(true)
+                    setProgress(PROGRESS_SCALE)
                 }
             }
         }
@@ -245,7 +257,7 @@ class Notifier(
     private fun base(channel: String): NotificationCompat.Builder =
         NotificationCompat
             .Builder(context, channel)
-            .setSmallIcon(R.drawable.ic_launcher_monochrome)
+            .setSmallIcon(R.drawable.ic_stat_sikemux)
             .setColor(ContextCompat.getColor(context, R.color.notification_accent))
             .setAutoCancel(true)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
@@ -288,12 +300,14 @@ class Notifier(
         // Longer than the answer's own time limit, so a card left saying it is sending goes when the app died sending it.
         const val SENDING_MS = AnswerWorker.TIMEOUT_MS + 5_000L
         const val LIVE_AGENTS = "live-agents"
+        private const val LIVE_AGENTS_ACTION = "live-agents-action"
         private const val LEGACY_AT_WORK = "at-work"
         private const val AGENTS_ID = 8
         private const val AGENTS_LIFE_MS = 15L * 60_000L
         private const val PROGRESS_SCALE = 10
+        private const val ACCENT_COLOR = 0xFFA277FF.toInt()
         private const val WARN_COLOR = 0xFFFBBF24.toInt()
-        private const val LIVE_COLOR = 0xFF34D399.toInt()
+        private const val DONE_COLOR = 0xFF34D399.toInt()
         private const val EXTRA_REQUEST_PROMOTED_ONGOING = "android.requestPromotedOngoing"
         private const val EXTRA_HOST = "sikemux.host"
         private const val EXTRA_AGENT = "sikemux.agent"

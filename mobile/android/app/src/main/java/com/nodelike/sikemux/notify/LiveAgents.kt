@@ -3,10 +3,14 @@ package com.nodelike.sikemux.notify
 import android.content.Context
 import androidx.compose.runtime.Immutable
 import androidx.core.content.edit
+import com.nodelike.sikemux.asks.waiting
 import com.nodelike.sikemux.core.ActivityGlance
-import com.nodelike.sikemux.core.ActivityProject
-import com.nodelike.sikemux.core.ActivityRow
+import com.nodelike.sikemux.core.AgentGroup
+import com.nodelike.sikemux.core.AgentShown
+import com.nodelike.sikemux.core.DeviceView
+import com.nodelike.sikemux.core.InboxTier
 import com.nodelike.sikemux.core.PairedDevice
+import com.nodelike.sikemux.core.RemoteAgent
 import com.nodelike.sikemux.core.WireJson
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
@@ -18,6 +22,8 @@ data class LiveAgentsState(
     val subText: String?,
     val shortText: String,
     val url: String?,
+    val actionLabel: String,
+    val actionUrl: String?,
     val needed: Int,
     val working: Int,
     val done: Int,
@@ -25,10 +31,36 @@ data class LiveAgentsState(
 )
 
 @Serializable
-private data class StoredGlance(
+internal data class LiveAgentDetail(
+    val agentId: String,
+    val name: String? = null,
+    val title: String = "",
+    val project: String? = null,
+    val needsYou: Boolean = false,
+    val askSummary: String? = null,
+    val callId: String? = null,
+)
+
+@Serializable
+internal data class StoredGlance(
     val glance: ActivityGlance,
     val at: Long,
+    val agents: List<LiveAgentDetail> = emptyList(),
 )
+
+private data class ActiveRow(
+    val agentId: String,
+    val name: String?,
+    val chief: Boolean,
+    val title: String,
+    val titled: Boolean,
+    val group: AgentGroup,
+    val projectName: String?,
+    val activeAt: Long?,
+    val startedAt: Long?,
+) {
+    fun displayName(): String? = name?.cleanInline() ?: if (chief) "Chief" else null
+}
 
 fun parseGlance(plaintext: String): ActivityGlance? =
     try {
@@ -58,11 +90,29 @@ class LiveAgents(
         host: String,
         glance: ActivityGlance,
         now: Long = System.currentTimeMillis(),
+    ): LiveAgentsState? = updateInternal(host, glance, emptyList(), now)
+
+    fun update(
+        host: String,
+        view: DeviceView,
+        now: Long = System.currentTimeMillis(),
+    ): LiveAgentsState? {
+        val glance = view.inbox.glance ?: return current(now)
+        val details = if (glance.isActive) extractLiveDetails(view) else emptyList()
+        return updateInternal(host, glance, details, now)
+    }
+
+    private fun updateInternal(
+        host: String,
+        glance: ActivityGlance,
+        details: List<LiveAgentDetail>,
+        now: Long,
     ): LiveAgentsState? =
         synchronized(LOCK) {
             prefs.edit {
                 if (glance.isActive) {
-                    val encoded = WireJson.encodeToString(StoredGlance.serializer(), StoredGlance(glance, now))
+                    val stored = StoredGlance(glance = glance, at = now, agents = details)
+                    val encoded = WireJson.encodeToString(StoredGlance.serializer(), stored)
                     putString(GLANCE + host, encoded)
                 } else {
                     remove(GLANCE + host)
@@ -120,7 +170,7 @@ class LiveAgents(
         if (expired.isNotEmpty()) {
             prefs.edit { expired.forEach(::remove) }
         }
-        return aggregate(entries, names)
+        return aggregateLiveAgents(entries, names)
     }
 
     private fun decodeStored(text: String): StoredGlance? =
@@ -138,127 +188,109 @@ class LiveAgents(
         private const val GLANCE = "glance:"
         private const val NAME = "name:"
         private const val STALE_MS = 20L * 60_000L
-        private const val DOUBLE_DIGIT = 10
-        private const val SHORT_CAP = 99
-        private const val MAX_PROJECTS = 2
-
-        private fun aggregate(
-            entries: List<Pair<String, StoredGlance>>,
-            names: Map<String, String>,
-        ): LiveAgentsState? {
-            if (entries.isEmpty()) return null
-            val ordered =
-                entries.sortedWith(
-                    compareByDescending<Pair<String, StoredGlance>> { it.second.glance.needed }
-                        .thenByDescending { it.second.at },
-                )
-            val needed = ordered.sumOf { it.second.glance.needed }.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-            val working = ordered.sumOf { it.second.glance.working }.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-            val done = ordered.sumOf { it.second.glance.done }.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-            if (needed == 0 && working == 0) return null
-            val updatedAt = ordered.maxOf { it.second.at }
-            val primaryRow =
-                ordered.firstNotNullOfOrNull { (host, stored) ->
-                    stored.glance.rows.firstOrNull()?.let { host to it }
-                }
-            val projects = collectProjects(ordered)
-            val subText =
-                if (ordered.size == 1) {
-                    names[ordered.first().first]
-                } else {
-                    "${ordered.size} hosts"
-                }
-            val url =
-                when {
-                    primaryRow != null -> "sikemux://device/${primaryRow.first}/chat/${primaryRow.second.agentId}"
-                    ordered.size == 1 -> "sikemux://device/${ordered.first().first}"
-                    else -> null
-                }
-            return LiveAgentsState(
-                title = formatTitle(needed, working),
-                text = formatDetail(primaryRow?.second, needed, working, projects, done),
-                subText = subText,
-                shortText = formatShortText(needed, working),
-                url = url,
-                needed = needed,
-                working = working,
-                done = done,
-                updatedAt = updatedAt,
-            )
-        }
-
-        private fun collectProjects(entries: List<Pair<String, StoredGlance>>): List<ActivityProject> {
-            val totals = linkedMapOf<String, Long>()
-            for ((_, stored) in entries) {
-                for (project in stored.glance.projects) {
-                    val label = project.name.trim()
-                    totals[label] = (totals[label] ?: 0L) + project.working
-                }
-            }
-            return totals.entries
-                .sortedByDescending { it.value }
-                .take(MAX_PROJECTS)
-                .map { (name, count) -> ActivityProject(name = name, working = count) }
-        }
+        private const val MAX_STORED_AGENTS = 6
 
         fun formatShortText(
             needed: Int,
             working: Int,
-        ): String =
-            if (needed > 0) {
-                when {
-                    needed > SHORT_CAP -> "$SHORT_CAP+"
-                    needed < DOUBLE_DIGIT -> "$needed need"
-                    else -> "$needed ask"
-                }
-            } else {
-                when {
-                    working > SHORT_CAP -> "$SHORT_CAP+"
-                    working < DOUBLE_DIGIT -> "$working live"
-                    else -> "$working run"
-                }
-            }
+        ): String = formatShortChip(needed, working)
 
-        private fun formatTitle(
-            needed: Int,
-            working: Int,
-        ): String {
-            val needWord = if (needed == 1) "needs" else "need"
-            val agentWord = if (working == 1) "agent" else "agents"
-            return when {
-                needed > 0 && working > 0 -> "$needed $needWord you · $working working"
-                needed > 0 -> "$needed $needWord you"
-                else -> "$working $agentWord working"
-            }
-        }
+        internal fun extractLiveDetails(view: DeviceView): List<LiveAgentDetail> {
+            val active = collectActiveRows(view)
+            val byId = active.associateBy { it.agentId }
+            val projectNames = view.workspace.projects.associate { it.path to it.name }
+            val callsByAgent =
+                view.calls
+                    .orEmpty()
+                    .filter { it.waiting }
+                    .sortedByDescending { it.raisedAt }
+                    .associateBy { it.asker.agentId }
+            val needsByAgent =
+                view.inbox.items
+                    .filter { it.tier == InboxTier.NEEDS && it.agentId != null }
+                    .associateBy { it.agentId.orEmpty() }
 
-        private fun formatDetail(
-            primary: ActivityRow?,
-            needed: Int,
-            working: Int,
-            projects: List<ActivityProject>,
-            done: Int,
-        ): String {
-            if (primary != null) {
-                val lead =
-                    primary.name
-                        ?.takeIf { it.isNotBlank() }
-                        ?.let { "@$it: ${primary.title}" }
-                        ?: primary.title
-                val extra = needed - 1
-                return if (extra > 0) "$lead (+$extra more)" else lead
-            }
-            if (projects.isNotEmpty()) {
-                return projects.joinToString(", ") { project ->
-                    if (project.name.isNotBlank()) {
-                        "${project.name} (${project.working})"
-                    } else {
-                        "${project.working} working"
+            val needing =
+                view.inbox.glance
+                    ?.rows
+                    .orEmpty()
+                    .map { row ->
+                        val shown = byId[row.agentId]
+                        val call = callsByAgent[row.agentId]
+                        val needItem = needsByAgent[row.agentId]
+                        val askSummary =
+                            call?.headline?.cleanInline()
+                                ?: call?.title?.cleanInline()
+                                ?: call?.question?.cleanInline()
+                                ?: needItem?.what?.cleanInline()
+                                ?: needItem?.heading?.cleanInline()
+                        val project =
+                            shown?.projectName?.cleanInline()
+                                ?: call?.project?.let { projectNames[it]?.cleanInline() }
+                                ?: needItem?.projectName?.cleanInline()
+                        LiveAgentDetail(
+                            agentId = row.agentId,
+                            name = row.name?.cleanInline() ?: shown?.displayName() ?: call?.asker?.name?.cleanInline(),
+                            title = row.title.cleanInline().orEmpty(),
+                            project = project,
+                            needsYou = true,
+                            askSummary = askSummary,
+                            callId = call?.id,
+                        )
                     }
-                }
-            }
-            if (done > 0) return "$done finished"
-            return if (working == 1) "1 agent running" else "$working agents running"
+
+            val working =
+                active
+                    .filter { it.group == AgentGroup.WORKING }
+                    .sortedByDescending { it.activeAt ?: it.startedAt ?: 0L }
+                    .take(MAX_STORED_AGENTS)
+                    .map { agent ->
+                        LiveAgentDetail(
+                            agentId = agent.agentId,
+                            name = agent.displayName(),
+                            title = if (agent.titled) agent.title.cleanInline().orEmpty() else "",
+                            project = agent.projectName?.cleanInline(),
+                            needsYou = false,
+                        )
+                    }
+
+            return (needing + working).take(MAX_STORED_AGENTS)
         }
+
+        private fun collectActiveRows(view: DeviceView): List<ActiveRow> =
+            buildList {
+                view.inbox.agents
+                    .filter { it.settledAt == null }
+                    .mapTo(this) { it.toActiveRow() }
+                view.inbox.remoteAgents
+                    .filter { it.reachable }
+                    .mapTo(this) { it.toActiveRow() }
+            }
+
+        private fun AgentShown.toActiveRow(): ActiveRow =
+            ActiveRow(
+                agentId = agentId,
+                name = name,
+                chief = chief == true,
+                title = title,
+                titled = titled == true,
+                group = group,
+                projectName = projectName,
+                activeAt = activeAt,
+                startedAt = startedAt,
+            )
+
+        private fun RemoteAgent.toActiveRow(): ActiveRow =
+            ActiveRow(
+                agentId = agentId,
+                name = name,
+                chief = chief == true,
+                title = title,
+                titled = titled == true,
+                group = group,
+                projectName = projectName,
+                activeAt = activeAt,
+                startedAt = startedAt,
+            )
     }
 }
