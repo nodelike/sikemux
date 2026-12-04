@@ -2882,6 +2882,7 @@ fn deck_actions(
             .h(px(30.))
             .px(px(12.))
             .flex()
+            .flex_none()
             .items_center()
             .gap(px(7.))
             .rounded(px(7.))
@@ -3021,6 +3022,7 @@ fn deck_actions(
                     .relative()
                     .h(px(30.))
                     .px(px(12.))
+                    .min_w_0()
                     .overflow_hidden()
                     .cursor_pointer()
                     .flex()
@@ -3043,7 +3045,7 @@ fn deck_actions(
                         let _ = page_out.update(cx, |page, cx| page.cancel_hold(&id_out, cx));
                     })
                     .children(fill)
-                    .child(div().relative().child(hold_label))
+                    .child(div().relative().min_w_0().truncate().child(hold_label))
                     .into_any_element(),
             )
         } else {
@@ -3081,6 +3083,8 @@ fn deck_actions(
 
     div()
         .flex_none()
+        .w_full()
+        .min_w_0()
         .pt(px(10.))
         .pb(px(10.))
         .flex()
@@ -3105,6 +3109,7 @@ fn accent_deck_button(
     BaseButton::new(id)
         .h(px(30.))
         .px(px(12.))
+        .min_w_0()
         .flex()
         .items_center()
         .gap(px(8.))
@@ -3115,7 +3120,7 @@ fn accent_deck_button(
         .text_color(t.on_accent)
         .disabled(disabled)
         .when(!disabled, |b| b.hover(move |s| s.bg(hover)))
-        .child(label)
+        .child(div().min_w_0().truncate().child(label))
         .children(kbd.map(|k| kbd_chip(k, true, t)))
 }
 
