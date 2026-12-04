@@ -2250,6 +2250,7 @@ mod tests {
                     },
                 ],
                 mine: vec![],
+                allowed_repos: None,
             }],
         });
 
