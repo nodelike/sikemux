@@ -368,6 +368,68 @@ const PREVIEW_MOBILE_CHECK_FN: &str = r##"
             }
         }
 
+        if (vw > 0 && document.body) {
+            const skipColumnTags = new Set(["BUTTON", "A", "INPUT", "SELECT", "TEXTAREA", "LABEL", "NAV", "CODE", "PRE", "TIME"]);
+            const crushedEls = [];
+            const offenders = [];
+            let crushedCount = 0;
+            const all = document.body.querySelectorAll("*");
+            const limit = Math.min(all.length, 600);
+            for (let i = 0; i < limit; i++) {
+                const el = all[i];
+                if (!el || skipTags.has(el.tagName) || skipColumnTags.has(el.tagName)) continue;
+                if (isDescendantOfAny(el, crushedEls)) continue;
+                if (isHidden(el)) continue;
+                const cs = getComputedStyle(el);
+                const isTableCell = el.tagName === "TD" || el.tagName === "TH" || cs.display === "table-cell";
+                let isColumn = isTableCell;
+                if (!isColumn && el.parentElement) {
+                    const pcs = getComputedStyle(el.parentElement);
+                    const isHorizontalFlex =
+                        (pcs.display === "flex" || pcs.display === "inline-flex") &&
+                        pcs.flexDirection !== "column" &&
+                        pcs.flexDirection !== "column-reverse";
+                    const isGrid = pcs.display === "grid" || pcs.display === "inline-grid";
+                    if (isHorizontalFlex || isGrid) {
+                        const pr = el.parentElement.getBoundingClientRect();
+                        const rCheck = el.getBoundingClientRect();
+                        if (pr.width >= 200 && rCheck.width > 0 && pr.width >= rCheck.width * 1.6) {
+                            isColumn = true;
+                        }
+                    }
+                }
+                if (!isColumn) continue;
+                const r = el.getBoundingClientRect();
+                if (r.width < 24 || r.width >= 140 || r.height < 72) continue;
+                const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
+                if (txt.length < 36) continue;
+                const words = txt.split(" ");
+                if (words.length < 5) continue;
+                const fs = parseFloat(cs.fontSize) || 14;
+                const lhRaw = parseFloat(cs.lineHeight);
+                const lh = Number.isFinite(lhRaw) && lhRaw > 0 ? lhRaw : fs * 1.35;
+                const pt = parseFloat(cs.paddingTop) || 0;
+                const pb = parseFloat(cs.paddingBottom) || 0;
+                const contentHeight = Math.max(0, r.height - pt - pb);
+                const lines = contentHeight / Math.max(lh, 10);
+                if (lines < 4) continue;
+                if (txt.length / lines > 22) continue;
+                crushedCount++;
+                crushedEls.push(el);
+                if (offenders.length < 3) {
+                    offenders.push(`${describeEl(el)} (${Math.round(r.width)}px wide, ~${Math.round(lines)} lines)`);
+                }
+            }
+            if (crushedCount > 0) {
+                warnings.push({
+                    kind: "mobileCrushedColumns",
+                    viewportWidth: vw,
+                    count: crushedCount,
+                    offenders
+                });
+            }
+        }
+
         return { width: vw, warnings };
     };
 "##;
@@ -3971,5 +4033,52 @@ mod tests {
         );
         assert_eq!(clean["mobileCheck"], json!({ "width": 390, "ok": true }));
         assert!(clean.get("warnings").is_none());
+
+        // 4. Three-column HTML table & flex/grid prose columns that fit 390px horizontally
+        //    without overflowing, yet crush multi-word prose into narrow vertical strips.
+        let crushed = run_case(
+            Some(("width=device-width, initial-scale=1", false)),
+            1120,
+            390,
+            "visible",
+            r#"[
+                { tag: "TABLE", id: "cmp", rect: { left: 16, right: 374, width: 358, height: 220 } },
+                { tag: "TD", id: "cell-short", parent: "cmp", text: "$12 / mo", style: { fontSize: "14px" }, rect: { left: 16, right: 120, width: 104, height: 32 } },
+                { tag: "TD", id: "cell-crushed", parent: "cmp", text: "Runs on your awake Mac with residential IP and signed-in sessions", style: { fontSize: "14px", lineHeight: "19px" }, rect: { left: 120, right: 236, width: 116, height: 152 } },
+                { tag: "DIV", id: "cards", style: { display: "grid" }, rect: { left: 16, right: 374, width: 358, height: 160 } },
+                { tag: "DIV", id: "narrow-col", parent: "cards", text: "Multiple sentences squeezed inside a tiny column on phones", style: { fontSize: "14px", lineHeight: "19px" }, rect: { left: 16, right: 126, width: 110, height: 133 } }
+            ]"#,
+            r#"[]"#,
+        );
+        assert_eq!(crushed["mobileCheck"]["ok"], json!(false));
+        assert_eq!(
+            crushed["mobileCheck"]["issues"],
+            json!(["mobileCrushedColumns"])
+        );
+        let crushed_warnings = crushed["warnings"].as_array().unwrap();
+        assert!(crushed_warnings.iter().any(|w| {
+            w["kind"] == "mobileCrushedColumns"
+                && w["count"] == 2
+                && w["offenders"]
+                    == json!([
+                        "td#cell-crushed (116px wide, ~8 lines)",
+                        "div#narrow-col (110px wide, ~7 lines)"
+                    ])
+        }));
+
+        // 5. Same prose stacked cleanly at <= 640px (full width) passes without warnings.
+        let stacked = run_case(
+            Some(("width=device-width, initial-scale=1", false)),
+            1120,
+            390,
+            "visible",
+            r#"[
+                { tag: "TABLE", id: "cmp", rect: { left: 16, right: 374, width: 358, height: 180 } },
+                { tag: "TD", id: "cell-stacked", parent: "cmp", text: "Runs on your awake Mac with residential IP and signed-in sessions", style: { display: "block", fontSize: "14px", lineHeight: "19px" }, rect: { left: 16, right: 374, width: 358, height: 48 } }
+            ]"#,
+            r#"[]"#,
+        );
+        assert_eq!(stacked["mobileCheck"], json!({ "width": 390, "ok": true }));
+        assert!(stacked.get("warnings").is_none());
     }
 }
