@@ -24,6 +24,9 @@ pub struct Playbook {
     pub spec_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub graduation_candidates: Vec<GraduationCandidate>,
+    /// Semantic worker role routing table (project overrides merged over defaults).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub role_routes: Vec<RoleRoute>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +44,31 @@ pub struct GraduationCandidate {
     pub match_pct: u8,
     pub overrules: u32,
     pub last_at: u64,
+}
+
+/// One model choice inside a semantic role's ordered routing chain.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleCandidate {
+    pub cli: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+}
+
+/// How a semantic worker role (such as `engineering`, `design`, `review`, `research`, `writing`,
+/// `triage`) picks a CLI, model, effort and fallback chain when `agent_spawn` passes `role`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleRoute {
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chain: Vec<RoleCandidate>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub custom: bool,
 }
 
 /// A rule or knowledge Sikemux keeps, as the Playbook lists it.

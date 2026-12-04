@@ -134,5 +134,6 @@ pub(crate) fn playbook_view(core: &Core, project: &str, peer: &Peer) -> Playbook
         decisions,
         spec_digest,
         graduation_candidates,
+        role_routes: super::role_routing::routes_for(core, project, None),
     }
 }

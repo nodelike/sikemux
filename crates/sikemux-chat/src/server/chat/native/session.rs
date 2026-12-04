@@ -191,6 +191,10 @@ impl Told for ChatTelling {
         self.chat.meter.called(context);
     }
 
+    fn context_window(&self, window: u64) {
+        self.chat.meter.note_window(window);
+    }
+
     fn compacted(&self, context: u64) {
         self.chat.meter.compacted(context);
         rotation::shrank(&self.chat);

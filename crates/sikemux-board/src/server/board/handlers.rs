@@ -288,7 +288,12 @@ pub async fn person_settings(
         if params.spend_ceiling == Some(Some(0)) {
             return Err("spendCeiling must be at least 1 dollar".into());
         }
-        if params.landing.is_some() || params.landed.is_some() || params.spend_ceiling.is_some() {
+        let role_routes = params.role_routes.map(clean_role_routes).transpose()?;
+        if params.landing.is_some()
+            || params.landed.is_some()
+            || params.spend_ceiling.is_some()
+            || role_routes.is_some()
+        {
             let mut state = core.boards().state.locked();
             let board = state.made(&project);
             if let Some(landing) = params.landing {
@@ -299,6 +304,9 @@ pub async fn person_settings(
             }
             if let Some(spend_ceiling) = params.spend_ceiling {
                 board.settings.spend_ceiling = spend_ceiling;
+            }
+            if let Some(role_routes) = role_routes {
+                board.settings.role_routes = role_routes;
             }
             core.boards().save(&mut state, &project);
         }
@@ -357,6 +365,45 @@ pub async fn share_follows_account(
 pub fn landing(core: &Core, project: &str) -> Landing {
     let state = core.boards().state.locked();
     (state.of(project)).map_or_else(Default::default, |board| board.settings.landing)
+}
+
+fn clean_role_routes(
+    routes: Vec<sikemux_view::playbook::RoleRoute>,
+) -> Result<Vec<sikemux_view::playbook::RoleRoute>, String> {
+    let mut cleaned: Vec<sikemux_view::playbook::RoleRoute> = Vec::new();
+    for route in routes {
+        let role = route.role.trim().to_ascii_lowercase();
+        if role.is_empty() {
+            return Err("roleRoutes entries must have a non-empty role".into());
+        }
+        let mut chain = Vec::with_capacity(route.chain.len());
+        for candidate in route.chain {
+            let cli = candidate.cli.trim().to_ascii_lowercase();
+            if cli.is_empty() {
+                return Err(format!("role \"{role}\" has a candidate with an empty cli"));
+            }
+            let trim_opt = |value: Option<String>| {
+                value
+                    .map(|text| text.trim().to_owned())
+                    .filter(|text| !text.is_empty())
+            };
+            chain.push(sikemux_view::playbook::RoleCandidate {
+                cli,
+                model: trim_opt(candidate.model),
+                effort: trim_opt(candidate.effort),
+                provider: trim_opt(candidate.provider),
+            });
+        }
+        cleaned.retain(|existing| existing.role != role);
+        if !chain.is_empty() {
+            cleaned.push(sikemux_view::playbook::RoleRoute {
+                role,
+                chain,
+                custom: true,
+            });
+        }
+    }
+    Ok(cleaned)
 }
 
 /// What the person set to count as landed in `project`, when they did.

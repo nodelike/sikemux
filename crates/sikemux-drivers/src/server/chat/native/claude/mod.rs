@@ -405,11 +405,20 @@ impl Claude {
         shared.locked().tool_hook = rotates;
         let account = account_root(AgentKind::Claude, None, &launch.env);
         let autocompact_model = effective_autocompact_model(model, account.as_deref());
+        let learned_size = autocompact_model.as_deref().and_then(|model| {
+            if claude_model::names_long_window(model) {
+                Some(claude_model::LONG_WINDOW)
+            } else {
+                account
+                    .as_deref()
+                    .and_then(|root| claude_windows::of(root, model))
+            }
+        });
         args.extend([
             "--autocompact".to_owned(),
             format!(
                 "{}k",
-                cap::claude_window(autocompact_model.as_deref()) / 1000
+                cap::claude_compact_window(autocompact_model.as_deref(), learned_size) / 1000
             ),
         ]);
         if let Some(model) = model {

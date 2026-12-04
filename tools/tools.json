@@ -1888,6 +1888,12 @@
           "minLength": 1,
           "maxLength": 64
         },
+        "role": {
+          "description": "engineering, design, review, research, writing, triage",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
         "title": {
           "description": "Few words, e.g. Fix cart total",
           "type": "string",

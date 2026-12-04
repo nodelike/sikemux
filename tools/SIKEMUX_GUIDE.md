@@ -986,12 +986,7 @@ See `agents` for names, messaging, `git_commit` worktree/landing rules and
 
 ### Starting an agent
 
-`agent_spawn` hands a new agent `prompt`, its task. `cli` and `model` pick the
-agent; leave both out for a helper, such as a scout or reviewer, which runs on
-the person's helper setting. Call `agent_list` with `models: "all"` (or one
-`cli`) to see every signed-in agent, each plan's remaining room, and every exact
-model id `agent_spawn` takes. `effort` sets its reasoning effort, and
-`provider` pays for it from a connected model provider. It opens in its own
+`agent_spawn` hands a new agent `prompt`, its task. Pass `role` (`engineering`, `design`, `review`, `research`, `writing`, `triage`, or any custom role in the project Playbook) to let the core pick the CLI, model, effort and cross-lab quota failover automatically; explicit `cli`, `model`, `effort` or `provider` always override role defaults. Leave `role`, `cli` and `model` out for a helper, such as a scout or reviewer, which runs on the person's helper setting. Call `agent_list` with `models: "all"` (or one `cli`) to see every signed-in agent, each plan's remaining room, active role routes, and every exact model id `agent_spawn` takes. `effort` sets its reasoning effort, and `provider` pays for it from a connected model provider. It opens in its own
 tab without taking the person there, runs in your permission mode, and you are
 its lead. Write the prompt as a full brief with clear expected output and done criteria:
 it knows nothing of your conversation. Before spawning, check whether the work

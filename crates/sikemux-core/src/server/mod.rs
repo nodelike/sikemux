@@ -130,6 +130,7 @@ pub(crate) use sikemux_repo::server::repo_state;
 #[cfg(unix)]
 pub(crate) use sikemux_serve::server::reaper;
 mod requests;
+pub(crate) mod role_routing;
 #[cfg(target_os = "macos")]
 mod rollback;
 pub(crate) mod rooms;

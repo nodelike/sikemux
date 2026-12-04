@@ -358,6 +358,9 @@ pub trait Told: Send + Sync {
     /// The session called the model with `context` tokens.
     fn called(&self, context: u64);
 
+    /// The session reported its active model context window in tokens.
+    fn context_window(&self, _window: u64) {}
+
     /// The session was compacted down to `context` tokens.
     fn compacted(&self, context: u64);
 

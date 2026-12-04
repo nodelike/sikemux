@@ -52,7 +52,7 @@ pub struct Asked {
 
 const COMPACT: &str = "compact";
 const MID_TURN_BOUNDARY_DEBOUNCE: Duration = Duration::from_millis(250);
-const MID_TURN_CONTINUE: &str = "Context was automatically compacted at the 150K token cap. Continue your task from where you left off without repeating completed work.";
+const MID_TURN_CONTINUE: &str = "Context was automatically compacted near its window limit. Continue your task from where you left off without repeating completed work.";
 
 /// How long a reply the agent began on its own stays quiet after its usage before it counts as over.
 const UNPROMPTED_QUIET: Duration = Duration::from_secs(3);
@@ -277,8 +277,8 @@ fn set(value: &mut Value, key: &str, field: Value) {
 enum MidTurnCompact {
     #[default]
     Idle,
-    /// Usage crossed the 150K cap mid-turn; waiting for in-flight tool calls and permissions to
-    /// clear before pausing the turn at a step boundary.
+    /// Usage crossed the window compaction cap mid-turn; waiting for in-flight tool calls and
+    /// permissions to clear before pausing the turn at a step boundary.
     Pending,
     /// Sent `session/cancel` at a clean step boundary; waiting for the paused prompt to settle.
     Cancelling { turn: u64 },
@@ -367,6 +367,8 @@ struct Turns {
     manual_compact_turn: Option<u64>,
     #[serde(default)]
     last_used: u64,
+    #[serde(default)]
+    context_window: u64,
     #[serde(skip)]
     in_flight_tools: HashSet<String>,
     #[serde(skip)]
@@ -405,10 +407,26 @@ impl Turns {
         self.unanswered > 0 || self.mid_turn_compact == MidTurnCompact::Compacting { turn }
     }
 
+    fn compact_threshold(&self) -> u64 {
+        let window = if self.context_window > 0 {
+            self.context_window
+        } else {
+            crate::server::chat::cap::effective_window("antigravity", None)
+        };
+        crate::server::chat::cap::antigravity_compact_at(window)
+    }
+
+    fn compact_step(&self) -> u64 {
+        let window = if self.context_window > 0 {
+            self.context_window
+        } else {
+            crate::server::chat::cap::effective_window("antigravity", None)
+        };
+        crate::server::chat::cap::antigravity_mid_turn_step(window)
+    }
+
     fn mid_turn_compact_due(&self, used: u64) -> bool {
-        let cap = self
-            .next_compact_at
-            .max(crate::server::chat::cap::ANTIGRAVITY_AUTO_COMPACT);
+        let cap = self.next_compact_at.max(self.compact_threshold());
         self.native_compact
             && self.mid_turn_compact == MidTurnCompact::Idle
             && !self.compacting
@@ -928,11 +946,9 @@ impl Driver {
             }) || (continued && carried_on);
             if !user_cancelled {
                 if succeeded {
-                    turns.next_compact_at = crate::server::chat::cap::ANTIGRAVITY_AUTO_COMPACT.max(
-                        used.saturating_add(
-                            crate::server::chat::cap::ANTIGRAVITY_MID_TURN_COMPACT_STEP,
-                        ),
-                    );
+                    turns.next_compact_at = turns
+                        .compact_threshold()
+                        .max(used.saturating_add(turns.compact_step()));
                 } else {
                     turns.next_compact_at = u64::MAX;
                 }
@@ -1405,15 +1421,33 @@ impl Reads for Driver {
                     .get("sessionId")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                if UpdateKind::of(&update) == Some(UpdateKind::UsageUpdate)
+                    && !self.sink.reloading()
+                {
+                    if let Some(size) = update
+                        .get("size")
+                        .and_then(Value::as_u64)
+                        .filter(|size| *size > 0)
+                    {
+                        self.sink.context_window(size);
+                    }
+                }
                 if self.antigravity {
                     if advertises_compact(&update, self.compact) {
                         self.turns.locked().native_compact = true;
                     }
                     if UpdateKind::of(&update) == Some(UpdateKind::UsageUpdate) {
+                        let reported_size = update
+                            .get("size")
+                            .and_then(Value::as_u64)
+                            .filter(|size| *size > 0);
                         if let Some(used) = update.get("used").and_then(Value::as_u64) {
                             let (compacting, continued, schedule_boundary) = {
                                 let mut turns = self.turns.locked();
                                 turns.last_used = used;
+                                if let Some(size) = reported_size {
+                                    turns.context_window = size;
+                                }
                                 let schedule = if !self.sink.reloading()
                                     && !turns.compacting
                                     && turns.mid_turn_compact_due(used)
@@ -1572,7 +1606,7 @@ fn spawn(
     let (mut args, mut env) = match is_antigravity(launch) {
         true => (
             antigravity::launch_args(launch.permission_mode),
-            antigravity::launch_env(&launch.env),
+            antigravity::launch_env(&launch.env, launch.model.as_deref()),
         ),
         false => (Vec::new(), Vec::new()),
     };
@@ -1739,6 +1773,12 @@ impl Acp {
             turns.session_id = session_id.clone();
             turns.embedded_context = embedded_context;
             turns.images = images;
+            if driver.antigravity {
+                turns.context_window = crate::server::chat::cap::effective_window(
+                    "antigravity",
+                    launch.model.as_deref(),
+                );
+            }
         }
         if let Some(account) = account {
             if !account.confirmed().await {
@@ -2133,7 +2173,7 @@ impl Backend for Acp {
             turns.pending_permissions = 0;
             turns.mid_turn_compact = MidTurnCompact::Idle;
             turns.mid_turn_compact_continued = false;
-            turns.next_compact_at = crate::server::chat::cap::ANTIGRAVITY_AUTO_COMPACT;
+            turns.next_compact_at = turns.compact_threshold();
             turns.mid_turn_compactions = 0;
             turns.steered_during_compact.clear();
             turns.boundary_token = turns.boundary_token.wrapping_add(1);
@@ -2697,14 +2737,30 @@ mod tests {
             turns.unanswered = 1;
             turns.native_compact = true;
             turns.session_id = "ses-cap".to_owned();
-            turns.next_compact_at = crate::server::chat::cap::ANTIGRAVITY_AUTO_COMPACT;
+            turns.context_window = 1_000_000;
+            turns.next_compact_at = turns.compact_threshold();
         }
         driver
             .send_prompt(1, json!({ "sessionId": "ses-cap", "prompt": ["work"] }))
             .expect("initial prompt");
         let initial = rx.recv().await.expect("initial session/prompt");
 
-        // Tool call is in progress when usage crosses 150K: must NOT cancel mid-tool.
+        // 156K on a 1M model must NOT trigger premature compaction.
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-cap",
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "used": 156_000,
+                    "size": 1_000_000
+                }
+            }
+        }));
+        assert_eq!(driver.turns.locked().mid_turn_compact, MidTurnCompact::Idle);
+
+        // Tool call is in progress when usage crosses the 75% window cap (750K): must NOT cancel mid-tool.
         driver.message(json!({
             "jsonrpc": "2.0",
             "method": CLIENT_METHOD_NAMES.session_update,
@@ -2725,7 +2781,7 @@ mod tests {
                 "sessionId": "ses-cap",
                 "update": {
                     "sessionUpdate": "usage_update",
-                    "used": 156_000,
+                    "used": 760_000,
                     "size": 1_000_000
                 }
             }
@@ -2831,22 +2887,35 @@ mod tests {
             unanswered: 1,
             native_compact: true,
             session_id: "ses-high".to_owned(),
+            context_window: 200_000,
             next_compact_at: crate::server::chat::cap::ANTIGRAVITY_AUTO_COMPACT,
             ..Turns::default()
         };
         assert!(!turns.mid_turn_compact_due(149_999));
         assert!(turns.mid_turn_compact_due(150_000));
 
-        // Simulate post-compact usage staying at 155K: next trigger bumps by 30K step.
-        turns.next_compact_at = crate::server::chat::cap::ANTIGRAVITY_AUTO_COMPACT
-            .max(155_000 + crate::server::chat::cap::ANTIGRAVITY_MID_TURN_COMPACT_STEP);
+        // Simulate post-compact usage staying at 155K on a 200K model: next trigger bumps by 30K step.
+        turns.next_compact_at = turns
+            .compact_threshold()
+            .max(155_000 + turns.compact_step());
         assert!(!turns.mid_turn_compact_due(160_000));
         assert!(!turns.mid_turn_compact_due(184_999));
         assert!(turns.mid_turn_compact_due(185_000));
 
+        // 1M frontier window scales cap to 750K with 100K backoff step.
+        turns.context_window = 1_000_000;
+        turns.next_compact_at = turns.compact_threshold();
+        assert!(!turns.mid_turn_compact_due(749_999));
+        assert!(turns.mid_turn_compact_due(750_000));
+        turns.next_compact_at = turns
+            .compact_threshold()
+            .max(760_000 + turns.compact_step());
+        assert!(!turns.mid_turn_compact_due(859_999));
+        assert!(turns.mid_turn_compact_due(860_000));
+
         // Reaching max compactions stops further mid-turn triggers.
         turns.mid_turn_compactions = crate::server::chat::cap::ANTIGRAVITY_MAX_MID_TURN_COMPACTIONS;
-        assert!(!turns.mid_turn_compact_due(300_000));
+        assert!(!turns.mid_turn_compact_due(950_000));
     }
 
     #[tokio::test]
@@ -2859,7 +2928,8 @@ mod tests {
             turns.unanswered = 1;
             turns.native_compact = true;
             turns.session_id = "ses-cont".to_owned();
-            turns.next_compact_at = crate::server::chat::cap::ANTIGRAVITY_AUTO_COMPACT;
+            turns.context_window = 1_000_000;
+            turns.next_compact_at = turns.compact_threshold();
         }
         driver
             .send_prompt(1, json!({ "sessionId": "ses-cont", "prompt": ["work"] }))
@@ -2873,7 +2943,7 @@ mod tests {
                 "sessionId": "ses-cont",
                 "update": {
                     "sessionUpdate": "usage_update",
-                    "used": 156_000,
+                    "used": 760_000,
                     "size": 1_000_000
                 }
             }
@@ -2984,7 +3054,8 @@ mod tests {
             turns.unanswered = 1;
             turns.native_compact = true;
             turns.session_id = "ses-handover".to_owned();
-            turns.next_compact_at = crate::server::chat::cap::ANTIGRAVITY_AUTO_COMPACT;
+            turns.context_window = 1_000_000;
+            turns.next_compact_at = turns.compact_threshold();
         }
         driver
             .send_prompt(
@@ -3001,7 +3072,7 @@ mod tests {
                 "sessionId": "ses-handover",
                 "update": {
                     "sessionUpdate": "usage_update",
-                    "used": 156_000,
+                    "used": 760_000,
                     "size": 1_000_000
                 }
             }
@@ -3203,7 +3274,8 @@ mod tests {
             turns.unanswered = 1;
             turns.native_compact = true;
             turns.session_id = "ses-steer-compact".to_owned();
-            turns.next_compact_at = crate::server::chat::cap::ANTIGRAVITY_AUTO_COMPACT;
+            turns.context_window = 1_000_000;
+            turns.next_compact_at = turns.compact_threshold();
         }
         driver
             .send_prompt(
@@ -3218,7 +3290,7 @@ mod tests {
             "method": CLIENT_METHOD_NAMES.session_update,
             "params": {
                 "sessionId": "ses-steer-compact",
-                "update": { "sessionUpdate": "usage_update", "used": 156_000, "size": 1_000_000 }
+                "update": { "sessionUpdate": "usage_update", "used": 760_000, "size": 1_000_000 }
             }
         }));
         let _cancel = tokio::time::timeout(Duration::from_secs(1), rx.recv())
@@ -3465,7 +3537,8 @@ mod tests {
             turns.unanswered = 1;
             turns.native_compact = true;
             turns.session_id = "ses-media".to_owned();
-            turns.next_compact_at = crate::server::chat::cap::ANTIGRAVITY_AUTO_COMPACT;
+            turns.context_window = 1_000_000;
+            turns.next_compact_at = turns.compact_threshold();
         }
         driver
             .send_prompt(1, json!({ "sessionId": "ses-media", "prompt": ["work"] }))
@@ -3477,7 +3550,7 @@ mod tests {
             "method": CLIENT_METHOD_NAMES.session_update,
             "params": {
                 "sessionId": "ses-media",
-                "update": { "sessionUpdate": "usage_update", "used": 156_000, "size": 1_000_000 }
+                "update": { "sessionUpdate": "usage_update", "used": 760_000, "size": 1_000_000 }
             }
         }));
         let _cancel = tokio::time::timeout(Duration::from_secs(1), rx.recv())

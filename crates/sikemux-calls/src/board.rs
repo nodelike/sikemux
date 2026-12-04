@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 pub use sikemux_plugin_api::codehost::PullState;
 use sikemux_view::chat::TriggerWhen;
 use sikemux_view::inbox::InboxRecording;
+use sikemux_view::playbook::RoleRoute;
 use sikemux_view::slice::Collect;
 use sikemux_view::slice::Decision;
 use sikemux_view::slice::Gate;
@@ -434,6 +435,9 @@ pub struct BoardSettings {
     /// The org whose members read the board, by its id; none while only its owner does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_with: Option<String>,
+    /// Project overrides for semantic worker role routing (`agent_spawn` `role`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub role_routes: Vec<RoleRoute>,
 }
 
 impl Default for BoardSettings {
@@ -450,6 +454,7 @@ impl Default for BoardSettings {
             spend_ceiling: None,
             hosts: Vec::new(),
             shared_with: None,
+            role_routes: Vec::new(),
         }
     }
 }
@@ -512,6 +517,8 @@ pub struct BoardSettingsParams {
     pub spend_ceiling: Option<Option<u32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hosts: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_routes: Option<Vec<RoleRoute>>,
 }
 
 #[derive(Serialize, Deserialize)]

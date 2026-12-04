@@ -82,14 +82,20 @@ fn sleep_compact_ms_for(provider: &str) -> Option<u64> {
 }
 /// Window-relative token threshold above which an idle chat is worth compacting before its
 /// prompt cache dies.
-fn idle_compact_tokens(provider: &str, model: Option<&str>, chief: bool) -> u64 {
-    let window = sikemux_drivers::server::chat::cap::effective_window(provider, model);
+fn idle_compact_tokens(
+    provider: &str,
+    model: Option<&str>,
+    reported_window: Option<u64>,
+    chief: bool,
+) -> u64 {
+    let window =
+        sikemux_drivers::server::chat::cap::effective_window_with(provider, model, reported_window);
     if provider == "antigravity" {
-        sikemux_drivers::server::chat::cap::window_pct(window, 50, 80_000, 200_000)
+        sikemux_drivers::server::chat::cap::window_pct(window, 50, 80_000, 500_000)
     } else if chief {
-        sikemux_drivers::server::chat::cap::window_pct(window, 55, 100_000, 400_000)
+        sikemux_drivers::server::chat::cap::window_pct(window, 55, 100_000, 550_000)
     } else {
-        sikemux_drivers::server::chat::cap::window_pct(window, 80, 140_000, 600_000)
+        sikemux_drivers::server::chat::cap::window_pct(window, 80, 140_000, 750_000)
     }
 }
 /// When the chat's session last called the model and how much context that call carried.
@@ -98,6 +104,7 @@ pub struct Meter {
     last_call_ms: AtomicU64,
     context: AtomicU64,
     first_context: AtomicU64,
+    window: AtomicU64,
     /// The session was compacted since its last call, so its idle stretch needs no other.
     compacted: AtomicBool,
     /// When the session last lost what it was told: it was compacted or started fresh.
@@ -122,6 +129,8 @@ pub struct KeptMeter {
     context: u64,
     #[serde(default)]
     first_context: u64,
+    #[serde(default)]
+    window: u64,
     compacted: bool,
     #[serde(default)]
     keeps_history: bool,
@@ -143,6 +152,7 @@ impl Meter {
             last_call_ms: self.last_call_ms.load(Ordering::Acquire),
             context: self.context.load(Ordering::Acquire),
             first_context: self.first_context.load(Ordering::Acquire),
+            window: self.window.load(Ordering::Acquire),
             compacted: self.compacted.load(Ordering::Acquire),
             keeps_history: self.keeps_history.load(Ordering::Acquire),
             forgot_at: self.forgot_at.load(Ordering::Acquire),
@@ -156,6 +166,7 @@ impl Meter {
         self.context.store(kept.context, Ordering::Release);
         self.first_context
             .store(kept.first_context, Ordering::Release);
+        self.window.store(kept.window, Ordering::Release);
         self.compacted.store(kept.compacted, Ordering::Release);
         self.keeps_history
             .store(kept.keeps_history, Ordering::Release);
@@ -209,6 +220,17 @@ impl Meter {
         self.context.load(Ordering::Acquire)
     }
 
+    pub fn note_window(&self, window: u64) {
+        if window > 0 {
+            self.window.store(window, Ordering::Release);
+        }
+    }
+
+    pub fn window(&self) -> Option<u64> {
+        let window = self.window.load(Ordering::Acquire);
+        (window > 0).then_some(window)
+    }
+
     pub fn first_context(&self) -> u64 {
         self.first_context.load(Ordering::Acquire)
     }
@@ -226,6 +248,7 @@ impl Meter {
         self.last_call_ms.store(0, Ordering::Release);
         self.context.store(0, Ordering::Release);
         self.first_context.store(0, Ordering::Release);
+        self.window.store(0, Ordering::Release);
         self.compacted.store(false, Ordering::Release);
         self.needs_after_compaction.store(false, Ordering::Release);
         self.suggests_nothing();
@@ -503,11 +526,16 @@ pub fn ago(now: u64, at: u64) -> String {
 
 fn big_from(chat: &Chat) -> u64 {
     let model = chat.current_launch().model;
-    idle_compact_tokens(chat.provider(), model.as_deref(), chat.chief())
+    idle_compact_tokens(
+        chat.provider(),
+        model.as_deref(),
+        chat.meter.window(),
+        chat.chief(),
+    )
 }
 
-fn expired_big_from(provider: &str, model: Option<&str>) -> u64 {
-    idle_compact_tokens(provider, model, false)
+fn expired_big_from(provider: &str, model: Option<&str>, reported_window: Option<u64>) -> u64 {
+    idle_compact_tokens(provider, model, reported_window, false)
 }
 
 /// A big chat whose prompt cache has expired since its last call, uncompacted: its next
@@ -530,7 +558,8 @@ fn expired_from(
     let life = cache_ms_for(provider)?;
     let expired = meter.last_call_ms > 0
         && now.saturating_sub(meter.last_call_ms) >= life
-        && meter.context >= expired_big_from(provider, model)
+        && meter.context
+            >= expired_big_from(provider, model, (meter.window > 0).then_some(meter.window))
         && !meter.compacted;
     expired.then_some(ExpiredCache {
         tokens: meter.context,
@@ -609,9 +638,15 @@ fn waiting_on_process(core: &Core, chat: &Chat) -> bool {
         })
 }
 
-/// Compacts an idle Antigravity chat whose context crossed the 150K cap right after its turn
+/// Compacts an idle Antigravity chat whose context crossed its window cap right after its turn
 /// finishes, while its prompt cache is still hot.
 pub fn compact_over_cap(core: &Core, chat: &Chat, now: u64) -> bool {
+    let window = sikemux_drivers::server::chat::cap::effective_window_with(
+        chat.provider(),
+        chat.current_launch().model.as_deref(),
+        chat.meter.window(),
+    );
+    let cap = sikemux_drivers::server::chat::cap::antigravity_compact_at(window);
     let due = chat.provider() == "antigravity"
         && chat.is_ready()
         && !chat.prompted()
@@ -619,7 +654,7 @@ pub fn compact_over_cap(core: &Core, chat: &Chat, now: u64) -> bool {
         && !chat.feed.has_queued()
         && !chat.meter.compacting()
         && !chat.meter.is_compacted()
-        && chat.meter.context() >= sikemux_drivers::server::chat::cap::ANTIGRAVITY_AUTO_COMPACT
+        && chat.meter.context() >= cap
         && !waiting_on_process(core, chat);
     if due {
         chat.meter.compacted.store(true, Ordering::Release);
@@ -721,6 +756,7 @@ mod tests {
             last_call_ms: 1_000_000,
             context: 180_000,
             first_context: 0,
+            window: 0,
             compacted: false,
             keeps_history: false,
             forgot_at: 0,
@@ -728,7 +764,7 @@ mod tests {
         });
         let claude_life = cache_ms_for("claude").unwrap();
         let claude_min = sleep_compact_ms_for("claude").unwrap();
-        let claude_threshold = idle_compact_tokens("claude", None, false);
+        let claude_threshold = idle_compact_tokens("claude", None, None, false);
         // 30s and 2m idle must not compact before sleep
         assert!(meter
             .worth_compacting(1_000_000 + 30_000, claude_threshold, claude_life)
@@ -741,13 +777,24 @@ mod tests {
             .worth_compacting(1_000_000 + 40 * 60_000, claude_threshold, claude_life)
             .is_some_and(|idle| idle >= claude_min));
 
+        let agy_meter = Meter::default();
+        agy_meter.take_up(KeptMeter {
+            last_call_ms: 1_000_000,
+            context: 520_000,
+            first_context: 0,
+            window: 1_000_000,
+            compacted: false,
+            keeps_history: false,
+            forgot_at: 0,
+            needs_after_compaction: false,
+        });
         let agy_life = cache_ms_for("antigravity").unwrap();
         let agy_min = sleep_compact_ms_for("antigravity").unwrap();
-        let agy_threshold = idle_compact_tokens("antigravity", None, false);
-        assert!(meter
+        let agy_threshold = idle_compact_tokens("antigravity", None, Some(1_000_000), false);
+        assert!(agy_meter
             .worth_compacting(1_000_000 + 2 * 60_000, agy_threshold, agy_life)
             .is_some_and(|idle| idle < agy_min));
-        assert!(meter
+        assert!(agy_meter
             .worth_compacting(1_000_000 + 3 * 60_000, agy_threshold, agy_life)
             .is_some_and(|idle| idle >= agy_min));
     }

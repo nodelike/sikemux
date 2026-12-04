@@ -50,8 +50,11 @@ const LEAST_HISTORY: u64 = 30_000;
 /// Window-relative context threshold past which a turn's end readies a fresh session (65% of window).
 fn full_tokens(chat: &Chat) -> u64 {
     let model = chat.current_launch().model;
-    let window =
-        sikemux_drivers::server::chat::cap::effective_window(chat.provider(), model.as_deref());
+    let window = sikemux_drivers::server::chat::cap::effective_window_with(
+        chat.provider(),
+        model.as_deref(),
+        chat.meter.window(),
+    );
     sikemux_drivers::server::chat::cap::window_pct(window, 65, 120_000, 650_000)
 }
 
@@ -65,8 +68,11 @@ struct BriefBudget {
 impl BriefBudget {
     fn for_chat(chat: &Chat) -> Self {
         let model = chat.current_launch().model;
-        let window =
-            sikemux_drivers::server::chat::cap::effective_window(chat.provider(), model.as_deref());
+        let window = sikemux_drivers::server::chat::cap::effective_window_with(
+            chat.provider(),
+            model.as_deref(),
+            chat.meter.window(),
+        );
         Self {
             decisions_chars: sikemux_drivers::server::chat::cap::window_chars(
                 window, 110, 8_000, 24_000,

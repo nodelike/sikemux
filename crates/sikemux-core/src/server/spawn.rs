@@ -204,7 +204,7 @@ fn task_title(params: &Value) -> Result<String, String> {
 /// What a spawn came to: a new agent, or the agent that already has the
 /// session it was asked to reopen.
 enum Opened {
-    New(Started),
+    New(Box<Started>),
     AlreadyOpen(String, Option<String>),
 }
 
@@ -214,6 +214,9 @@ struct Started {
     provider: String,
     model: Option<String>,
     paid_by: Option<String>,
+    role: Option<String>,
+    routed_because: Option<String>,
+    failover_from: Option<String>,
     lead_name: String,
     lead_cli: String,
     reports: bool,
@@ -385,6 +388,9 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
         provider: plan.provider,
         model,
         paid_by: None,
+        role: None,
+        routed_because: None,
+        failover_from: None,
         lead_name: plan.lead_name,
         lead_cli: plan.lead_cli,
         reports: plan.reports,
@@ -402,16 +408,21 @@ fn start(
     request: &HarnessRequest,
     resume: Option<&Saved>,
     hired: Option<&Hired>,
+    resolved_role: Option<&super::role_routing::ResolvedRole>,
 ) -> Result<Opened, String> {
     let lead_id = request
         .agent_id
         .clone()
         .ok_or("agent_spawn needs the calling agent's id")?;
     let params = &request.params;
-    let cli = text_param(params, "cli", 64)?.map(|cli| cli.trim().to_lowercase());
-    let model = text_param(params, "model", MAX_MODEL_CHARS)?.map(|model| model.trim().to_owned());
-    let named_provider = text_param(params, "provider", 64)?
-        .map(|id| id.trim().to_owned())
+    let explicit_cli = text_param(params, "cli", 64)?.map(|cli| cli.trim().to_lowercase());
+    let explicit_model =
+        text_param(params, "model", MAX_MODEL_CHARS)?.map(|model| model.trim().to_owned());
+    let explicit_provider = text_param(params, "provider", 64)?.map(|id| id.trim().to_owned());
+    let cli = explicit_cli.or_else(|| resolved_role.map(|role| role.cli.clone()));
+    let model = explicit_model.or_else(|| resolved_role.and_then(|role| role.model.clone()));
+    let named_provider = explicit_provider
+        .or_else(|| resolved_role.and_then(|role| role.provider.clone()))
         .or_else(|| {
             let providers = core.workspaces().providers()?;
             Some(providers.routing(model.as_deref()?)?.id.clone())
@@ -474,6 +485,7 @@ fn start(
     };
     let helper = core.workspaces().helper().filter(|helper| {
         resume.is_none()
+            && resolved_role.is_none()
             && model.is_none()
             && named_provider.is_none()
             && cli.as_ref().is_none_or(|cli| *cli == helper.agent)
@@ -513,6 +525,11 @@ fn start(
     }
     if let Some(effort) = effort_param(params, &provider)? {
         launch.effort = Some(effort);
+    } else if let Some(role_effort) = resolved_role
+        .and_then(|role| role.effort.as_deref())
+        .and_then(|effort| crate::agent_accounts::defaults::clean_effort(&provider, effort))
+    {
+        launch.effort = Some(role_effort);
     } else if resume.is_none() && launch.effort.is_none() {
         launch.effort = default_worker_effort(&provider, launch.model.as_deref());
     }
@@ -590,12 +607,15 @@ fn start(
         .names()
         .name(&lead_id)
         .unwrap_or_else(|| lead_id.clone());
-    Ok(Opened::New(Started {
+    Ok(Opened::New(Box::new(Started {
         agent_id,
         name: named.name,
         provider,
         model,
         paid_by,
+        role: resolved_role.map(|role| role.role.clone()),
+        routed_because: resolved_role.map(|role| role.routed_because.clone()),
+        failover_from: resolved_role.and_then(|role| role.failover_from.clone()),
         lead_name,
         lead_cli: lead.cli_word().to_owned(),
         reports,
@@ -603,7 +623,7 @@ fn start(
         checkout: (checkout.0.take())
             .or_else(|| resumed.filter(|resumed| resumed.made_again)?.worktree)
             .map(Box::new),
-    }))
+    })))
 }
 
 /// Moves a new worker off the account it took from its lead when smart accounts would place it
@@ -697,11 +717,33 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
         let (cli, cwd) = {
             let (core, request) = (core.clone(), request.clone());
             let cli_param = text_param(&request.params, "cli", 64)?.map(|cli| cli.to_lowercase());
+            let role_param = text_param(&request.params, "role", 64)?.map(str::to_owned);
             blocking(move || {
                 let (lead, cwd) = lead_of(&core, &lead_id, &request.project)?;
-                let cli = cli_param
-                    .or_else(|| lead.cli().map(str::to_owned))
-                    .ok_or("cli must name the agent to start, such as claude or codex")?;
+                let cli = match (cli_param, role_param) {
+                    (Some(cli), _) => cli,
+                    (None, Some(role)) => {
+                        let project = super::caller::project_of(&core, &request);
+                        super::role_routing::primary_for_remote(
+                            &core,
+                            super::role_routing::RoleRequest {
+                                project: &project,
+                                cwd: &cwd,
+                                role: &role,
+                                lead_cli: lead.cli(),
+                                explicit_cli: None,
+                                explicit_model: None,
+                                explicit_effort: None,
+                                explicit_provider: None,
+                            },
+                        )?
+                        .cli
+                    }
+                    (None, None) => lead
+                        .cli()
+                        .map(str::to_owned)
+                        .ok_or("cli must name the agent to start, such as claude or codex")?,
+                };
                 Ok((cli, cwd))
             })
             .await
@@ -779,10 +821,75 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
             return reopen_own_lead(core, request, saved, returning, prompt).await;
         }
     }
+    let role_param = text_param(&request.params, "role", 64)?.map(str::to_owned);
+    if saved.is_some() && role_param.is_some() {
+        return Err("resume reopens an existing session; leave role out".into());
+    }
+    let explicit_cli = text_param(&request.params, "cli", 64)?.map(|cli| cli.trim().to_lowercase());
+    let explicit_model =
+        text_param(&request.params, "model", MAX_MODEL_CHARS)?.map(|model| model.trim().to_owned());
+    let explicit_effort =
+        text_param(&request.params, "effort", 32)?.map(|effort| effort.trim().to_owned());
+    let explicit_provider =
+        text_param(&request.params, "provider", 64)?.map(|id| id.trim().to_owned());
+    if saved.is_none() {
+        let book = core.workspaces().accounts().unwrap_or_default();
+        if let (Some(role), None) = (&role_param, &explicit_cli) {
+            let project = super::caller::project_of(core, request);
+            let lead_cli = request
+                .agent_id
+                .as_deref()
+                .and_then(|lead| core.chats().get(lead))
+                .map(|chat| chat.provider().to_owned());
+            let clis =
+                super::role_routing::chain_clis_for(core, &project, role, lead_cli.as_deref());
+            let freshens: Vec<_> = clis
+                .into_iter()
+                .filter(|cli| book.smart_for(cli))
+                .map(|cli| super::agent_accounts::freshen(core.clone(), book.clone(), cli))
+                .collect();
+            futures_util::future::join_all(freshens).await;
+        }
+    }
+    let resolved_role = match (&saved, &role_param, &request.agent_id) {
+        (None, Some(role), Some(lead_id)) => {
+            let (core, request, role, lead_id) =
+                (core.clone(), request.clone(), role.clone(), lead_id.clone());
+            let (explicit_cli, explicit_model, explicit_effort, explicit_provider) = (
+                explicit_cli.clone(),
+                explicit_model.clone(),
+                explicit_effort.clone(),
+                explicit_provider.clone(),
+            );
+            let resolved = blocking(move || {
+                let (lead, cwd) = lead_of(&core, &lead_id, &request.project)?;
+                let project = super::caller::project_of(&core, &request);
+                super::role_routing::resolve(
+                    &core,
+                    super::role_routing::RoleRequest {
+                        project: &project,
+                        cwd: &cwd,
+                        role: &role,
+                        lead_cli: lead.cli(),
+                        explicit_cli: explicit_cli.as_deref(),
+                        explicit_model: explicit_model.as_deref(),
+                        explicit_effort: explicit_effort.as_deref(),
+                        explicit_provider: explicit_provider.as_deref(),
+                    },
+                )
+                .map_err(Into::into)
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+            Some(resolved)
+        }
+        _ => None,
+    };
     let (hired, freshen_provider) = match (&saved, &request.agent_id) {
         (None, Some(lead)) => {
-            let provider = text_param(&request.params, "cli", 64)?
-                .map(|cli| cli.trim().to_lowercase())
+            let provider = explicit_cli
+                .clone()
+                .or_else(|| resolved_role.as_ref().map(|role| role.cli.clone()))
                 .or_else(|| {
                     core.chats()
                         .get(lead)
@@ -800,7 +907,8 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
                     &task_title(&request.params)?,
                 )?),
             };
-            (hired, Some(provider))
+            let needs_freshen = resolved_role.is_none().then_some(provider);
+            (hired, needs_freshen)
         }
         _ => (None, None),
     };
@@ -817,7 +925,14 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
         let (owner, request, resumed) = (core.clone(), request.clone(), saved.clone());
         let named = hired.clone();
         blocking(move || {
-            start(&owner, &request, resumed.as_ref(), named.as_ref()).map_err(Into::into)
+            start(
+                &owner,
+                &request,
+                resumed.as_ref(),
+                named.as_ref(),
+                resolved_role.as_ref(),
+            )
+            .map_err(Into::into)
         })
         .await
         .map_err(|error| {
@@ -845,7 +960,7 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
         reason = "start answers AlreadyOpen only for a session it was asked to resume"
     )]
     let started = match (opened, &saved) {
-        (Opened::New(started), _) => started,
+        (Opened::New(started), _) => *started,
         (Opened::AlreadyOpen(agent_id, name), Some(saved)) => {
             return send_to_open(core, request, saved, &agent_id, name.as_deref(), prompt).await
         }
@@ -882,8 +997,17 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
         }
         _ => answer,
     };
-    if let Some((placed_because, _guard)) = placed_local {
-        if let Some(fields) = answer.as_object_mut() {
+    if let Some(fields) = answer.as_object_mut() {
+        if let Some(role) = &started.role {
+            fields.insert("role".into(), role.clone().into());
+        }
+        if let Some(reason) = &started.routed_because {
+            fields.insert("routedBecause".into(), reason.clone().into());
+        }
+        if let Some(from) = &started.failover_from {
+            fields.insert("failoverFrom".into(), from.clone().into());
+        }
+        if let Some((placed_because, _guard)) = placed_local {
             fields.insert("host".into(), "this".into());
             fields.insert("placedBecause".into(), placed_because.into());
         }
@@ -1237,16 +1361,11 @@ fn plan_terminal(core: &Core, request: &HarnessRequest) -> Result<Opening, Strin
         .clone()
         .ok_or("agent_spawn needs the calling agent's id")?;
     let params = &request.params;
-    let provider = text_param(params, "cli", 64)?
-        .ok_or("cli must name the agent to start, such as claude or codex")?
-        .trim()
-        .to_lowercase();
-    if crate::agent_catalog::agent(&provider).is_none() {
-        return Err(format!(
-            "{provider} is not an agent Sikemux runs in a terminal"
-        ));
-    }
-    let model = text_param(params, "model", MAX_MODEL_CHARS)?.map(|model| model.trim().to_owned());
+    let explicit_cli = text_param(params, "cli", 64)?.map(|cli| cli.trim().to_lowercase());
+    let explicit_model =
+        text_param(params, "model", MAX_MODEL_CHARS)?.map(|model| model.trim().to_owned());
+    let explicit_effort = text_param(params, "effort", 32)?.map(|effort| effort.trim().to_owned());
+    let role_param = text_param(params, "role", 64)?.map(str::to_owned);
     if text_param(params, "provider", 64)?.is_some() {
         return Err("provider works only for a chat; leave mode out to start one".into());
     }
@@ -1256,7 +1375,36 @@ fn plan_terminal(core: &Core, request: &HarnessRequest) -> Result<Opening, Strin
         return Err("your team's lead runs on another host, so the agents you start run as chats; leave out mode".into());
     }
     let _one_at_a_time = core.harness().spawning.one_at_a_time();
-    let (lead, _) = lead_of(core, &lead_id, &request.project)?;
+    let (lead, cwd) = lead_of(core, &lead_id, &request.project)?;
+    let resolved_role = role_param
+        .as_deref()
+        .map(|role| {
+            let project = super::caller::project_of(core, request);
+            super::role_routing::resolve(
+                core,
+                super::role_routing::RoleRequest {
+                    project: &project,
+                    cwd: &cwd,
+                    role,
+                    lead_cli: lead.cli(),
+                    explicit_cli: explicit_cli.as_deref(),
+                    explicit_model: explicit_model.as_deref(),
+                    explicit_effort: explicit_effort.as_deref(),
+                    explicit_provider: None,
+                },
+            )
+        })
+        .transpose()?;
+    let provider = explicit_cli
+        .or_else(|| resolved_role.as_ref().map(|role| role.cli.clone()))
+        .ok_or("cli or role must name the agent to start, such as claude or engineering")?;
+    if crate::agent_catalog::agent(&provider).is_none() {
+        return Err(format!(
+            "{provider} is not an agent Sikemux runs in a terminal"
+        ));
+    }
+    let model =
+        explicit_model.or_else(|| resolved_role.as_ref().and_then(|role| role.model.clone()));
     let same = lead.provider == provider;
     let permission_mode = lead.worker_mode();
     let model = model.or_else(|| {
@@ -1265,7 +1413,12 @@ fn plan_terminal(core: &Core, request: &HarnessRequest) -> Result<Opening, Strin
             .filter(|_| same)
             .and_then(|launch| launch.model.clone())
     });
-    let effort = effort_param(params, &provider)?;
+    let effort = effort_param(params, &provider)?.or_else(|| {
+        resolved_role
+            .as_ref()
+            .and_then(|role| role.effort.as_deref())
+            .and_then(|effort| crate::agent_accounts::defaults::clean_effort(&provider, effort))
+    });
     let agent_id = crate::server::names::new_agent_id();
     let named = hire_held(
         core,
