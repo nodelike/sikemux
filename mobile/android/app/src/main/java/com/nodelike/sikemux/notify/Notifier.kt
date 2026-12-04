@@ -46,6 +46,7 @@ class Notifier(
                 enableVibration(false)
                 enableLights(false)
                 setShowBadge(false)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             }
         system.createNotificationChannels(
             listOf(
@@ -130,15 +131,24 @@ class Notifier(
         }
     }
 
-    fun syncAgents(state: LiveAgentsState?) {
-        if (state == null) cancelAgents() else showAgents(state)
+    fun syncAgents(
+        state: LiveAgentsState?,
+        repost: Boolean = false,
+    ) {
+        if (state == null) cancelAgents() else showAgents(state, repost)
     }
 
-    fun showAgents(state: LiveAgentsState) {
+    fun showAgents(
+        state: LiveAgentsState,
+        repost: Boolean = false,
+    ) {
         ensureChannels()
         if (!allowed(context)) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
             val system = context.getSystemService(NotificationManager::class.java) ?: return
+            if (repost || needsPromotionRepost(system)) {
+                system.cancel(LIVE_AGENTS, AGENTS_ID)
+            }
             system.notify(LIVE_AGENTS, AGENTS_ID, buildPromotedAgents(state))
             return
         }
@@ -152,17 +162,27 @@ class Notifier(
                 .setOnlyAlertOnce(true)
                 .setShowWhen(true)
                 .setWhen(state.updatedAt)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setCategory(NotificationCompat.CATEGORY_PROGRESS)
                 .setContentTitle(state.title)
+                .setContentText(state.text)
                 .setTimeoutAfter(AGENTS_LIFE_MS)
                 .setContentIntent(actions.open(LIVE_AGENTS, state.url))
-        state.text?.let(builder::setContentText)
         state.subText?.let(builder::setSubText)
         when {
             state.needed == 0 && state.done > 0 -> builder.setProgress(state.working + state.done, state.done, false)
             state.needed == 0 -> builder.setProgress(0, 0, true)
         }
         manager.notify(LIVE_AGENTS, AGENTS_ID, builder.build())
+    }
+
+    @RequiresApi(Build.VERSION_CODES.BAKLAVA)
+    private fun needsPromotionRepost(system: NotificationManager): Boolean {
+        if (!system.canPostPromotedNotifications()) return false
+        val existing =
+            system.activeNotifications.firstOrNull { it.tag == LIVE_AGENTS && it.id == AGENTS_ID }
+                ?: return false
+        return (existing.notification.flags and Notification.FLAG_PROMOTED_ONGOING) == 0
     }
 
     @RequiresApi(Build.VERSION_CODES.BAKLAVA)
@@ -177,14 +197,15 @@ class Notifier(
                 .setOnlyAlertOnce(true)
                 .setShowWhen(true)
                 .setWhen(state.updatedAt)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .setCategory(Notification.CATEGORY_PROGRESS)
                 .setContentTitle(state.title)
+                .setContentText(state.text)
                 .setShortCriticalText(state.shortText)
                 .setStyle(progressStyle(state))
                 .setTimeoutAfter(AGENTS_LIFE_MS)
                 .setContentIntent(actions.open(LIVE_AGENTS, state.url))
                 .addExtras(extras)
-        state.text?.let(builder::setContentText)
         state.subText?.let(builder::setSubText)
         return builder.build()
     }
@@ -209,7 +230,10 @@ class Notifier(
                     setStyledByProgress(true)
                     setProgress(state.done * PROGRESS_SCALE)
                 }
-                else -> setProgressIndeterminate(true)
+                else -> {
+                    addProgressSegment(Notification.ProgressStyle.Segment(PROGRESS_SCALE).setColor(LIVE_COLOR))
+                    setProgressIndeterminate(true)
+                }
             }
         }
 

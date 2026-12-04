@@ -2,6 +2,7 @@ package com.nodelike.sikemux.notify
 
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotEquals
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
 class NotifierTest {
@@ -20,5 +21,19 @@ class NotifierTest {
         assertNotEquals(allow, CardActions.answerData("card-2", "allow"))
         assertNotEquals(CardActions.answerData("a/b", "c"), CardActions.answerData("a", "b/c"))
         assertEquals(allow, CardActions.answerData("card-1", "allow"))
+    }
+
+    @Test
+    fun shortChipTextStaysUnderAndroidSixteenLimit() {
+        listOf(
+            LiveAgents.formatShortText(needed = 1, working = 0),
+            LiveAgents.formatShortText(needed = 10, working = 2),
+            LiveAgents.formatShortText(needed = 120, working = 0),
+            LiveAgents.formatShortText(needed = 0, working = 1),
+            LiveAgents.formatShortText(needed = 0, working = 12),
+            LiveAgents.formatShortText(needed = 0, working = 120),
+        ).forEach { chip ->
+            assertTrue(chip.length < 7, "expected < 7 chars for status chip, got '$chip'")
+        }
     }
 }

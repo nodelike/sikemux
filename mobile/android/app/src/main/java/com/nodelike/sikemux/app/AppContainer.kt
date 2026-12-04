@@ -253,6 +253,7 @@ internal class AppContainer(
     }
 
     fun start() {
+        notifySwitch.adoptSystemPermissionIfUnset()
         identityStore.warmUpNativeCore()
         hub.startObservingPlatform()
         stashStore.follow(accountStore.stashChanges)
@@ -262,7 +263,12 @@ internal class AppContainer(
             runCatching { deviceSigner.prime() }
             accountStore.load()
             hub.reloadDevices()
+            notifySwitch.syncWithSystem()
         }
+    }
+
+    fun syncNotifications() {
+        appScope.launch { notifySwitch.syncWithSystem() }
     }
 
     fun startUpdatesIfNeeded() {

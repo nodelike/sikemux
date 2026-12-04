@@ -67,6 +67,7 @@ class MainActivity : FragmentActivity() {
             container.lockStore.onAppForeground()
             container.accountStore.foreground()
             container.updateController.onForegroundResume()
+            container.syncNotifications()
         }
         container.hub.onAppForeground()
     }

@@ -75,6 +75,7 @@ fun NotifySettingsSheet(
     RefreshOnResume {
         allowed = Notifier.allowed(context)
         promoted = Notifier.canPostPromoted(context)
+        scope.launch { switch.syncWithSystem() }
     }
 
     fun turnOn() {

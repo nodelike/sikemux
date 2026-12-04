@@ -79,6 +79,23 @@ class NotifyHooks(
         sharedState.update { it - core }
     }
 
+    fun syncLiveAgents(
+        views: Map<String, DeviceView>,
+        repost: Boolean = false,
+    ) {
+        if (prefs.choice.value != NotifyChoice.ON ||
+            prefs.prefs.value.`when` == NotifyWhen.OFF ||
+            !Notifier.allowed(context)
+        ) {
+            clearLiveAgents()
+            return
+        }
+        views.forEach { (core, view) ->
+            view.inbox.glance?.let { glance -> liveAgents.update(core, glance) }
+        }
+        notifier.syncAgents(liveAgents.current(), repost = repost)
+    }
+
     fun clearLiveAgents() {
         liveAgents.clear()
         notifier.cancelAgents()
@@ -105,9 +122,10 @@ class NotifyHooks(
                     withTimeoutOrNull(ANSWER_MS) {
                         connection.setNotifications(key.keyId.toUInt(), key.key, prefs.json())
                     }?.let {
+                        val liveEnabled = prefs.prefs.value.`when` != NotifyWhen.OFF
                         withTimeoutOrNull(ANSWER_MS) {
                             runCatching {
-                                connection.call(PhoneCall.LiveActivity, ActivityParams(enabled = true))
+                                connection.call(PhoneCall.LiveActivity, ActivityParams(enabled = liveEnabled))
                             }
                         }
                         KeyShare.SHARED

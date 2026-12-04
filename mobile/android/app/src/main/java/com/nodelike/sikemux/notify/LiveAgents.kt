@@ -14,7 +14,7 @@ import kotlinx.serialization.SerializationException
 @Immutable
 data class LiveAgentsState(
     val title: String,
-    val text: String?,
+    val text: String,
     val subText: String?,
     val shortText: String,
     val url: String?,
@@ -80,6 +80,11 @@ class LiveAgents(
             currentLocked(now)
         }
 
+    fun current(now: Long = System.currentTimeMillis()): LiveAgentsState? =
+        synchronized(LOCK) {
+            currentLocked(now)
+        }
+
     fun clear() =
         synchronized(LOCK) {
             val staleKeys = prefs.all.keys.filter { it.startsWith(GLANCE) }
@@ -133,6 +138,7 @@ class LiveAgents(
         private const val GLANCE = "glance:"
         private const val NAME = "name:"
         private const val STALE_MS = 20L * 60_000L
+        private const val DOUBLE_DIGIT = 10
         private const val SHORT_CAP = 99
         private const val MAX_PROJECTS = 2
 
@@ -170,7 +176,7 @@ class LiveAgents(
                 }
             return LiveAgentsState(
                 title = formatTitle(needed, working),
-                text = formatDetail(primaryRow?.second, needed, projects, done),
+                text = formatDetail(primaryRow?.second, needed, working, projects, done),
                 subText = subText,
                 shortText = formatShortText(needed, working),
                 url = url,
@@ -195,14 +201,22 @@ class LiveAgents(
                 .map { (name, count) -> ActivityProject(name = name, working = count) }
         }
 
-        private fun formatShortText(
+        fun formatShortText(
             needed: Int,
             working: Int,
         ): String =
             if (needed > 0) {
-                if (needed > SHORT_CAP) "$SHORT_CAP+" else "$needed need"
+                when {
+                    needed > SHORT_CAP -> "$SHORT_CAP+"
+                    needed < DOUBLE_DIGIT -> "$needed need"
+                    else -> "$needed ask"
+                }
             } else {
-                if (working > SHORT_CAP) "$SHORT_CAP+" else "$working live"
+                when {
+                    working > SHORT_CAP -> "$SHORT_CAP+"
+                    working < DOUBLE_DIGIT -> "$working live"
+                    else -> "$working run"
+                }
             }
 
         private fun formatTitle(
@@ -221,9 +235,10 @@ class LiveAgents(
         private fun formatDetail(
             primary: ActivityRow?,
             needed: Int,
+            working: Int,
             projects: List<ActivityProject>,
             done: Int,
-        ): String? {
+        ): String {
             if (primary != null) {
                 val lead =
                     primary.name
@@ -242,7 +257,8 @@ class LiveAgents(
                     }
                 }
             }
-            return if (done > 0) "$done finished" else null
+            if (done > 0) return "$done finished"
+            return if (working == 1) "1 agent running" else "$working agents running"
         }
     }
 }
