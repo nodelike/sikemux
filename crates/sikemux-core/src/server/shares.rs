@@ -211,19 +211,82 @@ pub(crate) fn shared_with(core: &Core, folder: &str) -> Option<String> {
     state.of(folder)?.settings.shared_with.clone()
 }
 
+/// Cached identities without touching the filesystem, safe for hot paths such as `DeviceView`.
+fn cached_identities(core: &Core, path: &Path) -> Option<ProjectIdentities> {
+    if let Some(found) = core.peer().shares.identities.locked().get(path).cloned() {
+        return Some(found);
+    }
+    (core.workspaces().projects().into_iter())
+        .find(|known| known.path == path)
+        .and_then(|known| known.identity)
+        .map(ProjectIdentities::Single)
+}
+
+/// If `folder` is a directly-opened single repository whose identity or path is opted into
+/// sharing via an open polyrepo parent project on this host, returns `(parent_folder, org_id, child_rel)`.
+fn shared_via_polyrepo_parent(core: &Core, folder: &str) -> Option<(String, String, String)> {
+    let folder_path = Path::new(folder);
+    let child_key = match cached_identities(core, folder_path) {
+        Some(ProjectIdentities::Single(identity)) => Some(key(&identity)),
+        Some(ProjectIdentities::Children(_)) => return None,
+        None => None,
+    };
+    for other in core.workspaces().projects() {
+        if other.path == folder_path || core.hosts().copies.home_of(core, &other).is_some() {
+            continue;
+        }
+        let other_folder = other.path.to_string_lossy();
+        let Some(parent_org) = shared_with(core, &other_folder) else {
+            continue;
+        };
+        let Some(ProjectIdentities::Children(children)) = cached_identities(core, &other.path)
+        else {
+            continue;
+        };
+        let selected = board::shared_children(core, &other_folder);
+        for child in children {
+            let opted_in = selected
+                .as_ref()
+                .is_none_or(|list| list.iter().any(|rel| rel == &child.rel_path));
+            if !opted_in {
+                continue;
+            }
+            let path_matches = other.path.join(&child.rel_path) == folder_path;
+            let key_matches = child_key
+                .as_deref()
+                .is_some_and(|k| k == key(&child.identity));
+            if path_matches || key_matches {
+                return Some((other_folder.into_owned(), parent_org, child.rel_path));
+            }
+        }
+    }
+    None
+}
+
+fn effective_shared_with(core: &Core, folder: &str) -> Option<String> {
+    shared_with(core, folder)
+        .or_else(|| shared_via_polyrepo_parent(core, folder).map(|(_, org, _)| org))
+}
+
 pub(crate) fn paused(core: &Core, folder: &str) -> bool {
-    board::share_paused(core, folder)
+    if shared_with(core, folder).is_some() {
+        board::share_paused(core, folder)
+    } else if let Some((parent_folder, _, _)) = shared_via_polyrepo_parent(core, folder) {
+        board::share_paused(core, &parent_folder)
+    } else {
+        false
+    }
 }
 
 pub(crate) fn project_org(core: &Core, path: &Path) -> Option<String> {
     let folder = core.workspaces().project_of(path);
-    let org = shared_with(core, &folder).filter(|org| active(core, org))?;
+    let org = effective_shared_with(core, &folder).filter(|org| active(core, org))?;
     (!opted_in_identities(core, Path::new(&folder)).is_empty()).then_some(org)
 }
 
 /// The org the project's board is shared with, as both the rail and the Share control show it.
 pub(crate) fn shared_org(core: &Core, folder: &str) -> Option<SharedOrg> {
-    let org = shared_with(core, folder).filter(|org| !hidden(core, org))?;
+    let org = effective_shared_with(core, folder).filter(|org| !hidden(core, org))?;
     let name = org_name(core, &org).unwrap_or_default();
     Some(SharedOrg { org, name })
 }
@@ -938,6 +1001,37 @@ pub(crate) async fn unshare(
 ) -> Result<ProjectSharing, String> {
     let folder =
         project_folder(core, &params.project).ok_or("the project folder is not open in Sikemux")?;
+    if shared_with(core, &folder).is_none() {
+        if let Some((parent_folder, parent_org, child_rel)) =
+            shared_via_polyrepo_parent(core, &folder)
+        {
+            let remaining: Vec<String> = opted_in_identities(core, Path::new(&parent_folder))
+                .into_iter()
+                .filter_map(|target| target.child.map(|c| c.rel_path))
+                .filter(|rel| rel != &child_rel)
+                .collect();
+            if remaining.is_empty() {
+                Box::pin(unshare(
+                    core,
+                    sikemux_calls::board::BoardParams {
+                        project: parent_folder,
+                    },
+                ))
+                .await?;
+            } else {
+                share(
+                    core,
+                    sikemux_calls::board::ShareProjectParams {
+                        project: parent_folder,
+                        org: parent_org,
+                        children: Some(remaining),
+                    },
+                )
+                .await?;
+            }
+            return Ok(sharing(core, &params.project).await);
+        }
+    }
     let identities = project_identities(core, Path::new(&folder))
         .ok_or("the project has no repository to share it by")?;
     let running = core.peer().shares.running.lock().await;
@@ -978,10 +1072,14 @@ pub(crate) async fn set_paused(
 ) -> Result<ProjectSharing, String> {
     let folder =
         project_folder(core, &params.project).ok_or("the project folder is not open in Sikemux")?;
-    if shared_with(core, &folder).is_none() {
+    let target_folder = if shared_with(core, &folder).is_some() {
+        folder
+    } else if let Some((parent_folder, _, _)) = shared_via_polyrepo_parent(core, &folder) {
+        parent_folder
+    } else {
         return Err("only a shared project can be paused".into());
-    }
-    board::set_share_paused(core, folder, params.paused).await?;
+    };
+    board::set_share_paused(core, target_folder, params.paused).await?;
     super::peer::changed(core);
     told(core);
     core.changed(What::Read(Topic::Boards));
@@ -1060,7 +1158,7 @@ fn resolved_shared_org(
     identities: Option<&ProjectIdentities>,
 ) -> Option<String> {
     let identities = identities?;
-    let setting = shared_with(core, folder);
+    let setting = effective_shared_with(core, folder);
     let Some(registry) = registry else {
         return setting;
     };
