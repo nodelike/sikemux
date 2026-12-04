@@ -2237,21 +2237,24 @@ fn chief_row(
             cx,
         )
     });
-    let take_over = (project.chief_home.as_ref())
-        .filter(|home| home.away_since.is_some())
-        .map(|_| {
-            let project_id = project.id.clone();
-            ui::Button::new(
-                surface.id(format!("chief-take-over-{}", project.id)),
-                t!("Take over here"),
-                ui::Variant::Outline,
-            )
-            .sized(18., 6., TEXT_2XS)
-            .on_click(cx.listener(move |bench, _, _, cx| {
-                cx.stop_propagation();
-                bench.take_over_chief(&project_id, cx);
-            }))
-        });
+    let take_over = project.chief_home.as_ref().map(|home| {
+        let project_id = project.id.clone();
+        let variant = if home.away_since.is_some() {
+            ui::Variant::Outline
+        } else {
+            ui::Variant::Ghost
+        };
+        ui::Button::new(
+            surface.id(format!("chief-take-over-{}", project.id)),
+            t!("Take over here"),
+            variant,
+        )
+        .sized(18., 6., TEXT_2XS)
+        .on_click(cx.listener(move |bench, _, _, cx| {
+            cx.stop_propagation();
+            bench.take_over_chief(&project_id, cx);
+        }))
+    });
     let away = (project.chief_home.as_ref()).and_then(|home| {
         let since = home.away_since?;
         let said = t!(

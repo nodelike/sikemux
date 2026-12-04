@@ -22,7 +22,8 @@ use sikemux_view::rooms::{
 
 use self::routing::{extract_mentions, notify_subscribers, PendingDelta};
 use self::store::{
-    filter_posts, goal_id_of_topic, normalize_topic, Store, DEFAULT_TOPIC, MAX_POST_BYTES,
+    filter_posts, goal_id_of_topic, normalize_topic, RoomSnapshot, Store, DEFAULT_TOPIC,
+    MAX_POST_BYTES,
 };
 use crate::cli::protocol::HarnessRequest;
 use crate::server::changed::{ChangedCore, What};
@@ -181,6 +182,49 @@ fn build_feed(
 fn emit_rooms_changed(core: &Core, project: &str) {
     core.changed(What::ReadIn(Topic::Rooms, Some(project), None));
     core.changed(What::View);
+    if let Some(arc) = core.arc() {
+        if let Some(identity) = core
+            .workspaces()
+            .projects()
+            .into_iter()
+            .find(|p| p.path.as_os_str() == project)
+            .and_then(|p| p.identity)
+        {
+            super::hosts::record::rooms_changed(&arc, vec![identity]);
+        }
+    }
+}
+
+pub(crate) fn record(core: &Core, identity: &str) -> Option<Value> {
+    let folder = core
+        .workspaces()
+        .projects()
+        .into_iter()
+        .find(|project| project.identity.as_deref() == Some(identity))
+        .map(|project| project.path.to_string_lossy().into_owned())?;
+    let snapshot = core.rooms().store.locked().snapshot(&folder)?;
+    serde_json::to_value(snapshot).ok()
+}
+
+pub(crate) fn mirror(core: &Core, identity: &str, value: Value) -> Result<(), String> {
+    let Some(folder) = core
+        .workspaces()
+        .projects()
+        .into_iter()
+        .find(|project| project.identity.as_deref() == Some(identity))
+        .map(|project| project.path.to_string_lossy().into_owned())
+    else {
+        return Ok(());
+    };
+    let snapshot: RoomSnapshot =
+        serde_json::from_value(value).map_err(|error| format!("unreadable room copy: {error}"))?;
+    core.rooms()
+        .store
+        .locked()
+        .mirror_snapshot(&folder, snapshot)?;
+    core.changed(What::ReadIn(Topic::Rooms, Some(&folder), None));
+    core.changed(What::View);
+    Ok(())
 }
 
 fn sign_post_envelope(

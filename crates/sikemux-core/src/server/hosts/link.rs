@@ -311,6 +311,40 @@ pub(crate) async fn pull(
     read_body(&mut recv, Some(stall)).await.map_err(unknown)
 }
 
+/// Opens a duplex stream for `method` on `connection`, leaving both halves open after the
+/// peer accepts the handshake frame.
+pub(crate) async fn open_stream(
+    connection: &Connection,
+    method: &str,
+    params: Value,
+    limit: Duration,
+) -> Result<(SendStream, RecvStream), Failed> {
+    let exchange = async {
+        let (mut send, mut recv) = connection.open_bi().await.map_err(broken)?;
+        let ask = Ask {
+            method: method.to_owned(),
+            params,
+            body: false,
+            call: None,
+        };
+        write_message(&mut send, &ask).await.map_err(broken)?;
+        let reply: Reply = read_message(&mut recv)
+            .await
+            .map_err(|error| Failed::Unknown(error.to_string()))?;
+        if let Some(error) = reply.error {
+            return Err(refused(error, reply.refusal.as_deref()));
+        }
+        Ok((send, recv))
+    };
+    tokio::time::timeout(limit, exchange)
+        .await
+        .unwrap_or_else(|_| {
+            Err(Failed::Unreachable(
+                "the other host did not answer in time".into(),
+            ))
+        })
+}
+
 pub(crate) type Answer = Result<Value, String>;
 
 /// One ask the other host made: its method, params and any bundle it sent.
@@ -320,6 +354,7 @@ pub(crate) struct Incoming {
     pub body: Option<Received>,
     pub call: Option<String>,
     send: SendStream,
+    recv: Option<RecvStream>,
 }
 
 /// Reads the next ask on `connection`, or none once it closes.
@@ -329,14 +364,17 @@ pub(crate) async fn next(connection: &Connection) -> Option<Result<Incoming, Str
         let ask: Ask = read_message(&mut recv)
             .await
             .map_err(|error| error.to_string())?;
-        let body = if ask.body {
-            Some(
-                read_body(&mut recv, None)
-                    .await
-                    .map_err(|error| error.to_string())?,
+        let (body, recv) = if ask.body {
+            (
+                Some(
+                    read_body(&mut recv, None)
+                        .await
+                        .map_err(|error| error.to_string())?,
+                ),
+                None,
             )
         } else {
-            None
+            (None, Some(recv))
         };
         Ok(Incoming {
             method: ask.method,
@@ -344,6 +382,7 @@ pub(crate) async fn next(connection: &Connection) -> Option<Result<Incoming, Str
             body,
             call: ask.call,
             send,
+            recv,
         })
     };
     Some(read.await)
@@ -383,5 +422,21 @@ impl Incoming {
         {
             let _ = self.send.finish();
         }
+    }
+
+    /// Accepts a duplex stream ask and hands back both halves for raw byte forwarding.
+    pub(crate) async fn reply_stream(mut self) -> std::io::Result<(SendStream, RecvStream)> {
+        let recv = self
+            .recv
+            .take()
+            .ok_or_else(|| std::io::Error::other("stream already consumed"))?;
+        let reply = Reply {
+            ok: Some(Value::Null),
+            error: None,
+            refusal: None,
+            body: false,
+        };
+        write_message(&mut self.send, &reply).await?;
+        Ok((self.send, recv))
     }
 }

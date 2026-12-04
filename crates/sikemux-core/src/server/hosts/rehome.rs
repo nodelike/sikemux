@@ -12,16 +12,16 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sikemux_view::workspace::ProjectInfo;
-use sikemux_wire::protocol::AgentStatus;
+use sikemux_wire::protocol::{AgentStatus, ChatContext};
 
 use super::super::chief;
 use super::super::messages::{self, Carried};
 use super::super::{Core, CoreResult};
 use super::calls::{self as asks, params_of, HostAsk};
-use super::link::Refusal;
+use super::link::{Answer, Refusal};
 use super::outbox::Sending;
 use super::team::{Foreign, Role};
-use super::{name_of, post, record, route};
+use super::{ask, name_of, post, record, route, ASK_WAIT};
 use crate::server::device_view::DeviceViewCore;
 use sikemux_process::clock::epoch_ms;
 
@@ -55,7 +55,7 @@ pub(super) fn host_removed(core: &Core, removed: &str, removed_name: &str) {
             core.hosts().team.remove(&lead);
             let removed_name = removed_name.to_owned();
             tokio::spawn(async move {
-                match taken_up(&core, project, &lead, count, &removed_name, gone).await {
+                match taken_up(&core, project, &lead, count, &removed_name, gone, None).await {
                     Ok(_) => {
                         record::send_to(&core, &home, written);
                         if let Some(waiting) = waiting {
@@ -71,9 +71,50 @@ pub(super) fn host_removed(core: &Core, removed: &str, removed_name: &str) {
     }
 }
 
-/// The person asked this host to take over the chief of `params.project`, whose home host is out
-/// of reach. It opens here under the same agent id and a higher count, so the home stands down
-/// once it is back, and workers on other hosts report here from then on.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct HandOffParams {
+    pub identity: String,
+    pub lead: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HandOffSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    standing: Option<ChatContext>,
+    #[serde(default)]
+    standing_at: u64,
+    #[serde(default)]
+    records: record::HandoffRecords,
+}
+
+/// Another linked host is taking over this project's chief while this host is online: return the
+/// freshest standing brief, board, memory, durable triggers, and rooms snapshot so the move is
+/// lossless. Once the new home raises `chief_count`, `copies::stand_down` cleanly closes our chief.
+pub(super) fn hand_off_here(core: &Arc<Core>, params: HandOffParams) -> Answer {
+    let holds = core
+        .workspaces()
+        .projects()
+        .iter()
+        .any(|project| project.identity.as_deref() == Some(params.identity.as_str()));
+    if !holds {
+        return Err("this host does not hold that project".into());
+    }
+    let (standing, standing_at) = super::chief_copy::snapshot_for(core, &params.lead)
+        .map_or((None, 0), |(msg, at)| (Some(msg), at));
+    let records = record::snapshot_all(core, &params.identity);
+    serde_json::to_value(HandOffSnapshot {
+        standing,
+        standing_at,
+        records,
+    })
+    .map_err(|error| error.to_string())
+}
+
+/// The person asked this host to take over the chief of `params.project`, whether its home host is
+/// currently online (live move) or out of reach (offline takeover). It opens here under the same
+/// agent id and a higher count, so the old home stands down and workers on other hosts report here.
 pub(crate) async fn take_over_here(
     core: &Arc<Core>,
     params: chief::OpenChiefParams,
@@ -85,28 +126,68 @@ pub(crate) async fn take_over_here(
         .chief_home
         .clone()
         .ok_or("this project's chief already lives here")?;
-    if home.away_since.is_none() {
-        return Err(format!("{} is in reach; open @Chief there", home.host_name).into());
-    }
     let identity = project.identity.clone().unwrap_or_default();
-    if !super::copies::holds_copy(core, &identity) {
-        let copied = (core.hosts().copies.with_copy(&identity).into_iter())
-            .find(|host| *host != home.host && core.hosts().connected(host).is_some());
-        if let Some(host) = copied {
-            return Err(format!(
-                "{} holds the latest copy of this project's board; take @Chief over there",
-                name_of(core, &host)
-            )
-            .into());
+    let online = home.away_since.is_none() && core.hosts().is_connected(&home.host);
+    let live_standing = if online {
+        let ask_params = params_of::<asks::HandOffChief>(&HandOffParams {
+            identity: identity.clone(),
+            lead: home.agent_id.clone(),
+        });
+        match ask(
+            core,
+            &home.host,
+            asks::HandOffChief::METHOD,
+            ask_params,
+            None,
+            ASK_WAIT,
+        )
+        .await
+        {
+            Ok(answer) => match serde_json::from_value::<HandOffSnapshot>(answer) {
+                Ok(snapshot) => {
+                    record::apply_handoff(core, &identity, snapshot.records);
+                    snapshot
+                        .standing
+                        .map(|msg| (vec![msg], snapshot.standing_at))
+                }
+                Err(_) => None,
+            },
+            Err(_) => None,
         }
-    }
+    } else {
+        if !super::copies::holds_copy(core, &identity) {
+            let copied = (core.hosts().copies.with_copy(&identity).into_iter())
+                .find(|host| *host != home.host && core.hosts().connected(host).is_some());
+            if let Some(host) = copied {
+                return Err(format!(
+                    "{} holds the latest copy of this project's board; take @Chief over there",
+                    name_of(core, &host)
+                )
+                .into());
+            }
+        }
+        None
+    };
     let count = core
         .hosts()
         .copies
         .chief_count(&identity)
         .max(project.chief_count);
-    let gone = "is out of reach";
-    let agent_id = taken_up(core, project, &home.agent_id, count, &home.host_name, gone).await?;
+    let gone = if online {
+        "handed project control to this host"
+    } else {
+        "is out of reach"
+    };
+    let agent_id = taken_up(
+        core,
+        project,
+        &home.agent_id,
+        count,
+        &home.host_name,
+        gone,
+        live_standing,
+    )
+    .await?;
     move_workers(
         core,
         &home.host,
@@ -149,18 +230,23 @@ async fn taken_up(
     count: u32,
     home_name: &str,
     gone: &str,
+    live_standing: Option<(Vec<ChatContext>, u64)>,
 ) -> CoreResult<String> {
     core.workspaces().set_chief(&project.id, lead, count + 1)?;
     let identity = project.identity.clone().unwrap_or_default();
+    let project_folder = project.path.to_string_lossy().into_owned();
     super::super::board::record::kept_here(core, &identity);
     super::super::memory::kept_here(core, &identity);
+    super::super::triggers::kept_here(core, &identity, &project_folder, lead);
     core.hosts().copies.wake.now();
-    let (mut standing, at) = super::chief_copy::kept(core, &identity, lead).unwrap_or_default();
+    let (mut standing, at) = live_standing
+        .or_else(|| super::chief_copy::kept(core, &identity, lead))
+        .unwrap_or_default();
     let stood = match at {
         0 => format!("Nothing of where you stood reached this host from {home_name}, so ask the person what they need."),
         at => format!("What follows is where you stood when {home_name} last sent it, {} minutes ago.", epoch_ms().saturating_sub(at) / 60_000),
     };
-    let moved = format!("{home_name}, where you ran as this project's chief, {gone}, so you run on this host now under the same name, in a fresh session. Your chat before the move stayed on {home_name}. The board is here as {home_name} last sent it, and this host keeps it now. Your workers on other hosts report here from now on, and their reports that waited for {home_name} come here too. {stood}");
+    let moved = format!("{home_name}, where you ran as this project's chief, {gone}, so you run on this host now under the same name, in a fresh session. Your chat before the move stayed on {home_name}. The board, memory, durable triggers, and rooms are here as {home_name} last sent them, and this host keeps them now. Your workers on other hosts report here from now on, and their reports that waited for {home_name} come here too. {stood}");
     standing.insert(
         0,
         crate::sessions::for_agent::sikemux_context(
@@ -172,6 +258,7 @@ async fn taken_up(
     project.chief = Some(lead.to_owned());
     let agent_id = chief::take_over(core, &project, standing).await?;
     super::chief_copy::forget(core, &identity);
+    record::send_all(core, &identity);
     Ok(agent_id)
 }
 

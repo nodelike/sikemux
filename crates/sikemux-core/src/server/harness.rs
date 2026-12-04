@@ -519,6 +519,13 @@ pub(crate) async fn answer_of(
 }
 
 pub(crate) async fn forward(core: &Core, request: HarnessRequest) -> Result<Value, String> {
+    if request.method.starts_with("browser.") && !core.window().is_open() {
+        if let Some(arc) = core.arc() {
+            if super::hosts::browser_mesh::remote_home(core).is_some() {
+                return super::hosts::browser_mesh::forward_browser(&arc, request).await;
+            }
+        }
+    }
     let method = methods::of(&request.method);
     let pinned = request.agent_id.as_deref().filter(|_| method.pinned);
     let call = core.window().call(

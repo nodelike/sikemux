@@ -143,6 +143,13 @@ struct Change {
     removed: u64,
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+enum CallResult {
+    Git(Box<Done>),
+    Snapshot(crate::server::worktree::snapshot::SnapshotDone),
+}
+
 /// `git_commit`: commits the calling agent's lines in its checkout, then
 /// when asked brings a checkout of its own up to the branch it was cut from,
 /// lands them on that branch, and pushes its unpushed commits.
@@ -167,7 +174,38 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
     let project = PathBuf::from(&request.project);
     let core = core.clone();
     blocking(move || {
-        let (dir, named) = checkout_for(&core, &agent_id, &project, &named)?;
+        let agent_dir = core
+            .workspaces()
+            .agent(&agent_id)
+            .map_or_else(|| project.clone(), |agent| agent.cwd);
+        if crate::server::worktree::snapshot::find_root(&agent_dir).is_some() {
+            let snap = crate::server::worktree::snapshot::commit_workspace(
+                &agent_dir,
+                &agent_id,
+                message.as_deref(),
+                &named,
+                sync,
+                land,
+                push,
+            )?;
+            return Ok(CallResult::Snapshot(snap));
+        }
+        let (dir, named) = match checkout_for(&core, &agent_id, &project, &named) {
+            Ok(found) => found,
+            Err(_) if !crate::server::worktree::snapshot::in_git(&agent_dir) => {
+                let snap = crate::server::worktree::snapshot::commit_workspace(
+                    &agent_dir,
+                    &agent_id,
+                    message.as_deref(),
+                    &named,
+                    sync,
+                    land,
+                    push,
+                )?;
+                return Ok(CallResult::Snapshot(snap));
+            }
+            Err(error) => return Err(error.into()),
+        };
         let message = message.or_else(|| Underway::of(&dir).ok()?.message);
         if message.is_none() && !(sync || land || push) {
             return Err("message must be the commit message".to_owned().into());
@@ -191,12 +229,12 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
             true => match super::land::sync(&core, &agent_id, &dir) {
                 Ok(synced) => Some(synced),
                 Err(why) if committed.is_some() => {
-                    return Ok(Done {
+                    return Ok(CallResult::Git(Box::new(Done {
                         committed,
                         nothing_committed,
                         not_synced: Some(why),
                         ..Done::default()
-                    })
+                    })))
                 }
                 Err(why) => return Err(why.into()),
             },
@@ -216,13 +254,13 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
                 match queued {
                     Ok(queued) => Some(queued),
                     Err(why) if committed.is_some() || synced.is_some() => {
-                        return Ok(Done {
+                        return Ok(CallResult::Git(Box::new(Done {
                             committed,
                             nothing_committed,
                             synced,
                             not_landed: Some(why),
                             ..Done::default()
-                        })
+                        })))
                     }
                     Err(why) => return Err(why.into()),
                 }
@@ -256,7 +294,7 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
         let still_pushing = (push && !land && not_pushed.is_none() && pushed.is_none()).then(|| {
             "The push is still running, often the repository's pre-push hook, or goes after another agent's from the same checkout, and has no time limit. End your turn or go on with other work: Sikemux wakes you with how it went and the end of the hook's output once it ends.".to_owned()
         });
-        Ok(Done {
+        Ok(CallResult::Git(Box::new(Done {
             committed,
             nothing_committed,
             not_pushed,
@@ -265,7 +303,7 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
             queued,
             pushed,
             ..Done::default()
-        })
+        })))
     })
     .await
     .map_err(|error| error.to_string())

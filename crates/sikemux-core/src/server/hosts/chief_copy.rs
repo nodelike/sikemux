@@ -8,6 +8,7 @@ use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
 use crate::server::workspace_state::WorkspaceParts;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -105,6 +106,13 @@ pub(super) fn kept(core: &Core, identity: &str, chief: &str) -> Option<(Vec<Chat
         return None;
     }
     Some((vec![copy.standing], copy.at))
+}
+
+/// Builds a fresh standing snapshot for `chief` on this host right now, for live online handoff.
+pub(super) fn snapshot_for(core: &Arc<Core>, chief: &str) -> Option<(ChatContext, u64)> {
+    let chat = core.chats().running(chief).ok()?;
+    let brief = rotation::brief(core, &chat);
+    Some((brief.message, epoch_ms()))
 }
 
 /// Removes what was kept of a chief this host has taken over.

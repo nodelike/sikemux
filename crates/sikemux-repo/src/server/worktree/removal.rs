@@ -59,12 +59,18 @@ fn count(output: Result<String, String>) -> usize {
 
 /// Whether the worktree already went with its branch, as an agent that slept for days leaves it.
 fn gone(worktree: &AgentWorktree) -> bool {
+    if worktree.branch.starts_with("snapshot/") {
+        return !worktree.path.exists();
+    }
     !worktree.path.exists() && !branch_exists(&worktree.repo, &worktree.branch)
 }
 
 fn costs(worktree: &AgentWorktree) -> (usize, usize) {
     if gone(worktree) {
         return (0, 0);
+    }
+    if super::snapshot::is_snapshot(&worktree.path) || worktree.branch.starts_with("snapshot/") {
+        return (super::snapshot::changed_count(&worktree.path), 0);
     }
     let dirty = count(Git::at(&worktree.path).text(&["status", "--porcelain"]));
     let base = worktree.base.as_deref().unwrap_or(&worktree.start_sha);

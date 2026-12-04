@@ -376,7 +376,8 @@ fn hosts_summary(core: &Core, full: bool) -> Option<Value> {
     }
     let now = epoch_ms();
     let local = status_here(core);
-    let compact_line = |name: &str, status: &HostStatus| -> String {
+    let active_browser_home = super::hosts::browser_mesh::active(core);
+    let compact_line = |name: &str, status: &HostStatus, is_browser_home: bool| -> String {
         let total_gb = (status.memory_total + GIB / 2) / GIB;
         let free_gb = (status.memory_free() + GIB / 2) / GIB;
         let mut parts = vec![
@@ -400,6 +401,9 @@ fn hosts_summary(core: &Core, full: bool) -> Option<Value> {
             } else {
                 parts.push(format!("pressure {axes}"));
             }
+        }
+        if is_browser_home {
+            parts.push("browser-home".into());
         }
         if !status.capabilities.is_empty() {
             parts.push(format!("caps {}", status.capabilities.join("/")));
@@ -425,13 +429,22 @@ fn hosts_summary(core: &Core, full: bool) -> Option<Value> {
         format!("{name} ({})", parts.join(", "))
     };
     if !full {
-        let mut lines = vec![compact_line("this", &local)];
+        let local_is_browser_home = matches!(
+            active_browser_home,
+            Some(super::hosts::browser_mesh::BrowserHome::Local)
+        );
+        let mut lines = vec![compact_line("this", &local, local_is_browser_home)];
         for link in links {
             let connected = core.hosts().is_connected(&link.id);
             let peer = core.hosts().machines.peer(&link.id);
+            let peer_is_browser_home = matches!(
+                &active_browser_home,
+                Some(super::hosts::browser_mesh::BrowserHome::Remote { host_id, .. })
+                    if host_id == &link.id
+            );
             if connected {
                 if let Some(peer) = peer {
-                    lines.push(compact_line(&link.name, &peer.status));
+                    lines.push(compact_line(&link.name, &peer.status, peer_is_browser_home));
                 } else if let Some(gen) = core.hosts().machines.incompatible_gen(&link.id) {
                     lines.push(format!(
                         "{} (connected; update peer: gen {gen} != {PROTOCOL_GEN})",
@@ -454,15 +467,25 @@ fn hosts_summary(core: &Core, full: bool) -> Option<Value> {
         }
         return Some(Value::Array(lines.into_iter().map(Value::String).collect()));
     }
+    let local_is_browser_home = matches!(
+        active_browser_home,
+        Some(super::hosts::browser_mesh::BrowserHome::Local)
+    );
     let mut entries = vec![json!({
         "name": "this",
         "self": true,
         "reach": "connected",
+        "browserHome": local_is_browser_home,
         "status": local,
     })];
     for link in links {
         let connected = core.hosts().is_connected(&link.id);
         let peer = core.hosts().machines.peer(&link.id);
+        let peer_is_browser_home = matches!(
+            &active_browser_home,
+            Some(super::hosts::browser_mesh::BrowserHome::Remote { host_id, .. })
+                if host_id == &link.id
+        );
         let last_heard_ms = core
             .hosts()
             .last_heard(&link.id)
@@ -473,6 +496,7 @@ fn hosts_summary(core: &Core, full: bool) -> Option<Value> {
             "id": link.id,
             "self": false,
             "reach": if connected { "connected" } else { "away" },
+            "browserHome": peer_is_browser_home,
             "lastHeard": since(last_heard_ms, now),
         });
         if let Some(fields) = entry.as_object_mut() {

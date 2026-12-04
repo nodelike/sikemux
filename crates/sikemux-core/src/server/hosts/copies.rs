@@ -450,6 +450,8 @@ fn stand_down(core: &Core) {
             );
             continue;
         }
+        let folder = project.path.to_string_lossy();
+        super::super::triggers::stood_down(core, project.identity.as_deref(), &folder, &chief);
         if core.workspaces().agent(&chief).is_some() {
             if let Err(error) = super::super::workspace::close(core, &[chief]) {
                 eprintln!("sikemux core: the stood-down @Chief did not close: {error}");

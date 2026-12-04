@@ -16,6 +16,7 @@ mod left;
 mod own;
 pub mod published;
 pub mod removal;
+pub mod snapshot;
 pub mod stale_builds;
 mod warm;
 
@@ -142,6 +143,17 @@ pub fn cut(repo: &Path, branch: &str, start: &str) -> Result<(String, PathBuf), 
 }
 
 pub fn remove(repo: &Path, path: &Path, branch: &str) {
+    if snapshot::is_snapshot(path) || branch.starts_with("snapshot/") {
+        if path.exists() {
+            if let Err(error) = std::fs::remove_dir_all(path) {
+                eprintln!(
+                    "sikemux core: the snapshot {} is left: {error}",
+                    path.display()
+                );
+            }
+        }
+        return;
+    }
     if let Err(error) = take_folder(repo, path, true) {
         eprintln!(
             "sikemux core: the worktree {} is left: {error}",

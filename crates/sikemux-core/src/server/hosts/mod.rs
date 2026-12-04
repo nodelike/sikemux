@@ -10,6 +10,7 @@
 
 pub(crate) mod account;
 pub(crate) mod admitted;
+pub(crate) mod browser_mesh;
 mod calls;
 pub mod chat_move;
 mod chief_copy;
@@ -162,6 +163,8 @@ pub(crate) struct Hosts {
     pub(crate) pending_dispatches: place::PendingDispatches,
     /// Serializes placement candidate read + pending-dispatch reservation.
     pub(crate) placement_lock: Mutex<()>,
+    /// Active reverse loopback tunnels and outbound mappings for cross-host browser routing.
+    pub(crate) browser_tunnels: browser_mesh::BrowserTunnels,
     /// Tries hosts out of reach again and tells leads when one stays away.
     pub(crate) wake: Wake,
     /// Links with the account's other hosts, when it may have one not linked.
@@ -201,6 +204,7 @@ impl Hosts {
             machines: machine::Machines::default(),
             pending_dispatches: place::PendingDispatches::default(),
             placement_lock: Mutex::new(()),
+            browser_tunnels: browser_mesh::BrowserTunnels::default(),
             wake: Wake::default(),
             relink: Wake::default(),
             linking: AtomicBool::new(false),
@@ -959,6 +963,11 @@ async fn answer_asks(core: Arc<Core>, host: String, connection: Connection) {
                 drop(slot);
                 return;
             }
+            if method == calls::PortForward::METHOD {
+                browser_mesh::serve_port_forward(&core, &host, incoming, params).await;
+                drop(slot);
+                return;
+            }
             let body = incoming.body.take();
             let call = incoming.call.take();
             let answer = calls::answer(&core, &host, &method, params, body, call).await;
@@ -988,6 +997,7 @@ async fn until_closed(core: Arc<Core>, host: String, connection: Connection) {
         (current, was_stable)
     };
     if current {
+        core.hosts().browser_tunnels.forget(&host);
         core.hosts().note_down(&host, was_stable);
         if let iroh::endpoint::ConnectionError::ApplicationClosed(close) = closed {
             if DialFailure::closed(&close) == DialFailure::NotLinked {
@@ -1041,6 +1051,7 @@ pub(crate) fn unlinked(core: &Core, host: &str, why: &str) {
     core.hosts().receipts.forget(host);
     core.hosts().copies.forget(host);
     core.hosts().machines.forget(host);
+    core.hosts().browser_tunnels.forget(host);
     let connection = {
         let mut state = core.hosts().state.locked();
         state.down.remove(host);
@@ -1057,6 +1068,7 @@ pub(crate) fn unlinked(core: &Core, host: &str, why: &str) {
 
 /// Remote access went off: every link connection closes with it.
 pub(crate) fn halt(core: &Core) {
+    core.hosts().browser_tunnels.close_all();
     let connections: Vec<Connection> = {
         let mut state = core.hosts().state.locked();
         state

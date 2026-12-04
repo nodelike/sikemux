@@ -90,7 +90,118 @@ pub(super) struct Store {
     latest: BTreeMap<String, u64>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RoomSnapshot {
+    pub(super) meta: ProjectMeta,
+    pub(super) posts: Vec<RoomPost>,
+}
+
+const MAX_REPLICATED_POSTS: usize = 500;
+
 impl Store {
+    pub(super) fn snapshot(&mut self, project: &str) -> Option<RoomSnapshot> {
+        let state = self.project_mut(project);
+        if state.posts.is_empty() && state.meta.topics.is_empty() {
+            return None;
+        }
+        let start = state.posts.len().saturating_sub(MAX_REPLICATED_POSTS);
+        Some(RoomSnapshot {
+            meta: state.meta.clone(),
+            posts: state.posts.get(start..).unwrap_or_default().to_vec(),
+        })
+    }
+
+    pub(super) fn mirror_snapshot(
+        &mut self,
+        project: &str,
+        snapshot: RoomSnapshot,
+    ) -> Result<(), String> {
+        let root = self.root.clone();
+        let state = self.project_mut(project);
+        let mut seen_causal: std::collections::HashSet<String> = state
+            .posts
+            .iter()
+            .filter_map(|post| post.causal_id.clone())
+            .collect();
+        let mut seen_fallback: std::collections::HashSet<(u64, String, String)> = state
+            .posts
+            .iter()
+            .map(|post| (post.at, post.author_name.clone(), post.text.clone()))
+            .collect();
+        let mut added = false;
+        for post in snapshot.posts {
+            let dup = match &post.causal_id {
+                Some(id) => !seen_causal.insert(id.clone()),
+                None => {
+                    !seen_fallback.insert((post.at, post.author_name.clone(), post.text.clone()))
+                }
+            };
+            if dup {
+                continue;
+            }
+            if post.seq > state.meta.next_seq {
+                state.meta.next_seq = post.seq;
+            }
+            if post.at > state.meta.latest_at {
+                state.meta.latest_at = post.at;
+            }
+            for artifact in &post.files {
+                state
+                    .meta
+                    .artifacts
+                    .entry(artifact.id.clone())
+                    .or_insert_with(|| artifact.clone());
+            }
+            state.posts.push(post);
+            added = true;
+        }
+        if added {
+            state.posts.sort_by_key(|post| (post.at, post.seq));
+        }
+        if snapshot.meta.next_seq > state.meta.next_seq {
+            state.meta.next_seq = snapshot.meta.next_seq;
+        }
+        if snapshot.meta.latest_at > state.meta.latest_at {
+            state.meta.latest_at = snapshot.meta.latest_at;
+        }
+        for (topic, meta) in snapshot.meta.topics {
+            state.meta.topics.insert(topic, meta);
+        }
+        for (id, artifact) in snapshot.meta.artifacts {
+            state.meta.artifacts.entry(id).or_insert(artifact);
+        }
+        for (topic, subs) in snapshot.meta.subscriptions {
+            let entry = state.meta.subscriptions.entry(topic).or_default();
+            for (agent, sub) in subs {
+                entry.entry(agent).or_insert(sub);
+            }
+        }
+        let latest_at = state.meta.latest_at;
+        if let Some(root) = &root {
+            let dir = project_dir(root, project);
+            fs::create_dir_all(&dir)
+                .map_err(|error| format!("could not create room directory: {error}"))?;
+            let mut out = String::new();
+            for post in &state.posts {
+                let line = serde_json::to_string(post)
+                    .map_err(|error| format!("could not encode room post: {error}"))?;
+                out.push_str(&line);
+                out.push('\n');
+            }
+            fs::write(dir.join("posts.jsonl"), out)
+                .map_err(|error| format!("could not write mirrored room log: {error}"))?;
+            save_meta(&dir, &state.meta)?;
+            state.dirty = false;
+        } else {
+            state.dirty = true;
+        }
+        if latest_at > 0 {
+            self.latest.insert(project.to_owned(), latest_at);
+        }
+        Ok(())
+    }
+
     pub(super) fn new(data_dir: Option<&Path>) -> Self {
         let root = data_dir.map(|dir| dir.join(FOLDER));
         let mut latest = BTreeMap::new();

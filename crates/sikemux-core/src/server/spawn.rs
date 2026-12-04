@@ -472,13 +472,10 @@ fn start(
             ),
         };
         let from = repo.map_or_else(|| cwd.clone(), |repo| cwd.join(repo));
-        let (checkout, tree_cwd) =
-            worktree::agent::cut_for(&from, &cwd, &branch).map_err(|error| {
-                match repo.is_none() && error.ends_with(worktree::agent::NOT_IN_GIT) {
-                    true => format!("{error}; name the repository to cut it from with repo"),
-                    false => error,
-                }
-            })?;
+        let (checkout, tree_cwd) = match repo {
+            Some(_) => worktree::agent::cut_for(&from, &cwd, &branch)?,
+            None => worktree::agent::cut_or_snapshot(&from, &cwd, &branch)?,
+        };
         (Unclaimed(Some(checkout)), tree_cwd)
     } else {
         (Unclaimed(None), cwd)
@@ -706,15 +703,24 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
         _ => return Err("prompt must be the new agent's task, as nonempty text".into()),
     };
     let mut placed_local: Option<(String, super::hosts::place::PendingGuard)> = None;
-    if let Some(host) = text_param(&request.params, "host", 200)? {
-        if text_param(&request.params, "resume", MAX_SESSION_ID_CHARS)?.is_some() {
+    let explicit_host = text_param(&request.params, "host", 200)?;
+    let auto_burst = explicit_host.is_none()
+        && text_param(&request.params, "resume", MAX_SESSION_ID_CHARS)?.is_none()
+        && text_param(&request.params, "mode", 32)? != Some("terminal")
+        && text_param(&request.params, "provider", 64)?.is_none()
+        && text_param(&request.params, "repo", MAX_REPO_BYTES)?.is_none()
+        && super::hosts::place::should_auto_burst(core);
+    if let Some(host) = explicit_host.or(auto_burst.then_some("auto")) {
+        if explicit_host.is_some()
+            && text_param(&request.params, "resume", MAX_SESSION_ID_CHARS)?.is_some()
+        {
             return elsewhere::spawn(core, request, host, prompt).await;
         }
         let lead_id = request
             .agent_id
             .clone()
             .ok_or("agent_spawn needs the calling agent's id")?;
-        let (cli, cwd) = {
+        let (cli, cwd, has_git_head) = {
             let (core, request) = (core.clone(), request.clone());
             let cli_param = text_param(&request.params, "cli", 64)?.map(|cli| cli.to_lowercase());
             let role_param = text_param(&request.params, "role", 64)?.map(str::to_owned);
@@ -744,39 +750,62 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
                         .map(str::to_owned)
                         .ok_or("cli must name the agent to start, such as claude or codex")?,
                 };
-                Ok((cli, cwd))
+                let has_git_head = !auto_burst
+                    || crate::git::Git::quick(&cwd)
+                        .trimmed(&["rev-parse", "--verify", "HEAD"])
+                        .is_ok();
+                Ok((cli, cwd, has_git_head))
             })
             .await
             .map_err(|error| error.to_string())?
         };
-        let title = text_param(&request.params, "title", MAX_TITLE_CHARS * 4)?;
-        let resolved = {
-            let (core, host, prompt) = (core.clone(), host.to_owned(), prompt.clone());
-            let title = title.map(str::to_owned);
-            blocking(move || {
-                super::hosts::place::resolve(&core, &host, &cli, &cwd, &prompt, title.as_deref())
+        if has_git_head {
+            let title = text_param(&request.params, "title", MAX_TITLE_CHARS * 4)?;
+            let resolved = {
+                let (core, host, prompt) = (core.clone(), host.to_owned(), prompt.clone());
+                let title = title.map(str::to_owned);
+                blocking(move || {
+                    super::hosts::place::resolve(
+                        &core,
+                        &host,
+                        &cli,
+                        &cwd,
+                        &prompt,
+                        title.as_deref(),
+                    )
                     .map_err(Into::into)
-            })
-            .await
-            .map_err(|error| error.to_string())?
-        };
-        match resolved {
-            super::hosts::place::Target::ExplicitRemote { link, _guard } => {
-                return elsewhere::spawn_on(core, request, link, prompt, None).await;
-            }
-            super::hosts::place::Target::PlacedRemote {
-                link,
-                placed_because,
-                _guard,
-            } => {
-                return elsewhere::spawn_on(core, request, link, prompt, Some(placed_because))
-                    .await;
-            }
-            super::hosts::place::Target::PlacedLocal {
-                placed_because,
-                _guard,
-            } => {
-                placed_local = Some((placed_because, _guard));
+                })
+                .await
+            };
+            match resolved {
+                Ok(super::hosts::place::Target::ExplicitRemote { link, _guard }) => {
+                    return elsewhere::spawn_on(core, request, link, prompt, None).await;
+                }
+                Ok(super::hosts::place::Target::PlacedRemote {
+                    link,
+                    placed_because,
+                    _guard,
+                }) => {
+                    let reason = if auto_burst {
+                        format!("auto-burst off elevated local pressure ({placed_because})")
+                    } else {
+                        placed_because
+                    };
+                    return elsewhere::spawn_on(core, request, link, prompt, Some(reason)).await;
+                }
+                Ok(super::hosts::place::Target::PlacedLocal {
+                    placed_because,
+                    _guard,
+                }) => {
+                    if !auto_burst {
+                        placed_local = Some((placed_because, _guard));
+                    }
+                }
+                Err(error) => {
+                    if !auto_burst {
+                        return Err(error.to_string());
+                    }
+                }
             }
         }
     }

@@ -354,6 +354,11 @@ fn worktree_at(core: &Core, dir: &Path) -> Result<AgentWorktree, String> {
 
 /// Whether `worktree` holds commits its base branch lacks.
 pub fn unlanded(worktree: &AgentWorktree) -> Result<bool, String> {
+    if crate::server::worktree::snapshot::is_snapshot(&worktree.path)
+        || worktree.branch.starts_with("snapshot/")
+    {
+        return Ok(crate::server::worktree::snapshot::changed_count(&worktree.path) > 0);
+    }
     let Some(base) = worktree.base.as_deref() else {
         return Ok(false);
     };

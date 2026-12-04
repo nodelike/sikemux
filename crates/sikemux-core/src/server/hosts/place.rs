@@ -25,7 +25,7 @@ const MIN_DISK_FREE: u64 = 10 << 30;
 const GIB: u64 = 1 << 30;
 const LOCAL_KEY: &str = "this";
 
-const KNOWN_CAPS: [&str; 4] = ["desk", "sim", "xcode", "gpu"];
+const KNOWN_CAPS: [&str; 5] = ["browser", "desk", "sim", "xcode", "gpu"];
 const KNOWN_TOOLS: [&str; 12] = [
     "cargo", "rustc", "node", "pnpm", "bun", "docker", "kache", "sccache", "python3", "go", "gh",
     "adb",
@@ -131,6 +131,11 @@ impl Selector {
                 "windows" | "win" => req.os = Some("windows"),
                 "x86_64" | "amd64" => req.arch = Some("x86_64"),
                 "arm64" | "aarch64" => req.arch = Some("arm64"),
+                "browser-home" | "browser_home" | "browserhome" => {
+                    if !req.capabilities.iter().any(|seen| seen == "browser") {
+                        req.capabilities.push("browser".to_owned());
+                    }
+                }
                 cap if KNOWN_CAPS.contains(&cap) => {
                     if !req.capabilities.iter().any(|seen| seen == cap) {
                         req.capabilities.push(cap.to_owned());
@@ -148,7 +153,11 @@ impl Selector {
     }
 }
 
-fn infer_interactive_caps(prompt: &str, title: Option<&str>) -> Vec<&'static str> {
+fn infer_interactive_caps(
+    prompt: &str,
+    title: Option<&str>,
+    has_mesh_browser_home: bool,
+) -> Vec<&'static str> {
     let mut text = prompt.to_ascii_lowercase();
     if let Some(title) = title {
         text.push(' ');
@@ -171,21 +180,23 @@ fn infer_interactive_caps(prompt: &str, title: Option<&str>) -> Vec<&'static str
     if needs_sim {
         caps.push("sim");
     }
-    let needs_desk = [
+    let needs_desk = ["ui_open", "page_show", "page_preview", "desk tab"]
+        .iter()
+        .any(|needle| text.contains(needle));
+    if needs_desk {
+        caps.push("desk");
+    }
+    let needs_browser = [
         "browser_navigate",
         "browser_drive",
         "browser_screenshot",
         "browser_click",
         "browser_state",
-        "ui_open",
-        "page_show",
-        "page_preview",
-        "desk tab",
     ]
     .iter()
     .any(|needle| text.contains(needle));
-    if needs_desk {
-        caps.push("desk");
+    if needs_browser && !has_mesh_browser_home {
+        caps.push("browser");
     }
     if text.contains("xcodebuild") {
         caps.push("xcode");
@@ -333,6 +344,20 @@ fn score_candidate(
     (score, reasons)
 }
 
+/// Whether omitted `host` spawns should automatically consult `"auto"` placement to shed load
+/// off this host onto a healthier linked peer.
+pub(crate) fn should_auto_burst(core: &Core) -> bool {
+    let has_connected_peer = core
+        .remote()
+        .links()
+        .iter()
+        .any(|link| core.hosts().is_connected(&link.id));
+    if !has_connected_peer {
+        return false;
+    }
+    status_here(core).pressure.max_level() >= PressureLevel::Elevated
+}
+
 /// Resolves an `agent_spawn` `host` parameter: an explicit linked host name/key, `"auto"`,
 /// `"this"`/`"local"`, or an OS/arch/capability/tool selector such as `"linux"`,
 /// `"linux/x86_64"`, `"macos"`, `"gpu"`, or `"docker"`.
@@ -385,7 +410,8 @@ pub(crate) fn resolve(
         Selector::Auto => Requirements::default(),
         Selector::Match(req) => req,
     };
-    let inferred = infer_interactive_caps(prompt, title);
+    let has_mesh_browser_home = super::browser_mesh::active(core).is_some();
+    let inferred = infer_interactive_caps(prompt, title, has_mesh_browser_home);
     for cap in &inferred {
         if !req.capabilities.iter().any(|seen| seen == cap) {
             req.capabilities.push((*cap).to_owned());

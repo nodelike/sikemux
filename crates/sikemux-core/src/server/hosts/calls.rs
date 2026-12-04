@@ -14,8 +14,8 @@ use super::super::Core;
 use super::link::{Answer, Kind, Received, Refusal};
 use super::receipts::Stands;
 use super::{
-    admitted, answered, chat_move, chief_copy, code, copies, introduction, machine, not_linked,
-    open, peers, record, rehome, reopen, route, search, spawn, transfer,
+    admitted, answered, browser_mesh, chat_move, chief_copy, code, copies, introduction, machine,
+    not_linked, open, peers, record, rehome, reopen, route, search, spawn, transfer,
 };
 
 /// One ask between hosts: what it is called and what it carries, shared by the host asking
@@ -67,6 +67,7 @@ host_asks! {
     Machine "machine" machine::MachineParams;
     Status "status" machine::StatusParams;
     LeadMoved "leadMoved" rehome::LeadMovedParams;
+    HandOffChief "handOffChief" rehome::HandOffParams;
     ChiefCopy "chiefCopy" chief_copy::ChiefCopy;
     RecordCopy "recordCopy" record::RecordCopy;
     RecordAct "recordAct" record::RecordAct;
@@ -75,6 +76,9 @@ host_asks! {
     Admitted "admitted" Admission;
     RemoveDevice "removeDevice" admitted::Removed;
     Agent "agent" peers::LinkedAgentParams;
+    BrowserCall "browserCall" browser_mesh::BrowserCallParams;
+    BrowserTunnel "browserTunnel" browser_mesh::BrowserTunnelParams;
+    PortForward "portForward" browser_mesh::PortForwardParams;
 }
 
 /// Asks what became of the call `call`.
@@ -223,6 +227,13 @@ async fn dispatch(
         TakeChat::METHOD => chat_move::take_here(core, read::<TakeChat>(params)?).await,
         SearchChats::METHOD => search::here(core, read::<SearchChats>(params)?).await,
         Agent::METHOD => peers::here(core, read::<Agent>(params)?),
+        BrowserCall::METHOD => {
+            browser_mesh::call_here(core, host, read::<BrowserCall>(params)?).await
+        }
+        BrowserTunnel::METHOD => {
+            browser_mesh::open_tunnel_here(core, host, read::<BrowserTunnel>(params)?).await
+        }
+        HandOffChief::METHOD => rehome::hand_off_here(core, read::<HandOffChief>(params)?),
         _ => Err(format!("this host does not know {method}")),
     }
 }
