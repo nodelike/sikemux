@@ -419,6 +419,25 @@ enum CallWords {
         let head = line.was != nil ? String(localized: "Rule changed") : String(localized: "Rule removed")
         return (head, String(localized: "by @\(line.by)"))
     }
+    /// Where an agent kept a rule or a note, as the Mac words it.
+    static func keptRuleHead(_ rule: KeptRule) -> String {
+        let project = URL(fileURLWithPath: rule.project).lastPathComponent
+        let sensitive = rule.sensitive == true
+        if rule.undone == true {
+            return rule.knowledge == true
+                ? String(localized: "Kept as a note, then undone") : String(localized: "Kept as a rule, then undone")
+        }
+        if let org = rule.org {
+            return rule.waiting == true
+                ? String(localized: "Kept as a rule, waiting for \(org)'s admins")
+                : String(localized: "Kept as a rule for \(org)")
+        }
+        if rule.store == .personal {
+            return sensitive
+                ? String(localized: "Kept privately for all projects") : String(localized: "Kept for all projects")
+        }
+        return sensitive ? String(localized: "Kept privately for \(project)") : String(localized: "Kept for \(project)")
+    }
     /// What was decided, quoted, never as the person's own words.
     static func quoted(_ text: String) -> String { String(localized: "“\(text)”") }
     /// When the week's count came: `Monday · 09:00`.

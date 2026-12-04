@@ -79,6 +79,7 @@ struct CallRows: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer(minLength: 8)
+                if let proof = call.proof { ProofBadgeChip(badge: proof) }
                 age(call)
                 if opens {
                     IconView(icon: Icons.chevron, size: 10).foregroundStyle(palette.tertiary)

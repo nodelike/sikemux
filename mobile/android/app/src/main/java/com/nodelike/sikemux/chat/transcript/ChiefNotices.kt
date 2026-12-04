@@ -93,11 +93,12 @@ private fun DecisionLineLayout(
                     color = if (nonEmptyQuote != null) palette.ink else palette.tertiary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
+                    modifier = Modifier.weight(1f),
                 )
+            } else {
+                Spacer(modifier = Modifier.weight(1f))
             }
             if (action != null) {
-                if (!expanded) Text(text = "·", style = typography.ui(13f), color = palette.tertiary)
                 Text(
                     text = action,
                     style = typography.ui(13f, FontWeight.Medium),
@@ -280,7 +281,7 @@ internal fun KeptRuleRow(rule: KeptRule) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
     val head = remember(rule) { ChiefNoticeWords.keptRuleHead(rule) }
-    val words = rule.words?.takeIf { it.isNotBlank() && rule.sensitive != true }
+    val words = rule.words?.trim()?.takeIf { it.isNotEmpty() && rule.sensitive != true }
     Row(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -294,7 +295,7 @@ internal fun KeptRuleRow(rule: KeptRule) {
         Text(text = head, style = typography.ui(12.5f), color = palette.tertiary)
         if (words != null) {
             Text(
-                text = "· $words",
+                text = "· ${ChiefNoticeWords.quoted(words)}",
                 style = typography.ui(12.5f),
                 color = palette.ink,
                 maxLines = 1,

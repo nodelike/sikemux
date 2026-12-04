@@ -471,6 +471,7 @@ const PHONE_ICONS = [
   "IconShare",
   "IconShield",
   "IconShieldBolt",
+  "IconShieldCheck",
   "IconSquarePlus",
   "IconStack",
   "IconStatus",

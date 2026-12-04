@@ -83,14 +83,11 @@ private struct DecisionLineLayout: View {
                                 .truncationMode(.tail)
                         }
                     }
-                    .frame(maxWidth: action == nil ? .infinity : nil, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
                     .onTapGesture(perform: toggle)
 
                     if let action {
-                        Text("·")
-                            .foregroundStyle(palette.tertiary)
-                            .fixedSize()
                         actionButton(action)
                     }
                 }
@@ -276,6 +273,29 @@ struct RuleLine: View {
         .accessibilityLabel([head, rule, tail].compactMap { $0 }.joined(separator: ", "))
         .font(Theme.ui(13))
         .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// The quiet line an agent leaves when it keeps a rule or a note, as the Mac words it: where it went, then its words
+/// quoted unless they are private. The phone offers no Undo on it.
+struct KeptRuleLine: View {
+    @Environment(\.palette) private var palette
+    let rule: KeptRule
+
+    var body: some View {
+        let head = CallWords.keptRuleHead(rule)
+        let words = rule.sensitive == true ? nil : rule.words?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let quote = words.flatMap { $0.isEmpty ? nil : CallWords.quoted($0) }
+        HStack(spacing: 8) {
+            IconView(icon: rule.sensitive == true ? Icons.lock : Icons.book, size: 12).foregroundStyle(palette.tertiary)
+            Text(head).foregroundStyle(palette.tertiary).fixedSize()
+            if let quote { Text("· \(quote)").foregroundStyle(palette.ink).lineLimit(1) }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel([head, quote].compactMap { $0 }.joined(separator: ", "))
+        .font(Theme.ui(12.5))
+        .padding(.vertical, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

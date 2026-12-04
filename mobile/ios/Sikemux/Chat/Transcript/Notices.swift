@@ -99,6 +99,8 @@ struct AgentNoticeLine: View {
             WeekLine(week: week)
         } else if let rule = notice.ruleChange {
             RuleLine(line: rule)
+        } else if let rule = notice.rule {
+            KeptRuleLine(rule: rule)
         } else if let card = notice.signIn {
             SignInNotice(card: card)
         } else if let closed = notice.closedCard {
