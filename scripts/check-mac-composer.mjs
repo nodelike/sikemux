@@ -70,3 +70,101 @@ if (failures.length) {
   );
   process.exit(1);
 }
+
+// Guard against regressing an opaque full-width dock slab or top hairline behind
+// the artifact or ask composer's left/right margins (regressed in b1342767f).
+function extractBraceBlock(src, startRegex) {
+  const match = startRegex.exec(src);
+  if (!match) return null;
+  const openIdx = src.indexOf("{", match.index);
+  if (openIdx === -1) return null;
+  let depth = 0;
+  for (let i = openIdx; i < src.length; i++) {
+    if (src[i] === "{") depth++;
+    else if (src[i] === "}") {
+      depth--;
+      if (depth === 0) return src.slice(openIdx, i + 1);
+    }
+  }
+  return null;
+}
+
+const dockFailures = [];
+
+const callsPagePath = join(root, "app/src/calls/page.rs");
+const callsPage = readFileSync(callsPagePath, "utf8");
+
+const footBlock = extractBraceBlock(
+  callsPage,
+  /\bimpl\s+Render\s+for\s+Foot\b/,
+);
+if (!footBlock) {
+  dockFailures.push(
+    "app/src/calls/page.rs: missing `impl Render for Foot` block",
+  );
+} else {
+  if (/\.bg\(/.test(footBlock)) {
+    dockFailures.push(
+      "app/src/calls/page.rs (Foot::render): outer artifact composer wrapper must not set .bg(...); keep transparent sides over the artifact",
+    );
+  }
+  if (/\.border_t\(/.test(footBlock)) {
+    dockFailures.push(
+      "app/src/calls/page.rs (Foot::render): outer artifact composer wrapper must not add a full-width .border_t(...) bar",
+    );
+  }
+  if (!/\.absolute\(/.test(footBlock) || !/\.bottom_0\(/.test(footBlock)) {
+    dockFailures.push(
+      "app/src/calls/page.rs (Foot::render): artifact composer must float (.absolute().bottom_0()) over the artifact with transparent sides",
+    );
+  }
+  if (
+    !/engine\.set_foot\(/.test(footBlock) ||
+    /engine\.set_foot\([^,]+,\s*0(?:\.0?)?\s*\)/.test(footBlock)
+  ) {
+    dockFailures.push(
+      "app/src/calls/page.rs (Foot::render): must pass measured composer height to engine.set_foot(...) (never hardcoded 0.)",
+    );
+  }
+}
+
+const composerRowBlock = extractBraceBlock(callsPage, /\bfn\s+composer_row\b/);
+if (!composerRowBlock) {
+  dockFailures.push("app/src/calls/page.rs: missing `fn composer_row` block");
+} else {
+  if (
+    /\.bg\(/.test(composerRowBlock) ||
+    /\.border_t\(/.test(composerRowBlock)
+  ) {
+    dockFailures.push(
+      "app/src/calls/page.rs (composer_row): ask/story-deck composer dock must not set .bg(...) or .border_t(...)",
+    );
+  }
+}
+
+const deskPath = join(root, "app/src/desk.rs");
+const deskSrc = readFileSync(deskPath, "utf8");
+const pagesDeskBlock = extractBraceBlock(deskSrc, /\bfn\s+pages_desk\b/);
+if (!pagesDeskBlock) {
+  dockFailures.push("app/src/desk.rs: missing `fn pages_desk` block");
+} else {
+  const footIdx = pagesDeskBlock.indexOf(".children(foot)");
+  const bodyChildIdx = pagesDeskBlock.indexOf(".child(body)");
+  if (footIdx === -1) {
+    dockFailures.push(
+      "app/src/desk.rs (pages_desk): missing `.children(foot)` in artifact body",
+    );
+  } else if (bodyChildIdx !== -1 && footIdx > bodyChildIdx) {
+    dockFailures.push(
+      "app/src/desk.rs (pages_desk): `.children(foot)` must float inside `body`, not as a sibling footer below `.child(body)`",
+    );
+  }
+}
+
+if (dockFailures.length) {
+  for (const msg of dockFailures) console.error(msg);
+  console.error(
+    "Mac composer docks must keep transparent sides (no full-width opaque bar behind the composer).",
+  );
+  process.exit(1);
+}

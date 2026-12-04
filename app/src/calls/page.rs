@@ -1447,10 +1447,6 @@ impl Render for Foot {
             let owner = reply::page_owner(&page, &self.agent);
             let view = bench.reply_view(&owner, hint.into(), window, cx)?;
             let cards = bench.calls.clone();
-            bench.with_engine(cx, |engine| {
-                engine.set_foot(&self.agent, 0.);
-                Ok(())
-            });
             Some((owner, view, ask, cards))
         });
         let Some((owner, view, ask, cards)) = made.ok().flatten() else {
@@ -1461,19 +1457,36 @@ impl Render for Foot {
             .map(|call| quick_pick_bar(&call, &self.agent, &cards, &self.bench, &t, cx));
         let composer = view.into_element().isolated().into_any_element();
         let words = t!("Drop files to send with your message");
-        let column = takes_files(column(composer).occlude(), &owner, words, &self.bench, cx);
-        div()
-            .flex_none()
+        let stack = div()
+            .relative()
             .w_full()
-            .bg(t.surface)
-            .border_t(theme::border())
-            .border_color(t.border)
-            .pt(px(6.))
-            .px(px(SIDE) - theme::SPACE_4)
+            .max_w(px(COLUMN) + theme::SPACE_4 * 2.)
+            .mx_auto()
             .flex()
             .flex_col()
             .gap(px(6.))
             .children(quick_pick)
+            .child(div().occlude().child(composer));
+        let column = takes_files(stack, &owner, words, &self.bench, cx);
+        let (bench, agent) = (self.bench.clone(), self.agent.clone());
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .px(px(SIDE) - theme::SPACE_4)
+            .on_children_prepainted(move |bounds, _, cx| {
+                let height = bounds
+                    .first()
+                    .map_or(0., |column| column.size.height.into());
+                let Some(bench) = bench.upgrade() else {
+                    return;
+                };
+                bench.read(cx).with_engine(cx, |engine| {
+                    engine.set_foot(&agent, height);
+                    Ok(())
+                });
+            })
             .child(column)
             .into_any_element()
     }
@@ -1488,7 +1501,13 @@ fn quick_pick_bar(
     cx: &App,
 ) -> gpui_kit::Div {
     let chosen = cards.read(cx).chosen(call);
-    let hover = t.surface_hover;
+    let ground = theme::page_ground(t);
+    let base_fill = ground.blend(t.surface_composer);
+    let hover = ground.blend(t.surface_hover);
+    let selected_fill = ground.blend(Hsla {
+        a: 0.18,
+        ..t.accent
+    });
     let ink = t.text_primary;
     let pills = call.options.iter().enumerate().map(|(ix, opt)| {
         let on = chosen.contains(&opt.id);
@@ -1514,15 +1533,12 @@ fn quick_pick_bar(
             .text_size(theme::ui_text(12.))
             .map(|b| match on {
                 true => b
-                    .bg(Hsla {
-                        a: 0.14,
-                        ..t.accent
-                    })
+                    .bg(selected_fill)
                     .border_color(Hsla { a: 0.4, ..t.accent })
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(ink),
                 false => b
-                    .bg(t.surface_composer)
+                    .bg(base_fill)
                     .border_color(t.border)
                     .text_color(t.text_secondary)
                     .hover(move |s| s.bg(hover).text_color(ink)),
@@ -1544,17 +1560,27 @@ fn quick_pick_bar(
             })
             .when(picked, |b| b.child(pick_mark(t)))
             .child(short)
+            .occlude()
     });
+    let label = div()
+        .h(px(24.))
+        .px(px(7.))
+        .flex()
+        .items_center()
+        .rounded(radius_2())
+        .bg(base_fill)
+        .border(theme::border())
+        .border_color(t.border)
+        .occlude()
+        .child(ui::caps(t!("Pick"), cx));
     div()
         .w_full()
-        .max_w(px(COLUMN) + theme::SPACE_4 * 2.)
-        .mx_auto()
         .px(theme::SPACE_4)
         .flex()
         .flex_wrap()
         .items_center()
         .gap(px(6.))
-        .child(ui::caps(t!("Pick"), cx))
+        .child(label)
         .children(pills)
 }
 
