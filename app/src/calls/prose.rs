@@ -105,7 +105,7 @@ impl ProseStyles {
             call,
             through,
             None,
-            (21., 1.3, 8.),
+            (19., 1.3, 8.),
             (13.5, 1.6, 10.),
             (12.5, 1.5, 8.),
             window,
@@ -280,7 +280,21 @@ impl<'a> Prose<'a> {
         window: &mut Window,
         cx: &mut App,
     ) -> gpui_kit::Div {
-        let headline = div()
+        let headline = self.headline_only(prefix, call_id, window, cx);
+        let body = self
+            .body(prefix, call_id, max_width, window, cx)
+            .map(|body| body.mt(body_gap));
+        self.selectable(div().flex().flex_col().child(headline).children(body))
+    }
+
+    pub(super) fn headline_only(
+        &self,
+        prefix: &str,
+        call_id: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> gpui_kit::Div {
+        div()
             .font_weight(FontWeight::SEMIBOLD)
             .child(self.pen.markdown_with(
                 &self.styles.headline,
@@ -288,17 +302,25 @@ impl<'a> Prose<'a> {
                 &self.rendered.headline,
                 window,
                 cx,
-            ));
-        let body = self.rendered.body.as_ref().map(|body| {
-            let drawn = self.pen.markdown(
-                SharedString::from(format!("{prefix}-body-{call_id}")),
-                body,
-                window,
-                cx,
-            );
-            block(drawn, max_width).mt(body_gap)
-        });
-        self.selectable(div().flex().flex_col().child(headline).children(body))
+            ))
+    }
+
+    pub(super) fn body(
+        &self,
+        prefix: &str,
+        call_id: &str,
+        max_width: Option<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<gpui_kit::Div> {
+        let body = self.rendered.body.as_ref()?;
+        let drawn = self.pen.markdown(
+            SharedString::from(format!("{prefix}-body-{call_id}")),
+            body,
+            window,
+            cx,
+        );
+        Some(block(drawn, max_width))
     }
 
     pub(super) fn against_row(

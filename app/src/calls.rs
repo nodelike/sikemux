@@ -2081,7 +2081,7 @@ fn hinted_field(
 
 /// The ring of an option on a call that takes one.
 fn radio(on: bool, t: &Tokens) -> AnyElement {
-    let ring = div().size(px(13.)).flex_none().rounded_full();
+    let ring = div().size(px(14.)).flex_none().rounded_full();
     match on {
         true => ring.border(px(4.)).border_color(t.accent).bg(t.on_accent),
         false => ring.border(px(1.5)).border_color(t.text_disabled),

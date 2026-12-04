@@ -24,7 +24,7 @@ const COLUMN: f32 = 720.;
 const SIDE: f32 = 24.;
 const PROSE: f32 = 620.;
 const ATTACHMENT_HEIGHT: f32 = 240.;
-const HERO_PREVIEW_HEIGHT: f32 = 220.;
+const HERO_PREVIEW_HEIGHT: f32 = 300.;
 const HOLD_DURATION: Duration = Duration::from_millis(800);
 const CUSTOM_SNOOZE_TIMES: [(u32, u32, &str); 4] = [
     (9, 0, "09:00"),
@@ -563,7 +563,7 @@ impl Render for Page {
                     .min_h_full()
                     .mx_auto()
                     .px(px(SIDE))
-                    .pt(px(18.))
+                    .pt(px(14.))
                     .flex()
                     .flex_col()
                     .child(ui::pinned_foot(card, answering.actions)),
@@ -608,7 +608,7 @@ impl Render for Page {
 
 fn header_bar(inner: gpui_kit::Div, t: &Tokens) -> gpui_kit::Div {
     div()
-        .h(px(38.))
+        .h(px(36.))
         .flex_none()
         .w_full()
         .border_b(crate::theme::border())
@@ -679,7 +679,7 @@ fn detail_header(
                 .min_w_0()
                 .truncate()
                 .text_size(theme::ui_text(12.5))
-                .text_color(t.text_tertiary)
+                .text_color(t.text_secondary)
                 .child(prose::plain_name(call)),
         )
         .children(proof);
@@ -788,7 +788,7 @@ fn detail_header(
                 .child(
                     div()
                         .px(px(2.))
-                        .text_size(theme::ui_text(11.5))
+                        .text_size(theme::ui_text(12.))
                         .font_features(theme::tabular())
                         .text_color(t.text_tertiary)
                         .whitespace_nowrap()
@@ -871,28 +871,15 @@ fn story_segments(done: usize, current_ix: usize, remaining: usize, t: &Tokens) 
     let current = done + current_ix;
     let bars = (0..total).map(|ix| {
         let color = if ix < done {
-            Hsla {
-                a: 0.45,
-                ..t.accent
-            }
+            t.text_tertiary
         } else if ix == current {
             t.accent
         } else {
-            t.line
+            t.border_strong
         };
-        div().flex_1().h(px(2.5)).rounded_full().bg(color)
+        div().flex_1().h(px(2.)).bg(color)
     });
-    div()
-        .w_full()
-        .max_w(px(COLUMN + 2. * SIDE))
-        .mx_auto()
-        .px(px(SIDE))
-        .pt(px(8.))
-        .pb(px(2.))
-        .flex()
-        .items_center()
-        .gap(px(4.))
-        .children(bars)
+    div().w_full().flex().gap(px(2.)).children(bars)
 }
 
 fn next_deck_until(bench: &WeakEntity<Workbench>, cx: &App) -> u64 {
@@ -983,7 +970,6 @@ fn snooze_dropdown(
     let tom_clock = ui::time::clock(tom_until);
 
     let preset_row = |id: &'static str,
-                      icon: Icon,
                       title: String,
                       hint: String,
                       until: u64,
@@ -997,8 +983,8 @@ fn snooze_dropdown(
             .flex()
             .items_center()
             .gap(px(8.))
-            .rounded(radius_2())
-            .text_size(theme::ui_text(12.5))
+            .rounded(px(5.))
+            .text_size(theme::ui_text(13.))
             .text_color(t.text_primary)
             .hover(move |s| s.bg(hover))
             .on_click(move |_, _, cx| {
@@ -1007,11 +993,10 @@ fn snooze_dropdown(
                     bench.snooze_call_deck(&call_id, until, outcome.clone(), toast.clone(), cx);
                 });
             })
-            .child(ui::icon(icon, 13.).text_color(t.text_tertiary))
             .child(div().flex_1().child(title))
             .child(
                 div()
-                    .text_size(theme::ui_text(11.5))
+                    .text_size(theme::ui_text(12.))
                     .font_features(theme::tabular())
                     .text_color(t.text_tertiary)
                     .child(hint),
@@ -1026,8 +1011,8 @@ fn snooze_dropdown(
         .flex()
         .items_center()
         .gap(px(8.))
-        .rounded(radius_2())
-        .text_size(theme::ui_text(12.5))
+        .rounded(px(5.))
+        .text_size(theme::ui_text(13.))
         .text_color(t.text_primary)
         .hover(move |s| s.bg(hover))
         .on_click(move |_, _, cx| {
@@ -1036,7 +1021,6 @@ fn snooze_dropdown(
                 cx.notify();
             });
         })
-        .child(ui::icon(Icon::Clock, 13.).text_color(t.text_tertiary))
         .child(div().flex_1().child(t!("Custom")))
         .child(
             ui::icon(Icon::Chevron, 11.)
@@ -1059,9 +1043,9 @@ fn snooze_dropdown(
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(radius_2())
+                .rounded(px(6.))
                 .border(theme::border())
-                .text_size(theme::ui_text(11.5))
+                .text_size(theme::ui_text(12.))
                 .map(|b| match on {
                     true => b
                         .bg(t.surface_chosen)
@@ -1094,9 +1078,9 @@ fn snooze_dropdown(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(radius_2())
+                    .rounded(px(6.))
                     .border(theme::border())
-                    .text_size(theme::ui_text(11.5))
+                    .text_size(theme::ui_text(12.))
                     .font_features(theme::tabular())
                     .map(|b| match on {
                         true => b
@@ -1120,20 +1104,26 @@ fn snooze_dropdown(
             });
         let (until, chosen_label) = custom_snooze_until(day_ix, time_ix);
         let (page_apply, bench_apply, call_id) = (page.clone(), bench.clone(), call.id.clone());
-        let apply = Button::new(
-            "calls-snz-custom-apply",
-            t!("Snooze until {when}", when = chosen_label),
-            Variant::Primary,
-        )
-        .sized(28., 10., 12.)
-        .on_click(move |_, _, cx| {
-            let _ = page_apply.update(cx, |page, cx| page.close_overlays(cx));
-            let outcome = t!("Until {when}", when = chosen_label);
-            let toast = t!("Snoozed until {when}", when = chosen_label);
-            let _ = bench_apply.update(cx, |bench, cx| {
-                bench.snooze_call_deck(&call_id, until, outcome, toast, cx);
+        let accent = t.accent;
+        let apply = BaseButton::new("calls-snz-custom-apply")
+            .h(px(26.))
+            .px(px(6.))
+            .flex()
+            .items_center()
+            .rounded(px(5.))
+            .text_size(theme::ui_text(12.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(accent)
+            .hover(move |s| s.bg(hover))
+            .child(t!("Snooze until {when}", when = chosen_label.clone()))
+            .on_click(move |_, _, cx| {
+                let _ = page_apply.update(cx, |page, cx| page.close_overlays(cx));
+                let outcome = t!("Until {when}", when = chosen_label);
+                let toast = t!("Snoozed until {when}", when = chosen_label);
+                let _ = bench_apply.update(cx, |bench, cx| {
+                    bench.snooze_call_deck(&call_id, until, outcome, toast, cx);
+                });
             });
-        });
         div()
             .pt(px(6.))
             .mt(px(4.))
@@ -1159,14 +1149,14 @@ fn snooze_dropdown(
             div()
                 .id("calls-snooze-menu")
                 .absolute()
-                .top(px(42.))
-                .right(px(16.))
-                .w(px(252.))
-                .p(px(6.))
-                .rounded(theme::radius_3())
-                .bg(t.surface_overlay)
+                .top(px(40.))
+                .right(px(10.))
+                .w(px(210.))
+                .p(px(5.))
+                .rounded(px(10.))
+                .bg(t.surface_raised)
                 .border(theme::border())
-                .border_color(t.border)
+                .border_color(t.border_strong)
                 .shadow(t.shadow_float())
                 .flex()
                 .flex_col()
@@ -1174,7 +1164,6 @@ fn snooze_dropdown(
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(preset_row(
                     "calls-snz-deck",
-                    Icon::Stack,
                     t!("Next deck").to_owned(),
                     deck_clock.clone(),
                     deck_until,
@@ -1183,7 +1172,6 @@ fn snooze_dropdown(
                 ))
                 .child(preset_row(
                     "calls-snz-1h",
-                    Icon::Clock,
                     t!("In 1 hour").to_owned(),
                     hour_clock.clone(),
                     hour_until,
@@ -1192,7 +1180,6 @@ fn snooze_dropdown(
                 ))
                 .child(preset_row(
                     "calls-snz-tom",
-                    Icon::Moon,
                     t!("Tomorrow").to_owned(),
                     tom_clock.clone(),
                     tom_until,
@@ -1268,14 +1255,13 @@ fn all_clear_view(
     );
     let rows = outcomes.iter().enumerate().map(|(ix, item)| {
         let (bench_undo, page_undo, id) = (bench.clone(), page.clone(), item.id.clone());
-        let label_color = if item.later { t.warn } else { t.text_secondary };
+        let label_color = if item.later { t.warn } else { t.text_tertiary };
         div()
             .w_full()
             .py(px(9.))
-            .px(px(12.))
-            .when(ix > 0, |row| {
-                row.border_t(theme::border()).border_color(t.line_soft)
-            })
+            .px(px(2.))
+            .border_b(theme::border())
+            .border_color(t.line_soft)
             .flex()
             .items_center()
             .gap(px(10.))
@@ -1284,31 +1270,27 @@ fn all_clear_view(
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(theme::ui_text(13.))
-                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(theme::ui_text(12.5))
                     .text_color(t.text_primary)
                     .child(item.title.clone()),
             )
             .child(
                 div()
                     .flex_none()
-                    .text_size(theme::ui_text(12.))
+                    .text_size(theme::ui_text(12.5))
                     .text_color(label_color)
                     .child(item.label.clone()),
             )
             .child(
                 BaseButton::new(SharedString::from(format!("calls-clear-undo-{ix}")))
-                    .h(px(24.))
-                    .px(px(8.))
+                    .h(px(22.))
+                    .px(px(4.))
                     .flex()
                     .items_center()
                     .rounded(radius_2())
-                    .border(theme::border())
-                    .border_color(t.border)
-                    .text_size(theme::ui_text(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.text_secondary)
-                    .hover(move |s| s.bg(hover).text_color(ink))
+                    .text_size(theme::ui_text(12.5))
+                    .text_color(t.text_tertiary)
+                    .hover(move |s| s.text_color(ink))
                     .on_click(move |_, _, cx| {
                         let _ = bench_undo.update(cx, |bench, cx| bench.undo_call(&id, cx));
                         let _ = page_undo.update(cx, |page, cx| page.open_detail(&id, cx));
@@ -1330,11 +1312,12 @@ fn all_clear_view(
                 .max_w(px(520.))
                 .mx_auto()
                 .px(px(SIDE))
+                .pt(px(48.))
+                .pb(px(18.))
                 .flex()
                 .flex_col()
                 .items_center()
-                .justify_center()
-                .gap(px(14.))
+                .gap(px(10.))
                 .child(
                     div()
                         .size(px(48.))
@@ -1355,7 +1338,8 @@ fn all_clear_view(
                 )
                 .child(
                     div()
-                        .text_size(theme::ui_text(18.))
+                        .mt(px(4.))
+                        .text_size(theme::ui_text(20.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.text_primary)
                         .child(t!("All clear")),
@@ -1369,12 +1353,9 @@ fn all_clear_view(
                 .child(
                     div()
                         .w_full()
-                        .mt(px(8.))
-                        .rounded(theme::radius_3())
-                        .border(theme::border())
-                        .border_color(t.border)
-                        .bg(t.surface_raised)
-                        .overflow_hidden()
+                        .mt(px(14.))
+                        .border_t(theme::border())
+                        .border_color(t.line)
                         .flex()
                         .flex_col()
                         .children(rows),
@@ -1388,14 +1369,24 @@ fn all_clear_view(
                     t,
                     cx,
                 ))
+                .child(div().flex_1())
                 .child(
-                    div().pt(px(8.)).child(
-                        Button::new("calls-clear-done", t!("Back to Asks"), Variant::Ghost)
-                            .sized(30., 14., 12.5)
-                            .on_click(move |_, _, cx| {
-                                let _ = page_done.update(cx, |page, cx| page.clear_deck_done(cx));
-                            }),
-                    ),
+                    BaseButton::new("calls-clear-done")
+                        .h(px(30.))
+                        .px(px(14.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(7.))
+                        .border(theme::border())
+                        .border_color(t.border_strong)
+                        .text_size(theme::ui_text(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_secondary)
+                        .hover(move |s| s.bg(hover).text_color(ink))
+                        .on_click(move |_, _, cx| {
+                            let _ = page_done.update(cx, |page, cx| page.clear_deck_done(cx));
+                        })
+                        .child(t!("Back to Asks")),
                 ),
         )
         .into_any_element()
@@ -1952,23 +1943,24 @@ fn markdown_block(drawn: AnyElement) -> gpui_kit::Div {
 fn kbd_chip(key: &str, on_accent: bool, t: &Tokens) -> gpui_kit::Div {
     let (bg, border, fg) = if on_accent {
         (
+            gpui_kit::transparent_black(),
             Hsla {
-                a: 0.18,
-                ..t.on_accent
-            },
-            Hsla {
-                a: 0.25,
+                a: 0.35,
                 ..t.on_accent
             },
             t.on_accent,
         )
     } else {
-        (t.surface_sunken, t.line_soft, t.text_tertiary)
+        (
+            gpui_kit::transparent_black(),
+            t.border_strong,
+            t.text_tertiary,
+        )
     };
     div()
-        .h(px(18.))
-        .min_w(px(18.))
-        .px(px(5.))
+        .h(px(17.))
+        .min_w(px(17.))
+        .px(px(4.))
         .flex()
         .flex_none()
         .items_center()
@@ -1977,8 +1969,8 @@ fn kbd_chip(key: &str, on_accent: bool, t: &Tokens) -> gpui_kit::Div {
         .bg(bg)
         .border(theme::border())
         .border_color(border)
-        .font_family(theme::mono_font())
         .text_size(theme::ui_text(10.5))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .child(key.to_owned())
 }
@@ -2024,9 +2016,12 @@ fn story_card(
         .children(changes(call, &t))
         .child(div().ml_auto().child(open_chat));
     let who = who(call, through, Some(tail.into_any_element()), cx);
-    let question = prose
-        .question("call-page", &call.id, px(10.), Some(px(PROSE)), window, cx)
-        .mt(px(12.));
+    let has_tiles = !call.options.is_empty() && call.kind != CallKind::Look;
+    let question = match has_tiles {
+        true => prose.selectable(prose.headline_only("call-page", &call.id, window, cx)),
+        false => prose.question("call-page", &call.id, px(10.), Some(px(PROSE)), window, cx),
+    }
+    .mt(px(10.));
     let hero = hero_preview(call, active_opt.as_ref(), through, &t, cx);
     let link = (call.link.as_ref())
         .filter(|link| {
@@ -2036,12 +2031,14 @@ fn story_card(
             })
         })
         .map(|link| div().mt(px(12.)).child(link_tile(call, link, through, &t)));
-    let tiles = (!call.options.is_empty() && call.kind != CallKind::Look).then(|| {
+    let tiles = has_tiles.then(|| {
         div()
-            .mt(px(14.))
+            .mt(px(12.))
             .child(tiles(call, &chosen, sending, through, &t))
     });
-    let why = why_strip_and_drawer(call, why_open, page, through, prose, window, &t, cx);
+    let why = why_strip_and_drawer(
+        call, has_tiles, why_open, page, through, prose, window, &t, cx,
+    );
     let banner = forwarded_ask_banner(call, through, &t, cx);
 
     div()
@@ -2288,7 +2285,7 @@ fn hero_preview(
                 .relative()
                 .w_full()
                 .h(px(HERO_PREVIEW_HEIGHT))
-                .rounded(theme::radius_3())
+                .rounded(px(10.))
                 .border(theme::border())
                 .border_color(t.border)
                 .bg(t.surface_sunken)
@@ -2479,8 +2476,14 @@ fn fact_kv_row(label: &str, value: String, t: &Tokens) -> gpui_kit::Div {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn option_letter(ix: usize) -> char {
+    char::from(b'A' + (ix % 26) as u8)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn why_strip_and_drawer(
     call: &PersonCall,
+    body_in_drawer: bool,
     why_open: bool,
     page: &WeakEntity<Page>,
     through: Through,
@@ -2489,12 +2492,23 @@ fn why_strip_and_drawer(
     t: &Tokens,
     cx: &mut App,
 ) -> Option<gpui_kit::Div> {
-    let summary_text = call
-        .context
-        .as_deref()
+    let pick_detail = call
+        .pick
+        .as_ref()
+        .and_then(|pick| call.options.iter().find(|option| &option.id == pick))
+        .and_then(|option| option.detail.as_deref());
+    let option_details =
+        body_in_drawer && call.options.iter().any(|option| option.detail.is_some());
+    let body_moved = body_in_drawer && prose.rendered.body.is_some();
+    let summary_text = pick_detail
+        .or(call.context.as_deref())
         .or(call.against.as_deref())
         .or_else(|| call.evidence.first().map(|e| e.what.as_str()));
-    let has_drawer = summary_text.is_some() || !call.opened.is_empty() || call.action.is_some();
+    let has_drawer = summary_text.is_some()
+        || body_moved
+        || option_details
+        || !call.opened.is_empty()
+        || call.action.is_some();
     if !has_drawer {
         return None;
     }
@@ -2506,42 +2520,26 @@ fn why_strip_and_drawer(
     let preview_line = summary_text
         .map(|s| s.lines().next().unwrap_or(s).trim().to_owned())
         .unwrap_or_else(|| t!("See context and details").to_owned());
-    let hover = t.surface_hover;
+    let ink = t.text_secondary;
     let page_toggle = page.clone();
     let strip = BaseButton::new(SharedString::from(format!("call-why-strip-{}", call.id)))
         .w_full()
-        .min_h(px(34.))
-        .px(px(12.))
-        .py(px(7.))
+        .h(px(30.))
+        .mt(px(6.))
         .flex()
         .items_center()
         .gap(px(8.))
-        .rounded(theme::radius_3())
-        .border(theme::border())
-        .border_color(if why_open {
-            t.border_strong
-        } else {
-            t.line_soft
-        })
-        .bg(if why_open {
-            t.surface_raised
-        } else {
-            t.surface_sunken.opacity(0.7)
-        })
-        .hover(move |s| s.bg(hover))
+        .text_color(t.text_tertiary)
+        .hover(move |s| s.text_color(ink))
         .on_click(move |_, _, cx| {
             let _ = page_toggle.update(cx, |page, cx| page.toggle_why(cx));
         })
         .child(
             div()
                 .flex_none()
-                .text_size(theme::ui_text(10.5))
+                .text_size(theme::ui_text(12.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if call.pick.is_some() {
-                    t.accent
-                } else {
-                    t.text_secondary
-                })
+                .text_color(t.live)
                 .child(tag),
         )
         .child(
@@ -2549,20 +2547,57 @@ fn why_strip_and_drawer(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(theme::ui_text(12.5))
-                .text_color(t.text_secondary)
+                .text_size(theme::ui_text(12.))
                 .child(preview_line),
         )
         .child(kbd_chip("Space", false, t));
 
     let drawer = why_open.then(|| {
-        let against = prose
-            .against_row(
-                SharedString::from(format!("call-page-against-{}", call.id)),
-                window,
-                cx,
+        let label = |words: &str| {
+            div()
+                .text_size(theme::ui_text(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.text_tertiary)
+                .child(words.to_owned())
+        };
+        let body = body_in_drawer
+            .then(|| prose.body("call-page", &call.id, None, window, cx))
+            .flatten();
+        let against = prose.rendered.against.as_ref().map(|against| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(label(t!("AGAINST")))
+                .child(prose.pen.markdown_with(
+                    &prose.styles.against,
+                    SharedString::from(format!("call-page-against-{}", call.id)),
+                    against,
+                    window,
+                    cx,
+                ))
+        });
+        let options = option_details.then(|| {
+            div().flex().flex_col().gap(px(4.)).children(
+                call.options.iter().enumerate().filter_map(|(ix, option)| {
+                    let detail = option.detail.as_deref()?;
+                    Some(
+                        div()
+                            .text_size(theme::ui_text(12.5))
+                            .line_height(relative(1.45))
+                            .text_color(t.text_tertiary)
+                            .child(selectable::plain(
+                                SharedString::from(format!("call-option-detail-{}-{ix}", call.id)),
+                                format!(
+                                    "{} · {}: {detail}",
+                                    option_letter(ix),
+                                    option.label.trim()
+                                ),
+                            )),
+                    )
+                }),
             )
-            .map(|row| row.max_w(px(PROSE)));
+        });
         let context = prose.rendered.context.as_ref().map(|context| {
             markdown_block(prose.pen.markdown(
                 SharedString::from(format!("call-page-context-{}", call.id)),
@@ -2585,35 +2620,36 @@ fn why_strip_and_drawer(
                     cx,
                 ))
             });
-        let why_blocks: Vec<gpui_kit::Div> = context.into_iter().chain(evidence).collect();
-        let why_body = (!why_blocks.is_empty())
-            .then(|| prose.selectable(div().flex().flex_col().gap(SPACE_2).children(why_blocks)));
+        let blocks: Vec<gpui_kit::Div> = body
+            .into_iter()
+            .chain(context)
+            .chain(against)
+            .chain(options)
+            .chain(evidence)
+            .collect();
+        let reading = (!blocks.is_empty())
+            .then(|| prose.selectable(div().flex().flex_col().gap(px(8.)).children(blocks)));
         let runs = call.action.as_deref().map(|action| runs(call, action, t));
         let opened = opened_by(call, through, t, cx);
         div()
-            .mt(px(8.))
-            .p(px(14.))
-            .rounded(theme::radius_3())
+            .mb(px(4.))
+            .px(px(12.))
+            .py(px(9.))
+            .rounded(px(8.))
             .border(theme::border())
-            .border_color(t.line_soft)
-            .bg(t.surface_sunken)
+            .border_color(t.line)
+            .bg(t.surface_composer)
             .flex()
             .flex_col()
-            .gap(px(12.))
-            .children(against)
-            .children(why_body)
+            .gap(px(6.))
+            .text_size(theme::ui_text(12.5))
+            .text_color(t.text_secondary)
+            .children(reading)
             .children(runs)
             .children(opened)
     });
 
-    Some(
-        div()
-            .mt(px(14.))
-            .flex()
-            .flex_col()
-            .child(strip)
-            .children(drawer),
-    )
+    Some(div().flex().flex_col().child(strip).children(drawer))
 }
 
 fn changes(call: &PersonCall, t: &Tokens) -> Option<gpui_kit::Div> {
@@ -2645,7 +2681,7 @@ fn tiles(
         let on = chosen.contains(&option.id);
         tile(call, (ix, option), on, sending, through, t)
     });
-    div().flex().flex_col().gap(px(8.)).children(tiles)
+    div().flex().flex_col().gap(px(6.)).children(tiles)
 }
 
 fn tile(
@@ -2659,54 +2695,27 @@ fn tile(
     let Through { cards, .. } = through;
     let picked = call.pick.as_ref() == Some(&option.id);
     let num_key = (ix < 9).then(|| kbd_chip(&(ix + 1).to_string(), false, t));
-    let name = div()
+    let (cards, held, id) = (cards.clone(), call.clone(), option.id.clone());
+    let edge = t.border_strong;
+    BaseButton::new(SharedString::from(format!("call-option-{}-{ix}", call.id)))
+        .w_full()
+        .min_h(px(34.))
+        .pl(px(11.))
+        .pr(px(9.))
+        .py(px(5.))
         .flex()
         .items_center()
         .gap(px(9.))
-        .child(radio(on, t))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_size(theme::ui_text(13.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.text_primary)
-                .child(selectable::plain(
-                    SharedString::from(format!("call-option-label-{}-{ix}", call.id)),
-                    option.label.clone(),
-                )),
-        )
-        .children(picked.then(|| pick_mark(t)))
-        .children(num_key);
-    let detail = option.detail.clone().map(|detail| {
-        div()
-            .mt(px(4.))
-            .pl(px(23.))
-            .text_size(theme::ui_text(12.5))
-            .line_height(relative(1.45))
-            .text_color(t.text_tertiary)
-            .child(selectable::plain(
-                SharedString::from(format!("call-option-detail-{}-{ix}", call.id)),
-                detail,
-            ))
-    });
-    let (cards, held, id) = (cards.clone(), call.clone(), option.id.clone());
-    let hover = crate::see_through::hovered_surface(t);
-    BaseButton::new(SharedString::from(format!("call-option-{}-{ix}", call.id)))
-        .w_full()
-        .flex()
-        .flex_col()
-        .justify_start()
         .overflow_hidden()
-        .rounded(theme::radius_3())
+        .rounded(px(8.))
         .border(crate::theme::border())
         .disabled(sending)
         .map(|tile| match on {
             true => tile
                 .bg(crate::see_through::chosen_surface(t))
                 .border_color(t.border_strong),
-            false => (tile.bg(t.surface_composer).border_color(t.border))
-                .hover(move |style| style.bg(hover)),
+            false => (tile.bg(t.surface_composer).border_color(t.line))
+                .hover(move |style| style.border_color(edge)),
         })
         .on_click(move |click, window, cx| {
             if selectable::selected_by(click, window, cx) {
@@ -2714,15 +2723,39 @@ fn tile(
             }
             cards.update(cx, |cards, cx| cards.choose(&held, &id, cx));
         })
+        .child(radio(on, t))
         .child(
             div()
-                .w_full()
-                .px(px(14.))
-                .py(px(11.))
-                .child(name)
-                .children(detail),
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(theme::ui_text(13.))
+                .text_color(t.text_primary)
+                .child(format!("{} · {}", option_letter(ix), option.label.trim())),
         )
+        .children(picked.then(|| pick_pill(t)))
+        .children(num_key)
         .into_any_element()
+}
+
+fn pick_pill(t: &Tokens) -> gpui_kit::Div {
+    div()
+        .h(px(18.))
+        .px(px(6.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(4.))
+        .rounded(px(5.))
+        .bg(Hsla {
+            a: 0.14,
+            ..t.accent
+        })
+        .text_size(theme::ui_text(11.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(t.accent)
+        .child(ui::chief_mark(11.))
+        .child(t!("pick"))
 }
 
 fn link_tile(call: &PersonCall, link: &CallLink, through: Through, t: &Tokens) -> AnyElement {
@@ -2846,15 +2879,12 @@ fn deck_actions(
     let later = (!call.snoozed()).then(|| {
         let (page_snz, id_snz) = (page.clone(), call.id.clone());
         BaseButton::new(SharedString::from(format!("call-deck-later-{}", call.id)))
-            .h(px(34.))
+            .h(px(30.))
             .px(px(12.))
             .flex()
             .items_center()
             .gap(px(7.))
-            .rounded(theme::radius_3())
-            .border(theme::border())
-            .border_color(t.border)
-            .bg(t.surface_composer)
+            .rounded(px(7.))
             .text_size(theme::ui_text(13.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(t.text_secondary)
@@ -2989,17 +3019,17 @@ fn deck_actions(
                 div()
                     .id(SharedString::from(format!("call-deck-hold-{}", call.id)))
                     .relative()
-                    .h(px(34.))
-                    .px(px(14.))
+                    .h(px(30.))
+                    .px(px(12.))
                     .overflow_hidden()
                     .cursor_pointer()
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .rounded(theme::radius_3())
+                    .rounded(px(7.))
                     .bg(t.accent)
                     .text_size(theme::ui_text(13.))
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.on_accent)
                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         let _ = page_down.update(cx, |page, cx| {
@@ -3013,8 +3043,7 @@ fn deck_actions(
                         let _ = page_out.update(cx, |page, cx| page.cancel_hold(&id_out, cx));
                     })
                     .children(fill)
-                    .child(ui::icon(Icon::Lock, 12.5).text_color(t.on_accent))
-                    .child(hold_label)
+                    .child(div().relative().child(hold_label))
                     .into_any_element(),
             )
         } else {
@@ -3052,14 +3081,14 @@ fn deck_actions(
 
     div()
         .flex_none()
-        .pt(px(14.))
+        .pt(px(10.))
         .pb(px(10.))
         .flex()
         .items_center()
-        .justify_between()
-        .gap(SPACE_2)
-        .child(div().flex().items_center().gap(SPACE_1H).children(later))
-        .child(div().flex().items_center().gap(SPACE_1H).children(main_btn))
+        .justify_end()
+        .gap(px(8.))
+        .children(later)
+        .children(main_btn)
 }
 
 fn accent_deck_button(
@@ -3074,15 +3103,15 @@ fn accent_deck_button(
         ..t.accent
     };
     BaseButton::new(id)
-        .h(px(34.))
-        .px(px(14.))
+        .h(px(30.))
+        .px(px(12.))
         .flex()
         .items_center()
         .gap(px(8.))
-        .rounded(theme::radius_3())
+        .rounded(px(7.))
         .bg(t.accent)
         .text_size(theme::ui_text(13.))
-        .font_weight(FontWeight::MEDIUM)
+        .font_weight(FontWeight::SEMIBOLD)
         .text_color(t.on_accent)
         .disabled(disabled)
         .when(!disabled, |b| b.hover(move |s| s.bg(hover)))

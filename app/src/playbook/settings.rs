@@ -2162,24 +2162,17 @@ fn attention_group(
         let t = Tokens::get(cx);
         let chips = [t!("Access"), t!("Do"), t!("Money"), t!("Over limit")].map(|label| {
             div()
-                .h(px(22.))
+                .h(px(24.))
                 .px(px(8.))
                 .flex()
                 .flex_none()
                 .items_center()
                 .rounded(theme::radius_2())
-                .bg(Hsla {
-                    a: 0.14,
-                    ..t.accent
-                })
+                .bg(t.surface_hover.opacity(0.75))
                 .border(theme::border())
-                .border_color(Hsla {
-                    a: 0.35,
-                    ..t.accent
-                })
-                .text_size(theme::ui_text(TEXT_2XS_H))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.text_primary)
+                .border_color(t.line_soft)
+                .text_size(theme::ui_text(TEXT_XS))
+                .text_color(t.text_secondary)
                 .child(label.to_owned())
         });
         rows.push(setting_row(
@@ -2494,7 +2487,7 @@ fn outbound_group(
                     .gap(px(8.))
                     .min_w_0()
                     .when(hint.is_none() || narrow, |el| el.flex_1())
-                    .child(ui::icon(spec.icon, 15.).text_color(t.text_secondary))
+                    .child(ui::picture(spec.icon, 15., t.text_secondary))
                     .child(
                         div()
                             .min_w_0()
