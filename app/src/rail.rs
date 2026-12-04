@@ -2621,7 +2621,7 @@ impl Workbench {
             .px(SPACE_2H)
             .on_hover(cx.listener(move |bench, inside: &bool, _, cx| bench.peek(rail, *inside, cx)))
             .when(shown > 0., |zone| {
-                zone.child(
+                zone.occlude().child(
                     div()
                         .h_full()
                         .relative()
