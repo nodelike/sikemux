@@ -83,11 +83,14 @@ pub enum PeerSay {
     /// Asks for the board of the project known by `project`, the hash of its repository, and
     /// for it again each time it changes.
     Read { project: String },
-    /// One question from the asking person's agent about a task on the board being read. The
-    /// answer comes back under the same `id`.
+    /// One question from the asking person's agent about a task or active work on the board being
+    /// read. The answer comes back under the same `id`.
     Ask {
         id: u64,
-        task: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus: Option<String>,
         question: String,
         /// The asking agent's name.
         agent: String,
@@ -125,6 +128,23 @@ pub enum PeerHear {
 pub struct SharedBoard {
     pub tasks: Vec<TaskRow>,
     pub decisions: Vec<SharedDecision>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active: Vec<SharedAgentIntent>,
+}
+
+/// One active agent's current intent and touched relative paths on a shared project.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedAgentIntent {
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
 }
 
 /// A decision that stands on a shared project.

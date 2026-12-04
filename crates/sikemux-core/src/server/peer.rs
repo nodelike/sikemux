@@ -12,7 +12,10 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sikemux_client::join;
-use sikemux_corekit::peer::{PeerHear, PeerSay, SharedBoard, SharedDecision, PEER_ALPN};
+use sikemux_corekit::peer::{
+    PeerHear, PeerSay, SharedAgentIntent, SharedBoard, SharedDecision, PEER_ALPN,
+};
+use sikemux_git::remote::ChildRepo;
 use sikemux_process::clock::{epoch_ms, epoch_secs};
 use sikemux_process::sync::Locked;
 use sikemux_view::task_list::{SharedBy, TaskOf, TaskRow, TeammateTask};
@@ -26,9 +29,12 @@ use crate::server::account::shares as registry;
 use crate::server::agent_now::AgentNowCore;
 use crate::server::board;
 use crate::server::changed::{ChangedCore, Topic, What};
+use crate::server::chief;
 use crate::server::kept::Kept;
 use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
+use crate::server::repo_state::RepoParts;
+use crate::server::roster::{self, Reach};
 use crate::server::workspace_state::WorkspaceParts;
 use crate::server::Core;
 use crate::sessions::asked::may_hold_secret;
@@ -45,6 +51,8 @@ const RETRY_FIRST: Duration = Duration::from_secs(5);
 const RETRY_MOST: Duration = Duration::from_secs(300);
 /// How long an agent here waits for a teammate's host to answer its question.
 const ANSWERING: Duration = Duration::from_secs(120);
+const MAX_ACTIVE_AGENTS: usize = 8;
+const MAX_INTENT_PATHS: usize = 8;
 
 pub(crate) struct Peer {
     /// Moves on whenever a shared board, a share or an org changes, so open sessions look again.
@@ -99,7 +107,8 @@ struct Session {
 
 /// A question an agent here puts to a teammate's host, and where its answer goes.
 struct Asking {
-    task: u64,
+    task: Option<u64>,
+    focus: Option<String>,
     question: String,
     agent: String,
     cli: Option<String>,
@@ -221,9 +230,17 @@ async fn answer(
                     asked = Some(project);
                     sent = None;
                 }
-                PeerSay::Ask { id, task, question, agent, cli } => {
-                    let folder = (asked.as_deref()).and_then(|project| shared_folder(core, &ticket.org, project));
-                    let Some(folder) = folder else {
+                PeerSay::Ask {
+                    id,
+                    task,
+                    focus,
+                    question,
+                    agent,
+                    cli,
+                } => {
+                    let found = (asked.as_deref())
+                        .and_then(|project| shared_folder(core, &ticket.org, project));
+                    let Some((folder, child)) = found else {
                         return Some(PeerHear::Gone);
                     };
                     let asker = Asker {
@@ -236,7 +253,11 @@ async fn answer(
                     };
                     let (core, answered) = (core.clone(), answered.clone());
                     tokio::spawn(async move {
-                        let frame = match teammate_asks::ask(&core, asker, folder, task, question).await {
+                        let frame = match teammate_asks::ask(
+                            &core, asker, folder, child, task, focus, question,
+                        )
+                        .await
+                        {
                             Ok(said) => PeerHear::Answered { id, said },
                             Err(reason) => PeerHear::NotAnswered { id, reason },
                         };
@@ -291,8 +312,8 @@ fn refused(reason: impl Into<String>) -> PeerHear {
 /// The board of the project known by `project` as `org`'s members read it, while this host keeps
 /// its record and shares it with them.
 fn shared_board(core: &Core, org: &str, project: &str) -> Option<SharedBoard> {
-    let folder = shared_folder(core, org, project)?;
-    let tasks = (board::task_rows(core, &folder).into_iter())
+    let (folder, child) = shared_folder(core, org, project)?;
+    let tasks: Vec<TaskRow> = (board::task_rows(core, &folder).into_iter())
         .filter_map(|row| crossing(core, row))
         .collect();
     let decisions = (super::memory::spec::standing_decisions(core, &folder).into_iter())
@@ -308,19 +329,131 @@ fn shared_board(core: &Core, org: &str, project: &str) -> Option<SharedBoard> {
             at: decision.learned.at,
         })
         .collect();
-    Some(SharedBoard { tasks, decisions })
+    let active = active_intents(core, &folder, child.as_ref(), &tasks);
+    Some(SharedBoard {
+        tasks,
+        decisions,
+        active,
+    })
 }
 
-/// The folder of the project known by `project`, while this host keeps its record and shares it
-/// with `org`.
-fn shared_folder(core: &Core, org: &str, project: &str) -> Option<String> {
-    let folder = (core.workspaces().projects().into_iter())
-        .filter(|known| core.hosts().copies.home_of(core, known).is_none())
-        .find(|known| known.identity.as_deref().map(shares::key).as_deref() == Some(project))?
-        .path
-        .to_string_lossy()
-        .into_owned();
-    (shares::shared_with(core, &folder).as_deref() == Some(org)).then_some(folder)
+pub(crate) fn active_intents_for(
+    core: &Core,
+    folder: &str,
+    child: Option<&ChildRepo>,
+) -> Vec<SharedAgentIntent> {
+    let tasks: Vec<TaskRow> = (board::task_rows(core, folder).into_iter())
+        .filter_map(|row| crossing(core, row))
+        .collect();
+    active_intents(core, folder, child, &tasks)
+}
+
+fn active_intents(
+    core: &Core,
+    folder: &str,
+    child: Option<&ChildRepo>,
+    tasks: &[TaskRow],
+) -> Vec<SharedAgentIntent> {
+    let mut agents: Vec<_> = (roster::listed(core).into_iter())
+        .filter(|agent| {
+            agent.project == folder && agent.reach != Reach::Stopped && agent.reach != Reach::Remote
+        })
+        .collect();
+    agents.sort_by_key(|one| std::cmp::Reverse(one.active_at));
+
+    let prefix = child.map(|c| format!("{}/", c.rel_path.trim_end_matches('/')));
+    let mut out = Vec::new();
+    for agent in agents {
+        if out.len() >= MAX_ACTIVE_AGENTS {
+            break;
+        }
+        let all_paths = agent_edit_paths(core, folder, &agent.agent_id);
+        let paths = match &prefix {
+            Some(prefix) => {
+                let scoped: Vec<String> = (all_paths.iter())
+                    .filter_map(|path| path.strip_prefix(prefix).map(str::to_owned))
+                    .take(MAX_INTENT_PATHS)
+                    .collect();
+                if scoped.is_empty()
+                    && !all_paths.is_empty()
+                    && !chief::is_chief(core, &agent.agent_id)
+                {
+                    continue;
+                }
+                scoped
+            }
+            None => all_paths.into_iter().take(MAX_INTENT_PATHS).collect(),
+        };
+        let title = agent
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty() && !may_hold_secret(text))
+            .map(str::to_owned);
+        let held_title = tasks
+            .iter()
+            .find(|row| {
+                row.holder
+                    .as_ref()
+                    .is_some_and(|holder| holder.agent_id == agent.agent_id)
+            })
+            .map(|row| row.title.clone());
+        let intent = held_title.or_else(|| title.clone());
+        if intent.is_none() && paths.is_empty() && !chief::is_chief(core, &agent.agent_id) {
+            continue;
+        }
+        let name = agent.name.unwrap_or(agent.agent_id);
+        out.push(SharedAgentIntent {
+            agent: name,
+            title,
+            intent,
+            paths,
+            repo: child.map(|c| c.name.clone()),
+        });
+    }
+    out
+}
+
+pub(crate) fn agent_edit_paths(core: &Core, folder: &str, agent_id: &str) -> Vec<String> {
+    let Ok(filter) = serde_json::from_value(json!({ "project": folder, "agentId": agent_id }))
+    else {
+        return Vec::new();
+    };
+    let root = Path::new(folder);
+    let mut paths: Vec<String> = (core.edits().read(folder, &filter).into_iter())
+        .filter_map(|edit| {
+            let path = Path::new(&edit.path);
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let rel = rel.trim_start_matches("./").to_owned();
+            (!rel.is_empty() && !may_hold_secret(&rel)).then_some(rel)
+        })
+        .collect();
+    paths.sort_unstable();
+    paths.dedup();
+    paths
+}
+
+fn shared_folder(core: &Core, org: &str, project: &str) -> Option<(String, Option<ChildRepo>)> {
+    let mut child_match = None;
+    for known in core.workspaces().projects() {
+        if core.hosts().copies.home_of(core, &known).is_some() {
+            continue;
+        }
+        let folder = known.path.to_string_lossy().into_owned();
+        if shares::shared_with(core, &folder).as_deref() != Some(org) {
+            continue;
+        }
+        match shares::match_share_key(core, &known.path, project) {
+            Some(target) if target.child.is_none() => return Some((folder, None)),
+            Some(target) if child_match.is_none() => child_match = Some((folder, target.child)),
+            _ => {}
+        }
+    }
+    child_match
 }
 
 /// `row` as it may cross to a teammate, naming the CLI its agent runs; none when its title may
@@ -354,8 +487,8 @@ async fn read_teammates(core: &Arc<Core>) {
         return;
     };
     note_members(core, &shared);
-    let keys: Vec<String> = (core.workspaces().projects().into_iter())
-        .filter_map(|known| known.identity.as_deref().map(shares::key))
+    let keys: HashSet<String> = (core.workspaces().projects().into_iter())
+        .flat_map(|known| shares::share_keys(core, &known.path))
         .collect();
     let mut wanted: HashMap<Reading, Teammate> = HashMap::new();
     let mut listed: Vec<(String, String, String)> = Vec::new();
@@ -540,6 +673,7 @@ async fn read_once(
                 let ask = PeerSay::Ask {
                     id: next_id,
                     task: asking.task,
+                    focus: asking.focus,
                     question: asking.question,
                     agent: asking.agent,
                     cli: asking.cli,
@@ -618,12 +752,10 @@ fn forget(core: &Core, gone: impl Fn(&Copy) -> bool) -> bool {
 /// The kept copies of teammates' boards for the repository of the project at `folder`, without
 /// those of an org this host doesn't show.
 fn copies_of(core: &Core, folder: &str) -> Vec<Copy> {
-    let Some(project) = (core.workspaces().projects().into_iter())
-        .find(|known| known.path.as_os_str() == folder)
-        .and_then(|known| known.identity.as_deref().map(shares::key))
-    else {
+    let keys = shares::share_keys(core, Path::new(folder));
+    if keys.is_empty() {
         return Vec::new();
-    };
+    }
     let owner = core.remote().owner();
     let mut found: Vec<Copy> = {
         let copies = core.peer().copies.locked();
@@ -631,7 +763,7 @@ fn copies_of(core: &Core, folder: &str) -> Vec<Copy> {
             return Vec::new();
         }
         (copies.boards.iter())
-            .filter(|copy| copy.project == project)
+            .filter(|copy| keys.contains(&copy.project))
             .cloned()
             .collect()
     };
@@ -662,15 +794,30 @@ pub(crate) fn teammate_of_host(core: &Core, host: &str) -> Option<Teammate> {
 /// The tasks on teammates' boards for the repository of the project at `folder`, in the order
 /// of the person's own list.
 pub(crate) fn tasks(core: &Core, folder: &str) -> Vec<TeammateTask> {
-    let mut tasks: Vec<TeammateTask> = (copies_of(core, folder).iter())
-        .flat_map(|copy| {
-            (copy.board.tasks.iter()).map(|row| TeammateTask {
-                person: copy.person.clone(),
-                heard: copy.heard,
-                row: row.clone(),
-            })
-        })
-        .collect();
+    let mut seen: HashMap<(String, String), TeammateTask> = HashMap::new();
+    for copy in copies_of(core, folder) {
+        for row in copy.board.tasks {
+            let of_key = match &row.of {
+                TaskOf::Task { id } => format!("t:{id}"),
+                TaskOf::Call { id } => format!("c:{id}"),
+            };
+            let key = (copy.person.member.clone(), of_key);
+            let keep = seen
+                .get(&key)
+                .is_none_or(|existing| copy.heard > existing.heard);
+            if keep {
+                seen.insert(
+                    key,
+                    TeammateTask {
+                        person: copy.person.clone(),
+                        heard: copy.heard,
+                        row,
+                    },
+                );
+            }
+        }
+    }
+    let mut tasks: Vec<TeammateTask> = seen.into_values().collect();
     tasks.sort_by(|one, other| {
         (one.row.section.cmp(&other.row.section)).then(other.row.since.cmp(&one.row.since))
     });
@@ -686,7 +833,13 @@ pub(crate) fn shared_by(core: &Core, folder: &str) -> Vec<SharedBy> {
             continue;
         }
         if let Some(org) = orgs.iter_mut().find(|org| org.org == copy.org) {
-            org.people.push(copy.person);
+            if !org
+                .people
+                .iter()
+                .any(|person| person.member == copy.person.member)
+            {
+                org.people.push(copy.person);
+            }
             continue;
         }
         let Some(name) = shares::org_name(core, &copy.org) else {
@@ -755,19 +908,124 @@ pub(crate) fn teammate_task(core: &Core, folder: &str, named: &str) -> Option<Te
         .map(|(_, task)| task)
 }
 
-/// The teammate's task an agent of theirs named `agent` holds on the project at `folder`.
+pub(crate) struct TeammateBoardTarget {
+    pub person: Teammate,
+    pub project_key: String,
+    pub focus: Option<String>,
+    pub heard: u64,
+    pub active: Vec<SharedAgentIntent>,
+}
+
+fn teammate_label<'a>(copies: &'a [Copy], person: &'a Teammate) -> &'a str {
+    let same = copies
+        .iter()
+        .any(|other| other.person.name == person.name && other.person.member != person.member);
+    if same {
+        &person.member
+    } else {
+        &person.name
+    }
+}
+
+pub(crate) fn teammate_board(
+    core: &Core,
+    folder: &str,
+    named: &str,
+) -> Option<TeammateBoardTarget> {
+    let named = named.trim().trim_start_matches('@');
+    if named.is_empty() {
+        return None;
+    }
+    let (who, focus) = match named.split_once('#') {
+        Some((who, tail)) => {
+            let tail = tail.trim().trim_start_matches('@');
+            if tail.is_empty() || tail.parse::<u64>().is_ok() {
+                return None;
+            }
+            (who.trim(), Some(tail.to_owned()))
+        }
+        None => (named, None),
+    };
+    let copies = copies_of(core, folder);
+    if copies.is_empty() {
+        return None;
+    }
+    let matching: Vec<&Copy> = copies
+        .iter()
+        .filter(|copy| {
+            let label = teammate_label(&copies, &copy.person);
+            label.eq_ignore_ascii_case(who) || copy.person.member.eq_ignore_ascii_case(who)
+        })
+        .collect();
+    if matching.is_empty() {
+        return None;
+    }
+    let chosen = focus
+        .as_deref()
+        .and_then(|focus| {
+            matching.iter().copied().find(|copy| {
+                copy.board
+                    .active
+                    .iter()
+                    .any(|item| item.agent.eq_ignore_ascii_case(focus))
+            })
+        })
+        .or_else(|| {
+            let reading = core.peer().reading.locked();
+            matching.iter().copied().find(|copy| {
+                reading.iter().any(|(open, session)| {
+                    open.project == copy.project && session.member == copy.person.member
+                })
+            })
+        })
+        .or_else(|| matching.iter().copied().max_by_key(|copy| copy.heard))?;
+
+    let mut active = Vec::new();
+    let mut seen_agents = HashSet::new();
+    for copy in &matching {
+        for item in &copy.board.active {
+            if seen_agents.insert(item.agent.to_ascii_lowercase()) {
+                active.push(item.clone());
+            }
+        }
+    }
+    Some(TeammateBoardTarget {
+        person: chosen.person.clone(),
+        project_key: chosen.project.clone(),
+        focus,
+        heard: chosen.heard,
+        active,
+    })
+}
+
+/// The teammate's task or active work an agent of theirs named `agent` holds on the project at
+/// `folder`.
 pub(crate) fn held_by_teammate(core: &Core, folder: &str, agent: &str) -> Option<String> {
     let agent = agent.trim().trim_start_matches('@');
-    (named_tasks(core, folder).into_iter())
-        .find(|(_, task)| {
-            (task.row.holder.as_ref()).is_some_and(|holder| holder.name.eq_ignore_ascii_case(agent))
-        })
-        .map(|(name, task)| {
-            format!(
-                "@{agent} is {}'s agent, on their task {name}",
-                task.person.name
-            )
-        })
+    if let Some((name, task)) = (named_tasks(core, folder).into_iter()).find(|(_, task)| {
+        (task.row.holder.as_ref()).is_some_and(|holder| holder.name.eq_ignore_ascii_case(agent))
+    }) {
+        return Some(format!(
+            "@{agent} is {}'s agent, on their task {name}",
+            task.person.name
+        ));
+    }
+    let copies = copies_of(core, folder);
+    for copy in &copies {
+        if copy
+            .board
+            .active
+            .iter()
+            .any(|item| item.agent.eq_ignore_ascii_case(agent))
+        {
+            let who = teammate_label(&copies, &copy.person);
+            return Some(format!(
+                "@{agent} is {}'s agent (ask via {who}#{agent})",
+                copy.person.name
+            ));
+        }
+    }
+    None
 }
 
 /// Puts `question` about the teammate's `task` to the host that keeps it, answering what that
@@ -783,14 +1041,16 @@ pub(crate) async fn ask(
     let TaskOf::Task { id } = task.row.of else {
         return Err("Only a teammate's task can be asked about".into());
     };
-    let project = (core.workspaces().projects().into_iter())
-        .find(|known| known.path.as_os_str() == folder)
-        .and_then(|known| known.identity.as_deref().map(shares::key));
-    let asks = project.and_then(|project| {
-        (core.peer().reading.locked().iter())
-            .find(|(open, session)| open.project == project && session.member == task.person.member)
-            .map(|(_, session)| session.asks.clone())
-    });
+    let keys = shares::share_keys(core, Path::new(folder));
+    let asks = (!keys.is_empty())
+        .then(|| {
+            (core.peer().reading.locked().iter())
+                .find(|(open, session)| {
+                    keys.contains(&open.project) && session.member == task.person.member
+                })
+                .map(|(_, session)| session.asks.clone())
+        })
+        .flatten();
     let name = &task.person.name;
     let heard = |line: String| {
         let ago = epoch_ms().saturating_sub(task.heard) / 60_000;
@@ -806,7 +1066,8 @@ pub(crate) async fn ask(
     };
     let (answer, answered) = oneshot::channel();
     let asking = Asking {
-        task: id,
+        task: Some(id),
+        focus: None,
         question,
         agent,
         cli,
@@ -826,8 +1087,68 @@ pub(crate) async fn ask(
     }
 }
 
-/// A whole task list for an agent, with the tasks on teammates' boards for the same project after
-/// its own.
+pub(crate) async fn ask_board(
+    core: &Core,
+    folder: &str,
+    target: &TeammateBoardTarget,
+    question: String,
+    agent: String,
+    cli: Option<String>,
+) -> Result<Value, String> {
+    let keys = shares::share_keys(core, Path::new(folder));
+    let asks = {
+        let reading = core.peer().reading.locked();
+        reading
+            .iter()
+            .find(|(open, session)| {
+                open.project == target.project_key && session.member == target.person.member
+            })
+            .or_else(|| {
+                reading.iter().find(|(open, session)| {
+                    keys.contains(&open.project) && session.member == target.person.member
+                })
+            })
+            .map(|(_, session)| session.asks.clone())
+    };
+    let name = &target.person.name;
+    let heard = |line: String| {
+        let ago = epoch_ms().saturating_sub(target.heard) / 60_000;
+        json!({
+            "teammate": name,
+            "active": target.active,
+            "note": format!("{line} This is their active work as last heard {ago} min ago."),
+        })
+    };
+    let Some(asks) = asks else {
+        return Ok(heard(format!(
+            "{name}'s host isn't reachable now, so nothing answered."
+        )));
+    };
+    let (answer, answered) = oneshot::channel();
+    let asking = Asking {
+        task: None,
+        focus: target.focus.clone(),
+        question,
+        agent,
+        cli,
+        answer,
+    };
+    if asks.send(asking).await.is_err() {
+        return Ok(heard(format!(
+            "{name}'s host isn't reachable now, so nothing answered."
+        )));
+    }
+    match tokio::time::timeout(ANSWERING, answered).await {
+        Ok(Ok(said)) => said,
+        Ok(Err(_)) => Ok(heard(format!(
+            "{name}'s host isn't reachable now, so nothing answered."
+        ))),
+        Err(_) => Ok(heard(format!("{name}'s host did not answer in time."))),
+    }
+}
+
+/// A whole task list for an agent, with the tasks and active intent on teammates' boards for the
+/// same project after its own.
 pub(crate) fn with_teammates(
     core: &Core,
     request: &HarnessRequest,
@@ -852,12 +1173,72 @@ pub(crate) fn with_teammates(
             })
         })
         .collect();
-    if let (false, Some(listed)) = (theirs.is_empty(), listed.as_object_mut()) {
-        listed.insert("teammates".into(), Value::Array(theirs));
-        listed.insert(
-            "teammatesNote".into(),
-            "Teammates' tasks, read-only: agent_read with one and a question asks about it.".into(),
-        );
+    let copies = copies_of(core, &project);
+    let mut seen_active: HashSet<(String, String, Option<String>)> = HashSet::new();
+    let mut active: Vec<Value> = Vec::new();
+    let mut sharing_names: Vec<String> = Vec::new();
+    let mut seen_people: HashSet<String> = HashSet::new();
+    for copy in &copies {
+        let who = teammate_label(&copies, &copy.person).to_owned();
+        if seen_people.insert(copy.person.member.clone()) {
+            sharing_names.push(who.clone());
+        }
+        let local_repo = shares::match_share_key(core, Path::new(&project), &copy.project)
+            .and_then(|target| target.child)
+            .map(|child| child.name);
+        for item in &copy.board.active {
+            let repo = local_repo.clone().or_else(|| item.repo.clone());
+            let key = (
+                copy.person.member.clone(),
+                item.agent.to_ascii_lowercase(),
+                repo.clone(),
+            );
+            if !seen_active.insert(key) {
+                continue;
+            }
+            let mut row = json!({
+                "teammate": who,
+                "askTarget": format!("{who}#{}", item.agent),
+                "agent": format!("@{}", item.agent),
+            });
+            if let Some(obj) = row.as_object_mut() {
+                if let Some(intent) = &item.intent {
+                    obj.insert("intent".into(), Value::String(intent.clone()));
+                }
+                if !item.paths.is_empty() {
+                    obj.insert("paths".into(), json!(item.paths));
+                }
+                if let Some(repo) = repo {
+                    obj.insert("repo".into(), Value::String(repo));
+                }
+            }
+            active.push(row);
+        }
+    }
+    if let Some(listed) = listed.as_object_mut() {
+        if !theirs.is_empty() {
+            listed.insert("teammates".into(), Value::Array(theirs));
+            listed.insert(
+                "teammatesNote".into(),
+                "Teammates' tasks, read-only: agent_read with one and a question asks about it."
+                    .into(),
+            );
+        }
+        if !active.is_empty() {
+            listed.insert("teammateActivity".into(), Value::Array(active));
+            listed.insert(
+                "teammateActivityNote".into(),
+                "Teammates' active work, read-only: agent_read with \"<teammate>\" or \"<teammate>#<agent>\" and a question asks without a task card."
+                    .into(),
+            );
+        } else if !sharing_names.is_empty() {
+            listed.insert("teammatesSharing".into(), json!(sharing_names));
+            listed.insert(
+                "teammateActivityNote".into(),
+                "Teammates sharing this project, read-only: agent_read with \"<teammate>\" and a question asks about their board."
+                    .into(),
+            );
+        }
     }
     Ok(listed)
 }

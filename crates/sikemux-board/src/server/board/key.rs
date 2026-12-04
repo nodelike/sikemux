@@ -104,6 +104,7 @@ impl Board {
     pub(super) fn merge(&mut self, other: Board, archived: &HashSet<(u64, u64)>) {
         let shared_with = other.settings.shared_with.clone();
         self.settings.shared_with = shared_with.or(self.settings.shared_with.take());
+        self.shared_children = other.shared_children.or(self.shared_children.take());
         let cards: Vec<Card> = (other.cards.into_iter())
             .filter(|card| !archived.contains(&(card.id, card.at)))
             .collect();

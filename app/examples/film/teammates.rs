@@ -107,7 +107,8 @@ impl Teammates {
             PeerSay::Read { project },
             PeerSay::Ask {
                 id: 1,
-                task,
+                task: Some(task),
+                focus: None,
                 question: question.to_owned(),
                 agent: agent.to_owned(),
                 cli: Some("claude".into()),

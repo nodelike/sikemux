@@ -465,6 +465,8 @@ impl Default for BoardSettings {
 pub struct ShareProjectParams {
     pub project: String,
     pub org: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub children: Option<Vec<String>>,
 }
 
 /// What the person changes of how a project's board runs on its own; what it leaves out

@@ -640,11 +640,12 @@ fn entry_row(
     let more_menu = {
         let (this_weak, folder_owned, project_owned) =
             (this.downgrade(), folder.to_owned(), project.to_owned());
-        let (stale, pinned, store, org, asks, shut, waiting) = (
+        let (stale, pinned, store, org, org_targets, asks, shut, waiting) = (
             entry.stale,
             entry.pinned,
             entry.store,
             entry.org.clone(),
+            entry.org_targets.clone(),
             entry.asks,
             entry.shut,
             entry.waiting,
@@ -712,20 +713,67 @@ fn entry_row(
                                 popup.item(PopupMenuItem::new(label).icon(Icon::Move).on_click(
                                     move |_, _, cx| {
                                         let _ = t1.update(cx, |bench, cx| {
-                                            move_entry(bench, &f1, id, to, None, cx)
+                                            move_entry(bench, &f1, id, to, None, None, cx)
                                         });
                                     },
                                 ));
                             if store == Store::Project && !shut {
                                 if let Some(org_name) = org.clone() {
-                                    let (t1, f1) = (this_weak.clone(), folder_owned.clone());
-                                    popup = popup.item(
-                                        PopupMenuItem::new(t!("Move to {store}", store = org_name))
+                                    if !org_targets.is_empty() {
+                                        for child in &org_targets {
+                                            let (t1, f1) =
+                                                (this_weak.clone(), folder_owned.clone());
+                                            let org_name = org_name.clone();
+                                            let child = child.clone();
+                                            let label = format!("{org_name} ({child})");
+                                            popup = popup.item(
+                                                PopupMenuItem::new(t!(
+                                                    "Move to {store}",
+                                                    store = label
+                                                ))
+                                                .icon(Icon::Move)
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = t1.update(cx, |bench, cx| {
+                                                        if asks {
+                                                            ask_admins(
+                                                                bench,
+                                                                &f1,
+                                                                id,
+                                                                &org_name,
+                                                                Some(child.clone()),
+                                                                cx,
+                                                            )
+                                                        } else {
+                                                            let shown =
+                                                                format!("{org_name} ({child})");
+                                                            move_entry(
+                                                                bench,
+                                                                &f1,
+                                                                id,
+                                                                Store::Org,
+                                                                Some(&shown),
+                                                                Some(child.clone()),
+                                                                cx,
+                                                            )
+                                                        }
+                                                    });
+                                                }),
+                                            );
+                                        }
+                                    } else {
+                                        let (t1, f1) = (this_weak.clone(), folder_owned.clone());
+                                        popup = popup.item(
+                                            PopupMenuItem::new(t!(
+                                                "Move to {store}",
+                                                store = org_name
+                                            ))
                                             .icon(Icon::Move)
                                             .on_click(move |_, _, cx| {
                                                 let _ = t1.update(cx, |bench, cx| {
                                                     if asks {
-                                                        ask_admins(bench, &f1, id, &org_name, cx)
+                                                        ask_admins(
+                                                            bench, &f1, id, &org_name, None, cx,
+                                                        )
                                                     } else {
                                                         move_entry(
                                                             bench,
@@ -733,12 +781,14 @@ fn entry_row(
                                                             id,
                                                             Store::Org,
                                                             Some(&org_name),
+                                                            None,
                                                             cx,
                                                         )
                                                     }
                                                 });
                                             }),
-                                    );
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1256,10 +1306,15 @@ pub(super) fn inspector(
                 .map(|offer| offer_box(entry, offer, folder, &project_name, this, cx));
 
             let scope_control: AnyElement = if entry.store == Store::Org {
+                let label = match (&entry.org, &entry.repo) {
+                    (Some(org), Some(repo)) => format!("{org} ({repo})"),
+                    (Some(org), None) => org.clone(),
+                    _ => t!("Org").to_owned(),
+                };
                 div()
                     .text_size(theme::ui_text(TEXT_XS))
                     .text_color(t.text_primary)
-                    .child(entry.org.clone().unwrap_or_else(|| t!("Org").to_owned()))
+                    .child(label)
                     .into_any_element()
             } else if entry.waiting {
                 let (this_tb, folder_tb) = (this.clone(), folder.to_owned());
@@ -1302,8 +1357,9 @@ pub(super) fn inspector(
                     };
                     if to != cur_store {
                         let folder = folder_sc.clone();
-                        this_sc
-                            .update(cx, |bench, cx| move_entry(bench, &folder, id, to, None, cx));
+                        this_sc.update(cx, |bench, cx| {
+                            move_entry(bench, &folder, id, to, None, None, cx)
+                        });
                     }
                 })
                 .into_any_element()
@@ -1688,7 +1744,9 @@ fn offer_box(
                     .sized(22., 8., TEXT_2XS_H)
                     .on_click(move |_, _, cx| {
                         let (this, folder) = &moving;
-                        this.update(cx, |bench, cx| move_entry(bench, folder, id, to, None, cx))
+                        this.update(cx, |bench, cx| {
+                            move_entry(bench, folder, id, to, None, None, cx)
+                        })
                     }),
                 )
                 .child(
@@ -1796,6 +1854,7 @@ fn update(project: &str, id: u64) -> MemoryUpdateParams {
         pinned: None,
         sensitive: None,
         supersedes: None,
+        target_child: None,
     }
 }
 
@@ -1997,12 +2056,14 @@ fn move_entry(
     id: u64,
     to: Store,
     org: Option<&str>,
+    target_child: Option<String>,
     cx: &mut Context<Workbench>,
 ) {
     let asked = bench
         .target()
         .request_typed::<call::MemoryUpdate>(MemoryUpdateParams {
             store: Some(to),
+            target_child,
             ..update(folder, id)
         });
     let said = moved_toast(to, folder, org);
@@ -2023,12 +2084,14 @@ fn ask_admins(
     folder: &str,
     id: u64,
     org: &str,
+    target_child: Option<String>,
     cx: &mut Context<Workbench>,
 ) {
     let asked = bench
         .target()
         .request_typed::<call::MemoryUpdate>(MemoryUpdateParams {
             store: Some(Store::Org),
+            target_child,
             ..update(folder, id)
         });
     let said = t!("Sent to {org}'s admins", org = org);

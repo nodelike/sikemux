@@ -308,6 +308,7 @@ pub(super) fn move_to(
     to: Store,
     by: Learned,
     from_chip: bool,
+    target_child: Option<&str>,
 ) -> Result<(), String> {
     let by = named(core, by);
     let mut state = core.memory().state.locked();
@@ -315,12 +316,17 @@ pub(super) fn move_to(
         return Err(format!("#{id} is being written into AGENTS.md"));
     }
     let from_key = state.key_holding(project, id)?;
-    let to_key = state.key_for(project, to);
+    let to_key = match to {
+        Store::Org => state.resolve_org_shared(project, target_child)?.key(),
+        _ => state.key_for(project, to),
+    };
     if to_key.is_empty() {
         return Err(super::NOT_SHARED.into());
     }
     if by.agent.is_none() {
-        if let Some(listed) = super::waiting::listed(&mut state, project, &from_key, id, to) {
+        if let Some(listed) =
+            super::waiting::listed(&mut state, project, &from_key, id, to, target_child)
+        {
             core.memory().save(&mut state, &from_key);
             drop(state);
             super::tell_clients(core, false);

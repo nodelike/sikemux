@@ -217,6 +217,7 @@ fn tool_updated(core: &Core, chat: &Chat, update: &Value) {
     let noted = (chat.edits.downcast_ref::<edits::Open>()).and_then(|open| open.note(update));
     if let Some((tool_call_id, changes)) = noted {
         core.edits().record(chat, tool_call_id, changes);
+        super::peer::changed(core);
     }
 }
 

@@ -246,20 +246,25 @@ pub(super) fn listed(
     from: &str,
     id: u64,
     to: Store,
+    target_child: Option<&str>,
 ) -> Option<Result<(), String>> {
     let local = state.key_of(project);
-    let writes = state.shared.get(&local)?.writes;
-    if from != local {
+    let entries = state.shared.get(&local)?;
+    if entries.is_empty() || from != local {
         return None;
     }
+    let writes = entries.first()?.writes;
     let held = state.held.get_mut(&local)?;
     match to {
         Store::Org if writes => None,
         Store::Org if held.waiting.contains(&id) => {
             Some(Err(format!("#{id} waits for an owner or admin already")))
         }
-        Store::Org => Some(wait(state, &local, id)),
-        Store::Project if held.waiting.remove(&id) => Some(Ok(())),
+        Store::Org => Some(wait(state, &local, id, target_child)),
+        Store::Project if held.waiting.remove(&id) => {
+            held.waiting_targets.remove(&id);
+            Some(Ok(()))
+        }
         _ => None,
     }
 }
@@ -300,8 +305,13 @@ pub(super) fn recheck(held: &mut Held) -> bool {
 /// Puts entry `id` of the project's own store under `local` on the org's waiting list, unless it
 /// is sensitive, the org keeps its words already or the list has no room for it. A sensitive
 /// entry is marked refused, so its row says why.
-pub(super) fn wait(state: &mut State, local: &str, id: u64) -> Result<(), String> {
-    let shared = (state.shared.get(local)).ok_or("the project is no longer shared")?;
+pub(super) fn wait(
+    state: &mut State,
+    local: &str,
+    id: u64,
+    target_child: Option<&str>,
+) -> Result<(), String> {
+    let shared = state.resolve_org_shared_by_local(local, target_child)?;
     let (org_key, org_name) = (shared.key(), shared.name.clone());
     let in_org = org_words(state, &org_key, |_| true);
     let held = (state.held.get_mut(local)).ok_or("the store went while it was being written to")?;
@@ -320,6 +330,7 @@ pub(super) fn wait(state: &mut State, local: &str, id: u64) -> Result<(), String
         ));
     }
     held.waiting.insert(id);
+    held.waiting_targets.insert(id, org_key);
     held.dropped.remove(&id);
     held.refused.remove(&id);
     held.not_now.remove(&id);
@@ -364,7 +375,7 @@ fn list_too_big(held: &Held, id: u64) -> bool {
 pub(super) async fn sync(core: &Arc<Core>, local: &str, shared: &Shared) {
     let home = (core.memory().state.locked().held.get(local)).is_some_and(|held| !held.mirrored);
     if home && shared.writes {
-        take_up(core, local);
+        take_up(core, local, shared);
     }
     if home {
         settle_mine(core, local, shared).await;
@@ -394,7 +405,7 @@ fn withdraw_calls(core: &Core, local: &str, shared: &Shared) {
 
 /// Moves the entries still waiting here into the org's store, once its members may add to it
 /// without an owner or admin.
-fn take_up(core: &Core, local: &str) {
+fn take_up(core: &Core, local: &str, shared: &Shared) {
     let (rechecked, waiting) = {
         let memory = core.memory();
         let mut state = memory.state.locked();
@@ -406,12 +417,22 @@ fn take_up(core: &Core, local: &str) {
             memory.save(&mut state, local);
         }
         let project = state.folder_of(local);
-        let waiting = (state
-            .held
-            .get(local)
-            .filter(|held| !held.waiting.is_empty()))
-        .zip(project)
-        .map(|(held, project)| (project.clone(), held.waiting.clone()));
+        let shared_key = shared.key();
+        let waiting = (state.held.get(local))
+            .map(|held| {
+                held.waiting
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        held.waiting_targets
+                            .get(id)
+                            .is_none_or(|target| *target == shared_key)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .filter(|ids| !ids.is_empty())
+            .zip(project)
+            .map(|(ids, project)| (project.clone(), ids));
         (rechecked, waiting)
     };
     let Some((project, ids)) = waiting else {
@@ -421,11 +442,20 @@ fn take_up(core: &Core, local: &str) {
         return;
     };
     for id in ids {
-        let moved = moving::move_to(core, &project, id, Store::Org, learned(core, None), false);
+        let moved = moving::move_to(
+            core,
+            &project,
+            id,
+            Store::Org,
+            learned(core, None),
+            false,
+            shared.child_rel.as_deref(),
+        );
         let memory = core.memory();
         let mut state = memory.state.locked();
         if let Some(held) = state.held.get_mut(local) {
             held.waiting.remove(&id);
+            held.waiting_targets.remove(&id);
             if let Err(why) = moved {
                 held.refused.insert(id, why);
             }
@@ -495,7 +525,15 @@ fn settle(core: &Core, local: &str, shared: &Shared, drops: &Drops, list: &mut M
     let tag = format!("{}:", store_tag(local));
     let text = |held: &Held, id: u64| Waiting::of(held, id).map(|e| e.text().to_lowercase());
     let mut changed = recheck(held);
-    let ids: Vec<u64> = (held.waiting.iter().chain(held.dropped.keys()).copied()).collect();
+    let shared_key = shared.key();
+    let targets_this = |held: &Held, id: u64| {
+        held.waiting_targets
+            .get(&id)
+            .is_none_or(|target| *target == shared_key)
+    };
+    let ids: Vec<u64> = (held.waiting.iter().chain(held.dropped.keys()).copied())
+        .filter(|id| targets_this(held, *id))
+        .collect();
     for id in ids {
         let Some(text) = text(held, id) else {
             continue;
@@ -504,9 +542,11 @@ fn settle(core: &Core, local: &str, shared: &Shared, drops: &Drops, list: &mut M
             held.rules.retain(|rule| rule.id != id);
             held.knowledge.retain(|known| known.id != id);
             held.waiting.remove(&id);
+            held.waiting_targets.remove(&id);
             held.dropped.remove(&id);
             changed = true;
         } else if theirs.contains(&text) && held.waiting.remove(&id) {
+            held.waiting_targets.remove(&id);
             held.refused
                 .insert(id, format!("{} keeps that already", shared.name));
             changed = true;
@@ -519,7 +559,7 @@ fn settle(core: &Core, local: &str, shared: &Shared, drops: &Drops, list: &mut M
     for key in listed {
         let id = key.rsplit(':').next().and_then(|id| id.parse().ok());
         let entry = id
-            .filter(|id| held.waiting.contains(id))
+            .filter(|id| held.waiting.contains(id) && targets_this(held, *id))
             .and_then(|id| Some((id, Waiting::of(held, id)?)));
         let Some((id, entry)) = entry else {
             list.items.remove(&key);
@@ -529,6 +569,7 @@ fn settle(core: &Core, local: &str, shared: &Shared, drops: &Drops, list: &mut M
         match dropped.filter(|dropped| dropped.words == words(entry.text())) {
             Some(dropped) => {
                 held.waiting.remove(&id);
+                held.waiting_targets.remove(&id);
                 let by = (shared.members.get(&dropped.by).cloned().flatten()).unwrap_or_default();
                 held.dropped.insert(id, by);
                 list.items.remove(&key);
@@ -538,6 +579,9 @@ fn settle(core: &Core, local: &str, shared: &Shared, drops: &Drops, list: &mut M
         }
     }
     for id in held.waiting.clone() {
+        if !targets_this(held, id) {
+            continue;
+        }
         let key = item_key(local, id);
         if list.items.contains_key(&key) {
             continue;
@@ -546,6 +590,7 @@ fn settle(core: &Core, local: &str, shared: &Shared, drops: &Drops, list: &mut M
             Some(entry) => drop(list.items.insert(key, entry)),
             None => {
                 held.waiting.remove(&id);
+                held.waiting_targets.remove(&id);
                 changed = true;
             }
         }
@@ -901,6 +946,7 @@ fn waiting_entry(
     item: &str,
 ) -> Option<Waiting> {
     let shared = (state.shared.values())
+        .flat_map(|entries| entries.iter())
         .find(|shared| shared.key() == store)
         .filter(|shared| vault::manages_org(core, &shared.org))?;
     let (_, mut list) = read::<Mine>(core, shared, &shared.waiting_id(member))?;

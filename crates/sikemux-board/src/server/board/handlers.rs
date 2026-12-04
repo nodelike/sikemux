@@ -339,6 +339,33 @@ pub async fn person_share(
     .map_err(|error| error.to_string())
 }
 
+/// Which child repositories of a polyrepo folder are opted into sharing; none means all.
+pub fn shared_children(core: &Core, project: &str) -> Option<Vec<String>> {
+    let state = core.boards().state.locked();
+    state.of(project)?.shared_children.clone()
+}
+
+/// Saves which child repositories of a polyrepo folder are opted into sharing.
+pub async fn set_shared_children(
+    core: &Arc<Core>,
+    project: String,
+    children: Option<Vec<String>>,
+) -> Result<(), String> {
+    let core = core.clone();
+    blocking(move || {
+        let project = project_at(&core, &project)?;
+        let mut state = core.boards().state.locked();
+        let board = state.made(&project);
+        if board.shared_children != children {
+            board.shared_children = children;
+            core.boards().save(&mut state, &project);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
 /// The board's share takes `now`, what the account lists, unless it changed from `was` meanwhile.
 pub async fn share_follows_account(
     core: &Arc<Core>,

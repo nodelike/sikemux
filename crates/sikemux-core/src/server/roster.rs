@@ -919,9 +919,14 @@ fn teammates_work(core: &Core, project: &str, wanted: &str) -> Option<String> {
             "{wanted} is a teammate's task; agent_read with it and a question asks about it"
         ));
     }
+    if super::peer::teammate_board(core, project, wanted).is_some() {
+        return Some(format!(
+            "{wanted} is a teammate's shared board; another person's agents can't be messaged, read, woken or closed, only asked read-only with agent_read and a question"
+        ));
+    }
     let holder = super::peer::held_by_teammate(core, project, wanted)?;
     Some(format!(
-        "{holder}. Another person's agents can't be messaged, read, woken or closed; agent_read with their task and a question asks about it"
+        "{holder}. Another person's agents can't be messaged, read, woken or closed; agent_read with their task or teammate target and a question asks about it"
     ))
 }
 

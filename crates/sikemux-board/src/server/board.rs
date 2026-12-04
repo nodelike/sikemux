@@ -224,6 +224,9 @@ pub struct Board {
     /// them to another home to fold in.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     shared: bool,
+    /// Relative paths of child repositories opted into sharing for a polyrepo folder; none means all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_children: Option<Vec<String>>,
     /// It is a copy of what another host, the project's home, sent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     mirrored: bool,
@@ -272,6 +275,7 @@ impl Board {
             audits,
             receipts,
             shared,
+            shared_children,
             mirrored,
             ci_failing: _,
             places: _,
@@ -286,6 +290,7 @@ impl Board {
             audits: audits.clone(),
             receipts: receipts.clone(),
             shared: *shared,
+            shared_children: shared_children.clone(),
             mirrored: *mirrored,
             ..Self::default()
         }

@@ -57,6 +57,8 @@ pub(crate) struct AskEntry {
     pub teammate: Option<Teammate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
 }
 
 /// The person in one of this account's orgs whose agent asked.

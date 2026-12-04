@@ -50,6 +50,8 @@ pub(crate) struct View {
     open_asks: HashSet<(u64, String)>,
     /// Which of the Share button's labels fits beside the counts, longest first.
     pub(crate) share_fit: Rc<Cell<usize>>,
+    /// Child repositories unchecked in the Share menu before sharing starts.
+    pub(crate) share_unchecked: Rc<std::cell::RefCell<HashSet<String>>>,
 }
 
 /// One task in the list: the person's own, or one on the board a teammate shares.

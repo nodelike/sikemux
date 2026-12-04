@@ -82718,6 +82718,7 @@
         }
       }
     },
+    "Open a git repository or a folder of git repositories to share this board.": {},
     "Open a page on the desk of the agent in front, or the one that worked last": {
       "localizations": {
         "fr": {
@@ -101038,6 +101039,7 @@
         }
       }
     },
+    "Repositories in this folder": {},
     "Requested by {who}": {
       "localizations": {
         "fr": {
@@ -112491,6 +112493,7 @@
         }
       }
     },
+    "Shared repositories": {},
     "Shared with {org}": {
       "localizations": {
         "fr": {

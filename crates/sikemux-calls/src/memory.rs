@@ -45,6 +45,10 @@ pub struct MemoryUpdateParams {
     /// Marks an earlier entry as superseded by this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersedes: Option<u64>,
+    /// For polyrepo projects shared with an org, which child repository's org rule store to move
+    /// into.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_child: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]

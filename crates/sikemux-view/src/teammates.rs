@@ -18,16 +18,37 @@ pub struct Teammate {
     pub you: bool,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// A child repository discovered under a polyrepo project folder, with its share opt-in state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedChildRepo {
+    pub name: String,
+    pub rel_path: String,
+    pub checked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_org: Option<String>,
+}
+
 /// Who a project's board is shared with, and who it could be.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectSharing {
     pub project: String,
+    /// False when the folder is neither a git repository nor a container of child git repositories.
+    #[serde(default = "default_true")]
+    pub shareable: bool,
     /// The org its board is shared with; none while only its owner sees it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared: Option<SharedWith>,
     /// The orgs it could be shared with: those the account is in whose Team plan is paid.
     pub orgs: Vec<OrgChoice>,
+    /// Discovered child repositories when the project folder is a polyrepo container.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<SharedChildRepo>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

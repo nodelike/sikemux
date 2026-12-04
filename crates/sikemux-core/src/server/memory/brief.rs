@@ -51,13 +51,20 @@ struct PersonalBlock {
     dropped_non_pinned: usize,
 }
 
-fn format_binding_rule(id: u64, text: &str, pinned: bool, learned: &Learned) -> String {
+fn format_binding_rule(
+    id: u64,
+    text: &str,
+    pinned: bool,
+    learned: &Learned,
+    repo: Option<&str>,
+) -> String {
     let one = crate::text::one_line(text);
+    let scope = repo.map(|name| format!(" [{name}]")).unwrap_or_default();
     if learned.agent.is_some() {
         let pin = if pinned { " [pinned]" } else { "" };
-        format!("- #{id}{pin} {one}{}", written_by(learned))
+        format!("- #{id}{scope}{pin} {one}{}", written_by(learned))
     } else {
-        format!("- #{id} {one}")
+        format!("- #{id}{scope} {one}")
     }
 }
 
@@ -109,6 +116,7 @@ fn collect_personal(state: &State, fresh_since: Option<u64>, include_vault: bool
                 &rule.text,
                 rule.pinned,
                 &rule.learned,
+                None,
             ));
         }
     }
@@ -277,6 +285,13 @@ pub(crate) fn after_compaction(core: &Core, agent_id: &str) -> Option<String> {
             if held.store == Store::Personal {
                 continue;
             }
+            let repo = (held.store == Store::Org)
+                .then(|| {
+                    state
+                        .org_shared_for_key(&project, &held.key)
+                        .and_then(|shared| shared.child_name.as_deref())
+                })
+                .flatten();
             let ordered_rules = held
                 .rules
                 .iter()
@@ -300,6 +315,7 @@ pub(crate) fn after_compaction(core: &Core, agent_id: &str) -> Option<String> {
                         &rule.text,
                         rule.pinned,
                         &rule.learned,
+                        repo,
                     ));
                 }
             }
@@ -339,7 +355,7 @@ pub(crate) fn after_compaction(core: &Core, agent_id: &str) -> Option<String> {
         }
         let goal_rules: Vec<String> = binding_rules
             .into_iter()
-            .map(|rule| format_binding_rule(rule.id, &rule.text, false, &rule.learned))
+            .map(|rule| format_binding_rule(rule.id, &rule.text, false, &rule.learned, None))
             .collect();
         if !goal_rules.is_empty() {
             sections.push(format!(
@@ -633,6 +649,13 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
         testing.extend(personal.testing);
         let included_personal_knowledge = personal.included_knowledge;
         for held in state.applying(&project) {
+            let repo = (held.store == Store::Org)
+                .then(|| {
+                    state
+                        .org_shared_for_key(&project, &held.key)
+                        .and_then(|shared| shared.child_name.as_deref())
+                })
+                .flatten();
             let ordered_rules = held
                 .rules
                 .iter()
@@ -658,6 +681,7 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
                         &rule.text,
                         rule.pinned,
                         &rule.learned,
+                        repo,
                     ));
                 }
             }
@@ -703,8 +727,9 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
                         non_pinned_knowledge += 1;
                     }
                     let pin = if known.pinned { " [pinned]" } else { "" };
+                    let scope = repo.map(|name| format!(" [{name}]")).unwrap_or_default();
                     knowledge.push(format!(
-                        "- #{}{pin} {}",
+                        "- #{}{scope}{pin} {}",
                         known.id,
                         crate::text::one_line(&known.text)
                     ));
@@ -744,7 +769,7 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
         }
         let goal_rules: Vec<String> = binding_rules
             .into_iter()
-            .map(|rule| format_binding_rule(rule.id, &rule.text, false, &rule.learned))
+            .map(|rule| format_binding_rule(rule.id, &rule.text, false, &rule.learned, None))
             .collect();
         if !goal_rules.is_empty() {
             sections.push(format!(

@@ -507,7 +507,21 @@ pub(crate) fn follow_projects(core: &Core) {
 
 /// Keeps what each project is known by, and moves what the person keeps by a project's identity
 /// (the copy in front, the space of a project held elsewhere, the order) to its new identity.
-fn set_identities(core: &Core, identities: Vec<(PathBuf, Option<String>)>) {
+fn set_identities(
+    core: &Core,
+    discovered: Vec<(PathBuf, Option<crate::git::remote::ProjectIdentities>)>,
+) {
+    use crate::git::remote::ProjectIdentities;
+    let identities: Vec<(PathBuf, Option<String>)> = discovered
+        .iter()
+        .map(|(path, found)| {
+            let single = match found {
+                Some(ProjectIdentities::Single(id)) => Some(id.clone()),
+                _ => None,
+            };
+            (path.clone(), single)
+        })
+        .collect();
     let renamed: Vec<(String, String)> = (core.workspaces().projects().into_iter())
         .filter_map(|project| {
             let old = project.identity?;
@@ -516,12 +530,22 @@ fn set_identities(core: &Core, identities: Vec<(PathBuf, Option<String>)>) {
             (old != new).then_some((old, new))
         })
         .collect();
-    if !renamed.is_empty() {
-        super::shares::renamed(core, &renamed);
+    let (child_renamed, polyrepo_changed) = super::shares::set_identities(core, &discovered);
+    let mut all_renamed = renamed.clone();
+    for pair in child_renamed {
+        if !all_renamed.contains(&pair) {
+            all_renamed.push(pair);
+        }
+    }
+    if !all_renamed.is_empty() {
+        super::shares::renamed(core, &all_renamed);
     }
     core.workspaces().set_identities(identities);
     super::board::rekey(core);
     super::memory::rekey(core, &renamed);
+    if polyrepo_changed {
+        super::shares::identities_changed(core);
+    }
     if renamed.is_empty() {
         return;
     }
@@ -550,11 +574,14 @@ fn set_identities(core: &Core, identities: Vec<(PathBuf, Option<String>)>) {
     }
 }
 
-/// What each of `paths` is known by on every host (ADR 0023).
-fn identities_of(paths: Vec<PathBuf>) -> Vec<(PathBuf, Option<String>)> {
+/// What each of `paths` is known by on every host (ADR 0023), including immediate child repos
+/// for polyrepo parent folders.
+fn identities_of(
+    paths: Vec<PathBuf>,
+) -> Vec<(PathBuf, Option<crate::git::remote::ProjectIdentities>)> {
     (paths.into_iter())
         .map(|path| {
-            let identity = crate::git::remote::project_identity(&path.to_string_lossy());
+            let identity = crate::git::remote::project_identities(&path.to_string_lossy());
             (path, identity)
         })
         .collect()

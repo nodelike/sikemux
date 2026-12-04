@@ -133,6 +133,8 @@ struct Held {
     /// admin to keep them there.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     waiting: BTreeSet<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    waiting_targets: BTreeMap<u64, String>,
     /// Entries an owner or admin dropped from the org's waiting list, by that admin's first name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     dropped: BTreeMap<u64, String>,
@@ -192,6 +194,7 @@ impl Held {
             writers: BTreeMap::new(),
             base: None,
             waiting: BTreeSet::new(),
+            waiting_targets: BTreeMap::new(),
             dropped: BTreeMap::new(),
             refused: BTreeMap::new(),
             keeps: Vec::new(),
@@ -239,6 +242,7 @@ impl Held {
         self.not_now.extend(from.not_now);
         self.absorbed.extend(from.absorbed);
         self.waiting.extend(from.waiting);
+        self.waiting_targets.extend(from.waiting_targets);
         self.dropped.extend(from.dropped);
         self.refused.extend(from.refused);
         self.was.extend(from.was);
@@ -286,8 +290,9 @@ struct State {
     /// The lowest id no linked host has given an entry yet, so one kept here never takes the id
     /// of a linked host's own note.
     free_elsewhere: u64,
-    /// The projects open here shared with an org, by their own store's key.
-    shared: HashMap<String, org::Shared>,
+    /// The projects open here shared with an org, by their own store's key (one per opted-in
+    /// child repo on polyrepo folders).
+    shared: HashMap<String, Vec<org::Shared>>,
     /// The projects open here shared with an org whose vault this host cannot open yet, by their
     /// own store's key, with the org's name.
     shut: HashMap<String, String>,
@@ -316,20 +321,82 @@ impl State {
         }
     }
 
-    /// The key of the store of the org `project` is shared with.
-    fn org_key(&self, project: &str) -> Option<String> {
-        self.shared.get(&self.key_of(project)).map(org::Shared::key)
+    fn org_shared(&self, project: &str) -> &[org::Shared] {
+        self.shared
+            .get(&self.key_of(project))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
-    /// The stores whose entries apply to `project`: its own, its org's, then the person's.
+    fn org_shared_for_key(&self, project: &str, key: &str) -> Option<&org::Shared> {
+        self.org_shared(project)
+            .iter()
+            .find(|shared| shared.key() == key)
+    }
+
+    fn org_keys(&self, project: &str) -> Vec<String> {
+        self.org_shared(project)
+            .iter()
+            .map(org::Shared::key)
+            .collect()
+    }
+
+    /// The key of the store of the org `project` is shared with, for single-repo projects.
+    fn org_key(&self, project: &str) -> Option<String> {
+        let entries = self.org_shared(project);
+        if entries.iter().any(|shared| shared.child_rel.is_some()) {
+            return None;
+        }
+        entries.first().map(org::Shared::key)
+    }
+
+    fn resolve_org_shared(
+        &self,
+        project: &str,
+        target_child: Option<&str>,
+    ) -> Result<&org::Shared, String> {
+        self.resolve_org_shared_by_local(&self.key_of(project), target_child)
+    }
+
+    fn resolve_org_shared_by_local(
+        &self,
+        local: &str,
+        target_child: Option<&str>,
+    ) -> Result<&org::Shared, String> {
+        let entries = self.shared.get(local).map(Vec::as_slice).unwrap_or(&[]);
+        let Some(first) = entries.first() else {
+            return Err(NOT_SHARED.into());
+        };
+        if !entries.iter().any(|shared| shared.child_rel.is_some()) {
+            return Ok(first);
+        }
+        let target = target_child
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| {
+                "Pick which child repository this rule belongs to (or keep it personal) before sharing with the org."
+                    .to_owned()
+            })?;
+        entries
+            .iter()
+            .find(|shared| {
+                shared.child_rel.as_deref() == Some(target)
+                    || shared.child_name.as_deref() == Some(target)
+            })
+            .ok_or_else(|| format!("'{target}' is not a shared child repository in this project"))
+    }
+
+    /// The stores whose entries apply to `project`: its own, its org's (one per shared child repo
+    /// on polyrepo folders), then the person's.
     fn applying<'a>(&'a self, project: &str) -> impl Iterator<Item = &'a Held> + 'a {
-        [
-            self.held.get(&self.key_of(project)),
-            (self.org_key(project)).and_then(|key| self.held.get(&key)),
-            self.held.get(PERSONAL),
-        ]
-        .into_iter()
-        .flatten()
+        let own = self.held.get(&self.key_of(project));
+        let orgs: Vec<&'a Held> = self
+            .org_shared(project)
+            .iter()
+            .filter_map(|shared| self.held.get(&shared.key()))
+            .collect();
+        let personal = self.held.get(PERSONAL);
+        own.into_iter().chain(orgs).chain(personal)
     }
 
     /// The project's own store.
@@ -359,10 +426,30 @@ impl State {
         match held.store {
             Store::Personal => std::env::var_os("HOME").map(PathBuf::from),
             Store::Project => self.folder_of(&held.key).map(PathBuf::from),
-            Store::Org => (self.keys.iter())
-                .filter(|(_, key)| self.shared.get(*key).is_some_and(|is| is.key() == held.key))
-                .map(|(folder, _)| PathBuf::from(folder))
-                .min(),
+            Store::Org => {
+                let mut child_path = None;
+                for (folder, key) in &self.keys {
+                    let Some(entries) = self.shared.get(key) else {
+                        continue;
+                    };
+                    let Some(matched) = entries.iter().find(|is| is.key() == held.key) else {
+                        continue;
+                    };
+                    match &matched.child_rel {
+                        None => return Some(PathBuf::from(folder)),
+                        Some(rel) => {
+                            let candidate = PathBuf::from(folder).join(rel);
+                            if child_path
+                                .as_ref()
+                                .is_none_or(|best: &PathBuf| candidate < *best)
+                            {
+                                child_path = Some(candidate);
+                            }
+                        }
+                    }
+                }
+                child_path
+            }
         }
     }
 
@@ -370,7 +457,10 @@ impl State {
     fn in_use(&self, held: &Held) -> bool {
         held.store == Store::Personal
             || self.keys.values().any(|key| *key == held.key)
-            || self.shared.values().any(|shared| shared.key() == held.key)
+            || self
+                .shared
+                .values()
+                .any(|entries| entries.iter().any(|shared| shared.key() == held.key))
     }
 
     /// An id no entry has ever had.
@@ -484,7 +574,11 @@ impl Memory {
         match held.store {
             Store::Project => drop(saved.insert(key.to_owned())),
             Store::Org => {
-                if let Some(shared) = shared.values().find(|shared| shared.key() == key) {
+                if let Some(shared) = shared
+                    .values()
+                    .flat_map(|entries| entries.iter())
+                    .find(|shared| shared.key() == key)
+                {
                     org::own_unwritten(held, &shared.member);
                 }
                 self.org_sync.notify_one();
@@ -899,7 +993,13 @@ fn holding<'a>(state: &'a mut State, key: &str, store: Store) -> Result<&'a mut 
         ));
     }
     let shared_with = (store == Store::Project)
-        .then(|| state.shared.get(key).map(|shared| shared.org.clone()))
+        .then(|| {
+            state
+                .shared
+                .get(key)
+                .and_then(|entries| entries.first())
+                .map(|shared| shared.org.clone())
+        })
         .flatten();
     Ok((state.held.entry(key.to_owned())).or_insert_with(|| Held {
         shared_with,
@@ -1133,7 +1233,15 @@ fn amend(
     by: Learned,
 ) -> Result<(), String> {
     if let Some(store) = update.store {
-        return moving::move_to(core, project, update.id, store, by, update.kept);
+        return moving::move_to(
+            core,
+            project,
+            update.id,
+            store,
+            by,
+            update.kept,
+            update.target_child.as_deref(),
+        );
     }
     if update.not_now {
         return moving::not_now(core, project, update.id);
@@ -1655,11 +1763,27 @@ pub(crate) fn for_playbook(core: &Core, project: &str, peer: &Peer) -> (Vec<Entr
     };
     let state = core.memory().state.locked();
     let offers = moving::Offers::new(&state, project);
-    let shared = state.shared.get(&state.key_of(project));
-    let shut = (state.shut.get(&state.key_of(project))).filter(|_| shared.is_none());
-    let org = (shared.map(|shared| &shared.name)).or(shut).cloned();
+    let shared_list = state.org_shared(project);
+    let first_shared = shared_list.first();
+    let shut = (state.shut.get(&state.key_of(project))).filter(|_| shared_list.is_empty());
+    let org = (first_shared.map(|shared| &shared.name)).or(shut).cloned();
+    let org_targets: Vec<String> = shared_list
+        .iter()
+        .filter_map(|shared| shared.child_rel.clone())
+        .collect();
     let (mut rules, mut notes) = (Vec::new(), Vec::new());
     for held in state.applying(project) {
+        let shared = state
+            .org_shared_for_key(project, &held.key)
+            .or(first_shared);
+        let repo = (held.store == Store::Org)
+            .then(|| shared.and_then(|shared| shared.child_name.clone()))
+            .flatten();
+        let entry_targets = if held.store == Store::Project {
+            org_targets.clone()
+        } else {
+            Vec::new()
+        };
         let came_from = state.key_for(project, held.store.other());
         let mine = |id: u64| {
             held.store != Store::Org
@@ -1735,6 +1859,8 @@ pub(crate) fn for_playbook(core: &Core, project: &str, peer: &Peer) -> (Vec<Entr
                 refused: refused(rule.id, rule.sensitive, &rule.text),
                 asks,
                 shut: local && shut.is_some(),
+                repo: repo.clone(),
+                org_targets: entry_targets.clone(),
             };
             match rule.learned.agent {
                 None => rules.push(kept),
@@ -1769,6 +1895,8 @@ pub(crate) fn for_playbook(core: &Core, project: &str, peer: &Peer) -> (Vec<Entr
                 refused: refused(known.id, known.sensitive, &known.text),
                 asks,
                 shut: local && shut.is_some(),
+                repo: repo.clone(),
+                org_targets: entry_targets.clone(),
             };
             match known.learned.agent {
                 None => rules.push(kept),
@@ -2289,15 +2417,15 @@ pub(super) fn say_kept(
 /// owner or admin; none when it stayed on this host.
 pub(crate) fn kept_for_org(core: &Core, project: &str, id: u64) -> (Option<String>, bool) {
     let state = core.memory().state.locked();
-    let shared = state.shared.get(&state.key_of(project));
+    let entries = state.org_shared(project);
     let waiting = (state.own(project)).is_some_and(|held| held.waiting.contains(&id));
-    let holds = |shared: &&org::Shared| {
-        waiting || (state.held.get(&shared.key())).is_some_and(|held| held.holds(id))
-    };
-    (
-        shared.filter(holds).map(|shared| shared.name.clone()),
-        waiting,
-    )
+    let org = entries
+        .iter()
+        .find(|shared| {
+            waiting || (state.held.get(&shared.key())).is_some_and(|held| held.holds(id))
+        })
+        .map(|shared| shared.name.clone());
+    (org, waiting)
 }
 
 /// `memory_update`: corrects, disputes or retires an entry, or changes what
@@ -2336,6 +2464,7 @@ pub(crate) async fn tool_update(
             pinned: given.pinned,
             sensitive: None,
             supersedes: given.supersedes,
+            target_child: None,
         };
         amend(&core, &project, update, learned(&core, Some(&agent)))?;
         Ok(match (said_again, corrected) {
@@ -2361,7 +2490,7 @@ fn renumbered_once(core: &Core, agent: &str, project: &str, id: u64) -> Result<(
     }
     let words = holder.words(id).unwrap_or_default();
     let from = match holder.store {
-        Store::Org => (state.shared.get(&state.key_of(project))).map_or_else(
+        Store::Org => state.org_shared_for_key(project, &holder.key).map_or_else(
             || "the org's rules".to_owned(),
             |shared| shared.name.clone(),
         ),
@@ -2847,6 +2976,7 @@ pub(crate) fn retire_persons_rule(
         pinned: None,
         sensitive: None,
         supersedes: None,
+        target_child: None,
     };
     change(core, project, update, learned(core, None))
 }

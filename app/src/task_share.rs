@@ -62,13 +62,9 @@ pub(crate) fn button(
 ) -> Option<AnyElement> {
     let sharing = sharing(bench)?.clone();
     let labels = labels(&sharing);
-    let fit = bench.desks.update(cx, |desks, _| {
-        (desks
-            .task_views
-            .entry(agent.to_owned())
-            .or_default()
-            .share_fit)
-            .clone()
+    let (fit, unchecked) = bench.desks.update(cx, |desks, _| {
+        let view = desks.task_views.entry(agent.to_owned()).or_default();
+        (view.share_fit.clone(), view.share_unchecked.clone())
     });
     let shown = fit.get().min(labels.len());
     let handle = cx.weak_entity();
@@ -87,13 +83,20 @@ pub(crate) fn button(
         Anchor::TopRight,
         trigger,
         move |mut popup, _, cx| {
-            let choose = |org: Option<String>| {
+            let choose = |org: Option<String>, children: Option<Vec<String>>| {
                 let handle = handle.clone();
                 move |_: &gpui_kit::ClickEvent, _: &mut gpui_kit::Window, cx: &mut App| {
                     let org = org.clone();
-                    let _ = handle.update(cx, |bench, cx| share(bench, org, cx));
+                    let children = children.clone();
+                    let _ = handle.update(cx, |bench, cx| share(bench, org, children, cx));
                 }
             };
+            if !sharing.shareable && sharing.shared.is_none() {
+                popup = popup
+                    .label(t!("Share this board with"))
+                    .item(PopupMenuItem::element(|_, cx| unshareable_note(cx)).disabled(true));
+                return popup;
+            }
             match &sharing.shared {
                 Some(shared) => {
                     popup = popup.label(match shared.on {
@@ -107,27 +110,112 @@ pub(crate) fn button(
                                 .disabled(true),
                         );
                     }
+                    if !sharing.children.is_empty() {
+                        let checked_now: Vec<String> = sharing
+                            .children
+                            .iter()
+                            .filter(|child| child.checked)
+                            .map(|child| child.rel_path.clone())
+                            .collect();
+                        popup = popup.separator().label(t!("Shared repositories"));
+                        for child in &sharing.children {
+                            let mut row = ui::MenuRow::new(child.name.clone());
+                            if let Some(conflict) = &child.conflict_org {
+                                row = row.hint(t!("Shared with {org}", org = conflict));
+                            }
+                            let mut item = row.item(cx).checked(child.checked);
+                            if child.conflict_org.is_some() {
+                                item = item.disabled(true);
+                            } else {
+                                let mut next = checked_now.clone();
+                                if child.checked {
+                                    next.retain(|rel| rel != &child.rel_path);
+                                } else {
+                                    next.push(child.rel_path.clone());
+                                }
+                                if next.is_empty() {
+                                    item = item.disabled(true);
+                                } else {
+                                    item =
+                                        item.on_click(choose(Some(shared.org.clone()), Some(next)));
+                                }
+                            }
+                            popup = popup.item(item);
+                        }
+                    }
                     popup = popup.separator().item(
                         ui::MenuRow::new(t!("Stop sharing"))
                             .icon(Icon::Close)
                             .item(cx)
-                            .on_click(choose(None)),
+                            .on_click(choose(None, None)),
                     );
                 }
                 None => {
+                    let unchecked_now = unchecked.borrow().clone();
+                    let default_children: Option<Vec<String>> = (!sharing.children.is_empty())
+                        .then(|| {
+                            sharing
+                                .children
+                                .iter()
+                                .filter(|child| {
+                                    child.checked
+                                        && child.conflict_org.is_none()
+                                        && !unchecked_now.contains(&child.rel_path)
+                                })
+                                .map(|child| child.rel_path.clone())
+                                .collect()
+                        });
+                    let can_share_children = default_children
+                        .as_ref()
+                        .is_none_or(|list| !list.is_empty());
                     popup = popup.label(t!("Share this board with")).item(
                         ui::MenuRow::new(t!("Only you"))
                             .item(cx)
                             .checked(true)
-                            .on_click(choose(None)),
+                            .on_click(choose(None, None)),
                     );
                     for org in &sharing.orgs {
-                        popup = popup.item(
-                            ui::MenuRow::new(org.name.clone())
-                                .hint(people(org.people as usize))
-                                .item(cx)
-                                .on_click(choose(Some(org.org.clone()))),
-                        );
+                        let mut item = ui::MenuRow::new(org.name.clone())
+                            .hint(people(org.people as usize))
+                            .item(cx);
+                        if can_share_children {
+                            item = item
+                                .on_click(choose(Some(org.org.clone()), default_children.clone()));
+                        } else {
+                            item = item.disabled(true);
+                        }
+                        popup = popup.item(item);
+                    }
+                    if !sharing.children.is_empty() {
+                        popup = popup.separator().label(t!("Repositories in this folder"));
+                        for child in &sharing.children {
+                            let mut row = ui::MenuRow::new(child.name.clone());
+                            if let Some(conflict) = &child.conflict_org {
+                                row = row.hint(t!("Shared with {org}", org = conflict));
+                            }
+                            let is_checked = child.checked
+                                && child.conflict_org.is_none()
+                                && !unchecked_now.contains(&child.rel_path);
+                            let mut item = row.item(cx).checked(is_checked);
+                            if child.conflict_org.is_some() {
+                                item = item.disabled(true);
+                            } else {
+                                let unchecked = unchecked.clone();
+                                let rel = child.rel_path.clone();
+                                let handle = handle.clone();
+                                item = item.on_click(move |_, _, cx| {
+                                    let mut set = unchecked.borrow_mut();
+                                    if !set.remove(&rel) {
+                                        set.insert(rel.clone());
+                                    }
+                                    drop(set);
+                                    let _ = handle.update(cx, |bench, cx| {
+                                        bench.parts.redraw_stage(cx);
+                                    });
+                                });
+                            }
+                            popup = popup.item(item);
+                        }
                     }
                 }
             }
@@ -187,6 +275,20 @@ fn person_row(person: &Teammate, asks: &UnboundedSender<Ask>, cx: &App) -> AnyEl
         .into_any_element()
 }
 
+fn unshareable_note(cx: &App) -> AnyElement {
+    let t = Tokens::get(cx);
+    div()
+        .max_w(px(260.))
+        .py(px(4.))
+        .whitespace_normal()
+        .text_size(theme::ui_text(theme::TEXT_2XS_H))
+        .text_color(t.text_tertiary)
+        .child(t!(
+            "Open a git repository or a folder of git repositories to share this board."
+        ))
+        .into_any_element()
+}
+
 fn footnote(cx: &App) -> AnyElement {
     let t = Tokens::get(cx);
     div()
@@ -201,7 +303,12 @@ fn footnote(cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-fn share(bench: &mut Workbench, org: Option<String>, cx: &mut Context<Workbench>) {
+fn share(
+    bench: &mut Workbench,
+    org: Option<String>,
+    children: Option<Vec<String>>,
+    cx: &mut Context<Workbench>,
+) {
     let Some(project) = bench.project() else {
         return;
     };
@@ -212,7 +319,11 @@ fn share(bench: &mut Workbench, org: Option<String>, cx: &mut Context<Workbench>
         Box<dyn std::future::Future<Output = Result<ProjectSharing, String>>>,
     > = match org {
         Some(org) => Box::pin(
-            target.request_typed::<call::ShareProject>(ShareProjectParams { project, org }),
+            target.request_typed::<call::ShareProject>(ShareProjectParams {
+                project,
+                org,
+                children,
+            }),
         ),
         None => Box::pin(target.request_typed::<call::UnshareProject>(BoardParams { project })),
     };

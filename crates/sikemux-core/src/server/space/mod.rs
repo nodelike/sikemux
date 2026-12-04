@@ -119,58 +119,8 @@ pub(crate) fn repo_key_for_project(core: &Core, project: &str) -> String {
     } else {
         resolved
     };
-    let remote = git_remote_identity(Path::new(&identity));
+    let remote = crate::git::remote::project_identity(&identity);
     shares::key(remote.as_deref().unwrap_or(&identity))
-}
-
-fn git_remote_identity(project: &Path) -> Option<String> {
-    let git_dir = project.join(".git");
-    let config_path = if git_dir.is_dir() {
-        git_dir.join("config")
-    } else if git_dir.is_file() {
-        let text = std::fs::read_to_string(&git_dir).ok()?;
-        let raw = text.trim().strip_prefix("gitdir:")?.trim();
-        let resolved = Path::new(raw);
-        let dir = if resolved.is_absolute() {
-            resolved.to_path_buf()
-        } else {
-            project.join(resolved)
-        };
-        let commondir = dir.join("commondir");
-        if let Ok(common) = std::fs::read_to_string(commondir) {
-            let common_path = Path::new(common.trim());
-            let base = if common_path.is_absolute() {
-                common_path.to_path_buf()
-            } else {
-                dir.join(common_path)
-            };
-            base.join("config")
-        } else {
-            dir.join("config")
-        }
-    } else {
-        return None;
-    };
-    let text = std::fs::read_to_string(config_path).ok()?;
-    let mut in_origin = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            in_origin = trimmed.eq_ignore_ascii_case("[remote \"origin\"]");
-            continue;
-        }
-        if in_origin {
-            if let Some((key, value)) = trimmed.split_once('=') {
-                if key.trim().eq_ignore_ascii_case("url") {
-                    let url = value.trim();
-                    if !url.is_empty() {
-                        return Some(url.to_owned());
-                    }
-                }
-            }
-        }
-    }
-    None
 }
 
 fn short_hash(value: &str, hex_len: usize) -> String {

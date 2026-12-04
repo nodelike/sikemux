@@ -134,6 +134,12 @@ pub struct Entry {
     /// nothing kept here reaches the org.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shut: bool,
+    /// For a polyrepo org rule, which child repository's org store holds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// For a polyrepo project entry, the shared child repositories it may be moved to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub org_targets: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
