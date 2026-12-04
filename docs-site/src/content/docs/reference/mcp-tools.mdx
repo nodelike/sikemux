@@ -14,24 +14,24 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 | `browser navigate` | Go to a URL, back, forward or reload. |
 | `browser state` | Read tab elements, text, tabs, downloads. |
 | `browser find` | Find elements by text or name. |
-| `browser click` | Click by number, text, selector or point. |
+| `browser click` | Click element, text, or point. |
 | `browser type` | Type into a field or pick an option. |
-| `browser press` | Press a key or chord, such as Meta+a. |
+| `browser press` | Press a key or chord. |
 | `browser drive` | Drive tabs with async JS (parallel). |
-| `browser drag` | Drag from one element or point to another. |
+| `browser drag` | Drag between elements or points. |
 | `browser upload` | Give files to a file input. |
 | `browser dialog` | Answer a dialog or HTTP auth. |
 | `browser viewport` | Set this tab's viewport. |
 | `browser scroll` | Scroll to an element, deltaY or end. |
-| `browser evaluate` | Eval one tab's DOM; browser_drive for flows. |
+| `browser evaluate` | Eval DOM (browser_drive for flows). |
 | `browser network` | Page requests with status and body. |
 | `browser console` | Page console messages and errors. |
 | `browser screenshot` | Capture the tab or the whole page. |
 | `browser annotate` | Box an element or caption the page. |
 | `browser record` | Record this tab to MP4, or stop. |
-| `browser wait` | Wait for text, selector, URL, or idle network. |
+| `browser wait` | Wait for DOM, URL, or network. |
 | `browser close_tab` | Close one of your tabs. |
-| `browser handoff` | Hand off or claim a live tab across agents without reloading or stealing focus. |
+| `browser handoff` | Hand off or claim a live tab. |
 
 ## sim
 
@@ -81,7 +81,7 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 
 | Tool | What it does |
 |---|---|
-| `hold` | Hold a resource from sikemux.json for your turn. |
+| `hold` | Hold a sikemux.json resource. |
 
 ## ui
 
@@ -102,14 +102,14 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 |---|---|
 | `page preview` | Check a page before you show it. |
 | `page show` | Open a page in a desk tab. |
-| `page list` | Find pages shown before, by title words. |
+| `page list` | Search previously shown pages. |
 | `page share` | Share or unshare a page. |
 
 ## events
 
 | Tool | What it does |
 |---|---|
-| `events_wait` | Wait for process, UI, file, or pid events. |
+| `events_wait` | Wait for process, UI, file, pid. |
 
 ## agent
 
@@ -236,4 +236,4 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 
 | Tool | What it does |
 |---|---|
-| `sikemux_drive` | Run multi-step async JS across Sikemux tools. |
+| `sikemux_drive` | Drive Sikemux tools (JS). |

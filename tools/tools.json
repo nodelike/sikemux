@@ -204,7 +204,7 @@
       "name": "browser_click",
       "row": {"verb": "click", "kind": "edit", "icon": "click", "target": ["“{text}”", "{selector}", "element {index}", "{x}, {y}"], "detail": ["{role}"]},
       "method": "browser.click",
-      "description": "Click by number, text, selector or point.",
+      "description": "Click element, text, or point.",
       "properties": {
         "tabId": {
           "type": "string",
@@ -310,7 +310,7 @@
       "name": "browser_press",
       "row": {"verb": "press", "kind": "edit", "icon": "keyboard", "target": ["{key}"]},
       "method": "browser.press",
-      "description": "Press a key or chord, such as Meta+a.",
+      "description": "Press a key or chord.",
       "properties": {
         "tabId": {
           "type": "string",
@@ -366,7 +366,7 @@
       "name": "browser_drag",
       "row": {"verb": "drag", "kind": "edit", "icon": "pointer", "target": ["element {fromIndex} → element {toIndex}", "{fromX}, {fromY} → {toX}, {toY}"]},
       "method": "browser.drag",
-      "description": "Drag from one element or point to another.",
+      "description": "Drag between elements or points.",
       "properties": {
         "tabId": {
           "type": "string",
@@ -570,7 +570,7 @@
       "name": "browser_evaluate",
       "row": {"verb": "eval", "kind": "execute", "icon": "code", "target": ["{script}"]},
       "method": "browser.evaluate",
-      "description": "Eval one tab's DOM; browser_drive for flows.",
+      "description": "Eval DOM (browser_drive for flows).",
       "properties": {
         "tabId": {
           "type": "string",
@@ -764,7 +764,7 @@
       "name": "browser_wait",
       "row": {"verb": "wait", "kind": "think", "icon": "hourglass", "target": ["for “{text}”", "for “{textGone}” to go", "for {selector}", "for {selectorGone} to go", "for {url}", "for {urlGone} to go", "for {stable} to settle", "{ms}"]},
       "method": "browser.wait",
-      "description": "Wait for text, selector, URL, or idle network.",
+      "description": "Wait for DOM, URL, or network.",
       "properties": {
         "tabId": {
           "type": "string",
@@ -855,37 +855,33 @@
       "name": "browser_handoff",
       "row": {"verb": "hand off", "kind": "move", "icon": "tabs", "target": ["tab {tabId} to {to}", "tab from {from}", "tab {tabId}"]},
       "method": "browser.handoff",
-      "description": "Hand off or claim a live tab across agents without reloading or stealing focus.",
+      "description": "Hand off or claim a live tab.",
       "properties": {
         "tabId": {
           "type": "string",
           "maxLength": 128
         },
         "to": {
-          "description": "Target agent (@Name or agent id) to receive this live tab.",
+          "description": "Target @Name or agent id.",
           "type": "string",
           "maxLength": 128
         },
         "from": {
-          "description": "Source agent (@Name or agent id) to claim a live tab from.",
+          "description": "Source @Name or agent id.",
           "type": "string",
           "maxLength": 128
         },
         "note": {
-          "description": "Short context note attached to the handoff.",
           "type": "string",
           "maxLength": 400
         },
         "focus": {
-          "description": "Activate on the target desk (default false; never steals focus in background).",
           "type": "boolean"
         },
         "notify": {
-          "description": "Send a brief Sikemux message to the receiving agent when handing off.",
           "type": "boolean"
         },
         "releasePersonLock": {
-          "description": "Clear the person-touched lock on the tab so it can be driven.",
           "type": "boolean"
         }
       },
@@ -1540,7 +1536,7 @@
       "row": {"verb": "hold", "kind": "move", "icon": "link", "target": ["{name}"]},
       "method": "line.hold",
       "offered": "resources",
-      "description": "Hold a resource from sikemux.json for your turn.",
+      "description": "Hold a sikemux.json resource.",
       "properties": {
         "name": {
           "description": "A resources name from sikemux.json",
@@ -1724,7 +1720,7 @@
       "name": "page_list",
       "row": {"verb": "list", "kind": "read", "icon": "image", "target": ["pages with {words}", "pages"]},
       "method": "page.list",
-      "description": "Find pages shown before, by title words.",
+      "description": "Search previously shown pages.",
       "properties": {
         "words": {
           "description": "Words the title holds",
@@ -1760,7 +1756,7 @@
       "name": "events_wait",
       "row": {"verb": "wait", "kind": "think", "icon": "hourglass", "target": ["for {executionId}", "for {file}", "for pid {pid}", "for process or page events"], "detail": ["until {until}"]},
       "method": "events.wait",
-      "description": "Wait for process, UI, file, or pid events.",
+      "description": "Wait for process, UI, file, pid.",
       "properties": {
         "cursor": {
           "description": "Event cursor from the last wait; else from now",
@@ -3175,16 +3171,14 @@
       "name": "sikemux_drive",
       "row": {"verb": "script", "kind": "execute", "icon": "steps", "target": ["{script}"]},
       "method": "sikemux.drive",
-      "description": "Run multi-step async JS across Sikemux tools.",
+      "description": "Drive Sikemux tools (JS).",
       "properties": {
         "script": {
-          "description": "Async JS using sikemux.call/browser/task/space/plugin; return JSON",
           "type": "string",
           "minLength": 1,
           "maxLength": 40000
         },
         "timeoutMs": {
-          "description": "Default 45000",
           "type": "integer",
           "minimum": 100,
           "maximum": 115000
