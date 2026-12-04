@@ -127,8 +127,10 @@ impl TaintRegistry {
         payload_text: &str,
         redacted_text: &str,
         scope_label: &str,
+        is_known_page: impl Fn(&str) -> bool,
     ) -> Result<(), String> {
-        if may_hold_secret(payload_text) || redacted_text != payload_text {
+        let scrubbed = strip_verified_page_ids(payload_text, is_known_page);
+        if may_hold_secret(&scrubbed) || redacted_text != payload_text {
             return Err(format!(
                 "Write-Promotion Gate refused write to {scope_label} space: payload appears to contain a secret or credential."
             ));
@@ -143,6 +145,45 @@ impl TaintRegistry {
             }
         }
         Ok(())
+    }
+}
+
+fn strip_verified_page_ids<'a>(
+    text: &'a str,
+    is_known_page: impl Fn(&str) -> bool,
+) -> std::borrow::Cow<'a, str> {
+    let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while let Some(&byte) = bytes.get(i) {
+        if byte.is_ascii_alphanumeric() {
+            let start = i;
+            while bytes.get(i).is_some_and(u8::is_ascii_alphanumeric) {
+                i += 1;
+            }
+            if let Some(token) = text.get(start..i) {
+                if crate::pages::is_page_id(token) && is_known_page(token) {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                    if let Some(prefix) = text.get(last..start) {
+                        buf.push_str(prefix);
+                    }
+                    buf.push_str("sikemux_page");
+                    last = i;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    match out {
+        Some(mut buf) => {
+            if let Some(tail) = text.get(last..) {
+                buf.push_str(tail);
+            }
+            std::borrow::Cow::Owned(buf)
+        }
+        None => std::borrow::Cow::Borrowed(text),
     }
 }
 
@@ -170,4 +211,39 @@ pub(crate) fn external_origin(raw: &str) -> Option<String> {
     }
     let origin = url.origin().ascii_serialization();
     (origin != "null").then_some(origin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_promotion_allows_verified_page_ids_and_blocks_real_hex_secrets() {
+        let taint = TaintRegistry::default();
+        let page_id = "57f0594306a34868861e251df7628030";
+        let unknown_hex = "9f4c12ab83de7650123456789abcdef0";
+        let known = |id: &str| id == page_id;
+
+        let artifact_payload = format!(
+            r#"{{"artifactId":"{page_id}","summary":"Live Browser Tab Streaming to Mobile"}}"#
+        );
+        assert!(taint
+            .check_shared_promotion(None, &artifact_payload, &artifact_payload, "project", known)
+            .is_ok());
+
+        let path_payload = format!(r#"{{"ref":"pages/{page_id}.html"}}"#);
+        assert!(taint
+            .check_shared_promotion(None, &path_payload, &path_payload, "project", known)
+            .is_ok());
+
+        let secret_payload = format!(r#"{{"apiKeyRef":"{unknown_hex}"}}"#);
+        assert!(taint
+            .check_shared_promotion(None, &secret_payload, &secret_payload, "project", known)
+            .is_err());
+
+        let mixed_payload = format!(r#"{{"artifactId":"{page_id}","leaked":"{unknown_hex}"}}"#);
+        assert!(taint
+            .check_shared_promotion(None, &mixed_payload, &mixed_payload, "project", known)
+            .is_err());
+    }
 }

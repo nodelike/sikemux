@@ -403,32 +403,41 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                     .verify_fencing(&ns, &resource, &holder, token)?;
             }
 
-            if scope.is_shared() {
-                let serialized = serde_json::to_string(&fields).unwrap_or_default();
-                let redacted = core.harness().questions.hide_secrets(&serialized);
-                core.space().taint().check_shared_promotion(
-                    caller_id.as_deref(),
-                    &serialized,
-                    &redacted,
-                    scope.label(),
-                )?;
-            }
-
             let host = data::host_key(core).map_err(|error| error.to_string())?;
-            let change = if patch {
-                Change::Patch(fields)
-            } else {
-                Change::Set(fields)
-            };
-            let write = Write {
-                collection: collection.clone(),
-                id: id.clone(),
-                change,
-            };
+            let scope_shared = scope.is_shared();
+            let scope_label = scope.label();
+            let caller_clone = caller_id.clone();
             let worker = core.clone();
             let ns_clone = ns.clone();
             let by = holder.clone();
+            let collection_for_write = collection.clone();
+            let id_for_write = id.clone();
             let result = blocking(move || {
+                if scope_shared {
+                    let serialized = serde_json::to_string(&fields).unwrap_or_default();
+                    let redacted = worker.harness().questions.hide_secrets(&serialized);
+                    worker
+                        .space()
+                        .taint()
+                        .check_shared_promotion(
+                            caller_clone.as_deref(),
+                            &serialized,
+                            &redacted,
+                            scope_label,
+                            |candidate| known_local_page(&worker, candidate),
+                        )
+                        .map_err(crate::server::CoreError::from)?;
+                }
+                let change = if patch {
+                    Change::Patch(fields)
+                } else {
+                    Change::Set(fields)
+                };
+                let write = Write {
+                    collection: collection_for_write,
+                    id: id_for_write,
+                    change,
+                };
                 worker
                     .mods()
                     .data()
@@ -540,6 +549,7 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                                 text,
                                 &redacted,
                                 scope_label,
+                                |candidate| known_local_page(&worker, candidate),
                             )
                             .map_err(crate::server::CoreError::from)?;
                     }
@@ -642,4 +652,17 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             "unknown space action '{other}'; use read, write, delete, list, blob_put, blob_get, lease_acquire, lease_renew, lease_release, or lint"
         )),
     }
+}
+
+fn known_local_page(core: &Core, id: &str) -> bool {
+    if !crate::pages::is_page_id(id) {
+        return false;
+    }
+    if core.harness().page_index.has_page(id) {
+        return true;
+    }
+    core.config()
+        .data_dir
+        .as_deref()
+        .is_some_and(|dir| crate::pages::page_file(&dir.join(crate::pages::FOLDER), id).is_some())
 }

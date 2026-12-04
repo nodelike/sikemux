@@ -742,6 +742,88 @@ fn collect_index_docs(core: &Core, project: &str) -> Vec<index::IndexedDoc> {
     docs
 }
 
+pub(crate) fn related_for_spawn(
+    core: &Core,
+    project: &str,
+    query: &str,
+    limit: usize,
+) -> Vec<serde_json::Value> {
+    if query.trim().is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let decision_hits = search_index(
+        core,
+        project,
+        Some(index::EntryKind::Decision),
+        query,
+        limit,
+    );
+    let knowledge_hits = search_index(
+        core,
+        project,
+        Some(index::EntryKind::Knowledge),
+        query,
+        limit,
+    );
+    if decision_hits.is_empty() && knowledge_hits.is_empty() {
+        return Vec::new();
+    }
+    let standing = spec::standing_decisions(core, project);
+    let mut ranked: Vec<(f64, u8, serde_json::Value)> = Vec::new();
+    for hit in decision_hits {
+        if let Some(decision) = standing.iter().find(|d| d.id == hit.id) {
+            let summary = truncate_one_line(&decision.says(), 160);
+            ranked.push((
+                hit.score,
+                0,
+                serde_json::json!({
+                    "kind": "decision",
+                    "id": decision.id,
+                    "summary": summary,
+                }),
+            ));
+        }
+    }
+    if !knowledge_hits.is_empty() {
+        let state = core.memory().state.locked();
+        let wanted: std::collections::HashMap<u64, f64> = knowledge_hits
+            .into_iter()
+            .map(|hit| (hit.id, hit.score))
+            .collect();
+        for held in state.applying(project) {
+            for known in &held.knowledge {
+                if known.superseded_by.is_some() || known.stale.is_some() {
+                    continue;
+                }
+                if let Some(&score) = wanted.get(&known.id) {
+                    let summary = truncate_one_line(&known.text, 160);
+                    ranked.push((
+                        score,
+                        1,
+                        serde_json::json!({
+                            "kind": "knowledge",
+                            "id": known.id,
+                            "summary": summary,
+                        }),
+                    ));
+                }
+            }
+        }
+    }
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    ranked.into_iter().take(limit).map(|(_, _, v)| v).collect()
+}
+
+fn truncate_one_line(text: &str, max_chars: usize) -> String {
+    let one = crate::text::one_line(text);
+    if one.chars().count() <= max_chars {
+        one
+    } else {
+        let head: String = one.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{head}…")
+    }
+}
+
 /// Clients read what is kept again, and the inbox moves when knowledge went
 /// stale or holds again.
 fn tell_clients(core: &Core, stale_moved: bool) {

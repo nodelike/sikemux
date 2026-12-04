@@ -990,9 +990,16 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
             if unproved { UNPROVED_SETUP } else { "" },
         ),
     });
+    let spawn_title = request
+        .params
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let mut answer = match (&saved, &request.agent_id) {
         (None, Some(lead)) => {
             let answer = with_overlap(core, lead, &started.agent_id, &prompt, answer).await;
+            let answer =
+                with_related_context(core, &request.project, spawn_title, &prompt, answer).await;
             with_team(core, lead, &started.agent_id, answer)
         }
         _ => answer,
@@ -1159,6 +1166,196 @@ async fn with_overlap(
         }
     }
     answer
+}
+
+const MAX_RELATED_RESEARCH: usize = 3;
+const MAX_RELATED_DECISIONS: usize = 4;
+const MAX_QUERY_CHARS: usize = 800;
+
+async fn with_related_context(
+    core: &Arc<Core>,
+    project: &str,
+    title: &str,
+    prompt: &str,
+    mut answer: Value,
+) -> Value {
+    let query = build_spawn_query(title, prompt);
+    if query.is_empty() {
+        return answer;
+    }
+    let (owner, project) = (core.clone(), project.to_owned());
+    let found = blocking(move || {
+        let project_root = owner.workspaces().project_of(Path::new(&project));
+        let resolved_project = if project_root.is_empty() {
+            project.as_str()
+        } else {
+            project_root.as_str()
+        };
+        let research = related_research(&owner, resolved_project, &query, MAX_RELATED_RESEARCH);
+        let decisions = super::memory::related_for_spawn(
+            &owner,
+            resolved_project,
+            &query,
+            MAX_RELATED_DECISIONS,
+        );
+        Ok((research, decisions))
+    })
+    .await;
+    if let Ok((research, decisions)) = found {
+        if let Some(object) = answer.as_object_mut() {
+            if !research.is_empty() {
+                object.insert("relatedResearch".to_owned(), Value::Array(research));
+            }
+            if !decisions.is_empty() {
+                object.insert("relatedDecisions".to_owned(), Value::Array(decisions));
+            }
+        }
+    }
+    answer
+}
+
+fn build_spawn_query(title: &str, prompt: &str) -> String {
+    let mut combined = String::new();
+    let title = title.trim();
+    if !title.is_empty() {
+        combined.push_str(title);
+        combined.push(' ');
+    }
+    let remaining = MAX_QUERY_CHARS.saturating_sub(combined.chars().count());
+    for ch in prompt.trim().chars().take(remaining) {
+        combined.push(ch);
+    }
+    combined.trim().to_owned()
+}
+
+fn query_tokens(text: &str) -> HashSet<String> {
+    const STOP: &[&str] = &[
+        "the", "and", "for", "with", "that", "this", "from", "into", "about", "after", "before",
+        "your", "have", "will", "should", "must", "only", "when", "then", "also", "just", "make",
+        "keep", "use", "using", "new", "add", "run", "fix",
+    ];
+    text.split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|tok| tok.len() >= 3 && !STOP.contains(&tok.as_str()))
+        .collect()
+}
+
+fn token_hits(tokens: &HashSet<String>, haystack: &str) -> usize {
+    let lower = haystack.to_lowercase();
+    let words: HashSet<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 3)
+        .collect();
+    tokens
+        .iter()
+        .filter(|tok| {
+            words
+                .iter()
+                .any(|w| w.starts_with(tok.as_str()) || tok.starts_with(*w))
+        })
+        .count()
+}
+
+fn trim_summary(text: &str, max_chars: usize) -> String {
+    let one = crate::text::one_line(text);
+    if one.chars().count() <= max_chars {
+        one
+    } else {
+        let head: String = one.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{head}…")
+    }
+}
+
+fn related_research(core: &Core, project: &str, query: &str, limit: usize) -> Vec<Value> {
+    let tokens = query_tokens(query);
+    if tokens.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let min_hits = if tokens.len() <= 2 { 1 } else { 2 };
+    let repo_key = super::space::repo_key_for_project(core, project);
+    let ns = super::space::Scope::Project { repo_key }.namespace();
+    let Ok(docs) = core
+        .mods()
+        .data()
+        .list(&ns, "research", None, Some(50), &|_| None)
+    else {
+        return Vec::new();
+    };
+    let mut ranked: Vec<(usize, Value)> = Vec::new();
+    for entry in docs {
+        let space_key = format!("research/{}", entry.id);
+        if let Some(tracks) = entry.doc.get("tracks").and_then(Value::as_array) {
+            for track in tracks {
+                let Some(obj) = track.as_object() else {
+                    continue;
+                };
+                let title = obj
+                    .get("artifactTitle")
+                    .or_else(|| obj.get("title"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let summary = obj.get("summary").and_then(Value::as_str).unwrap_or("");
+                let touches = obj
+                    .get("touches")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default();
+                let title_hits = token_hits(&tokens, title);
+                let body_hits = token_hits(&tokens, &format!("{title} {summary} {touches}"));
+                if body_hits < min_hits {
+                    continue;
+                }
+                let mut item = serde_json::Map::new();
+                item.insert("space".into(), json!(space_key));
+                if !title.is_empty() {
+                    item.insert("title".into(), json!(trim_summary(title, 80)));
+                }
+                if let Some(decision) = obj.get("decision").and_then(Value::as_u64) {
+                    item.insert("decision".into(), json!(decision));
+                }
+                if !summary.is_empty() {
+                    item.insert("summary".into(), json!(trim_summary(summary, 160)));
+                }
+                ranked.push((body_hits + title_hits, Value::Object(item)));
+            }
+            continue;
+        }
+        let title = entry
+            .doc
+            .get("title")
+            .or_else(|| entry.doc.get("artifactTitle"))
+            .and_then(Value::as_str)
+            .unwrap_or(&entry.id);
+        let summary = entry
+            .doc
+            .get("summary")
+            .or_else(|| entry.doc.get("note"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let serialized = serde_json::to_string(&entry.doc).unwrap_or_default();
+        let title_hits = token_hits(&tokens, title);
+        let body_hits = token_hits(&tokens, &format!("{title} {serialized}"));
+        if body_hits < min_hits {
+            continue;
+        }
+        let mut item = serde_json::Map::new();
+        item.insert("space".into(), json!(space_key));
+        item.insert("title".into(), json!(trim_summary(title, 80)));
+        if let Some(decision) = entry.doc.get("decision").and_then(Value::as_u64) {
+            item.insert("decision".into(), json!(decision));
+        }
+        if !summary.is_empty() {
+            item.insert("summary".into(), json!(trim_summary(summary, 160)));
+        }
+        ranked.push((body_hits + title_hits, Value::Object(item)));
+    }
+    ranked.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+    ranked.into_iter().take(limit).map(|(_, v)| v).collect()
 }
 
 const MAX_TEAM_IDLE_WARM: usize = 5;

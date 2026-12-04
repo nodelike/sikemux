@@ -200,6 +200,20 @@ impl PageIndex {
         });
     }
 
+    pub(crate) fn has_page(&self, id: &str) -> bool {
+        self.with(|connection| {
+            connection
+                .query_row("SELECT 1 FROM pages WHERE id = ?1 LIMIT 1", [id], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .optional()
+                .map_err(|error| error.to_string())
+        })
+        .ok()
+        .flatten()
+        .is_some()
+    }
+
     pub(crate) fn title_of(&self, id: &str) -> Option<String> {
         self.with(|connection| {
             connection

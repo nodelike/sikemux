@@ -1452,7 +1452,9 @@ mod tests {
         assert!(core
             .space()
             .taint()
-            .check_shared_promotion(Some("agent-ops"), "summary", "summary", "project")
+            .check_shared_promotion(Some("agent-ops"), "summary", "summary", "project", |_| {
+                false
+            })
             .is_ok());
     }
 
@@ -1522,7 +1524,9 @@ mod tests {
         assert!(core
             .space()
             .taint()
-            .check_shared_promotion(Some(agent), "plain note", "plain note", "project")
+            .check_shared_promotion(Some(agent), "plain note", "plain note", "project", |_| {
+                false
+            })
             .is_err());
 
         core.space().taint().clear(agent);
@@ -1544,7 +1548,9 @@ mod tests {
         assert!(core
             .space()
             .taint()
-            .check_shared_promotion(Some(agent), "plain note", "plain note", "project")
+            .check_shared_promotion(Some(agent), "plain note", "plain note", "project", |_| {
+                false
+            })
             .is_ok());
     }
 }
