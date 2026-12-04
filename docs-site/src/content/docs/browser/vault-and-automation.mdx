@@ -77,6 +77,8 @@ Remote MCP servers can silently mutate tool descriptions after installation to i
 
 Individual `browser_*` tools handle single clicks, waits, and inspections (see [How agents use pages](/browser/agents-and-pages/) and [WebKit](/browser/webkit/)). For multi-step flows, branching, loops, or parallel multi-tab work, agents use **`browser_drive`**, a sandboxed async JavaScript runtime on the host (`script` up to **40,000 characters**; `timeoutMs` default **45,000 ms**, max **115,000 ms**).
 
+For work that spans Sikemux's own tools, such as reading the board, starting workers and checking a process in one go, agents use **`sikemux_drive`**: the same sandboxed JavaScript, with Sikemux's tools as its SDK, up to 200 steps per script.
+
 Every SDK call routes through Sikemux's real OS input primitives on the agent's live WebKit desk tabs without stealing your focus or keyboard, and returns only the compact JSON object your script returns.
 
 ### `browser_drive` host SDK

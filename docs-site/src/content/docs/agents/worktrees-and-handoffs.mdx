@@ -13,6 +13,7 @@ You can isolate any chat or worker in its own git worktree on its own branch:
 
 - **From the UI:** Before sending the first message in a chat, toggle **worktree** on the project strip above the composer (on Mac or phone). Sikemux cuts a `feat/` or `fix/` branch named for your prompt and launches the agent there.
 - **From a lead agent:** Spawn a worker with `agent_spawn` and `checkout: "own"` (plus an optional `branch` name). The worker builds, edits, and tests apart from your checkout and every other worker's unfinished diff.
+- **In a folder that isn't a Git repository:** `checkout: "own"` gives the worker a copy of the folder instead, up to 20,000 files or 512 MB, never your home folder. There `git_commit` keeps a checkpoint of its work, and `land: true` copies it back, keeping a backup first and stopping if the same file changed in the folder meanwhile; `push` is refused.
 
 ### Warm copy-on-write starts on macOS
 

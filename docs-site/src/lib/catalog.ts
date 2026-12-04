@@ -20,6 +20,9 @@ export type BrandName =
   | "cloudflare"
   | "vercel"
   | "googleplay"
+  | "gmail"
+  | "googlecalendar"
+  | "googledrive"
   | "rundeck"
   | "jira"
   | "linear"
@@ -420,6 +423,9 @@ export const REMOTE_MCP_SERVERS: { mark: BrandName; name: string }[] = [
   { mark: "context7", name: "Context7" },
   { mark: "datadog", name: "Datadog" },
   { mark: "figma", name: "Figma" },
+  { mark: "gmail", name: "Gmail" },
+  { mark: "googlecalendar", name: "Google Calendar" },
+  { mark: "googledrive", name: "Google Drive" },
   { mark: "hubspot", name: "HubSpot" },
   { mark: "huggingface", name: "Hugging Face" },
   { mark: "intercom", name: "Intercom" },
@@ -431,6 +437,7 @@ export const REMOTE_MCP_SERVERS: { mark: BrandName; name: string }[] = [
   { mark: "prisma", name: "Prisma" },
   { mark: "railway", name: "Railway" },
   { mark: "sentry", name: "Sentry" },
+  { mark: "slack", name: "Slack MCP" },
   { mark: "stripe", name: "Stripe" },
   { mark: "supabase", name: "Supabase" },
   { mark: "todoist", name: "Todoist" },
@@ -493,7 +500,7 @@ export const CONNECTORS_FAQS: FaqItem[] = [
   {
     question: "How do Remote MCP servers and OAuth trust levels work?",
     answer:
-      "Sikemux includes 22 one-click Remote MCP services (such as Notion, Figma, Stripe, Sentry, and Supabase) plus any custom Streamable HTTP endpoint. Each server has an Agent trust level: Read-Only, Confirm Writes (default), or Trusted.",
+      "Sikemux includes 26 one-click Remote MCP services (such as Notion, Figma, Stripe, Sentry, and Supabase) plus any custom Streamable HTTP endpoint. Each server has an Agent trust level: Read-Only, Confirm Writes (default), or Trusted.",
   },
   {
     question: "Can agents push to GitHub with their own identity instead of my personal token?",

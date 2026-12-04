@@ -33,12 +33,23 @@ Every decision made in the project, grouped by day, with who made it. **All**, *
 
 ## Settings
 
-Settings come in four groups, with **Remove from Sikemux** at the foot, which forgets the project's chats, memory and settings on this host and leaves the folder:
+Settings come in seven groups, with **Remove from Sikemux** at the foot, which forgets the project's chats, memory and settings on this host and leaves the folder:
 
 - **General**: the folder, its Space, the browser profile it pins, whether it may start language servers and, when its folder holds several, its default Git repository.
+- **Attention**: when agents may reach you.
+- **Outbound**: what agents may send outside the project, and how often.
+- **Trust**: what agents decide without asking you.
 - **Work & landing**: whether new chats start in a worktree, who lands and what counts as landed, and the check run when a turn ends.
 - **Checkouts & setup**: what a new checkout runs, what runs when one is removed, its ports, heavy commands and what agents use one at a time, and whether that was verified on a fresh checkout.
 - **Automation**: the project's triggers.
+
+### Attention, Outbound and Trust
+
+**Attention** holds the project's **Decision decks**, the two times a day, 10:30 and 17:30 by default, when questions of taste reach you together; click a time to change it. **Quiet hours**, with its switch, keeps your phone silent overnight. **Always rings** names the asks that reach you at once whatever the time: access, **Do**, money and a send over its limit. **Seen for me** marks a **Look** ask seen for you and folds it into the digest. **Daily cap** is how many taste asks a day reaches you, 12 by default; the rest roll over to the next day's deck.
+
+**Outbound** lists what agents send outside the project, **Email**, **Slack**, **Discord**, **GitHub comments** and **Stable releases**, each with its limit and what happens over it: **ask me** holds the send as an ask, **digest** gathers it into one. **Add a limit** opens **Settings → Connectors**.
+
+**Trust** offers to let @Chief decide a kind of ask for you once your picks keep matching the agents' own: it says how many of your last picks matched, with **Let @Chief decide** and **Keep asking**. A rule it makes shows here with **View rule**. **Offer to delegate** sets after how many matching picks, 8 by default, at 90% agreement, it makes the offer. The same controls are on your phone, under **Settings → Preferences → Attention and Playbook**. [When asks reach you](/agents/chats/#when-asks-reach-you) says how they shape your asks.
 
 ### Landing
 

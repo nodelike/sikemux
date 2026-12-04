@@ -1,6 +1,6 @@
 ---
 title: Connectors
-description: "Connect coding agents to GitHub, GitLab, AWS, Cloudflare, Vercel, Jira, Linear, Slack, databases, and 22 OAuth Remote MCP servers with vault sync."
+description: "Connect coding agents to GitHub, GitLab, AWS, Cloudflare, Vercel, Jira, Linear, Slack, databases, and 26 OAuth Remote MCP servers with vault sync."
 ---
 
 import { CONNECTORS_FAQS } from "@/lib/catalog";
@@ -23,7 +23,7 @@ An agent's SigNoz tools list each service's server errors and its 4xx client err
 
 ## Remote MCP
 
-**Available** also lists 22 services that run an MCP server of their own: Asana, Atlassian, Canva, Context7, Datadog, Figma, HubSpot, Hugging Face, Intercom, Neon, Netlify, Notion, PayPal, PostHog, Prisma, Railway, Sentry, Stripe, Supabase, Todoist, Webflow and WorkOS. **Connect** signs in with OAuth in your browser, or with a token where the service uses one. **Add Remote MCP** adds any other server that speaks Streamable HTTP: give it a name, its endpoint (HTTPS, or `http://127.0.0.1` for a local one) and, if its sign-in needs one, an OAuth client ID, then **Add & Connect**. These show under **Custom MCP**.
+**Available** also lists 26 services that run an MCP server of their own: Asana, Atlassian, Canva, Context7, Datadog, Figma, Gmail, Google Calendar, Google Drive, HubSpot, Hugging Face, Intercom, Neon, Netlify, Notion, PayPal, PostHog, Prisma, Railway, Sentry, Slack MCP, Stripe, Supabase, Todoist, Webflow and WorkOS. **Connect** signs in with OAuth in your browser, or with a token where the service uses one. Figma, Asana, HubSpot, Slack MCP and the Google services sign in through Sikemux, so they need no OAuth app of your own. **Add Remote MCP** adds any other server that speaks Streamable HTTP: give it a name, its endpoint (HTTPS, or `http://127.0.0.1` for a local one) and, if its sign-in needs one, an OAuth client ID, then **Add & Connect**. A Microsoft 365 or Google MCP server signs in through Sikemux too, with no client ID; one you give is used instead. These show under **Custom MCP**.
 
 <RemoteMcpWall />
 
@@ -39,7 +39,7 @@ Each Remote MCP row has an **Agent trust level**:
 
 A few connectors keep settings under **Configure** that only you change, never an agent:
 
-- **AWS** has no token form. Pick the profile from `~/.aws/config` to sign in with, and Sikemux opens its single sign-on in your default browser. **Profile agents start on** sets `AWS_PROFILE` for every agent, unless your own shell sets one.
+- **AWS** has no token form. Pick the profile from `~/.aws/config` to sign in with, and Sikemux opens its single sign-on in your default browser. **Profile agents start on** sets `AWS_PROFILE` for every agent, unless your own shell sets one. Agents can list Route 53 hosted zones and their DNS records; a change to a record asks you first, on a **Route 53 DNS change** card that shows the profile, zone and values, and says when it replaces a record set already there, with **Apply DNS change** and **Cancel**.
 - **Rundeck**: an agent can create a new job, never one that replaces a job already there. An agent edits parts of a job without sending the rest back, and an answer too long to show is saved whole to a file it can read. **Branch options** names the job options that say which branch a run deploys.
 - **Google Play** signs in with a service account's JSON key: type the path to the file you downloaded from Google Cloud, and Sikemux copies the key into the Keychain, so you can delete the file. Invite the service account in Play Console, under **Users and permissions**, with release rights for your apps. Agents can then read an app's tracks, make or keep an upload keystore whose password only Sikemux holds, sign a bundle with it, and upload a bundle to a track.
 - **Forgejo** serves Gitea too, since Forgejo keeps Gitea's API. Its **Server** is Codeberg unless you type another, such as `gitea.com` or your company's own, and each server keeps its own accounts. Make the token in the server's **Settings → Applications** with read and write access to repositories, issues and notifications. Agents get pull requests, issues, comments and Actions runs with their jobs' logs; Actions needs a server recent enough to have them in its API.
