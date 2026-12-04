@@ -1,11 +1,17 @@
 package com.nodelike.sikemux.chat.transcript
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.Placeholder
@@ -55,7 +61,7 @@ fun RichProseText(
     val pillSizer = currentInlinePillSizer()
     val built =
         remember(nodes, style, crew, whyChips, marks, palette, pillSizer) {
-            InlineMarkdownBuilder(crew, whyChips, marks, palette, callbacks, pillSizer).build(nodes)
+            InlineMarkdownBuilder(crew, whyChips, marks, palette, callbacks, pillSizer, style.sizeSp).build(nodes)
         }
     val textStyle =
         remember(typography.body.fontFamily, fontWeight, style, letterSpacingSp) {
@@ -90,6 +96,7 @@ internal class InlineMarkdownBuilder(
     private val palette: SikemuxPalette,
     private val callbacks: MarkdownCallbacks,
     private val pillSizer: InlinePillSizer = InlinePillSizer.Fallback,
+    private val fontSizeSp: Float = 14.5f,
 ) {
     private val inlines = LinkedHashMap<String, InlineTextContent>()
     private val cursor = marks?.let { FindCursor(it.base) }
@@ -110,10 +117,18 @@ internal class InlineMarkdownBuilder(
     }
 
     private fun registerIcon(
-        widthDp: Float,
-        heightDp: Float,
-        content: @Composable () -> Unit,
-    ): String = registerInline(pillSizer.iconPlaceholder(widthDp, heightDp), content)
+        vector: ImageVector,
+        tint: Color,
+    ): String =
+        registerInline(pillSizer.iconPlaceholder()) {
+            val iconSize = with(LocalDensity.current) { (fontSizeSp * 0.83f).sp.toDp() }
+            Box(
+                contentAlignment = Alignment.BottomStart,
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                BrandMark(vector = vector, size = iconSize, tint = tint)
+            }
+        }
 
     private fun AnnotatedString.Builder.appendPlain(
         text: String,
@@ -202,7 +217,7 @@ internal class InlineMarkdownBuilder(
         val linkInk = palette.accent.mixedWith(palette.ink, 0.5f)
         HostFileRules.serviceMarkIcon(url)?.let { iconName ->
             PhoneIcons.named(iconName)?.let { vector ->
-                val id = registerIcon(16f, 15f) { BrandMark(vector = vector, size = 12.dp, tint = linkInk) }
+                val id = registerIcon(vector = vector, tint = linkInk)
                 appendInline(id, "")
             }
         }
@@ -299,10 +314,7 @@ internal class InlineMarkdownBuilder(
     ) {
         val imagePath = if (allowPaths) HostFileRules.imagePath(el.href) else null
         if (allowPaths && HostFileRules.namesFile(el.href)) {
-            val iconId =
-                registerIcon(15f, 14f) {
-                    BrandMark(vector = PhoneIcons.File, size = 12.dp, tint = palette.inkDim)
-                }
+            val iconId = registerIcon(vector = PhoneIcons.File, tint = palette.inkDim)
             appendInline(iconId, "")
         }
         val plainCode = { FindText.words(MdElement.P(el.c), false) }
@@ -344,10 +356,7 @@ internal class InlineMarkdownBuilder(
         when {
             web != null -> appendWebLink(web) { appendNodes(el.c, false) }
             imgPath != null -> {
-                val iconId =
-                    registerIcon(15f, 14f) {
-                        BrandMark(vector = PhoneIcons.File, size = 12.dp, tint = palette.inkDim)
-                    }
+                val iconId = registerIcon(vector = PhoneIcons.File, tint = palette.inkDim)
                 appendInline(iconId, "")
                 appendHostImageLink(imgPath) { appendNodes(el.c, false) }
             }

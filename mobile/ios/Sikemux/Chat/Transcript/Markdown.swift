@@ -494,7 +494,7 @@ private struct ListBlock: View {
         VStack(alignment: .leading, spacing: 6) {
             ForEach(Array(items.enumerated()), id: \.offset) { index, node in
                 if case .element(.li(let item)) = node {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
                         if let checked = item.checked {
                             ZStack {
                                 RoundedRectangle(cornerRadius: 4)
@@ -509,13 +509,12 @@ private struct ListBlock: View {
                             Text(String(format: "%02d", first + index))
                                 .font(Theme.mono(11))
                                 .foregroundStyle(palette.accent)
-                                .frame(minWidth: 20, alignment: .leading)
+                                .frame(minWidth: 16, alignment: .leading)
                         } else {
                             Text("•")
                                 .font(style.font)
                                 .foregroundStyle(depth > 0 ? palette.inkDim : palette.accent)
-                                .padding(.leading, 4)
-                                .frame(minWidth: 14, alignment: .leading)
+                                .frame(width: 8, alignment: .center)
                         }
                         Contents(
                             nodes: item.c,
@@ -525,7 +524,6 @@ private struct ListBlock: View {
                                     italic: style.italic) : style, palette: palette,
                             marks: starts.isEmpty ? nil : marks?.from(starts[index]), depth: depth + 1)
                     }
-                    .padding(.leading, 2)
                 }
             }
         }

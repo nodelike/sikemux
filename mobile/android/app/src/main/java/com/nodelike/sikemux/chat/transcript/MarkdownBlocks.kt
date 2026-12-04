@@ -8,9 +8,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -23,7 +25,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nodelike.sikemux.core.MdElement
@@ -120,9 +124,9 @@ internal fun ListBlock(
         items.forEachIndexed { index, node ->
             val li = (node as? MdNode.Element)?.value as? MdElement.Li ?: return@forEachIndexed
             Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.Top,
-                modifier = Modifier.fillMaxWidth().padding(start = 2.dp),
+                modifier = Modifier.fillMaxWidth(),
             ) {
                 ListMarker(checked = li.checked, number = firstNumber?.plus(index), depth = depth, style = style)
                 val itemStyle = if (li.checked == true) style.copy(color = palette.tertiary) else style
@@ -153,33 +157,39 @@ private fun ListMarker(
     when {
         checked != null -> {
             val shape = RoundedCornerShape(4.dp)
+            val lineHeightDp = with(LocalDensity.current) { style.lineHeightSp.sp.toDp() }
             Box(
                 contentAlignment = Alignment.Center,
-                modifier =
-                    Modifier
-                        .padding(top = 4.dp)
-                        .size(15.dp)
-                        .clip(shape)
-                        .background(if (checked) palette.selected else Color.Transparent)
-                        .border(1.dp, if (checked) palette.borderSelected else palette.borderStrong, shape),
+                modifier = Modifier.height(lineHeightDp),
             ) {
-                if (checked) BrandMark(vector = PhoneIcons.Check, size = 10.dp, tint = palette.accent)
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier =
+                        Modifier
+                            .size(15.dp)
+                            .clip(shape)
+                            .background(if (checked) palette.selected else Color.Transparent)
+                            .border(1.dp, if (checked) palette.borderSelected else palette.borderStrong, shape),
+                ) {
+                    if (checked) BrandMark(vector = PhoneIcons.Check, size = 10.dp, tint = palette.accent)
+                }
             }
         }
         number != null -> {
             Text(
                 text = "%02d".format(number),
-                style = typography.mono(11f),
+                style = typography.mono(11f).copy(lineHeight = style.lineHeightSp.sp),
                 color = palette.accent,
-                modifier = Modifier.width(20.dp).padding(top = 3.dp),
+                modifier = Modifier.widthIn(min = 16.dp),
             )
         }
         else -> {
             Text(
                 text = "•",
-                style = typography.ui(style.sizeSp),
+                style = typography.ui(style.sizeSp).copy(lineHeight = style.lineHeightSp.sp),
                 color = if (depth > 0) palette.inkDim else palette.accent,
-                modifier = Modifier.padding(start = 4.dp).width(14.dp),
+                textAlign = TextAlign.Center,
+                modifier = Modifier.width(8.dp),
             )
         }
     }
