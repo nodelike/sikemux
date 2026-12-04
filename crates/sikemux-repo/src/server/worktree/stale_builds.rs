@@ -283,7 +283,15 @@ mod tests {
     fn set_age(path: &Path, age: Duration) {
         let when = SystemTime::now().checked_sub(age).unwrap();
         let times = fs::FileTimes::new().set_modified(when).set_accessed(when);
-        File::open(path).unwrap().set_times(times).unwrap();
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Windows opens a folder only with backup semantics, and setting its times needs write-attributes access.
+            options.access_mode(0x100).custom_flags(0x0200_0000);
+        }
+        options.open(path).unwrap().set_times(times).unwrap();
     }
 
     #[test]
