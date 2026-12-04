@@ -39,15 +39,17 @@ struct ArtifactComposerBar: View {
     let item: ArtifactItem?
     let desk: String?
 
-    @State private var text = ""
-    @State private var attachments: [Attachment] = []
+    @State private var draft = ComposerDraft.ephemeral()
+    @StateObject private var focus = ComposerFocus()
     @State private var sending = false
     @State private var problemText: String?
+    @State private var problemEdit = -1
     @State private var sentBanner: ArtifactSentBanner?
     @State private var bannerTask: Task<Void, Never>?
 
     private var live: HostLive { Hub.shared.live(core) }
     private var watchOnly: Bool { Hub.shared.device(core)?.access == .watch }
+    private var activeProblem: String? { draft.editCount == problemEdit ? problemText : nil }
 
     private var target: ArtifactReplyTarget? {
         guard !watchOnly else { return nil }
@@ -64,45 +66,46 @@ struct ArtifactComposerBar: View {
         if let target {
             let isOpen = live.isOpen
             let canSend =
-                isOpen && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty)
+                isOpen
+                && (!draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draft.attachments.isEmpty)
             VStack(alignment: .leading, spacing: 0) {
+                Hairline(color: palette.border)
                 if let banner = sentBanner {
                     sentPill(banner)
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
-                ReplyComposer(
-                    text: Binding(
-                        get: { text },
-                        set: { next in
-                            text = next
-                            if problemText != nil { problemText = nil }
-                        }
-                    ),
+                DraftReplyComposer(
+                    draft: draft,
+                    focus: focus,
                     hint: target.hint,
                     canSend: canSend,
                     onSend: { send(to: target) },
-                    attachments: attachments,
-                    onAttach: { picked in
-                        attachments.append(contentsOf: picked)
-                        if problemText != nil { problemText = nil }
-                    },
-                    onRemoveAttachment: { removedId in
-                        attachments.removeAll { $0.id == removedId }
-                        if problemText != nil { problemText = nil }
-                    },
-                    onProblem: { problemText = $0 },
-                    problem: problemText ?? (isOpen ? nil : CallWords.notConnected),
+                    onProblem: { recordProblem($0) },
+                    problem: activeProblem ?? (isOpen ? nil : CallWords.notConnected),
                     busy: sending,
                     enabled: isOpen,
-                    floating: true
+                    floating: false,
+                    core: core
                 )
             }
+            .background(palette.ground)
             .animation(.easeOut(duration: 0.16), value: sentBanner)
+            .onChange(of: id) { _, _ in
+                draft.clear()
+                focus.clear()
+                problemText = nil
+                sentBanner = nil
+            }
         }
     }
 
+    private func recordProblem(_ message: String) {
+        problemText = message
+        problemEdit = draft.editCount
+    }
+
     private func sentPill(_ banner: ArtifactSentBanner) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         return Button {
             Haptics.tap()
             sentBanner = nil
@@ -123,29 +126,29 @@ struct ArtifactComposerBar: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
             .background(shape.fill(palette.raised))
-            .overlay(shape.strokeBorder(palette.borderStrong, lineWidth: 1))
-            .shadow(color: Color.black.opacity(palette.isLight ? 0.14 : 0.42), radius: 12, y: 4)
+            .overlay(shape.strokeBorder(palette.border, lineWidth: 1))
             .contentShape(Rectangle())
         }
         .buttonStyle(PressFade())
-        .padding(.horizontal, 12)
-        .padding(.bottom, 8)
+        .padding(.horizontal, 10)
+        .padding(.top, 8)
     }
 
     private func send(to target: ArtifactReplyTarget) {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let heldText = text
-        let heldAttachments = attachments
+        let heldText = draft.text
+        let trimmed = heldText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let heldTokens = draft.tokens
+        let heldAttachments = draft.attachments
         guard !sending, !trimmed.isEmpty || !heldAttachments.isEmpty else { return }
         guard let connection = live.connection else {
-            problemText = CallWords.notConnected
+            recordProblem(CallWords.notConnected)
             Haptics.failure()
             return
         }
         sending = true
         problemText = nil
-        text = ""
-        attachments = []
+        draft.clear()
+        focus.clear()
         Haptics.tap()
         Keyboard.dismiss()
 
@@ -156,12 +159,13 @@ struct ArtifactComposerBar: View {
                 to: connection,
                 agentId: target.agentId,
                 attachments: heldAttachments,
-                onUpdate: { attachments = $0 }
+                onUpdate: { _ in }
             )
             guard let paths = uploaded.paths else {
-                if text.isEmpty { text = heldText }
-                attachments = uploaded.updated
-                problemText = uploaded.problem
+                if draft.text.isEmpty && draft.attachments.isEmpty {
+                    draft.restore(text: heldText, tokens: heldTokens, attachments: uploaded.updated)
+                }
+                if let failure = uploaded.problem { recordProblem(failure) }
                 sending = false
                 Haptics.failure()
                 return
@@ -185,9 +189,10 @@ struct ArtifactComposerBar: View {
                     : String(localized: "Sent to @\(target.handle)")
                 showSentBanner(ArtifactSentBanner(agentId: target.agentId, label: label))
             } catch {
-                if text.isEmpty { text = heldText }
-                attachments = uploaded.updated
-                problemText = problem(error)
+                if draft.text.isEmpty && draft.attachments.isEmpty {
+                    draft.restore(text: heldText, tokens: heldTokens, attachments: uploaded.updated)
+                }
+                recordProblem(problem(error))
                 sending = false
                 Haptics.failure()
             }

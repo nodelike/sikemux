@@ -27,19 +27,16 @@ fun ArtifactWebView(
     onLoadAsset: (asset: String, rangeHeader: String?) -> WebResourceResponse,
     onShown: () -> Unit,
     modifier: Modifier = Modifier,
-    bottomClearanceDp: Int = 0,
 ) {
     val shown by rememberUpdatedState(onShown)
     val loadAsset by rememberUpdatedState(onLoadAsset)
     val currentPageId by rememberUpdatedState(pageId)
-    val currentClearance by rememberUpdatedState(bottomClearanceDp)
     AndroidView(
         modifier = modifier,
         factory = { context ->
             sandboxedWebView(
                 context = context,
                 pageId = { currentPageId },
-                bottomClearance = { currentClearance },
                 onLoadAsset = { asset, range -> loadAsset(asset, range) },
                 onShown = { shown() },
             )
@@ -49,12 +46,8 @@ fun ArtifactWebView(
             val key = Pair(pageId, page.htmlKey)
             if (state.pageKey != key) {
                 state.pageKey = key
-                state.appliedClearanceDp = -1
                 val baseUrl = if (page.lazyAssets) "https://$ARTIFACT_HOST/$pageId.html" else "about:blank"
                 view.loadDataWithBaseURL(baseUrl, page.html, "text/html", "utf-8", null)
-            } else if (state.appliedClearanceDp != bottomClearanceDp) {
-                state.appliedClearanceDp = bottomClearanceDp
-                applyFootPadding(view, bottomClearanceDp)
             }
         },
         onRelease = { view ->
@@ -70,14 +63,12 @@ fun ArtifactWebView(
 
 private class ArtifactWebState(
     var pageKey: Pair<String, Int>? = null,
-    var appliedClearanceDp: Int = -1,
 )
 
 @SuppressLint("SetJavaScriptEnabled")
 private fun sandboxedWebView(
     context: Context,
     pageId: () -> String,
-    bottomClearance: () -> Int,
     onLoadAsset: (asset: String, rangeHeader: String?) -> WebResourceResponse,
     onShown: () -> Unit,
 ): WebView =
@@ -96,12 +87,11 @@ private fun sandboxedWebView(
         settings.javaScriptCanOpenWindowsAutomatically = false
         settings.setSupportMultipleWindows(false)
         webChromeClient = WebChromeClient()
-        webViewClient = ArtifactClient(pageId, bottomClearance, onLoadAsset, onShown)
+        webViewClient = ArtifactClient(pageId, onLoadAsset, onShown)
     }
 
 private class ArtifactClient(
     private val pageId: () -> String,
-    private val bottomClearance: () -> Int,
     private val onLoadAsset: (asset: String, rangeHeader: String?) -> WebResourceResponse,
     private val onShown: () -> Unit,
 ) : WebViewClient() {
@@ -144,37 +134,53 @@ private class ArtifactClient(
         view: WebView,
         url: String?,
     ) {
-        val clearance = bottomClearance()
-        (view.tag as? ArtifactWebState)?.appliedClearanceDp = clearance
-        applyFootPadding(view, clearance)
+        applyMobileLayout(view)
         onShown()
     }
 }
 
-private fun applyFootPadding(
-    view: WebView,
-    clearanceDp: Int,
-) {
-    val covered = clearanceDp.coerceAtLeast(0)
-    val script =
-        """
-        ((covered) => {
-          if (!document.body) return;
-          const id = "__sikemuxFoot";
-          let el = document.getElementById(id);
-          if (!el) {
-            el = document.createElement("style");
-            el.id = id;
-            (document.head || document.documentElement).appendChild(el);
-          }
-          el.textContent = "";
-          if (covered <= 0) return;
-          const own = parseFloat(getComputedStyle(document.body).paddingBottom) || 0;
-          el.textContent = "body { padding-bottom: " + (own + covered) + "px !important; }";
-        })($covered);
-        """.trimIndent()
-    view.evaluateJavascript(script, null)
+private fun applyMobileLayout(view: WebView) {
+    view.evaluateJavascript(MOBILE_LAYOUT_SCRIPT, null)
 }
+
+private val MOBILE_LAYOUT_SCRIPT =
+    """
+    (() => {
+      if (!document.body) return;
+      const id = "__sikemuxMobile";
+      if (!document.getElementById(id)) {
+        const style = document.createElement("style");
+        style.id = id;
+        style.textContent =
+          ".__sikemuxTableWrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }" +
+          "table.__sikemuxWideTable { width: max-content !important; min-width: 100%; max-width: none !important; table-layout: auto !important; }" +
+          "table.__sikemuxWideTable th, table.__sikemuxWideTable td { min-width: 112px; max-width: 240px; white-space: normal; overflow-wrap: break-word; }";
+        (document.head || document.documentElement).appendChild(style);
+      }
+      const viewport = document.documentElement.clientWidth || window.innerWidth || 0;
+      if (viewport > 600) return;
+      for (const table of document.querySelectorAll("table")) {
+        if (table.closest(".__sikemuxTableWrap")) continue;
+        let cols = 0;
+        for (const row of table.rows) {
+          let count = 0;
+          for (const cell of row.cells) count += Math.max(1, cell.colSpan || 1);
+          if (count > cols) cols = count;
+        }
+        const overflows = table.scrollWidth > viewport;
+        if (cols < 3 && !overflows) continue;
+        const parentStyle = table.parentElement ? getComputedStyle(table.parentElement) : null;
+        const parentScrolls = parentStyle && (parentStyle.overflowX === "auto" || parentStyle.overflowX === "scroll");
+        if (cols >= 3) table.classList.add("__sikemuxWideTable");
+        if (!parentScrolls && table.parentNode) {
+          const wrap = document.createElement("div");
+          wrap.className = "__sikemuxTableWrap";
+          table.parentNode.insertBefore(wrap, table);
+          wrap.appendChild(table);
+        }
+      }
+    })();
+    """.trimIndent()
 
 private fun openOutside(
     context: Context,

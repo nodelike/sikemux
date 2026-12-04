@@ -211,7 +211,7 @@ fun ReplyComposer(
 }
 
 @Composable
-private fun ReplyProblemNotice(
+internal fun ReplyProblemNotice(
     problem: String,
     floating: Boolean,
 ) {
@@ -294,7 +294,7 @@ private fun ReplyField(
 }
 
 @Composable
-private fun ReplyActionBar(
+internal fun ReplyActionBar(
     secret: Boolean,
     secretFooter: String?,
     canAdd: Boolean,

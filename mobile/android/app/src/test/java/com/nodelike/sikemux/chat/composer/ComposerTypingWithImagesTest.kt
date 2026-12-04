@@ -248,4 +248,33 @@ class ComposerTypingWithImagesTest {
         assertEquals(1, reopened.tokens.size)
         assertEquals(Mentions.IMAGE + "img-1", reopened.tokens.single().id)
     }
+
+    @Test
+    fun `ephemeral draft inserts inline image pill clears on send and restores on failure`() {
+        val draft = ephemeralComposerDraft(scope)
+        val (field, input) = bindField(draft)
+
+        for (ch in "see ") typeChar(field, input, ch)
+        draft.attach(listOf(picture("art-1")), caret = field.selection.min)
+
+        assertEquals("see [Image #1] ", draft.text)
+        assertEquals(listOf("art-1"), draft.attachments.map { it.id })
+        assertEquals(listOf("Image 1"), draft.tokens.map { it.label })
+
+        val heldText = draft.text
+        val heldTokens = draft.tokens
+        val heldAttachments = draft.attachments
+        draft.clear()
+
+        assertEquals("", draft.text)
+        assertEquals("", field.text.toString())
+        assertTrue(draft.attachments.isEmpty())
+        assertTrue(draft.tokens.isEmpty())
+
+        draft.putBack(listOf(heldText), heldAttachments, heldTokens)
+        assertEquals("see [Image #1] ", draft.text)
+        assertEquals("see [Image #1] ", field.text.toString())
+        assertEquals(listOf("art-1"), draft.attachments.map { it.id })
+        assertEquals(listOf("Image 1"), draft.tokens.map { it.label })
+    }
 }

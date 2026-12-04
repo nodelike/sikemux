@@ -197,3 +197,95 @@ struct ReplyComposer: View {
         }
     }
 }
+
+struct DraftReplyComposer: View {
+    @Environment(\.palette) private var palette
+    let draft: ComposerDraft
+    @ObservedObject var focus: ComposerFocus
+    let hint: String
+    let canSend: Bool
+    let onSend: () -> Void
+    var onProblem: (String) -> Void = { _ in }
+    var problem: String?
+    var busy = false
+    var enabled = true
+    var floating = false
+    var core: String?
+
+    @State private var focused = false
+    @State private var attaching = false
+
+    private var room: Int { max(0, WireLimits.maxAttachments - draft.attachments.count) }
+    private var canAdd: Bool { enabled && !busy && room > 0 }
+    private var sendClickable: Bool { enabled && !busy && canSend }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let problem, !problem.isEmpty {
+                Text(problem)
+                    .font(Theme.ui(12.5))
+                    .foregroundStyle(palette.danger)
+                    .padding(.horizontal, 4)
+            }
+            ComposerCard(focused: focused, floating: floating) {
+                if !draft.attachments.isEmpty {
+                    ComposerAttachments(
+                        attachments: draft.attachments,
+                        core: core,
+                        onRemove: { _ = draft.removeAttachment($0) },
+                        onRetry: { if sendClickable { onSend() } },
+                        lead: { EmptyView() }
+                    )
+                }
+                ComposerInput(
+                    text: Binding(get: { draft.text }, set: { draft.write($0) }),
+                    tokens: draft.tokens,
+                    placeholder: hint,
+                    editable: enabled && !busy,
+                    focus: focus,
+                    onFocus: { focused = $0 },
+                    attachments: draft.attachments,
+                    core: core
+                )
+                .padding(.vertical, 2)
+                HStack(spacing: 4) {
+                    Button {
+                        Haptics.select()
+                        attaching = true
+                    } label: {
+                        IconView(icon: Icons.plus, size: 17)
+                            .foregroundStyle(palette.inkDim)
+                            .frame(width: 32, height: 34)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(ActiveFill(radius: 17))
+                    .disabled(!canAdd)
+                    .opacity(canAdd ? 1 : 0.4)
+                    .accessibilityLabel(String(localized: "Add photos or files"))
+                    .fixedSize()
+                    Spacer(minLength: 4)
+                    Button(action: onSend) {
+                        SendCircle(busy: busy, dim: !enabled || (!canSend && !busy))
+                    }
+                    .buttonStyle(PressFade())
+                    .disabled(!sendClickable)
+                    .accessibilityLabel(String(localized: "Send"))
+                    .fixedSize()
+                }
+                .padding(.top, 4)
+            }
+            .disabled(!enabled)
+        }
+        .padding(.horizontal, floating ? 12 : 10)
+        .padding(.top, floating ? 0 : 8)
+        .padding(.bottom, floating ? 8 : 6)
+        .attachSheet(
+            shown: $attaching,
+            room: room,
+            onAttach: { picked in
+                if let notice = draft.attach(picked, at: focus.caret) { onProblem(notice) }
+            },
+            onProblem: onProblem
+        )
+    }
+}

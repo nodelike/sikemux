@@ -133,6 +133,32 @@ abstract class CheckArchitectureTask : DefaultTask() {
                             violations += "$rel ($pkgBucket/) must not depend upward on app/ ('$imp')"
                         }
                     }
+                    if (pkgLine != "com.nodelike.sikemux.chat.composer") {
+                        val isNewChatHost =
+                            rel.endsWith("/NewChatHostScreen.kt") || rel.endsWith("/NewChatHostSheets.kt")
+                        if (!isNewChatHost) {
+                            val composerParts =
+                                setOf(
+                                    "com.nodelike.sikemux.chat.composer.AttachSheet",
+                                    "com.nodelike.sikemux.chat.composer.ComposerAttachments",
+                                )
+                            imports.filter { it in composerParts }.forEach { imp ->
+                                violations += "$rel must reuse chat/composer/ instead of assembling '$imp' directly"
+                            }
+                        }
+                        if (file.name.contains("Composer")) {
+                            val textFields =
+                                setOf(
+                                    "androidx.compose.foundation.text.BasicTextField",
+                                    "androidx.compose.material3.TextField",
+                                    "androidx.compose.material3.OutlinedTextField",
+                                )
+                            imports.filter { it in textFields }.forEach { imp ->
+                                violations +=
+                                    "$rel must reuse chat/composer/ instead of building a composer with '$imp'"
+                            }
+                        }
+                    }
                 }
         }
 

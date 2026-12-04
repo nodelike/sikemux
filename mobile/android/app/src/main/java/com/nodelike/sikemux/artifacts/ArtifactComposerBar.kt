@@ -19,6 +19,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -26,15 +27,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nodelike.sikemux.chat.composer.Attachment
-import com.nodelike.sikemux.chat.composer.ReplyComposer
+import com.nodelike.sikemux.chat.composer.ComposerDraft
+import com.nodelike.sikemux.chat.composer.ComposerFocus
+import com.nodelike.sikemux.chat.composer.DraftReplyComposer
+import com.nodelike.sikemux.chat.composer.ephemeralComposerDraft
 import com.nodelike.sikemux.chat.composer.uploadAttachments
 import com.nodelike.sikemux.core.CallKind
 import com.nodelike.sikemux.core.CallState
@@ -47,6 +49,7 @@ import com.nodelike.sikemux.core.PhoneCall
 import com.nodelike.sikemux.core.PromptChatParams
 import com.nodelike.sikemux.core.call
 import com.nodelike.sikemux.core.problemOf
+import com.nodelike.sikemux.design.Hairline
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
@@ -108,11 +111,18 @@ fun ArtifactComposerBar(
 
     val isOpen = snapshot?.isOpen == true
     val scope = rememberCoroutineScope()
-    var text by remember(item.key) { mutableStateOf("") }
-    var attachments by remember(item.key) { mutableStateOf<List<Attachment>>(emptyList()) }
+    val draft = remember(item.key) { ephemeralComposerDraft(scope) }
+    val focus = remember(item.key) { ComposerFocus() }
     var sending by remember(item.key) { mutableStateOf(false) }
     var problem by remember(item.key) { mutableStateOf<String?>(null) }
+    var problemEdit by remember(item.key) { mutableIntStateOf(-1) }
     var sentBanner by remember(item.key) { mutableStateOf<SentBanner?>(null) }
+
+    val recordProblem: (String) -> Unit = { message ->
+        problem = message
+        problemEdit = draft.editCount
+    }
+    val activeProblem = problem?.takeIf { draft.editCount == problemEdit }
 
     LaunchedEffect(sentBanner) {
         if (sentBanner != null) {
@@ -122,20 +132,21 @@ fun ArtifactComposerBar(
     }
 
     val send: () -> Unit = {
-        val trimmed = text.trim()
-        val heldText = text
-        val heldAttachments = attachments
+        val heldText = draft.text
+        val trimmed = heldText.trim()
+        val heldTokens = draft.tokens
+        val heldAttachments = draft.attachments
         val hasPayload = trimmed.isNotEmpty() || heldAttachments.isNotEmpty()
         if (!sending && hasPayload) {
             val connection = hub.live(item.core).connection
             if (connection == null) {
-                problem = NOT_CONNECTED
+                recordProblem(NOT_CONNECTED)
                 Haptics.errorReject()
             } else {
                 sending = true
                 problem = null
-                text = ""
-                attachments = emptyList()
+                draft.clear()
+                focus.clear()
                 Haptics.sendMessage()
                 scope.launch {
                     val outcome =
@@ -145,16 +156,16 @@ fun ArtifactComposerBar(
                             target = target,
                             trimmed = trimmed,
                             heldAttachments = heldAttachments,
-                            onUploadUpdate = { attachments = it },
                         )
                     sending = false
                     if (outcome.problem == null) {
                         val label = if (target.handle.isNotEmpty()) "Sent to @${target.handle}" else "Sent"
                         sentBanner = SentBanner(target.agentId, label)
                     } else {
-                        if (text.isEmpty()) text = heldText
-                        attachments = outcome.attachments
-                        problem = outcome.problem
+                        if (draft.text.isEmpty() && draft.attachments.isEmpty()) {
+                            draft.putBack(listOf(heldText), outcome.attachments, heldTokens)
+                        }
+                        recordProblem(outcome.problem)
                         Haptics.errorReject()
                     }
                 }
@@ -166,24 +177,12 @@ fun ArtifactComposerBar(
         core = item.core,
         target = target,
         isOpen = isOpen,
-        text = text,
-        attachments = attachments,
+        draft = draft,
+        focus = focus,
         sending = sending,
-        problem = problem,
+        problem = activeProblem,
         sentBanner = sentBanner,
-        onText = { next ->
-            text = next
-            problem = null
-        },
-        onAttach = { picked ->
-            attachments = attachments + picked
-            problem = null
-        },
-        onRemoveAttachment = { id ->
-            attachments = attachments.filterNot { it.id == id }
-            problem = null
-        },
-        onProblem = { problem = it },
+        onProblem = recordProblem,
         onSend = send,
         onOpenChat = onOpenChat,
         modifier = modifier,
@@ -195,20 +194,19 @@ private fun ArtifactComposerContent(
     core: String,
     target: ArtifactReplyTarget,
     isOpen: Boolean,
-    text: String,
-    attachments: List<Attachment>,
+    draft: ComposerDraft,
+    focus: ComposerFocus,
     sending: Boolean,
     problem: String?,
     sentBanner: SentBanner?,
-    onText: (String) -> Unit,
-    onAttach: (List<Attachment>) -> Unit,
-    onRemoveAttachment: (String) -> Unit,
     onProblem: (String) -> Unit,
     onSend: () -> Unit,
     onOpenChat: ((core: String, agentId: String) -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
-    Column(modifier = modifier.fillMaxWidth()) {
+    val palette = SikemuxTheme.palette
+    Column(modifier = modifier.fillMaxWidth().background(palette.ground)) {
+        Hairline(color = palette.border.copy(alpha = 0.7f))
         AnimatedVisibility(visible = sentBanner != null, enter = fadeIn(), exit = fadeOut()) {
             sentBanner?.let { banner ->
                 SentConfirmationPill(
@@ -217,22 +215,19 @@ private fun ArtifactComposerContent(
                 )
             }
         }
-        val canSend = isOpen && (text.isNotBlank() || attachments.isNotEmpty())
-        ReplyComposer(
-            text = text,
+        val canSend = isOpen && (draft.text.isNotBlank() || draft.attachments.isNotEmpty())
+        DraftReplyComposer(
+            draft = draft,
+            focus = focus,
             hint = target.hint,
             canSend = canSend,
-            onText = onText,
             onSend = onSend,
-            attachments = attachments,
-            onAttach = onAttach,
-            onRemoveAttachment = onRemoveAttachment,
             onProblem = onProblem,
             problem = problem ?: if (!isOpen) NOT_CONNECTED else null,
             busy = sending,
             enabled = isOpen,
-            floating = true,
-            modifier = Modifier.padding(start = SikemuxSpace.s3, end = SikemuxSpace.s3, bottom = SikemuxSpace.s2h),
+            floating = false,
+            modifier = Modifier.padding(horizontal = SikemuxSpace.s2h, vertical = SikemuxSpace.s2),
         )
     }
 }
@@ -250,15 +245,10 @@ private fun SentConfirmationPill(
         modifier =
             Modifier
                 .fillMaxWidth()
-                .padding(start = SikemuxSpace.s3, end = SikemuxSpace.s3, bottom = SikemuxSpace.s2)
-                .shadow(
-                    elevation = 10.dp,
-                    shape = shape,
-                    ambientColor = Color.Black.copy(alpha = if (palette.isLight) 0.14f else 0.45f),
-                    spotColor = Color.Black.copy(alpha = if (palette.isLight) 0.18f else 0.6f),
-                ).clip(shape)
+                .padding(start = SikemuxSpace.s2h, end = SikemuxSpace.s2h, top = SikemuxSpace.s2)
+                .clip(shape)
                 .background(palette.raised)
-                .border(1.dp, palette.borderStrong, shape)
+                .border(1.dp, palette.border, shape)
                 .then(
                     if (onOpenChat != null) {
                         Modifier.clickable(role = Role.Button, onClick = onOpenChat)
@@ -302,9 +292,8 @@ private suspend fun sendArtifactReply(
     target: ArtifactReplyTarget,
     trimmed: String,
     heldAttachments: List<Attachment>,
-    onUploadUpdate: (List<Attachment>) -> Unit,
 ): ArtifactSendOutcome {
-    val uploaded = uploadAttachments(connection, target.agentId, heldAttachments, onUploadUpdate)
+    val uploaded = uploadAttachments(connection, target.agentId, heldAttachments, onUpdate = {})
     val paths = uploaded.paths ?: return ArtifactSendOutcome(uploaded.attachments, uploaded.problem)
     return try {
         connection.call(

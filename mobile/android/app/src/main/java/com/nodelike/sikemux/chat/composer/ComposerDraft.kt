@@ -35,13 +35,12 @@ private data class ImageTag(
     val label: String,
 )
 
-// What the composer holds for the chat's next message, saved as the chat's own draft on the host.
 @Stable
 class ComposerDraft(
     core: String,
     private val agentId: String,
     private val scope: CoroutineScope,
-    private val store: DraftStore,
+    private val store: DraftStore?,
     private val held: () -> ChatDraft?,
     private val live: () -> ConnectionInterface?,
 ) {
@@ -49,6 +48,8 @@ class ComposerDraft(
     var text by mutableStateOf("")
         private set
     var externalVersion by mutableIntStateOf(0)
+        private set
+    var editCount by mutableIntStateOf(0)
         private set
     internal var externalCaret: Int? = null
         private set
@@ -83,7 +84,7 @@ class ComposerDraft(
             }
 
     init {
-        store.load(key)?.let { kept ->
+        store?.load(key)?.let { kept ->
             text = kept.text
             attachments = kept.attachments.filter { it.path != null || File(it.uri).exists() }
             tokens = Mentions.tokens(kept.text, kept.tokens)
@@ -100,7 +101,6 @@ class ComposerDraft(
         bumpExternal()
     }
 
-    // Applies an edit coming directly from the text field without triggering an async echo-back into the field.
     internal fun syncFromField(next: String): String {
         if (next == text) return text
         applyEdit(next)
@@ -124,8 +124,6 @@ class ComposerDraft(
         onExternalEdit?.invoke(text, caret)
     }
 
-    // Writes what was picked from the mention menu over the word from `start` that asked for it, as a chip when it
-    // is one.
     fun mention(
         start: Int,
         written: String,
@@ -143,7 +141,6 @@ class ComposerDraft(
         edited()
     }
 
-    // Keeps what the issue or pull request chip `id` sends, once the host has read it.
     fun track(
         id: String,
         context: ChatContext,
@@ -153,8 +150,6 @@ class ComposerDraft(
         edited()
     }
 
-    // Adds what was picked, leaving out what the host would refuse, and names each new picture in the words at `caret`
-    // as `[Image #n]`, where the host puts it; answers why some was left out.
     fun attach(
         picked: List<Attachment>,
         caret: Int? = null,
@@ -201,7 +196,6 @@ class ComposerDraft(
         edited()
     }
 
-    // Answers whether it could, which it cannot while a file is going up.
     fun removeAttachment(id: String): Boolean {
         if (uploading) return false
         val before = text
@@ -211,8 +205,6 @@ class ComposerDraft(
         return true
     }
 
-    // Takes the file `id` off the message with its tags, and counts the later pictures down so their tags still name
-    // them.
     private fun detach(id: String) {
         attachments = attachments.filterNot { it.id == id }
         val next = StringBuilder(text)
@@ -247,7 +239,6 @@ class ComposerDraft(
         attachments = attachments.map { if (it.id == id) change(it) else it }
     }
 
-    // Builds the outgoing message without clearing the draft, so a waiting send can be written down first.
     fun peekOut(message: String): TakenOut {
         val named = Mentions.outgoing(text, tokens, tracked)
         val written = withContext(message, chips.filter { it.text.isNotEmpty() })
@@ -264,20 +255,20 @@ class ComposerDraft(
 
     fun takeOut(message: String): TakenOut = peekOut(message).also { clearTaken() }
 
-    // Puts `texts` and `files` back before what the composer holds now.
     fun putBack(
         texts: List<String>,
         files: List<Attachment>,
+        restoredTokens: List<TextToken> = emptyList(),
     ) {
+        val hadText = text.isNotEmpty()
         val next = (texts + text).filter { it.isNotEmpty() }.joinToString("\n\n")
         val changed = next != text
         text = next
-        tokens = emptyList()
+        tokens = if (!hadText) restoredTokens else emptyList()
         attachments = files + attachments
         if (changed) bumpExternal()
     }
 
-    // Empties the draft once the host holds it elsewhere, such as in the stash.
     fun clear() {
         val changed = text.isNotEmpty()
         text = ""
@@ -288,34 +279,32 @@ class ComposerDraft(
         if (changed) bumpExternal()
     }
 
-    // Saves the draft on the host now, answering whether everything written here is saved.
     suspend fun saveNow(): Boolean {
         saving?.cancel()
         save()
         return edits == 0
     }
 
-    // The draft changed here: it is saved on the host once typing rests.
     fun edited() {
         edits += 1
+        editCount += 1
+        val targetStore = store ?: return
         saving?.cancel()
         saving =
             scope.launch {
                 delay(REST_MS)
                 val snapshot = unsaved
-                if (snapshot != null) withContext(ioDispatcher) { store.save(key, snapshot) }
+                if (snapshot != null) withContext(ioDispatcher) { targetStore.save(key, snapshot) }
                 save()
             }
     }
 
-    // Writes down what is not saved on the host yet, so it outlives the app quitting.
     fun keep() {
+        val targetStore = store ?: return
         val snapshot = unsaved ?: return
-        store.save(key, snapshot)
+        targetStore.save(key, snapshot)
     }
 
-    // Saves the draft as the chat's own on the host, naming the revision last taken in, so the host keeps whatever it
-    // put in the draft since. A save that fails waits for the next change or attach.
     private suspend fun save() {
         val connection = live()
         if (edits == 0 || uploading || connection == null) return
@@ -342,10 +331,9 @@ class ComposerDraft(
         if (seenRev != null && (currentRev == null || seenRev > currentRev)) rev = seenRev
         edits = 0
         takeIn()
-        withContext(ioDispatcher) { store.clear(key) }
+        if (store != null) withContext(ioDispatcher) { store.clear(key) }
     }
 
-    // The tags as the host names them, a picture by where the host keeps it; one not there yet stays plain words.
     private fun hostTokens(): List<TextToken> =
         tokens.mapNotNull { token ->
             if (!token.id.startsWith(Mentions.IMAGE)) return@mapNotNull token
@@ -355,7 +343,6 @@ class ComposerDraft(
 
     private fun liveTracked(): Map<String, ChatContext> = tracked.filterKeys { key -> tokens.any { it.id == key } }
 
-    // Takes in the host's draft, unless changes made here are still to be saved over it.
     fun takeIn() {
         if (edits != 0) return
         val host = held()
@@ -385,10 +372,12 @@ class ComposerDraft(
     companion object {
         private const val REST_MS = 600L
 
-        // `text` with the words of each text chip after it, as the host reads them.
         fun withContext(
             text: String,
             chips: List<ChatContext>,
         ): String = (listOf(text) + chips.map { it.text }).filter { it.isNotEmpty() }.joinToString("\n\n")
     }
 }
+
+fun ephemeralComposerDraft(scope: CoroutineScope): ComposerDraft =
+    ComposerDraft("", "", scope, store = null, held = { null }, live = { null })
