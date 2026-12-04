@@ -93,16 +93,20 @@ const PREVIEW_LINT_SCRIPT: &str = r#"
     if (cw > 390 && sw > cw + 2) {
         warnings.push({ kind: "horizontalOverflow", scrollWidth: sw, clientWidth: cw, overflowPx: sw - cw });
     }
-    if (document.fonts) {
-        const failed = [];
-        for (const f of document.fonts) {
-            if (f.status === "error") {
-                const name = String(f.family || "").replace(/^["']|["']$/g, "");
-                if (name && !failed.includes(name)) failed.push(name);
-            }
+    const cleanFamily = (raw) => String(raw || "").trim().replace(/^["']+|["']+$/g, "").trim();
+    const usedFontFamilies = new Set();
+    const collectFontFamilies = (el) => {
+        if (!el) return;
+        const cs = getComputedStyle(el);
+        const ff = cs && cs.fontFamily;
+        if (typeof ff !== "string" || !ff) return;
+        for (const part of ff.split(",")) {
+            const name = cleanFamily(part).toLowerCase();
+            if (name) usedFontFamilies.add(name);
         }
-        if (failed.length) warnings.push({ kind: "failedFonts", fonts: failed });
-    }
+    };
+    collectFontFamilies(doc);
+    collectFontFamilies(document.body);
     const parseColor = (s) => {
         const m = String(s || "").match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,/\s]+([\d.]+))?\s*\)/);
         if (!m) return null;
@@ -184,6 +188,12 @@ const PREVIEW_LINT_SCRIPT: &str = r#"
                 const r = el.getBoundingClientRect();
                 if (r.width >= 1 && r.height >= 1) {
                     const cs = getComputedStyle(el);
+                    if (typeof cs.fontFamily === "string" && cs.fontFamily) {
+                        for (const part of cs.fontFamily.split(",")) {
+                            const name = cleanFamily(part).toLowerCase();
+                            if (name) usedFontFamilies.add(name);
+                        }
+                    }
                     const fgRaw = parseColor(cs.color);
                     if (fgRaw) {
                         const bg = effectiveBg(el);
@@ -218,6 +228,35 @@ const PREVIEW_LINT_SCRIPT: &str = r#"
         }
         if (unstyled.length) {
             warnings.push({ kind: "unstyledControls", count: unstyled.length, tags: Array.from(new Set(unstyled)) });
+        }
+    }
+    if (document.fonts) {
+        const loadedFamilies = new Set();
+        const declared = [];
+        const failed = [];
+        for (const f of document.fonts) {
+            const name = cleanFamily(f.family);
+            if (!name) continue;
+            const key = name.toLowerCase();
+            if (f.status === "loaded") {
+                loadedFamilies.add(key);
+            } else if (f.status === "error") {
+                if (!failed.includes(name)) failed.push(name);
+            } else {
+                declared.push([name, key]);
+            }
+        }
+        for (const [name, key] of declared) {
+            if (!loadedFamilies.has(key) && usedFontFamilies.has(key) && !failed.includes(name)) {
+                failed.push(name);
+            }
+        }
+        if (failed.length) {
+            warnings.push({
+                kind: "failedFonts",
+                fonts: failed,
+                message: `Declared @font-face font(s) did not load (${failed.join(", ")}); WebKit fell back to a system font. Use a local path (inlined by page_preview/page_show) or data: URI.`
+            });
         }
     }
     if (lowContrastCount > 0) {
@@ -2366,6 +2405,12 @@ async fn run(
             };
             let content_height = call(view, "contentHeight", &[]).await?;
             let console = read_records(view, "console", &[Value::Null, json!(false)]).await?;
+            let _ = native::wait_helper(
+                view,
+                "if (document.fonts && document.fonts.ready) { await Promise.race([document.fonts.ready.catch(() => {}), new Promise((r) => setTimeout(r, 300))]); } return \"ok\";",
+                Duration::from_millis(600),
+            )
+            .await;
             let lint = native::run_helper(view, PREVIEW_LINT_SCRIPT)
                 .await
                 .ok()
@@ -4299,5 +4344,80 @@ mod tests {
         );
         assert_eq!(stacked["mobileCheck"], json!({ "width": 390, "ok": true }));
         assert!(stacked.get("warnings").is_none());
+    }
+
+    #[test]
+    fn page_preview_lint_warns_when_used_declared_font_fails_or_stays_unloaded() {
+        let run_fonts = |body_font: &str, fonts_js: &str| -> Vec<Value> {
+            let rt = rquickjs::Runtime::new().unwrap();
+            let ctx = rquickjs::Context::full(&rt).unwrap();
+            let raw: String = ctx.with(|ctx| {
+                let harness = format!(
+                    r#"(() => {{
+                        const doc = {{ scrollWidth: 1120, clientWidth: 1120, _style: {{ fontFamily: "{body_font}" }}, hasAttribute: () => false }};
+                        const body = {{
+                            scrollWidth: 1120,
+                            _style: {{ fontFamily: "{body_font}", backgroundColor: "rgb(255, 255, 255)" }},
+                            hasAttribute: () => false,
+                            querySelectorAll: () => [],
+                        }};
+                        globalThis.window = globalThis;
+                        globalThis.NodeFilter = {{ SHOW_TEXT: 4 }};
+                        globalThis.getComputedStyle = (el) => (el && el._style) || {{}};
+                        globalThis.document = {{
+                            documentElement: doc,
+                            body,
+                            fonts: {fonts_js},
+                            querySelector: (sel) => sel.includes("viewport") ? {{ hasAttribute: () => false, getAttribute: () => "width=device-width, initial-scale=1" }} : null,
+                            createTreeWalker: () => ({{ nextNode: () => null }}),
+                        }};
+                    }})();
+                    (() => {{
+                        {PREVIEW_LINT_SCRIPT}
+                    }})()"#
+                );
+                ctx.eval::<String, _>(harness.as_str()).unwrap()
+            });
+            let parsed: Value = serde_json::from_str(&raw).unwrap();
+            parsed["warnings"].as_array().cloned().unwrap_or_default()
+        };
+
+        // 1. Used @font-face stuck "unloaded" (WebKit silent CSP/file:// fallback) warns explicitly.
+        let unloaded = run_fonts(
+            "'Figtree', sans-serif",
+            r#"[{ family: '"Figtree"', status: "unloaded" }]"#,
+        );
+        assert!(
+            unloaded.iter().any(|w| {
+                w["kind"] == "failedFonts"
+                    && w["fonts"] == json!(["Figtree"])
+                    && w["message"].as_str().is_some_and(|m| m.contains("Figtree"))
+            }),
+            "{unloaded:?}"
+        );
+
+        // 2. Loaded family with another unused weight still "unloaded" produces no false positive.
+        let loaded_with_extra_weight = run_fonts(
+            "'Figtree', sans-serif",
+            r#"[{ family: '"Figtree"', status: "loaded" }, { family: '"Figtree"', status: "unloaded" }]"#,
+        );
+        assert!(
+            !loaded_with_extra_weight
+                .iter()
+                .any(|w| w["kind"] == "failedFonts"),
+            "{loaded_with_extra_weight:?}"
+        );
+
+        // 3. Explicit "error" status always warns.
+        let errored = run_fonts(
+            "sans-serif",
+            r#"[{ family: "BrokenFont", status: "error" }]"#,
+        );
+        assert!(
+            errored
+                .iter()
+                .any(|w| w["kind"] == "failedFonts" && w["fonts"] == json!(["BrokenFont"])),
+            "{errored:?}"
+        );
     }
 }
