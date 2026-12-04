@@ -111,7 +111,7 @@ internal fun LimitsHostFilterBar(
             Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
-                .padding(bottom = SikemuxSpace.s3),
+                .padding(bottom = SikemuxSpace.s2),
     ) {
         LimitsFilterChip(
             label = "All",
@@ -251,12 +251,13 @@ internal fun LimitTickRuler(
     fraction: Float,
     signal: LimitSignal,
     modifier: Modifier = Modifier,
+    height: Dp = 14.dp,
 ) {
     val palette = SikemuxTheme.palette
     val litColor = tickSignalColor(signal, palette)
     val unlitColor = palette.ink.copy(alpha = 0.11f)
 
-    Canvas(modifier = modifier.height(14.dp)) {
+    Canvas(modifier = modifier.height(height)) {
         val stepPx = 4.dp.toPx()
         val strokePx = 1.5.dp.toPx()
         val count = max(1, ((size.width - strokePx) / stepPx).toInt() + 1)

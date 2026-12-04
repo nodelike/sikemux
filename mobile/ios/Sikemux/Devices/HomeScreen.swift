@@ -248,7 +248,7 @@ struct HomeScreen: View {
                         manageHost = nil
                     })
             }
-            .sheet(shown: $limitsShown, tall: true, scrolls: false) {
+            .sheet(shown: $limitsShown, tall: false, scrolls: false) {
                 LimitsSheet(
                     devices: devices, initialCoreFilter: activeCore,
                     onClose: { limitsShown = false })

@@ -263,7 +263,7 @@ fun accountMarbleSeed(account: AccountUsage): String {
     return account.provider.trim().lowercase(Locale.US).ifEmpty { launcher }
 }
 
-private fun stripHarnessPrefix(
+internal fun stripHarnessPrefix(
     label: String,
     provider: String,
 ): String {
@@ -312,64 +312,7 @@ fun harnessDisplayName(provider: String): String =
 private val HARNESS_PRIORITY =
     listOf("claude", "antigravity", "codex", "grok", "gemini", "cursor", "opencode", "omp", "muse", "pi")
 
-private fun harnessOrder(provider: String): Int {
+internal fun harnessOrder(provider: String): Int {
     val index = HARNESS_PRIORITY.indexOf(provider.lowercase(Locale.US))
     return if (index >= 0) index else HARNESS_PRIORITY.size
-}
-
-fun groupLimitsForDisplay(
-    byHost: Map<String, List<AccountUsage>>,
-    devices: List<PairedDevice>,
-    hostFilter: String?,
-): List<HarnessUsageGroup> {
-    val devicesByCore = devices.associateBy { it.core }
-    val selectedEntries =
-        if (hostFilter != null) {
-            listOf(hostFilter to byHost[hostFilter].orEmpty())
-        } else {
-            byHost.entries.map { it.key to it.value }
-        }
-
-    val deduped = LinkedHashMap<String, HostAccountUsage>()
-    selectedEntries.forEach { (core, accounts) ->
-        val device = devicesByCore[core]
-        val hostName = device?.name?.takeIf(String::isNotBlank) ?: core.take(8)
-        val canReset = device?.access == DeviceAccess.FULL
-        accounts.forEach { account ->
-            val key =
-                if (hostFilter != null) {
-                    "$core|${account.provider.lowercase(Locale.US)}|${account.launcher}|${account.label}"
-                } else {
-                    "${account.provider.lowercase(Locale.US)}|${account.launcher}|${account.label}"
-                }
-            val candidate = HostAccountUsage(core, hostName, canReset, account)
-            val existing = deduped[key]
-            val candidateRead = account.readAt ?: -1L
-            val existingRead = existing?.account?.readAt ?: -1L
-            val preferCandidate =
-                existing == null ||
-                    candidateRead > existingRead ||
-                    (candidateRead == existingRead && canReset && !existing.canReset)
-            if (preferCandidate) {
-                deduped[key] = candidate
-            }
-        }
-    }
-
-    return deduped.values
-        .groupBy { it.account.provider.trim().lowercase(Locale.US) }
-        .entries
-        .sortedWith(compareBy<Map.Entry<String, List<HostAccountUsage>>>({ harnessOrder(it.key) }, { it.key }))
-        .map { (provider, items) ->
-            HarnessUsageGroup(
-                provider = provider,
-                displayName = harnessDisplayName(provider),
-                accounts =
-                    items.sortedWith(
-                        compareByDescending<HostAccountUsage> { it.account.signedIn }
-                            .thenByDescending { it.account.next == true }
-                            .thenBy { stripHarnessPrefix(it.account.label, provider).lowercase(Locale.US) },
-                    ),
-            )
-        }
 }

@@ -6,6 +6,8 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,6 +18,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -31,19 +34,27 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.nodelike.sikemux.core.LimitsState
 import com.nodelike.sikemux.core.LimitsStore
+import com.nodelike.sikemux.core.flattenLimitsForDisplay
 import com.nodelike.sikemux.core.formatAgeShort
 import com.nodelike.sikemux.core.groupLimitsForDisplay
+import com.nodelike.sikemux.core.orderedWindows
+import com.nodelike.sikemux.core.railLimitWindows
+import com.nodelike.sikemux.core.totalResetsLeft
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.IconActionButton
 import com.nodelike.sikemux.design.InsetCard
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxChip
+import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSheet
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
@@ -68,6 +79,7 @@ internal fun LimitsSheet(
     var hostFilter by remember(initialCoreFilter, hosts.size) {
         mutableStateOf(if (hosts.size > 1) initialCoreFilter else hosts.firstOrNull()?.core)
     }
+    var expandedKey by remember { mutableStateOf<String?>(null) }
     var armedResetKey by remember { mutableStateOf<String?>(null) }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
@@ -88,6 +100,17 @@ internal fun LimitsSheet(
         remember(state.byHost, devices, effectiveFilter) {
             groupLimitsForDisplay(state.byHost, devices, effectiveFilter)
         }
+    val entries = remember(groups) { flattenLimitsForDisplay(groups) }
+    val windowsByKey =
+        remember(entries, nowMs) {
+            entries.associate { it.key to orderedWindows(it.item.account, nowMs) }
+        }
+    val railByKey =
+        remember(windowsByKey) {
+            windowsByKey.mapValues { railLimitWindows(it.value) }
+        }
+    val twoRulers = remember(railByKey) { railByKey.values.any { it.size > 1 } }
+    val resetsLeft = remember(entries) { totalResetsLeft(entries) }
     val hasOnlineTarget =
         remember(hosts, effectiveFilter) {
             hosts.any { host ->
@@ -102,8 +125,9 @@ internal fun LimitsSheet(
     SikemuxSheet(
         onDismissRequest = onDismiss,
         header = {
-            LimitsSheetHeader(
+            LimitsCompactHeader(
                 subtitle = subtitle,
+                resetsLeft = resetsLeft,
                 refreshing = state.refreshing,
                 canRefresh = hasOnlineTarget && !state.refreshing,
                 onRefresh = {
@@ -117,6 +141,7 @@ internal fun LimitsSheet(
                     hosts = hosts,
                     selectedCore = hostFilter,
                     onSelect = { next ->
+                        expandedKey = null
                         armedResetKey = null
                         hostFilter = next
                     },
@@ -137,11 +162,11 @@ internal fun LimitsSheet(
                     text = problem,
                     style = SikemuxTheme.typography.meta,
                     color = SikemuxTheme.palette.danger,
-                    modifier = Modifier.padding(bottom = SikemuxSpace.s3),
+                    modifier = Modifier.padding(bottom = SikemuxSpace.s2),
                 )
             }
 
-            if (groups.isEmpty()) {
+            if (entries.isEmpty()) {
                 LimitsEmptyState(
                     refreshing = state.refreshing,
                     hasOnlineTarget = hasOnlineTarget,
@@ -151,20 +176,30 @@ internal fun LimitsSheet(
                     },
                 )
             } else {
-                groups.forEachIndexed { groupIndex, group ->
-                    HarnessUsageBlock(
-                        group = group,
-                        first = groupIndex == 0,
-                        state = state,
-                        nowMs = nowMs,
-                        armedResetKey = armedResetKey,
-                        onArmReset = { armedResetKey = it },
-                        onConfirmReset = { item, kind ->
-                            scope.launch {
-                                store.useReset(item.core, item.account.launcher, kind.id)
-                            }
-                        },
-                    )
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    entries.forEach { entry ->
+                        val isExpanded = expandedKey == entry.key
+                        LimitsAccountItem(
+                            entry = entry,
+                            windows = windowsByKey[entry.key].orEmpty(),
+                            railWindows = railByKey[entry.key].orEmpty(),
+                            twoRulers = twoRulers,
+                            expanded = isExpanded,
+                            state = state,
+                            nowMs = nowMs,
+                            armedResetKey = armedResetKey,
+                            onToggleExpand = {
+                                armedResetKey = null
+                                expandedKey = if (isExpanded) null else entry.key
+                            },
+                            onArmReset = { armedResetKey = it },
+                            onConfirmReset = { item, kind ->
+                                scope.launch {
+                                    store.useReset(item.core, item.account.launcher, kind.id)
+                                }
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -172,8 +207,9 @@ internal fun LimitsSheet(
 }
 
 @Composable
-private fun LimitsSheetHeader(
+private fun LimitsCompactHeader(
     subtitle: String,
+    resetsLeft: Long,
     refreshing: Boolean,
     canRefresh: Boolean,
     onRefresh: () -> Unit,
@@ -181,6 +217,7 @@ private fun LimitsSheetHeader(
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
     val reduced = SikemuxTheme.reducedMotion
+    val pxHeight = with(LocalDensity.current) { 1f.toDp() }
     val rotation =
         if (refreshing && !reduced) {
             val transition = rememberInfiniteTransition(label = "limitsRefresh")
@@ -199,35 +236,57 @@ private fun LimitsSheetHeader(
         }
 
     Row(
+        horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
         verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.fillMaxWidth().padding(bottom = SikemuxSpace.s3),
+        modifier = Modifier.fillMaxWidth().padding(bottom = SikemuxSpace.s2),
     ) {
-        Column(
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-            modifier = Modifier.weight(1f),
-        ) {
-            Text(
-                text = "Usage & Limits",
-                style = typography.title,
-                color = palette.ink,
-                maxLines = 1,
-            )
-            Text(
-                text = subtitle,
-                style = typography.meta,
-                color = palette.tertiary,
-                maxLines = 1,
-            )
+        Text(
+            text = "LIMITS",
+            style = typography.ui(10.5f, FontWeight.SemiBold).copy(letterSpacing = 0.85.sp),
+            color = palette.inkDim,
+            maxLines = 1,
+        )
+        Box(
+            modifier =
+                Modifier
+                    .weight(1f)
+                    .height(pxHeight)
+                    .background(palette.border),
+        )
+        if (resetsLeft > 0L) {
+            val resetsLabel = if (resetsLeft == 1L) "1 reset" else "$resetsLeft resets"
+            val badgeShape = RoundedCornerShape(SikemuxRadius.inlinePill)
+            Box(
+                modifier =
+                    Modifier
+                        .clip(badgeShape)
+                        .border(1.dp, palette.border, badgeShape)
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+            ) {
+                Text(
+                    text = resetsLabel,
+                    style = typography.ui(11f, FontWeight.Medium).copy(fontFeatureSettings = "tnum"),
+                    color = palette.secondary,
+                    maxLines = 1,
+                )
+            }
         }
+        Text(
+            text = subtitle,
+            style = typography.ui(11.5f),
+            color = palette.tertiary,
+            maxLines = 1,
+        )
         IconActionButton(
             onClick = onRefresh,
             contentDescription = "Refresh usage limits",
             enabled = canRefresh,
             tint = if (refreshing) palette.secondary else palette.tertiary,
+            modifier = Modifier.size(34.dp),
         ) {
             BrandMark(
                 vector = PhoneIcons.Refresh,
-                size = 18.dp,
+                size = 16.dp,
                 tint = if (refreshing) palette.secondary else palette.tertiary,
                 modifier = Modifier.graphicsLayer { rotationZ = rotation },
             )
