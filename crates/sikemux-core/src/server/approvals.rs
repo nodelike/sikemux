@@ -15,7 +15,11 @@ use crate::cli::protocol::HarnessRequest;
 use super::plugins::{self, Gated};
 use super::questions;
 use super::Core;
+use crate::server::changed::{ChangedCore, What};
+use crate::server::repo_state::RepoParts;
 use sikemux_plugin_api::vault::{as_caller, Caller};
+use sikemux_repo::server::attention::{OutboundCandidate, OutboundSendRecord};
+use sikemux_view::attention::{OutboundHold, OutboundScope};
 use sikemux_view::questions::QuestionChoice;
 
 /// A development build keeps entries of its own, so it never reads or deletes the
@@ -61,12 +65,28 @@ pub(crate) struct Held {
     caller: Caller,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BudgetRecord {
+    pub(crate) hold_id: String,
+    pub(crate) plugin: String,
+    pub(crate) tool: String,
+    pub(crate) scope: OutboundScope,
+    pub(crate) target: String,
+    pub(crate) agent_id: String,
+    pub(crate) project: String,
+}
+
 /// A call waiting on the person, kept with its question; what it holds is kept apart.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Approval {
     plugin: String,
     method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    budget: Option<BudgetRecord>,
     /// What each of the question's choices does, in their order.
     does: Vec<Does>,
     #[serde(skip)]
@@ -77,6 +97,16 @@ impl Approval {
     /// The choice that runs the call, by its place among the question's choices.
     pub(crate) fn approving(&self) -> Option<usize> {
         (self.does.iter()).position(|does| matches!(does, Does::Approve))
+    }
+
+    pub(crate) fn is_budget_hold(&self) -> bool {
+        self.budget.is_some()
+    }
+
+    pub(crate) fn action_summary(&self) -> Option<String> {
+        self.agent_tool
+            .clone()
+            .or_else(|| Some(format!("{}.{}", self.plugin, self.method)))
     }
 }
 
@@ -193,6 +223,7 @@ pub(crate) async fn propose(
     gated: Gated,
     arguments: Value,
     caller: Caller,
+    budget_note: Option<(&OutboundCandidate, String, u32, u32)>,
 ) -> Result<Value, String> {
     let agent_id = request
         .agent_id
@@ -222,9 +253,43 @@ pub(crate) async fn propose(
             recommended: false,
         })
         .collect();
+    let (text, budget) = match budget_note {
+        Some((candidate, reason, count, limit)) => {
+            let hold_id = uuid::Uuid::new_v4().simple().to_string();
+            core.attention().record_hold(OutboundHold {
+                id: hold_id.clone(),
+                plugin: candidate.plugin.clone(),
+                tool: candidate.tool.clone(),
+                scope: candidate.scope,
+                target: candidate.display_target.clone(),
+                reason: reason.clone(),
+                agent_id: agent_id.clone(),
+                project: request.project.clone(),
+                at: sikemux_process::clock::epoch_ms(),
+                count_in_window: count,
+                limit,
+            });
+            core.changed(What::View);
+            (
+                format!("{}\n\nOutbound budget hold: {reason}", proposal.text),
+                Some(BudgetRecord {
+                    hold_id,
+                    plugin: candidate.plugin.clone(),
+                    tool: candidate.tool.clone(),
+                    scope: candidate.scope,
+                    target: candidate.target.clone(),
+                    agent_id: agent_id.clone(),
+                    project: request.project.clone(),
+                }),
+            )
+        }
+        None => (proposal.text, None),
+    };
     let approval = Approval {
         plugin: gated.plugin,
         method: gated.method,
+        agent_tool: None,
+        budget,
         does,
         held: Some(Arc::new(Held { arguments, caller })),
     };
@@ -233,12 +298,97 @@ pub(crate) async fn propose(
         &agent_id,
         &request.project,
         proposal.header,
-        proposal.text,
+        text,
         choices,
         approval,
     )?;
     Ok(json!(
         "Sent to the person to approve. Stop here and end your turn without guessing: what they decide comes to you as a message."
+    ))
+}
+
+pub(crate) struct BudgetHoldInfo {
+    pub(crate) reason: String,
+    pub(crate) count: u32,
+    pub(crate) limit: u32,
+}
+
+/// Holds an outbound tool call that exceeded OutboundBudget and raises an immediate breakthrough ask.
+pub(crate) fn propose_budget_hold(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+    candidate: &OutboundCandidate,
+    arguments: Value,
+    caller: Caller,
+    info: BudgetHoldInfo,
+) -> Result<Value, String> {
+    let BudgetHoldInfo {
+        reason,
+        count,
+        limit,
+    } = info;
+    let agent_id = request
+        .agent_id
+        .clone()
+        .ok_or("this tool needs the calling agent's id")?;
+    let hold_id = uuid::Uuid::new_v4().simple().to_string();
+    core.attention().record_hold(OutboundHold {
+        id: hold_id.clone(),
+        plugin: candidate.plugin.clone(),
+        tool: candidate.tool.clone(),
+        scope: candidate.scope,
+        target: candidate.display_target.clone(),
+        reason: reason.clone(),
+        agent_id: agent_id.clone(),
+        project: request.project.clone(),
+        at: sikemux_process::clock::epoch_ms(),
+        count_in_window: count,
+        limit,
+    });
+    let header = format!("Outbound budget: {}", candidate.display_target);
+    let text = format!("{reason}.\n\nPending action: {}", candidate.summary);
+    let choices = vec![
+        QuestionChoice {
+            label: "Allow once".into(),
+            detail: Some("Run this outbound send anyway".into()),
+            picture: None,
+            recommended: false,
+        },
+        QuestionChoice {
+            label: "Refuse".into(),
+            detail: Some("Hold and do not send".into()),
+            picture: None,
+            recommended: true,
+        },
+    ];
+    let approval = Approval {
+        plugin: candidate.plugin.clone(),
+        method: candidate.tool.clone(),
+        agent_tool: Some(candidate.tool.clone()),
+        budget: Some(BudgetRecord {
+            hold_id,
+            plugin: candidate.plugin.clone(),
+            tool: candidate.tool.clone(),
+            scope: candidate.scope,
+            target: candidate.target.clone(),
+            agent_id: agent_id.clone(),
+            project: request.project.clone(),
+        }),
+        does: vec![Does::Approve, Does::Decline],
+        held: Some(Arc::new(Held { arguments, caller })),
+    };
+    questions::put_to_person(
+        core,
+        &agent_id,
+        &request.project,
+        header,
+        text,
+        choices,
+        approval,
+    )?;
+    core.changed(What::View);
+    Ok(json!(
+        "Held by OutboundBudget and sent to the person to approve. Stop here and end your turn without retrying: their decision comes to you as a message."
     ))
 }
 
@@ -249,7 +399,17 @@ pub(crate) async fn settle(
     approval: &Approval,
     choice: Option<usize>,
 ) -> Result<String, String> {
-    let Approval { plugin, method, .. } = approval;
+    let Approval {
+        plugin,
+        method,
+        agent_tool,
+        budget,
+        ..
+    } = approval;
+    if let Some(record) = budget {
+        core.attention().clear_hold(&record.hold_id);
+        core.changed(What::View);
+    }
     let held = || {
         approval
             .held
@@ -259,14 +419,37 @@ pub(crate) async fn settle(
     match choice.and_then(|choice| approval.does.get(choice)) {
         Some(Does::Approve) => {
             let held = held()?;
-            let done = as_caller(
-                held.caller.clone(),
-                plugins::call(core, plugin, method, held.arguments.clone()),
-            )
-            .await
-            .map_err(|failure| failure.message)?;
-            plugins::tell_agents_if_theirs(core, plugin);
-            plugins::wrote(core, plugin, method, &Value::Null);
+            let done = match agent_tool {
+                Some(tool_name) => {
+                    as_caller(
+                        held.caller.clone(),
+                        plugins::run_agent_tool(core, tool_name, held.arguments.clone()),
+                    )
+                    .await?
+                }
+                None => {
+                    let done = as_caller(
+                        held.caller.clone(),
+                        plugins::call(core, plugin, method, held.arguments.clone()),
+                    )
+                    .await
+                    .map_err(|failure| failure.message)?;
+                    plugins::tell_agents_if_theirs(core, plugin);
+                    plugins::wrote(core, plugin, method, &Value::Null);
+                    done
+                }
+            };
+            if let Some(record) = budget {
+                core.attention().record_send(OutboundSendRecord {
+                    at: sikemux_process::clock::epoch_ms(),
+                    plugin: record.plugin.clone(),
+                    tool: record.tool.clone(),
+                    scope: record.scope,
+                    target: record.target.clone(),
+                    agent_id: record.agent_id.clone(),
+                    project: record.project.clone(),
+                });
+            }
             Ok(match done {
                 Value::String(said) => format!("The person approved it. {said}"),
                 _ => "The person approved it, and it is done.".to_owned(),

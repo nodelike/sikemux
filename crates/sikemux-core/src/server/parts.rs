@@ -274,7 +274,7 @@ impl Parts for Core {
 
 /// Walking every part of the core.
 pub(crate) trait PartCore {
-    fn parts(&self) -> [&dyn Part; 45];
+    fn parts(&self) -> [&dyn Part; 46];
 
     /// Every feature's tasks, to end when the core stops.
     fn start_parts(self: &Arc<Self>) -> Vec<JoinHandle<()>>;
@@ -286,11 +286,12 @@ pub(crate) trait PartCore {
 }
 
 impl PartCore for Core {
-    fn parts(&self) -> [&dyn Part; 45] {
+    fn parts(&self) -> [&dyn Part; 46] {
         [
             self.harness(),
             self.outside(),
             self.person_calls(),
+            self.attention(),
             self.layouts(),
             self.boards(),
             self.memory(),

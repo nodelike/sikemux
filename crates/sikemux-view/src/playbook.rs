@@ -22,6 +22,25 @@ pub struct Playbook {
     /// Signed Kernel Spec ledger digest (`spec:<head>:<prefix>`) covering rules and decisions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub graduation_candidates: Vec<GraduationCandidate>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraduationCandidate {
+    pub id: String,
+    pub project: String,
+    pub kind: crate::calls::CallKind,
+    pub pattern: String,
+    pub proposed_rule: String,
+    pub sample_question: String,
+    pub picked_label: String,
+    pub matches: u32,
+    pub total: u32,
+    pub match_pct: u8,
+    pub overrules: u32,
+    pub last_at: u64,
 }
 
 /// A rule or knowledge Sikemux keeps, as the Playbook lists it.

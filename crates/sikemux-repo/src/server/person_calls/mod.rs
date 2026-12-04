@@ -3,12 +3,10 @@
 //! device view and answers it with `answerCall`, and the answer reaches whatever raised the call.
 
 mod delivery;
-mod legacy;
 mod log;
 mod writer;
 
 pub use delivery::{answer, HOLD_ALLOW, HOLD_REFUSE};
-pub use legacy::{answer_questions, not_mine};
 
 use delivery::{after_restart, call_of};
 use writer::LogWriter;
@@ -22,12 +20,16 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use sha2::{Digest, Sha256};
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
+use sikemux_view::attention::AttentionLane;
 use sikemux_view::calls::{
-    CallAnswer, CallAsker, CallBrief, CallClient, CallEvidence, CallKind, CallOption, CallOutcome,
-    CallPlace, CallResult, CallState, CallWhy, PersonCall, SnoozeCallParams,
+    CallAnswer, CallAsker, CallBrief, CallClient, CallEvidence, CallKind, CallLink, CallOption,
+    CallOutcome, CallPage, CallPlace, CallResult, CallState, CallWhy, PersonCall, SnoozeCallParams,
 };
+use sikemux_view::playbook::GraduationCandidate;
+use sikemux_view::proof::ProofBadge;
 use sikemux_wire::protocol::ErrorKind;
 
 use self::log::{CallLog, Entry};
@@ -189,6 +191,9 @@ impl Raise {
             answer: None,
             outcome: None,
             proof: None,
+            lane: AttentionLane::Immediate,
+            deck_release_at: None,
+            outbound_hold: false,
         };
         Entry::Raised {
             call: Box::new(call),
@@ -431,7 +436,6 @@ fn closing(book: &Book, entry: &Entry) -> Option<(CallKind, Option<CallClient>, 
 
 fn kind_name(kind: CallKind) -> &'static str {
     match kind {
-        CallKind::Production => "production",
         CallKind::Money => "money",
         CallKind::Taste => "taste",
         CallKind::Access => "access",
@@ -1156,13 +1160,333 @@ pub fn answered_since(core: &Core, project: &str, from: u64, to: u64) -> Vec<boo
         .collect()
 }
 
-/// Every call the device view shows, with its headline, each asker marked when it is a project's
-/// chief.
+/// Records a `CallKind::Look` ask directly into the audit trail as auto-folded into the digest.
+pub struct FoldLook {
+    pub project: String,
+    pub title: Option<String>,
+    pub asker: CallAsker,
+    pub about: Option<CallAsker>,
+    pub page: Option<CallPage>,
+    pub more_pages: Vec<CallPage>,
+    pub link: Option<CallLink>,
+    pub question: String,
+    pub proof: Option<ProofBadge>,
+}
+
+pub fn fold_look(core: &Core, fold: FoldLook) -> String {
+    let now = epoch_ms();
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let call = PersonCall {
+        id: id.clone(),
+        project: fold.project,
+        kind: CallKind::Look,
+        title: fold.title,
+        asker: fold.asker,
+        joined: Vec::new(),
+        about: fold.about,
+        from_person: None,
+        page: fold.page,
+        more_pages: fold.more_pages,
+        shown_in: Vec::new(),
+        link: fold.link,
+        tab: None,
+        question: fold.question,
+        headline: String::new(),
+        context: None,
+        assumption: None,
+        options: Vec::new(),
+        pick: None,
+        against: None,
+        evidence: Vec::new(),
+        opened: Vec::new(),
+        action: None,
+        brief: None,
+        place: None,
+        can_hand_back: false,
+        multi: false,
+        secret: false,
+        raised_at: now,
+        state: CallState::Open,
+        snoozed_until: None,
+        answer: None,
+        outcome: None,
+        proof: fold.proof,
+        lane: AttentionLane::FoldedDigest,
+        deck_release_at: None,
+        outbound_hold: false,
+    };
+    let raised = Entry::Raised {
+        call: Box::new(call),
+        source: Source::Raised,
+        also: Vec::new(),
+        key: None,
+        yes: None,
+    };
+    let came = Entry::Came {
+        id: id.clone(),
+        outcome: CallOutcome {
+            result: CallResult::Heard,
+            healthy: Some(true),
+            roll_back: false,
+            why: None,
+            at: now,
+        },
+    };
+    {
+        let mut book = core.person_calls().book.locked();
+        core.person_calls().write(&mut book, raised);
+        core.person_calls().write(&mut book, came);
+    }
+    core.attention().note_auto_folded(now);
+    core.person_calls().changed(core);
+    id
+}
+
+pub fn taste_answered_today(core: &Core, now_ms: u64) -> u32 {
+    let midnight = super::attention::local_midnight_ms(now_ms);
+    core.person_calls()
+        .book
+        .locked()
+        .iter()
+        .filter(|kept| kept.call.kind == CallKind::Taste)
+        .filter(|kept| {
+            kept.call
+                .answer
+                .as_ref()
+                .is_some_and(|answer| answer.at >= midnight)
+        })
+        .count() as u32
+}
+
+pub fn week_stats(core: &Core, now_ms: u64) -> (u32, u32, u8) {
+    let cutoff = now_ms.saturating_sub(7 * 24 * 60 * 60 * 1000);
+    let mut seen: HashMap<String, (CallKind, bool, bool)> = HashMap::new();
+    let collect_call = |call: &PersonCall, map: &mut HashMap<String, (CallKind, bool, bool)>| {
+        if call.raised_at < cutoff {
+            return;
+        }
+        let answered = call.answer.is_some();
+        let matched = matched_pick(call);
+        map.entry(call.id.clone())
+            .or_insert((call.kind, answered, matched));
+    };
+    for kept in core.person_calls().book.locked().iter() {
+        collect_call(&kept.call, &mut seen);
+    }
+    for calls in core.person_calls().history_cache.locked().values() {
+        for call in calls {
+            collect_call(call, &mut seen);
+        }
+    }
+    let mut interrupts: u32 = 0;
+    let mut taste_answered: u32 = 0;
+    let mut pick_total: u32 = 0;
+    let mut pick_matched: u32 = 0;
+    for (kind, answered, matched) in seen.values() {
+        if *kind != CallKind::Look {
+            interrupts = interrupts.saturating_add(1);
+        }
+        if *answered {
+            if *kind == CallKind::Taste {
+                taste_answered = taste_answered.saturating_add(1);
+            }
+            pick_total = pick_total.saturating_add(1);
+            if *matched {
+                pick_matched = pick_matched.saturating_add(1);
+            }
+        }
+    }
+    let rate = if pick_total > 0 {
+        ((u64::from(pick_matched) * 100) / u64::from(pick_total)).min(100) as u8
+    } else {
+        0
+    };
+    (interrupts, taste_answered, rate)
+}
+
+pub fn folded_looks_since(
+    core: &Core,
+    since: u64,
+    until: Option<u64>,
+    project: Option<&str>,
+) -> Vec<PersonCall> {
+    let mut out: Vec<PersonCall> = core
+        .person_calls()
+        .book
+        .locked()
+        .iter()
+        .filter(|kept| {
+            kept.call.kind == CallKind::Look
+                && kept.call.lane == AttentionLane::FoldedDigest
+                && kept.call.raised_at >= since
+                && until.is_none_or(|end| kept.call.raised_at <= end)
+                && project.is_none_or(|proj| kept.call.project == proj)
+        })
+        .map(|kept| {
+            let mut call = kept.call.clone();
+            call.headline = sikemux_fold::first_words(&call.question);
+            call
+        })
+        .collect();
+    out.sort_by_key(|call| std::cmp::Reverse(call.raised_at));
+    out
+}
+
+fn matched_pick(call: &PersonCall) -> bool {
+    let Some(answer) = call.answer.as_ref() else {
+        return false;
+    };
+    let pick = call
+        .options
+        .iter()
+        .find(|option| Some(&option.id) == call.pick.as_ref());
+    let typed_pick = (answer.words.as_deref().zip(pick))
+        .is_some_and(|(words, pick)| words.trim().eq_ignore_ascii_case(pick.label.trim()));
+    (call.pick.is_some() && answer.option == call.pick) || typed_pick
+}
+
+fn normalize_pattern_key(call: &PersonCall, pick_label: &str) -> (String, String) {
+    let source = call
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&call.question);
+    let words: Vec<String> = source
+        .split_whitespace()
+        .map(|word| {
+            let trimmed = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
+            if trimmed.chars().all(|c| c.is_ascii_digit()) && !trimmed.is_empty() {
+                "#".to_owned()
+            } else {
+                trimmed.to_ascii_lowercase()
+            }
+        })
+        .filter(|word| !word.is_empty())
+        .take(12)
+        .collect();
+    let norm = format!(
+        "{:?}|{}|{}",
+        call.kind,
+        words.join(" "),
+        pick_label.trim().to_ascii_lowercase()
+    );
+    let display = source
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_end_matches(['?', '.', '!'])
+        .to_owned();
+    (norm, display)
+}
+
+/// Surfaces repeated high-agreement first-pick patterns ready for 1-tap graduation into Playbook rules.
+pub fn graduation_candidates(core: &Core, project: &str) -> Vec<GraduationCandidate> {
+    let policy = core.attention().policy();
+    let min_picks = policy.auto_graduate_min_picks.max(1);
+    let min_pct = policy.auto_graduate_min_match_pct.clamp(50, 100);
+    let calls = history(core, project).unwrap_or_default();
+
+    struct Bucket {
+        kind: CallKind,
+        pattern: String,
+        sample_question: String,
+        picked_label: String,
+        matches: u32,
+        total: u32,
+        last_at: u64,
+    }
+
+    let mut groups: HashMap<String, Bucket> = HashMap::new();
+    for call in calls {
+        if call.kind == CallKind::Look || call.secret {
+            continue;
+        }
+        let Some(answer) = call.answer.as_ref() else {
+            continue;
+        };
+        let Some(pick_option) = call
+            .options
+            .iter()
+            .find(|option| Some(&option.id) == call.pick.as_ref())
+        else {
+            continue;
+        };
+        let (norm, display) = normalize_pattern_key(&call, &pick_option.label);
+        let matched = matched_pick(&call);
+        let entry = groups.entry(norm).or_insert_with(|| Bucket {
+            kind: call.kind,
+            pattern: display,
+            sample_question: call.question.clone(),
+            picked_label: pick_option.label.clone(),
+            matches: 0,
+            total: 0,
+            last_at: answer.at,
+        });
+        entry.total = entry.total.saturating_add(1);
+        if matched {
+            entry.matches = entry.matches.saturating_add(1);
+        }
+        if answer.at > entry.last_at {
+            entry.last_at = answer.at;
+        }
+    }
+
+    let mut candidates: Vec<GraduationCandidate> = groups
+        .into_iter()
+        .filter_map(|(norm, bucket)| {
+            let overrules = bucket.total.saturating_sub(bucket.matches);
+            let match_pct = if bucket.total > 0 {
+                ((u64::from(bucket.matches) * 100) / u64::from(bucket.total)).min(100) as u8
+            } else {
+                0
+            };
+            if bucket.matches < min_picks || match_pct < min_pct || overrules > 0 {
+                return None;
+            }
+            let hash = hex::encode(Sha256::digest(format!("{project}|{norm}").as_bytes()));
+            let prefix: String = hash.chars().take(12).collect();
+            let id = format!("grad-{prefix}");
+            if core.attention().is_graduation_excluded(&id) {
+                return None;
+            }
+            let proposed_rule = format!(
+                "For \"{}\", default to \"{}\" without asking.",
+                bucket.pattern, bucket.picked_label
+            );
+            Some(GraduationCandidate {
+                id,
+                project: project.to_owned(),
+                kind: bucket.kind,
+                pattern: bucket.pattern,
+                proposed_rule,
+                sample_question: bucket.sample_question,
+                picked_label: bucket.picked_label,
+                matches: bucket.matches,
+                total: bucket.total,
+                match_pct,
+                overrules,
+                last_at: bucket.last_at,
+            })
+        })
+        .collect();
+    candidates.sort_by_key(|a| std::cmp::Reverse((a.matches, a.last_at)));
+    candidates
+}
+
+/// Every call the device view shows, with its headline, attention lane, and chief markers.
 pub fn shown(core: &Core) -> Vec<PersonCall> {
     let chiefs = (core.repo_above().chief_all)(core);
+    let now = epoch_ms();
+    let taste_today = taste_answered_today(core, now);
     let mut calls = core.person_calls().shown();
     for call in &mut calls {
         call.headline = sikemux_fold::first_words(&call.question);
+        if call.state == CallState::Open {
+            let (lane, deck_release_at) = core.attention().classify_call(call, taste_today, now);
+            call.lane = lane;
+            call.deck_release_at = deck_release_at;
+        }
         for asker in std::iter::once(&mut call.asker).chain(call.joined.iter_mut()) {
             asker.chief = chiefs.contains(&asker.agent_id);
         }

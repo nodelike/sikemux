@@ -58,10 +58,9 @@ mod store;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use answers::{answer, answer_all, lead_answered, views};
+pub(crate) use answers::{answer, answer_all, answer_from_client, lead_answered, views};
 pub(crate) use escalation::{
-    asks_in, offer_in, open_calls, prune_agents, reply_read, sent_back_unwoken, settle, turn_ended,
-    waits_unwoken,
+    asks_in, offer_in, open_calls, prune_agents, reply_read, settle, turn_ended,
 };
 pub(crate) use relay::{
     answer_relayed, answer_turned_away, closed_elsewhere, relay_arrived, relayed_here,
@@ -540,9 +539,7 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         Some(Value::Bool(on)) => Ok(Some(*on)),
         Some(_) => Err(format!("{key} must be a boolean")),
     };
-    let kind = (params.get("kind"))
-        .and_then(|kind| CallKind::deserialize(kind).ok())
-        .filter(|kind| *kind != CallKind::Production);
+    let kind = (params.get("kind")).and_then(|kind| CallKind::deserialize(kind).ok());
     let secret = flag("secret")?.unwrap_or(false);
     let look = kind == Some(CallKind::Look);
     let blocked = secret || (!look && flag("blocked")?.unwrap_or(true));
@@ -608,6 +605,70 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         pages.extend((about.as_ref()).and_then(|about| last_page_of(core, &about.agent_id)));
     }
     let unknown_pages: Vec<String> = unknown_pages.into_iter().filter_map(Result::err).collect();
+    if look && core.attention().policy().auto_fold_look {
+        let (name, cli) = {
+            let named = core.names().get(&agent_id);
+            let cli = core
+                .chats()
+                .get(&agent_id)
+                .map(|chat| chat.launch.provider.clone())
+                .unwrap_or_else(|| "agent".to_owned());
+            (
+                named
+                    .as_ref()
+                    .map(|n| n.name.clone())
+                    .unwrap_or_else(|| agent_id.clone()),
+                cli,
+            )
+        };
+        let proof_agent = about
+            .as_ref()
+            .map(|a| a.agent_id.as_str())
+            .unwrap_or(&agent_id);
+        let proof =
+            super::board::verifier::badge_for_agent(core, &request.project, proof_agent, None);
+        let page = pages.first().cloned();
+        let more_pages: Vec<CallPage> = pages.iter().skip(1).cloned().collect();
+        let page_ids: Vec<String> = pages.iter().map(|p| p.id.clone()).collect();
+        let id = person_calls::fold_look(
+            core,
+            person_calls::FoldLook {
+                project: request.project.clone(),
+                title: header,
+                asker: CallAsker {
+                    chief: super::chief::all(core).contains(&agent_id),
+                    agent_id: agent_id.clone(),
+                    name,
+                    cli,
+                },
+                about,
+                page,
+                more_pages,
+                link,
+                question: text,
+                proof,
+            },
+        );
+        if !page_ids.is_empty() {
+            let index = core.harness().page_index.clone();
+            let call_id = id.clone();
+            let _ = super::connection::blocking(move || {
+                index.link_calls(&page_ids, &call_id);
+                Ok(())
+            })
+            .await;
+        }
+        return Ok(json!({
+            "questionId": id,
+            "folded": true,
+            "askedOf": "Verified Digest",
+            "note": left_off(
+                "Auto-folded into the Verified Digest stream (full audit trail kept; no Seen click required).".to_owned(),
+                None,
+                &unknown_pages,
+            ),
+        }));
+    }
     let opened = open(
         core,
         &agent_id,

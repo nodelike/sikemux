@@ -434,6 +434,14 @@ pub(super) fn remote_above() -> RemoteAbove {
             calls
         },
         turn_state_set_a_wake: turn_state::set_a_wake,
+        attention_allows_push: |core, call, now| {
+            core.attention()
+                .allows_push(call, person_calls::taste_answered_today(core, now), now)
+        },
+        attention_quiet_now: |core, now| core.attention().is_quiet_at(now),
+        attention_mute_completion_pushes: |core| {
+            core.attention().policy().mute_non_urgent_completion_pushes
+        },
     }
 }
 

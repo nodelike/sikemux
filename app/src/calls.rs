@@ -69,7 +69,6 @@ fn snoozed_in<'a>(calls: &'a [PersonCall], agent: &str) -> Vec<&'a PersonCall> {
 pub(crate) fn kind_mark(kind: CallKind, cx: &App) -> AnyElement {
     let t = Tokens::get(cx);
     let (icon, color) = match kind {
-        CallKind::Production => (Icon::Rocket, t.warn),
         CallKind::Taste => (Icon::Eye, t.text_tertiary),
         CallKind::Access => (Icon::Lock, t.text_tertiary),
         CallKind::Do => (Icon::Hand, t.text_tertiary),
@@ -1328,9 +1327,9 @@ fn card(
         cx,
     );
     let action_open = cards.read(cx).action_open(&call.id);
-    let runs = (call.kind == CallKind::Production)
-        .then_some(call.action.as_ref())
-        .flatten()
+    let runs = call
+        .action
+        .as_ref()
         .map(|action| what_runs(call, action, action_open, cards, &t));
     let ready = !chosen.is_empty() || typed;
     let not_doing_picked = chosen.iter().any(|id| id == DO_NOT_DOING);
@@ -2814,7 +2813,7 @@ mod tests {
         let gate: PersonCall = serde_json::from_value(serde_json::json!({
             "id": "gate",
             "project": "/sikemux",
-            "kind": "production",
+            "kind": "access",
             "asker": { "agentId": "worker", "name": "worker", "cli": "claude" },
             "question": "Change Production with this work?",
             "options": [

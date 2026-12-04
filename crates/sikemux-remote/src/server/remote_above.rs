@@ -89,4 +89,7 @@ pub struct RemoteAbove {
     pub activity_glance: fn(&Core) -> ActivityGlance,
     /// Whether the agent waits on an answer to a question it asked.
     pub waits_on_answer: fn(&Core, &str) -> bool,
+    pub attention_allows_push: fn(&Core, &PersonCall, u64) -> bool,
+    pub attention_quiet_now: fn(&Core, u64) -> bool,
+    pub attention_mute_completion_pushes: fn(&Core) -> bool,
 }

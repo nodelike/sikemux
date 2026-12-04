@@ -110,7 +110,7 @@ fun CallBody(
                 onOpenAgent = onOpenAgent,
             )
         }
-        call.action?.takeIf { call.kind == CallKind.PRODUCTION && it.isNotBlank() }?.let { action ->
+        call.action?.takeIf { it.isNotBlank() }?.let { action ->
             WhatRuns(action, draft.runsOpen) { onDraft { it.copy(runsOpen = !it.runsOpen) } }
         }
         if (call.secret == true) {

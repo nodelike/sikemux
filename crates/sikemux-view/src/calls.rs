@@ -15,9 +15,6 @@ pub const LOOK_SEEN: &str = "seen";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CallKind {
-    /// A change to a production place. It passes only by its button, on a client that drew it,
-    /// and is never handed back.
-    Production,
     /// Spending money.
     Money,
     /// Taste or product direction.
@@ -356,6 +353,15 @@ pub struct PersonCall {
     pub outcome: Option<CallOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof: Option<crate::proof::ProofBadge>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::attention::AttentionLane::is_immediate"
+    )]
+    pub lane: crate::attention::AttentionLane,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deck_release_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outbound_hold: bool,
 }
 
 impl PersonCall {

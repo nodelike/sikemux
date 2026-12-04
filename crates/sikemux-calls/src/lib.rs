@@ -26,6 +26,7 @@ pub mod agent_sign_in;
 pub mod agent_updates;
 pub mod agent_view;
 pub mod attachments;
+pub mod attention;
 pub mod board;
 pub mod browser_profiles;
 pub mod call;

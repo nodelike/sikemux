@@ -2162,6 +2162,26 @@ pub(crate) fn digest(core: &Core, since: Option<u64>, project: Option<&str>) -> 
                 finished.push(item);
             }
         }
+        for look in super::person_calls::folded_looks_since(core, since, until, project) {
+            let mut item = item(
+                format!("look:{}", look.id),
+                Case::Finished,
+                look.title
+                    .clone()
+                    .filter(|title| !title.trim().is_empty())
+                    .unwrap_or_else(|| "Verified digest".into()),
+                look.raised_at,
+            );
+            item.project = Some(look.project.clone());
+            item.agent_id = Some(look.asker.agent_id.clone());
+            item.name = Some(look.asker.name.clone());
+            item.cli = Some(look.asker.cli.clone());
+            item.detail = Some(clipped_line(&look.question, MAX_LINE_CHARS));
+            item.url = look.link.as_ref().map(|link| link.url.clone());
+            item.proof = look.proof.clone();
+            item.folded_verified = true;
+            verified_folded.push(item);
+        }
     }
     let here = |items: Vec<InboxItem>| -> Vec<InboxItem> {
         match project {

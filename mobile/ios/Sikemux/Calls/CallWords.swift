@@ -261,7 +261,7 @@ enum CallWords {
         if chosen.contains(notDoingId) { return whyNotDoing }
         if call.options.isEmpty || call.kind == .look { return String(localized: "Answer in your own words…") }
         if chosen.isEmpty { return String(localized: "Pick one above, or answer in your own words…") }
-        return call.kind == .production ? String(localized: "Add a note, then tap Go…") : addNote
+        return addNote
     }
     static let whatRuns = String(localized: "What runs")
     static func kept(_ name: String) -> String {

@@ -113,6 +113,7 @@ pub(crate) async fn call(
             caller.name
         ));
     }
+    let _permit = crate::server::teammate_asks::enter_outside(core, &caller.name, tool.writes)?;
     match name {
         "chat_list" => list(core, args).await,
         "chat_read" => read(core, args).await,

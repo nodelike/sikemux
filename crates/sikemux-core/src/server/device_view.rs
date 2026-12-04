@@ -396,6 +396,7 @@ impl DeviceViewCore for Core {
             }),
         );
         let chief_targets = chief_targets(self, &workspace, &chats, &inbox, &recent);
+        let attention = Some(super::attention_calls::snapshot(self, &calls));
         let view = DeviceView {
             workspace,
             sessions,
@@ -418,6 +419,7 @@ impl DeviceViewCore for Core {
             updates: updates::host_view(self),
             chief_targets,
             host_kind: super::host::kind(),
+            attention,
         };
         (view, moving)
     }

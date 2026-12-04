@@ -35,7 +35,6 @@ pub(crate) fn turn_ended(core: &Core, agent_id: &str) {
 pub(crate) fn reply_read(core: &Arc<Core>, agent_id: &str) {
     offers_in_reply(core, agent_id);
     checks_in_reply(core, agent_id);
-    waits_in_reply(core, agent_id);
 }
 
 /// Whether the reply to a repeating check's firing says the agent still waits on it. A firing
@@ -75,72 +74,6 @@ fn offers_in_reply(core: &Arc<Core>, agent_id: &str) {
     let project = (named.map(|named| named.project))
         .unwrap_or_else(|| core.workspaces().project_of(&chat.launch.cwd));
     follow_rule(core, agent_id, &project, offers);
-}
-
-/// A worker whose reply says it waits, with nothing set to wake it, is sent back once to set a
-/// wake or say what is left for its lead. Ending that way again makes its report urgent.
-fn waits_in_reply(core: &Arc<Core>, agent_id: &str) {
-    let caught = unwoken(core, agent_id);
-    let mut state = core.harness().questions.state.locked();
-    let Some(to) = caught else {
-        state.unwoken.remove(agent_id);
-        return;
-    };
-    if state.unwoken.insert(agent_id.to_owned(), true).is_some() {
-        return;
-    }
-    state.unwoken.insert(agent_id.to_owned(), false);
-    drop(state);
-    let lead = (core.names().name(&to)).map_or("your lead".to_owned(), |name| format!("@{name}"));
-    let browser_nudge = super::super::goals::first_live_page(core, agent_id).map(|page| {
-        format!(
-            " You have a live browser tab open ({}, {}); if you are waiting on the person to sign in, solve a CAPTCHA/OTP, or act in that tab, call `ask` with `kind: \"do\"`, a short `title`, and `tabId: \"{}\"` (then end your turn) instead of pausing in chat — that pins your tab and lets them take it over directly.",
-            page.id, page.url, page.id
-        )
-    });
-    let text = format!(
-        "Your turn ended saying you wait, but nothing is set to wake you, so you would sit until someone writes to you. If you are blocked on the person (missing credentials/secrets → vault_request; access, manual step, or choice → ask), call that tool now instead of waiting in prose. If you wait on a process, CI, or agent, set trigger_add for it now (process, agent or ci when it is one, else every with a check that prints once it is ready, and a timeout). A repeating check that already fired is no wait unless the turn it prompted ended saying you still wait, so remove it and set it again. If it is not yours to wait on, say plainly what is left for {lead} and end your turn.{}",
-        browser_nudge.unwrap_or_default()
-    );
-    let (core, agent_id) = (core.clone(), agent_id.to_owned());
-    tokio::spawn(async move {
-        let why = "Sent by Sikemux itself because your turn ended waiting with nothing set to wake you, not by the person.";
-        if let Err(error) = messages::send_back(&core, agent_id, text, why).await {
-            eprintln!("sikemux core: an agent waiting on nothing was not sent back: {error}");
-        }
-    });
-}
-
-/// Whoever hears about a worker whose reply says it waits while nothing is set to wake it: its
-/// lead while open, else the project's chief.
-pub(super) fn unwoken(core: &Core, agent_id: &str) -> Option<String> {
-    core.names().reports_to(agent_id)?;
-    let to = crate::server::roster::hears_of(core, agent_id)
-        .agent()?
-        .to_owned();
-    let chat = core.chats().get(agent_id)?;
-    let reply = chat.feed.last_answer()?;
-    if !waits_in(&reply) || asks_in(&reply) {
-        return None;
-    }
-    let now = core.agent_now(agent_id);
-    let woken = now.in_background()
-        || chat.feed.has_queued()
-        || now.waits_on_something()
-        || now.workers_busy(agent_id)
-        || crate::server::turn_state::set_a_wake(core, agent_id);
-    (!woken).then_some(to)
-}
-
-/// Whether the agent's last turn ended waiting on nothing set to wake it, and Sikemux sent it
-/// back for that, in place of telling its lead.
-pub(crate) fn sent_back_unwoken(core: &Core, agent_id: &str) -> bool {
-    (core.harness().questions.state.locked().unwoken).get(agent_id) == Some(&false)
-}
-
-/// Whether the agent's last turn ended waiting on nothing set to wake it.
-pub(crate) fn waits_unwoken(core: &Core, agent_id: &str) -> bool {
-    (core.harness().questions.state.locked().unwoken).contains_key(agent_id)
 }
 
 /// Whether an agent's reply asks the person anything, in its own words.
@@ -263,7 +196,6 @@ pub(crate) fn prune_agents(core: &Core, active: &HashSet<String>) {
     state
         .followed_rules
         .retain(|agent, _| active.contains(agent));
-    state.unwoken.retain(|agent, _| active.contains(agent));
 }
 
 /// Moves on questions their lead left, drops those of agents that are gone,

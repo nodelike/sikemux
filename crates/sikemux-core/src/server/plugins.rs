@@ -10,6 +10,7 @@ use crate::server::changed::ChangedCore;
 use crate::server::changed::What;
 use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
+use crate::server::repo_state::RepoParts;
 use crate::server::serving::ServeParts;
 use crate::server::workspace_state::WorkspaceParts;
 pub use sikemux_calls::plugins::{Disabled, PluginCall, StreamCall};
@@ -346,11 +347,103 @@ pub(crate) async fn call_agent_tool(
         ));
     }
     let caller = caller_of(core, request);
+    let agent_id = request.agent_id.as_deref().unwrap_or_default();
+    let candidate = super::outbound_budget::classify_tool_call(
+        core,
+        name,
+        &arguments,
+        agent_id,
+        &request.project,
+    );
+    let budget_decision = candidate.as_ref().map(|cand| {
+        core.attention()
+            .check_outbound(cand, sikemux_process::clock::epoch_ms())
+    });
     sikemux_plugin_api::vault::as_caller(caller.clone(), async move {
         if let Some(gated) = plugins.gated(name) {
-            return super::approvals::propose(core, request, gated, arguments, caller).await;
+            let budget_note = match (&candidate, budget_decision) {
+                (
+                    Some(cand),
+                    Some(sikemux_repo::server::attention::OutboundDecision::Hold {
+                        reason,
+                        count,
+                        limit,
+                        ..
+                    }),
+                ) => Some((cand, reason, count, limit)),
+                _ => None,
+            };
+            return super::approvals::propose(core, request, gated, arguments, caller, budget_note)
+                .await;
         }
-        run_agent_tool(core, name, arguments).await
+        if let (Some(cand), Some(decision)) = (&candidate, budget_decision) {
+            match decision {
+                sikemux_repo::server::attention::OutboundDecision::Allow => {}
+                sikemux_repo::server::attention::OutboundDecision::Hold {
+                    reason,
+                    count,
+                    limit,
+                    ..
+                } => {
+                    return super::approvals::propose_budget_hold(
+                        core,
+                        request,
+                        cand,
+                        arguments,
+                        caller,
+                        super::approvals::BudgetHoldInfo {
+                            reason,
+                            count,
+                            limit,
+                        },
+                    );
+                }
+                sikemux_repo::server::attention::OutboundDecision::Bundle {
+                    release_at,
+                    reason,
+                } => {
+                    let bundle = core.attention().queue_bundle(
+                        sikemux_repo::server::attention::StoredBundle {
+                            shown: sikemux_view::attention::BundledOutbound {
+                                id: uuid::Uuid::new_v4().simple().to_string(),
+                                plugin: cand.plugin.clone(),
+                                tool: cand.tool.clone(),
+                                scope: cand.scope,
+                                target: cand.display_target.clone(),
+                                summary: cand.summary.clone(),
+                                agent_id: cand.agent_id.clone(),
+                                project: cand.project.clone(),
+                                at: sikemux_process::clock::epoch_ms(),
+                                release_at,
+                            },
+                            arguments,
+                            caller_agent: caller.agent.clone(),
+                        },
+                    );
+                    core.changed(What::View);
+                    return Ok(json!({
+                        "bundled": true,
+                        "bundleId": bundle.id,
+                        "releaseAt": bundle.release_at,
+                        "note": format!("{reason}. Queued in digest bundle until released."),
+                    }));
+                }
+                sikemux_repo::server::attention::OutboundDecision::Reject {
+                    reason,
+                    retry_after_secs,
+                } => {
+                    return Err(format!(
+                        "{reason}. Retry after {retry_after_secs}s or ask the person to adjust OutboundBudget."
+                    ));
+                }
+            }
+        }
+        let result = run_agent_tool(core, name, arguments).await?;
+        if let Some(cand) = &candidate {
+            super::outbound_budget::record_completed(core, cand);
+            core.changed(What::View);
+        }
+        Ok(result)
     })
     .await
 }
@@ -454,6 +547,17 @@ fn writes(core: &Core, tool: &str) -> bool {
             let kind = tool.row.as_ref().and_then(|row| row.get("kind"));
             !matches!(kind.and_then(Value::as_str), Some("read" | "search"))
         })
+}
+
+pub(crate) fn is_write_tool(core: &Core, tool: &str) -> bool {
+    writes(core, tool)
+}
+
+pub(crate) fn manifest_tool_origin(core: &Core, tool: &str) -> Option<(String, String)> {
+    manifests(core).into_iter().find_map(|manifest| {
+        let found = manifest.tools.iter().find(|each| each.name == tool)?;
+        Some((manifest.id.clone(), found.method.clone()))
+    })
 }
 
 pub(crate) fn is_read_only_tool(core: &Core, tool: &str) -> bool {

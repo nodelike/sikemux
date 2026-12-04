@@ -92,6 +92,42 @@ pub(crate) async fn answer(core: &Arc<Core>, params: AnswerParams) -> Result<(),
     .await
 }
 
+/// Answers open questions from `answerQuestion` / `answerQuestions` RPCs, recording through
+/// `person_calls::answer` whenever a matching call exists so call logs and telemetry stay accurate.
+pub(crate) async fn answer_from_client(
+    core: &Arc<Core>,
+    peer: &crate::server::access::Peer,
+    params: AnswersParams,
+) -> crate::server::CoreResult<()> {
+    let mut fallback = Vec::new();
+    for mut given in params.answers {
+        if let Some(call) = super::person_calls::asked_by(core, &given.id) {
+            given.written_out();
+            let option = given
+                .choice
+                .and_then(|idx| call.options.get(idx))
+                .map(|opt| opt.id.clone());
+            let answer_params = sikemux_view::calls::AnswerCallParams {
+                id: call.id,
+                option: option.clone(),
+                note: option.as_ref().and(given.answer.clone()),
+                words: if option.is_none() { given.answer } else { None },
+                paths: given.paths,
+                ..sikemux_view::calls::AnswerCallParams::default()
+            };
+            super::person_calls::answer(core, peer, answer_params).await?;
+        } else {
+            fallback.push(given);
+        }
+    }
+    if !fallback.is_empty() {
+        answer_all(core, AnswersParams { answers: fallback })
+            .await
+            .map_err(crate::server::CoreError::from)?;
+    }
+    Ok(())
+}
+
 pub(crate) trait AnswerParamsExt: Sized {
     /// Writes the files and context into `answer`: what was typed, the files, then the context,
     /// so the agent reads the same text whichever client answered. The files stay, for a chat to

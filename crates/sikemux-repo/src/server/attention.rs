@@ -1,0 +1,730 @@
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sikemux_process::clock::epoch_ms;
+use sikemux_process::sync::Locked;
+use sikemux_view::attention::{
+    AttentionLane, AttentionPolicy, AttentionSnapshot, AttentionWeekStats, BundledOutbound,
+    InboundFirewallSummary, OutboundBudgetRule, OutboundBudgetSummary, OutboundHold, OutboundScope,
+    OverflowMode,
+};
+use sikemux_view::calls::{CallKind, CallState, PersonCall};
+use sikemux_view::proof::ProofState;
+
+const FILE: &str = "attention-kernel.json";
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+const WEEK_MS: u64 = 7 * DAY_MS;
+const MAX_SENDS_KEPT: usize = 2000;
+const MAX_EVENTS_KEPT: usize = 2000;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutboundSendRecord {
+    pub at: u64,
+    pub plugin: String,
+    pub tool: String,
+    pub scope: OutboundScope,
+    pub target: String,
+    pub agent_id: String,
+    pub project: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredBundle {
+    pub shown: BundledOutbound,
+    pub arguments: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_agent: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct OutboundCandidate {
+    pub plugin: String,
+    pub tool: String,
+    pub scope: OutboundScope,
+    pub target: String,
+    pub display_target: String,
+    pub summary: String,
+    pub agent_id: String,
+    pub project: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum OutboundDecision {
+    Allow,
+    Hold {
+        reason: String,
+        count: u32,
+        limit: u32,
+        retry_after_secs: u64,
+    },
+    Bundle {
+        release_at: u64,
+        reason: String,
+    },
+    Reject {
+        reason: String,
+        retry_after_secs: u64,
+    },
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Stored {
+    #[serde(default)]
+    policy: AttentionPolicy,
+    #[serde(default)]
+    sends: Vec<OutboundSendRecord>,
+    #[serde(default)]
+    holds: Vec<OutboundHold>,
+    #[serde(default)]
+    bundled: Vec<StoredBundle>,
+    #[serde(default)]
+    held_events: Vec<u64>,
+    #[serde(default)]
+    folded_events: Vec<u64>,
+    #[serde(default)]
+    flushed_through: u64,
+    #[serde(default)]
+    dismissed_graduations: BTreeSet<String>,
+    #[serde(default)]
+    graduated_ids: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct LiveCounters {
+    outside_throttled: Vec<u64>,
+    pings_suppressed: Vec<u64>,
+}
+
+pub struct AttentionKernel {
+    path: Option<PathBuf>,
+    state: Mutex<Stored>,
+    counters: Mutex<LiveCounters>,
+}
+
+impl AttentionKernel {
+    pub fn new(data_dir: Option<&Path>) -> Self {
+        let path = data_dir.map(|dir| dir.join(FILE));
+        let mut stored: Stored = path
+            .as_deref()
+            .and_then(|path| {
+                sikemux_process::files::read_or_set_aside(path, |bytes| {
+                    serde_json::from_slice(bytes)
+                })
+            })
+            .unwrap_or_default();
+        if stored.policy.outbound_rules.is_empty() {
+            stored.policy.outbound_rules = sikemux_view::attention::default_outbound_rules();
+        }
+        Self {
+            path,
+            state: Mutex::new(stored),
+            counters: Mutex::default(),
+        }
+    }
+
+    fn save(&self, stored: &Stored) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        if let Ok(bytes) = serde_json::to_vec_pretty(stored) {
+            if let Err(error) = sikemux_process::files::write_atomic(path, &bytes, true) {
+                eprintln!("sikemux core: could not save attention kernel: {error}");
+            }
+        }
+    }
+
+    fn prune(stored: &mut Stored, now: u64) {
+        let cutoff = now.saturating_sub(WEEK_MS);
+        stored.sends.retain(|send| send.at >= cutoff);
+        if stored.sends.len() > MAX_SENDS_KEPT {
+            let extra = stored.sends.len() - MAX_SENDS_KEPT;
+            stored.sends.drain(..extra);
+        }
+        stored.held_events.retain(|&at| at >= cutoff);
+        if stored.held_events.len() > MAX_EVENTS_KEPT {
+            let extra = stored.held_events.len() - MAX_EVENTS_KEPT;
+            stored.held_events.drain(..extra);
+        }
+        stored.folded_events.retain(|&at| at >= cutoff);
+        if stored.folded_events.len() > MAX_EVENTS_KEPT {
+            let extra = stored.folded_events.len() - MAX_EVENTS_KEPT;
+            stored.folded_events.drain(..extra);
+        }
+    }
+
+    pub fn policy(&self) -> AttentionPolicy {
+        self.state.locked().policy.clone()
+    }
+
+    pub fn set_policy(&self, mut policy: AttentionPolicy) -> AttentionPolicy {
+        policy.quiet_hours_start_min %= 1440;
+        policy.quiet_hours_end_min %= 1440;
+        for window in &mut policy.deck_windows_min {
+            *window %= 1440;
+        }
+        policy.deck_windows_min.sort_unstable();
+        policy.deck_windows_min.dedup();
+        if policy.daily_taste_cap == 0 {
+            policy.daily_taste_cap = 1;
+        }
+        policy.auto_graduate_min_match_pct = policy.auto_graduate_min_match_pct.clamp(50, 100);
+        if policy.auto_graduate_min_picks == 0 {
+            policy.auto_graduate_min_picks = 1;
+        }
+        if policy.outside_max_concurrent == 0 {
+            policy.outside_max_concurrent = 1;
+        }
+        let mut stored = self.state.locked();
+        stored.policy = policy.clone();
+        self.save(&stored);
+        policy
+    }
+
+    pub fn is_quiet_at(&self, now_ms: u64) -> bool {
+        is_quiet(&self.state.locked().policy, now_ms)
+    }
+
+    pub fn flushed_through(&self) -> u64 {
+        self.state.locked().flushed_through
+    }
+
+    pub fn flush_deck_through(&self, now_ms: u64) {
+        let mut stored = self.state.locked();
+        if now_ms > stored.flushed_through {
+            stored.flushed_through = now_ms;
+            self.save(&stored);
+        }
+    }
+
+    pub fn note_auto_folded(&self, now_ms: u64) {
+        let mut stored = self.state.locked();
+        stored.folded_events.push(now_ms);
+        Self::prune(&mut stored, now_ms);
+        self.save(&stored);
+    }
+
+    pub fn check_outbound(&self, candidate: &OutboundCandidate, now_ms: u64) -> OutboundDecision {
+        let stored = self.state.locked();
+        let Some(rule) = matching_rule(&stored.policy.outbound_rules, candidate) else {
+            return OutboundDecision::Allow;
+        };
+
+        if let Some(cooldown_secs) = rule.release_cooldown_secs.filter(|&secs| secs > 0) {
+            let cooldown_ms = cooldown_secs.saturating_mul(1000);
+            let latest = stored
+                .sends
+                .iter()
+                .filter(|send| {
+                    send.scope == candidate.scope
+                        && send.target == candidate.target
+                        && now_ms.saturating_sub(send.at) < cooldown_ms
+                })
+                .map(|send| send.at)
+                .max();
+            if let Some(last_at) = latest {
+                let remaining_secs = last_at
+                    .saturating_add(cooldown_ms)
+                    .saturating_sub(now_ms)
+                    .div_ceil(1000)
+                    .max(1);
+                let reason = format!(
+                    "Release cooldown active for {} ({} left)",
+                    candidate.display_target,
+                    format_duration(remaining_secs)
+                );
+                return match rule.overflow {
+                    OverflowMode::RejectWithBackoff => OutboundDecision::Reject {
+                        reason,
+                        retry_after_secs: remaining_secs,
+                    },
+                    OverflowMode::BundleIntoDigest => OutboundDecision::Bundle {
+                        release_at: last_at.saturating_add(cooldown_ms),
+                        reason,
+                    },
+                    OverflowMode::HoldForPersonCall | OverflowMode::Unknown => {
+                        OutboundDecision::Hold {
+                            reason,
+                            count: 1,
+                            limit: rule.max_sends,
+                            retry_after_secs: remaining_secs,
+                        }
+                    }
+                };
+            }
+        }
+
+        let window_ms = rule.window_secs.saturating_mul(1000);
+        let cutoff = now_ms.saturating_sub(window_ms);
+        let mut oldest_in_window: Option<u64> = None;
+        let mut latest_in_window: Option<u64> = None;
+        let mut count: u32 = 0;
+        for send in &stored.sends {
+            if send.scope == candidate.scope && send.target == candidate.target && send.at >= cutoff
+            {
+                count = count.saturating_add(1);
+                oldest_in_window = Some(oldest_in_window.map_or(send.at, |cur| cur.min(send.at)));
+                latest_in_window = Some(latest_in_window.map_or(send.at, |cur| cur.max(send.at)));
+            }
+        }
+
+        if count < rule.max_sends {
+            if rule.overflow == OverflowMode::BundleIntoDigest {
+                if let (Some(bundle_secs), Some(last_at)) =
+                    (rule.bundle_window_secs.filter(|&s| s > 0), latest_in_window)
+                {
+                    let release_at = last_at.saturating_add(bundle_secs.saturating_mul(1000));
+                    if release_at > now_ms {
+                        return OutboundDecision::Bundle {
+                            release_at,
+                            reason: format!(
+                                "Bundled into {} digest window for {}",
+                                format_duration(bundle_secs),
+                                candidate.display_target
+                            ),
+                        };
+                    }
+                }
+            }
+            return OutboundDecision::Allow;
+        }
+
+        let retry_after_secs = oldest_in_window
+            .map(|oldest| {
+                oldest
+                    .saturating_add(window_ms)
+                    .saturating_sub(now_ms)
+                    .div_ceil(1000)
+                    .max(1)
+            })
+            .unwrap_or(rule.window_secs.max(60));
+        let reason = format!(
+            "Outbound cap reached for {} ({}/{} in {})",
+            candidate.display_target,
+            count,
+            rule.max_sends,
+            format_duration(rule.window_secs)
+        );
+        match rule.overflow {
+            OverflowMode::RejectWithBackoff => OutboundDecision::Reject {
+                reason,
+                retry_after_secs,
+            },
+            OverflowMode::BundleIntoDigest => {
+                let bundle_ms = rule
+                    .bundle_window_secs
+                    .unwrap_or(30 * 60)
+                    .saturating_mul(1000);
+                OutboundDecision::Bundle {
+                    release_at: now_ms.saturating_add(bundle_ms),
+                    reason,
+                }
+            }
+            OverflowMode::HoldForPersonCall | OverflowMode::Unknown => OutboundDecision::Hold {
+                reason,
+                count,
+                limit: rule.max_sends,
+                retry_after_secs,
+            },
+        }
+    }
+
+    pub fn record_send(&self, record: OutboundSendRecord) {
+        let mut stored = self.state.locked();
+        let now = record.at;
+        stored.sends.push(record);
+        Self::prune(&mut stored, now);
+        self.save(&stored);
+    }
+
+    pub fn record_hold(&self, hold: OutboundHold) {
+        let mut stored = self.state.locked();
+        let now = hold.at;
+        stored.holds.retain(|existing| existing.id != hold.id);
+        stored.holds.push(hold);
+        stored.held_events.push(now);
+        Self::prune(&mut stored, now);
+        self.save(&stored);
+    }
+
+    pub fn clear_hold(&self, id: &str) {
+        let mut stored = self.state.locked();
+        let before = stored.holds.len();
+        stored.holds.retain(|hold| hold.id != id);
+        if stored.holds.len() != before {
+            self.save(&stored);
+        }
+    }
+
+    pub fn is_hold(&self, id: &str) -> bool {
+        self.state.locked().holds.iter().any(|hold| hold.id == id)
+    }
+
+    pub fn queue_bundle(&self, bundle: StoredBundle) -> BundledOutbound {
+        let mut stored = self.state.locked();
+        let shown = bundle.shown.clone();
+        stored.bundled.push(bundle);
+        self.save(&stored);
+        shown
+    }
+
+    pub fn take_bundle(&self, id: &str) -> Option<StoredBundle> {
+        let mut stored = self.state.locked();
+        let pos = stored.bundled.iter().position(|item| item.shown.id == id)?;
+        let bundle = stored.bundled.remove(pos);
+        self.save(&stored);
+        Some(bundle)
+    }
+
+    pub fn outbound_summary(&self, now_ms: u64) -> OutboundBudgetSummary {
+        let stored = self.state.locked();
+        let day_ago = now_ms.saturating_sub(DAY_MS);
+        let sends_24h = stored
+            .sends
+            .iter()
+            .filter(|send| send.at >= day_ago)
+            .count() as u32;
+        OutboundBudgetSummary {
+            rules: stored.policy.outbound_rules.clone(),
+            sends_24h,
+            held_count: stored.holds.len() as u32,
+            bundled_count: stored.bundled.len() as u32,
+            held: stored.holds.clone(),
+            bundled: stored.bundled.iter().map(|b| b.shown.clone()).collect(),
+        }
+    }
+
+    pub fn is_graduation_excluded(&self, id: &str) -> bool {
+        let stored = self.state.locked();
+        stored.dismissed_graduations.contains(id) || stored.graduated_ids.contains(id)
+    }
+
+    pub fn mark_graduated(&self, id: &str) {
+        let mut stored = self.state.locked();
+        if stored.graduated_ids.insert(id.to_owned()) {
+            self.save(&stored);
+        }
+    }
+
+    pub fn dismiss_graduation(&self, id: &str) {
+        let mut stored = self.state.locked();
+        if stored.dismissed_graduations.insert(id.to_owned()) {
+            self.save(&stored);
+        }
+    }
+
+    pub fn note_outside_throttled(&self, now_ms: u64) {
+        let mut counters = self.counters.locked();
+        counters.outside_throttled.push(now_ms);
+        let cutoff = now_ms.saturating_sub(DAY_MS);
+        counters.outside_throttled.retain(|&at| at >= cutoff);
+    }
+
+    pub fn note_ping_suppressed(&self, now_ms: u64) {
+        let mut counters = self.counters.locked();
+        counters.pings_suppressed.push(now_ms);
+        let cutoff = now_ms.saturating_sub(DAY_MS);
+        counters.pings_suppressed.retain(|&at| at >= cutoff);
+    }
+
+    pub fn inbound_summary(&self, now_ms: u64, teammate_asks_held: u32) -> InboundFirewallSummary {
+        let mut counters = self.counters.locked();
+        let cutoff = now_ms.saturating_sub(DAY_MS);
+        counters.outside_throttled.retain(|&at| at >= cutoff);
+        counters.pings_suppressed.retain(|&at| at >= cutoff);
+        InboundFirewallSummary {
+            outside_throttled_24h: counters.outside_throttled.len() as u32,
+            pings_suppressed_24h: counters.pings_suppressed.len() as u32,
+            teammate_asks_held,
+        }
+    }
+
+    /// Assigns attention lane and optional Decision Deck release timestamp to a call.
+    pub fn classify_call(
+        &self,
+        call: &PersonCall,
+        taste_today: u32,
+        now_ms: u64,
+    ) -> (AttentionLane, Option<u64>) {
+        let stored = self.state.locked();
+        classify_with(
+            &stored.policy,
+            stored.flushed_through,
+            call,
+            taste_today,
+            now_ms,
+        )
+    }
+
+    /// Whether a push notification for `call` is allowed right now under quiet hours and deck rules.
+    pub fn allows_push(&self, call: &PersonCall, taste_today: u32, now_ms: u64) -> bool {
+        if is_urgent_breakthrough(call) {
+            return true;
+        }
+        let stored = self.state.locked();
+        if call.kind == CallKind::Look && stored.policy.auto_fold_look {
+            return false;
+        }
+        if is_quiet(&stored.policy, now_ms) {
+            return false;
+        }
+        if call.kind == CallKind::Taste {
+            let (_, release_at) = classify_with(
+                &stored.policy,
+                stored.flushed_through,
+                call,
+                taste_today,
+                now_ms,
+            );
+            if release_at.is_some_and(|at| at > now_ms) {
+                return false;
+            }
+            if taste_today >= stored.policy.daily_taste_cap
+                && call.raised_at > stored.flushed_through
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn snapshot(
+        &self,
+        calls: &[PersonCall],
+        taste_today: u32,
+        week_stats: (u32, u32, u8),
+        teammate_asks_held: u32,
+        now_ms: u64,
+    ) -> AttentionSnapshot {
+        let stored = self.state.locked();
+        let policy = stored.policy.clone();
+        let quiet_now = is_quiet(&policy, now_ms);
+        let day_ago = now_ms.saturating_sub(DAY_MS);
+        let week_ago = now_ms.saturating_sub(WEEK_MS);
+        let sends_24h = stored
+            .sends
+            .iter()
+            .filter(|send| send.at >= day_ago)
+            .count() as u32;
+        let auto_folded_24h = stored
+            .folded_events
+            .iter()
+            .filter(|&&at| at >= day_ago)
+            .count() as u32;
+        let auto_folded_week = stored
+            .folded_events
+            .iter()
+            .filter(|&&at| at >= week_ago)
+            .count() as u32;
+        let outbound_held_week = stored
+            .held_events
+            .iter()
+            .filter(|&&at| at >= week_ago)
+            .count() as u32;
+        let open_calls = calls
+            .iter()
+            .filter(|call| call.state == CallState::Open && call.snoozed_until.is_none());
+        let mut deck_queued: u32 = 0;
+        let mut immediate_open: u32 = 0;
+        for call in open_calls {
+            match call.lane {
+                AttentionLane::DecisionDeck => deck_queued = deck_queued.saturating_add(1),
+                AttentionLane::Immediate => immediate_open = immediate_open.saturating_add(1),
+                AttentionLane::FoldedDigest | AttentionLane::Unknown => {}
+            }
+        }
+        let next_deck_at =
+            next_deck_window_ms(&policy, now_ms, taste_today >= policy.daily_taste_cap);
+        let outbound_held = stored.holds.len() as u32;
+        let outbound_bundled = stored.bundled.len() as u32;
+        drop(stored);
+        let inbound = self.inbound_summary(now_ms, teammate_asks_held);
+        AttentionSnapshot {
+            policy,
+            quiet_now,
+            next_deck_at,
+            deck_queued,
+            immediate_open,
+            taste_today,
+            auto_folded_24h,
+            outbound_sends_24h: sends_24h,
+            outbound_held,
+            outbound_bundled,
+            week: AttentionWeekStats {
+                interrupts: week_stats.0,
+                taste_answered: week_stats.1,
+                first_pick_rate_pct: week_stats.2,
+                auto_folded: auto_folded_week,
+                outbound_held: outbound_held_week,
+            },
+            inbound,
+        }
+    }
+}
+
+impl super::part::Part for AttentionKernel {
+    fn flush(&self) {
+        let stored = self.state.locked();
+        self.save(&stored);
+    }
+}
+
+pub fn is_urgent_breakthrough(call: &PersonCall) -> bool {
+    call.outbound_hold
+        || call.secret
+        || matches!(call.kind, CallKind::Access | CallKind::Do | CallKind::Money)
+        || call
+            .proof
+            .as_ref()
+            .is_some_and(|badge| badge.state == ProofState::Failed)
+}
+
+fn classify_with(
+    policy: &AttentionPolicy,
+    flushed_through: u64,
+    call: &PersonCall,
+    taste_today: u32,
+    now_ms: u64,
+) -> (AttentionLane, Option<u64>) {
+    if is_urgent_breakthrough(call) {
+        return (AttentionLane::Immediate, None);
+    }
+    if call.kind == CallKind::Look && policy.auto_fold_look {
+        return (AttentionLane::FoldedDigest, None);
+    }
+    if call.kind == CallKind::Taste {
+        if call.raised_at <= flushed_through {
+            return (AttentionLane::DecisionDeck, None);
+        }
+        let over_cap = taste_today >= policy.daily_taste_cap;
+        let release = next_deck_window_ms(policy, call.raised_at, over_cap);
+        let deferred = release.filter(|&at| at > now_ms || over_cap || is_quiet(policy, now_ms));
+        return (AttentionLane::DecisionDeck, deferred);
+    }
+    (AttentionLane::Immediate, None)
+}
+
+pub fn is_quiet(policy: &AttentionPolicy, now_ms: u64) -> bool {
+    if !policy.quiet_hours_enabled {
+        return false;
+    }
+    let start = policy.quiet_hours_start_min % 1440;
+    let end = policy.quiet_hours_end_min % 1440;
+    if start == end {
+        return false;
+    }
+    let (cur_min, _) = local_day_offset(now_ms);
+    if start < end {
+        cur_min >= start && cur_min < end
+    } else {
+        cur_min >= start || cur_min < end
+    }
+}
+
+pub fn next_deck_window_ms(
+    policy: &AttentionPolicy,
+    from_ms: u64,
+    force_tomorrow: bool,
+) -> Option<u64> {
+    if policy.deck_windows_min.is_empty() {
+        return None;
+    }
+    let mut windows: Vec<u16> = policy.deck_windows_min.iter().map(|&m| m % 1440).collect();
+    windows.sort_unstable();
+    windows.dedup();
+    let (cur_min, sec_into_day) = local_day_offset(from_ms);
+    let midnight_ms = from_ms.saturating_sub(sec_into_day.saturating_mul(1000));
+    if !force_tomorrow {
+        if let Some(&next) = windows.iter().find(|&&w| w > cur_min) {
+            return Some(midnight_ms.saturating_add(u64::from(next) * 60_000));
+        }
+    }
+    let first = *windows.first()?;
+    Some(midnight_ms.saturating_add(DAY_MS + u64::from(first) * 60_000))
+}
+
+pub fn local_midnight_ms(now_ms: u64) -> u64 {
+    let (_, sec_into_day) = local_day_offset(now_ms);
+    now_ms.saturating_sub(sec_into_day.saturating_mul(1000))
+}
+
+fn local_day_offset(epoch_ms: u64) -> (u16, u64) {
+    let secs = (epoch_ms / 1000) as i64;
+    #[cfg(unix)]
+    {
+        let t = secs as libc::time_t;
+        let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+        // SAFETY: `t` and `tm` are valid stack-allocated values passed to thread-safe `localtime_r`.
+        let ok = unsafe { libc::localtime_r(&t, tm.as_mut_ptr()) };
+        if !ok.is_null() {
+            // SAFETY: `localtime_r` returned non-null, so `tm` is initialized.
+            let tm = unsafe { tm.assume_init() };
+            let h = tm.tm_hour.clamp(0, 23) as u64;
+            let m = tm.tm_min.clamp(0, 59) as u64;
+            let s = tm.tm_sec.clamp(0, 59) as u64;
+            let mins = (h * 60 + m) as u16;
+            return (mins, h * 3600 + m * 60 + s);
+        }
+    }
+    let sec_of_day = (secs.rem_euclid(86_400)) as u64;
+    ((sec_of_day / 60) as u16, sec_of_day)
+}
+
+fn matching_rule<'a>(
+    rules: &'a [OutboundBudgetRule],
+    candidate: &OutboundCandidate,
+) -> Option<&'a OutboundBudgetRule> {
+    let scoped = rules.iter().filter(|rule| rule.scope == candidate.scope);
+    let mut best: Option<(&OutboundBudgetRule, usize)> = None;
+    for rule in scoped {
+        let score = pattern_match_score(&rule.target_pattern, &candidate.plugin, &candidate.target);
+        if let Some(score) = score {
+            if best.is_none_or(|(_, cur)| score > cur) {
+                best = Some((rule, score));
+            }
+        }
+    }
+    best.map(|(rule, _)| rule)
+}
+
+fn pattern_match_score(pattern: &str, plugin: &str, target: &str) -> Option<usize> {
+    let pattern = pattern.trim();
+    if pattern == "*" {
+        return Some(1);
+    }
+    let full = format!("{plugin}:{target}");
+    if pattern.eq_ignore_ascii_case(target) || pattern.eq_ignore_ascii_case(&full) {
+        return Some(100 + pattern.len());
+    }
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        let prefix_lower = prefix.to_ascii_lowercase();
+        if target.to_ascii_lowercase().starts_with(&prefix_lower)
+            || full.to_ascii_lowercase().starts_with(&prefix_lower)
+            || plugin.to_ascii_lowercase().starts_with(&prefix_lower)
+        {
+            return Some(10 + prefix.len());
+        }
+    }
+    None
+}
+
+fn format_duration(secs: u64) -> String {
+    if secs >= 3600 {
+        let hours = secs.div_ceil(3600);
+        format!("{hours}h")
+    } else if secs >= 60 {
+        let mins = secs.div_ceil(60);
+        format!("{mins}m")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+pub fn now_ms() -> u64 {
+    epoch_ms()
+}

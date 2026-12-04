@@ -646,6 +646,7 @@ mod tests {
             updates: None,
             chief_targets: Vec::new(),
             host_kind: Default::default(),
+            attention: None,
         }
     }
 
@@ -741,6 +742,9 @@ mod tests {
                 answer: None,
                 outcome: None,
                 proof: None,
+                lane: Default::default(),
+                deck_release_at: None,
+                outbound_hold: false,
             },
             sikemux_view::calls::PersonCall {
                 id: "call-2".into(),
@@ -782,6 +786,9 @@ mod tests {
                 answer: None,
                 outcome: None,
                 proof: None,
+                lane: Default::default(),
+                deck_release_at: None,
+                outbound_hold: false,
             },
         ];
 

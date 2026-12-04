@@ -421,6 +421,13 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         Found::ClosedElsewhere(name) => return reopen_elsewhere(core, request, &name).await,
     };
     let from = letter.from_id.clone();
+    if answers.is_none() && run_on.is_none() {
+        if let Some(auto) =
+            super::teammate_asks::intercept_worker_status_ping(core, &from, &target, &letter.text)
+        {
+            return Ok(auto);
+        }
+    }
     if target.reach == Reach::Remote {
         return carry(core, &target, letter, answers, run_on.map(str::to_owned)).await;
     }

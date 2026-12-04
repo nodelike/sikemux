@@ -268,6 +268,12 @@ crate::calls! {
     "questions" Questions (crate::params::NoParams) -> Vec<sikemux_view::questions::AgentQuestion>;
     "answerCall" AnswerCall (sikemux_view::calls::AnswerCallParams) -> ();
     "snoozeCall" SnoozeCall (sikemux_view::calls::SnoozeCallParams) -> ();
+    "attentionState" AttentionState (crate::params::NoParams) -> sikemux_view::attention::AttentionStateView;
+    "setAttentionPolicy" SetAttentionPolicy (sikemux_view::attention::AttentionPolicy) -> sikemux_view::attention::AttentionStateView;
+    "flushDecisionDeck" FlushDecisionDeck (crate::attention::FlushDeckParams) -> crate::attention::FlushDeckResult;
+    "releaseOutboundBundle" ReleaseOutboundBundle (crate::attention::ReleaseBundleParams) -> ();
+    "graduatePlaybookRule" GraduatePlaybookRule (crate::playbook::GraduateRuleParams) -> sikemux_view::playbook::Playbook;
+    "dismissGraduationCandidate" DismissGraduationCandidate (crate::playbook::DismissGraduationParams) -> sikemux_view::playbook::Playbook;
     "callSeen" CallSeen (sikemux_view::calls::CallParams) -> ();
     "callNotMine" CallNotMine (sikemux_view::calls::CallParams) -> ();
     "placePin" PlacePin (sikemux_view::pins::PlacePinParams) -> sikemux_view::pins::PlacedPin;

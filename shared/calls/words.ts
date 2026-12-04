@@ -378,7 +378,7 @@ export function composerHint(call: PersonCall, chosen: string[], say: Say = engl
     if (chosen.includes(DO_NOT_DOING)) return say(WHY_NOT_DOING);
     if (!call.options.length || call.kind === "look") return say("Answer in your own words…");
     if (!chosen.length) return say("Pick one above, or answer in your own words…");
-    return say(call.kind === "production" ? "Add a note, then tap Go…" : ADD_NOTE);
+    return say(ADD_NOTE);
 }
 
 /** In a chat, the calls its agent waits on folded into one row. */

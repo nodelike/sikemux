@@ -105,7 +105,7 @@ struct CallComposer: View {
     let report: (String?) -> Void
 
     private var calls: HostCalls { HostCalls.of(core) }
-    private var seen: Bool { call.kind != .production || calls.seen.contains(call.id) }
+    private var seen: Bool { true }
     private var ready: Bool { CallBody.ready(call, draft, canAnswer: canAnswer, seen: seen) }
     private var hasInput: Bool {
         !draft.typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draft.attachments.isEmpty

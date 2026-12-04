@@ -33,7 +33,7 @@ use crate::accounts::live::Push;
 use crate::accounts::protocol::PushKind;
 use crate::push::{self, MAX_PLAINTEXT};
 use crate::text::clipped_line;
-use sikemux_view::calls::{CallKind, PersonCall};
+use sikemux_view::calls::PersonCall;
 use sikemux_view::chat::GuestMessage;
 use sikemux_view::inbox::InboxItem;
 use sikemux_view::push::{
@@ -371,7 +371,7 @@ fn noted(core: &Core, away: bool, now: u64) {
         .map(|(key, asked)| (key.clone(), asked.clone()))
         .collect();
     for ((agent_id, id), asked) in questions {
-        if let Some(draft) = question(core, &agent_id, &id, &asked) {
+        if let Some(draft) = question(core, &agent_id, &id, &asked, now) {
             alert_all(core, &draft, now);
         }
     }
@@ -448,8 +448,11 @@ fn inbox(core: &Core, now: u64) {
                 }
                 None => {
                     let draft = match told {
-                        Told::Item(item) => needed(core, item, now),
-                        Told::Call(call) => match called(core, call, id.clone()) {
+                        Told::Item(item) => match needed(core, item, now) {
+                            Some(draft) => draft,
+                            None => continue,
+                        },
+                        Told::Call(call) => match called(core, call, id.clone(), now) {
                             Some(draft) => draft,
                             None => continue,
                         },
@@ -542,7 +545,7 @@ fn apply(core: &Core, signal: Signal, now: u64) {
                 .locked()
                 .questions
                 .insert((agent_id.clone(), id.clone()), asked.clone());
-            if let Some(draft) = question(core, &agent_id, &id, &asked) {
+            if let Some(draft) = question(core, &agent_id, &id, &asked, now) {
                 alert_all(core, &draft, now);
             }
         }
@@ -579,7 +582,9 @@ fn apply(core: &Core, signal: Signal, now: u64) {
             let said_nothing = || {
                 (core.chats().get(&agent_id)).is_some_and(|chat| chat.feed.last_answer().is_none())
             };
-            if long && !cancelled && !asking && !waits && !said_nothing() {
+            let quiet = (core.remote_above().attention_quiet_now)(core, now);
+            let muted = (core.remote_above().attention_mute_completion_pushes)(core);
+            if long && !cancelled && !asking && !waits && !said_nothing() && !quiet && !muted {
                 if let Some(draft) = finished(core, &agent_id, now) {
                     alert_all(core, &draft, now);
                 }
@@ -593,6 +598,11 @@ fn apply(core: &Core, signal: Signal, now: u64) {
         } => {
             if how == CiEnded::Passed {
                 achieve(core, &agent_id, Feat::ChecksPassed, now);
+                let quiet = (core.remote_above().attention_quiet_now)(core, now);
+                let muted = (core.remote_above().attention_mute_completion_pushes)(core);
+                if quiet || muted {
+                    return;
+                }
             }
             if let Some(draft) = ci_ended(core, &agent_id, &run, &what, how, now) {
                 alert_all(core, &draft, now);
@@ -846,9 +856,11 @@ fn permission(core: &Core, attention: &Attention) -> Option<Draft> {
     Some(draft)
 }
 
-fn question(core: &Core, agent_id: &str, id: &str, asked: &Asked) -> Option<Draft> {
+fn question(core: &Core, agent_id: &str, id: &str, asked: &Asked, now: u64) -> Option<Draft> {
     match (core.remote_above().person_calls_asked_by)(core, id) {
-        Some(call) if call.id == id => return called(core, &call, question_card(agent_id, id)),
+        Some(call) if call.id == id => {
+            return called(core, &call, question_card(agent_id, id), now)
+        }
         Some(_) => return None,
         None => {}
     }
@@ -871,11 +883,11 @@ fn question(core: &Core, agent_id: &str, id: &str, asked: &Asked) -> Option<Draf
 
 /// What the person is told of an inbox item that needs them, in the inbox's words:
 /// who, what is needed, and the detail or where.
-fn needed(core: &Core, item: &InboxItem, now: u64) -> Draft {
-    let call = (item.hold.as_ref())
-        .and_then(|hold| (core.remote_above().person_calls_open_call)(core, &hold.id));
-    if let Some(draft) = call.and_then(|call| called(core, &call, inbox_card(&item.id))) {
-        return draft;
+fn needed(core: &Core, item: &InboxItem, now: u64) -> Option<Draft> {
+    if let Some(hold) = item.hold.as_ref() {
+        if let Some(call) = (core.remote_above().person_calls_open_call)(core, &hold.id) {
+            return called(core, &call, inbox_card(&item.id), now);
+        }
     }
     let agent_id = item.agent_id.clone().unwrap_or_default();
     let named = name(core, &agent_id);
@@ -932,16 +944,16 @@ fn needed(core: &Core, item: &InboxItem, now: u64) -> Draft {
         }
         None => draft.body = clipped_line(&place, MAX_BODY_CHARS),
     }
-    draft
+    Some(draft)
 }
 
 /// The most answers a call's card offers as buttons.
 const MAX_CARD_OPTIONS: usize = 4;
 
-/// A call as the person is told of it, in its own words: the decision, then the pick as a
-/// sentence. Only a call of taste offers its answers as buttons; a production call is answered
-/// where it is seen, so its card says to open it.
-fn called(core: &Core, call: &PersonCall, card: String) -> Option<Draft> {
+fn called(core: &Core, call: &PersonCall, card: String, now: u64) -> Option<Draft> {
+    if !(core.remote_above().attention_allows_push)(core, call, now) {
+        return None;
+    }
     let named = name(core, &call.asker.agent_id)?;
     let mut draft = named.draft(
         NotificationKind::Input,
@@ -975,10 +987,11 @@ fn called(core: &Core, call: &PersonCall, card: String) -> Option<Draft> {
     draft.call_id = Some(call.id.clone());
     draft.agent_id = call.desk().to_owned();
     draft.chat = core.chats().get(call.desk()).is_some();
-    if call.kind == CallKind::Taste && !call.multi {
+    if !call.multi && !call.secret && !call.options.is_empty() {
         let picked = pick.into_iter();
         let others = (call.options.iter()).filter(|option| Some(&option.id) != call.pick.as_ref());
         draft.options = (picked.chain(others))
+            .filter(|option| !option.id.is_empty() && option.id.len() <= MAX_OPTION_ID)
             .take(MAX_CARD_OPTIONS)
             .map(|option| NotificationOption {
                 id: option.id.clone(),

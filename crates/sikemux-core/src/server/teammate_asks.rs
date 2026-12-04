@@ -22,6 +22,7 @@ use super::connection::blocking;
 use super::kept::Kept as KeptFile;
 use super::messages::log::{AskEntry, Teammate};
 use super::remote_state::RemoteParts;
+use super::repo_state::RepoParts;
 use super::roster;
 use super::Core;
 use crate::server::parts::Parts;
@@ -73,10 +74,19 @@ pub(crate) struct Stopped {
     pub people: BTreeMap<String, String>,
 }
 
+#[derive(Default)]
+struct OutsideGate {
+    in_flight: HashMap<String, usize>,
+    reads: HashMap<String, Vec<u64>>,
+    writes: HashMap<String, Vec<u64>>,
+}
+
 pub(crate) struct Teammates {
     file: KeptFile,
     kept: Mutex<Kept>,
     answering: Mutex<HashMap<String, usize>>,
+    outside_gate: Mutex<OutsideGate>,
+    worker_pings: Mutex<HashMap<(String, String), Vec<u64>>>,
 }
 
 impl Teammates {
@@ -86,6 +96,8 @@ impl Teammates {
             kept: Mutex::new(file.load()),
             file,
             answering: Mutex::new(HashMap::new()),
+            outside_gate: Mutex::default(),
+            worker_pings: Mutex::default(),
         }
     }
 
@@ -465,4 +477,226 @@ fn owner_name(core: &Core) -> String {
     (core.account().shown())
         .and_then(|account| account.name)
         .unwrap_or_else(|| "a teammate".to_owned())
+}
+
+const HOUR_MS: u64 = 60 * 60 * 1000;
+const PING_WINDOW_MS: u64 = 10 * 60 * 1000;
+const PING_BURST_CAP: usize = 3;
+
+pub(crate) struct OutsidePermit {
+    core: Arc<Core>,
+    caller: String,
+}
+
+impl Drop for OutsidePermit {
+    fn drop(&mut self) {
+        let mut gate = self
+            .core
+            .harness()
+            .mailbox
+            .asks
+            .teammates
+            .outside_gate
+            .locked();
+        if let Some(count) = gate.in_flight.get_mut(&self.caller) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                gate.in_flight.remove(&self.caller);
+            }
+        }
+    }
+}
+
+/// Enforces concurrency and hourly read/write quotas for `outside/` MCP callers.
+pub(crate) fn enter_outside(
+    core: &Arc<Core>,
+    caller: &str,
+    writes: bool,
+) -> Result<OutsidePermit, String> {
+    let policy = core.attention().policy();
+    let max_concurrent = policy.outside_max_concurrent.max(1) as usize;
+    let hourly_cap = if writes {
+        policy.outside_hourly_write_cap.max(1) as usize
+    } else {
+        policy.outside_hourly_read_cap.max(1) as usize
+    };
+    let now = epoch_ms();
+    let cutoff = now.saturating_sub(HOUR_MS);
+    let mut gate = core.harness().mailbox.asks.teammates.outside_gate.locked();
+    let active = gate.in_flight.get(caller).copied().unwrap_or(0);
+    if active >= max_concurrent {
+        drop(gate);
+        core.attention().note_outside_throttled(now);
+        return Err(format!(
+            "Rate limit reached for {caller}: {active}/{max_concurrent} concurrent calls active. Wait for an in-flight call to finish and retry after 5s."
+        ));
+    }
+    let history = if writes {
+        gate.writes.entry(caller.to_owned()).or_default()
+    } else {
+        gate.reads.entry(caller.to_owned()).or_default()
+    };
+    history.retain(|&at| at >= cutoff);
+    if history.len() >= hourly_cap {
+        let retry_after = history
+            .first()
+            .map(|&oldest| {
+                oldest
+                    .saturating_add(HOUR_MS)
+                    .saturating_sub(now)
+                    .div_ceil(1000)
+                    .max(1)
+            })
+            .unwrap_or(60);
+        drop(gate);
+        core.attention().note_outside_throttled(now);
+        return Err(format!(
+            "Rate limit reached for {caller}: {hourly_cap} {} calls/hour exceeded. Retry after {retry_after}s.",
+            if writes { "write" } else { "read" }
+        ));
+    }
+    history.push(now);
+    *gate.in_flight.entry(caller.to_owned()).or_insert(0) += 1;
+    Ok(OutsidePermit {
+        core: core.clone(),
+        caller: caller.to_owned(),
+    })
+}
+
+/// Suppresses pure worker status pings sent to a lead or Chief, auto-answering from core state.
+pub(crate) fn intercept_worker_status_ping(
+    core: &Core,
+    from: &str,
+    target: &roster::Listed,
+    text: &str,
+) -> Option<Value> {
+    if !core.attention().policy().suppress_worker_status_pings {
+        return None;
+    }
+    let parent = core.names().get(from).and_then(|named| named.parent);
+    let target_is_chief = super::chief::all(core).contains(&target.agent_id);
+    if parent.as_deref() != Some(target.agent_id.as_str()) && !target_is_chief {
+        return None;
+    }
+    let pure_ping = looks_like_status_ping(text);
+    let now = epoch_ms();
+    let burst_ping = if !pure_ping && text.chars().count() <= 140 && !has_actionable_signal(text) {
+        let mut pings = core.harness().mailbox.asks.teammates.worker_pings.locked();
+        let entry = pings
+            .entry((from.to_owned(), target.agent_id.clone()))
+            .or_default();
+        let cutoff = now.saturating_sub(PING_WINDOW_MS);
+        entry.retain(|&at| at >= cutoff);
+        entry.push(now);
+        entry.len() > PING_BURST_CAP
+    } else {
+        false
+    };
+    if !pure_ping && !burst_ping {
+        return None;
+    }
+    core.attention().note_ping_suppressed(now);
+    let status = roster::status_word(roster::standing(target, core));
+    let shown = target
+        .name
+        .as_deref()
+        .map(super::names::at_name)
+        .unwrap_or_else(|| target.agent_id.clone());
+    Some(json!({
+        "to": shown,
+        "agentId": target.agent_id,
+        "delivery": "autoAnswered",
+        "status": status,
+        "note": format!(
+            "Answered from Sikemux core state without waking {shown} (inbound firewall suppressed a routine status ping; {shown} is currently {status}). Only message your lead with concrete results, blockers, or decisions."
+        ),
+    }))
+}
+
+pub(crate) fn held_count(core: &Core) -> u32 {
+    let teammates = &core.harness().mailbox.asks.teammates;
+    let stopped = teammates.kept.locked().stopped.len() as u32;
+    stopped
+}
+
+fn looks_like_status_ping(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 160 || trimmed.contains('\n') {
+        return false;
+    }
+    if has_actionable_signal(trimmed) {
+        return false;
+    }
+    let norm: String = trimmed
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c.is_whitespace() {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let collapsed = norm.split_whitespace().collect::<Vec<_>>().join(" ");
+    const PING_PHRASES: &[&str] = &[
+        "ping",
+        "status",
+        "status check",
+        "status update",
+        "checking in",
+        "just checking in",
+        "still working",
+        "still running",
+        "still going",
+        "any update",
+        "any updates",
+        "heartbeat",
+        "working on it",
+        "in progress",
+        "fyi still working",
+        "fyi still running",
+        "quick update still working",
+        "are you there",
+    ];
+    PING_PHRASES.iter().any(|&phrase| {
+        collapsed == phrase
+            || collapsed.starts_with(&format!("{phrase} "))
+            || collapsed.ends_with(&format!(" {phrase}"))
+    })
+}
+
+fn has_actionable_signal(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const ACTIONABLE: &[&str] = &[
+        "blocked",
+        "blocker",
+        "error",
+        "failed",
+        "failing",
+        "crash",
+        "panic",
+        "landed",
+        "merged",
+        "commit",
+        "sha",
+        "pr ",
+        "pull request",
+        "ready for review",
+        "done",
+        "finished",
+        "completed",
+        "shipped",
+        "decision",
+        "approve",
+        "permission",
+        "http://",
+        "https://",
+        "/",
+        ".rs",
+        ".ts",
+        ".swift",
+        ".kt",
+    ];
+    ACTIONABLE.iter().any(|needle| lower.contains(needle))
 }

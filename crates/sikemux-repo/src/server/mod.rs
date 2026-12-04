@@ -1,4 +1,5 @@
 pub mod agent_now;
+pub mod attention;
 pub mod checks;
 pub mod codehost;
 pub mod collisions;

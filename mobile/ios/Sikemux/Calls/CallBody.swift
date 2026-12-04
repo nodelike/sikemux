@@ -175,7 +175,7 @@ struct CallBody: View {
 
     @ViewBuilder
     private var extras: some View {
-        let runs = call.kind == .production ? call.action : nil
+        let runs = call.action
         if runs != nil || call.secret == true {
             VStack(alignment: .leading, spacing: 6) {
                 if runs != nil {
@@ -226,7 +226,7 @@ struct CallBody: View {
         }
     }
 
-    private var seen: Bool { call.kind != .production || calls.seen.contains(call.id) }
+    private var seen: Bool { true }
 
     private var hasGo: Bool { call.kind == .look || call.kind == .do || !call.options.isEmpty }
 

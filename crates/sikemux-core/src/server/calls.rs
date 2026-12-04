@@ -573,10 +573,11 @@ calls! { core, client, method, params;
     "trustHeldRemote" = TrustHeldRemote: NoDevice, signs("Bring back the devices and computers this computer set aside.") => remote::trust_held(&core).await?,
     "forgetHeldRemote" = ForgetHeldRemote: NoDevice => remote::discard_held(&core)?,
     "questions" = Questions: Watch, any_program => questions::views(&core),
+    // phone-compat: 0.2.0
     "answerQuestion" = AnswerQuestion: Full, counted => {
-        person_calls::answer_questions(&core, &client.peer, questions::AnswersParams { answers: vec![params] }).await?
+        questions::answer_from_client(&core, &client.peer, questions::AnswersParams { answers: vec![params] }).await?
     },
-    "answerQuestions" = AnswerQuestions: Full, counted => person_calls::answer_questions(&core, &client.peer, params).await?,
+    "answerQuestions" = AnswerQuestions: Full, counted => questions::answer_from_client(&core, &client.peer, params).await?,
     "takeoverTabClosed" = TakeoverTabClosed: Owner => questions::takeover_tab_closed(&core, params.agent_id, params.tab_id).await,
     "answerCall" = AnswerCall: Full, counted => person_calls::answer(&core, &client.peer, params).await?,
     "snoozeCall" = SnoozeCall: Full, counted => {
@@ -584,10 +585,17 @@ calls! { core, client, method, params;
         core.settling().notify();
         core.harness().questions.wake.now();
     },
+    "attentionState" = AttentionState: Watch => super::attention_calls::state(&core).await?,
+    "setAttentionPolicy" = SetAttentionPolicy: Owner, counted => super::attention_calls::set_policy(&core, params).await?,
+    "flushDecisionDeck" = FlushDecisionDeck: Full, counted => super::attention_calls::flush_deck(&core, &client.peer, params).await?,
+    "releaseOutboundBundle" = ReleaseOutboundBundle: Owner, counted => super::attention_calls::release_bundle(&core, params).await?,
+    "graduatePlaybookRule" = GraduatePlaybookRule: Owner, counted => super::playbook::graduate(&core, client.peer.clone(), params).await?,
+    "dismissGraduationCandidate" = DismissGraduationCandidate: Owner, counted => super::playbook::dismiss_graduation(&core, client.peer.clone(), params).await?,
     "liveActivity" = LiveActivity: Watch => super::notify::live_activity(&core, &client.peer, params)?,
     // phone-compat: 0.2.0
     "callSeen" = CallSeen: Watch => { let _ = params; },
-    "callNotMine" = CallNotMine: Full, counted => person_calls::not_mine(&core, &client.peer, params).await?,
+    // phone-compat: 0.2.0
+    "callNotMine" = CallNotMine: Full, counted => { let _ = params; },
     "placePin" = PlacePin: Full, counted => super::pins::place(&core, params).await?,
     "placePins" = PlacePins: Full, counted => super::pins::place_batch(&core, params).await?,
     "notePin" = NotePin: Full, counted => super::pins::note(&core, params).await?,

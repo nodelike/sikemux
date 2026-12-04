@@ -5,7 +5,7 @@ use gpui_kit::{
     div, px, Anchor, AnyElement, App, FontWeight, InteractiveElement, IntoElement, ParentElement,
     SharedString, Styled, WeakEntity,
 };
-use sikemux_view::calls::{CallKind, PersonCall};
+use sikemux_view::calls::PersonCall;
 
 use super::{
     asker_mark, profile_badge, prose, snooze_menu_items, snoozed_disclosure, tab_takeover_state,
@@ -211,8 +211,6 @@ pub(crate) fn ask_row(
     let hover = t.surface_hover;
     let id_open = call.id.clone();
     let title = prose::plain_name(call);
-    let prod = (call.kind == CallKind::Production)
-        .then(|| ui::icon(Icon::Rocket, 12.).text_color(t.warn).flex_none());
     let teammate = call
         .from_person
         .as_ref()
@@ -279,8 +277,7 @@ pub(crate) fn ask_row(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.text_primary)
                         .child(title),
-                )
-                .children(prod),
+                ),
         )
         .child(
             div()
@@ -317,8 +314,6 @@ pub(crate) fn snoozed_ask_row(
     let id_open = call.id.clone();
     let id_wake = call.id.clone();
     let title = prose::plain_name(call);
-    let prod = (call.kind == CallKind::Production)
-        .then(|| ui::icon(Icon::Rocket, 12.).text_color(t.warn).flex_none());
     let teammate = call.from_person.as_ref().map(|person| {
         div()
             .opacity(0.55)
@@ -386,8 +381,7 @@ pub(crate) fn snoozed_ask_row(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.text_primary)
                         .child(title),
-                )
-                .children(prod),
+                ),
         )
         .child(
             div()

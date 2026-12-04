@@ -3,6 +3,7 @@
 //! change here reaches it over the air. A type the phone's Rust acts on belongs in
 //! `sikemux-wire` instead.
 
+pub mod attention;
 pub mod audit;
 pub mod backdrop;
 pub mod browser_profiles;

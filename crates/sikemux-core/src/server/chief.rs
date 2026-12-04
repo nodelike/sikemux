@@ -1774,11 +1774,20 @@ fn count_week(core: &Core, chief: &str, project: &str, from: u64, began: u64) {
         "week".to_owned(),
         sikemux_fold::update::week_notice("The week's count", week),
     );
+    let ready_graduations = super::person_calls::graduation_candidates(core, &path).len();
+    let graduation_note = if ready_graduations > 0 {
+        format!(
+            " {ready_graduations} repeated first-pick {} ready to graduate into Playbook rules in 1 tap.",
+            if ready_graduations == 1 { "pattern is" } else { "patterns are" }
+        )
+    } else {
+        String::new()
+    };
     note(
         core,
         chief,
         format!(
-            "The person was shown your count of last week: you decided {decided} things and they overruled {overruled}; they answered {} calls, {as_picked} as the asking agent picked.",
+            "The person was shown your count of last week: you decided {decided} things and they overruled {overruled}; they answered {} calls, {as_picked} as the asking agent picked.{graduation_note}",
             answered.len()
         ),
     );

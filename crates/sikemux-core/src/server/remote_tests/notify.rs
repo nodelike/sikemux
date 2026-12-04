@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use crate::server::chat_state::ChatParts;
 use crate::server::remote_state::RemoteParts;
+use crate::server::repo_state::RepoParts;
 use crate::server::ServerCore;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -58,6 +59,9 @@ fn prefs(when: NotifyWhen) -> NotifyPrefs {
 /// agent `chat-1` working in `/work/sikemux`.
 fn host(when: NotifyWhen) -> Host {
     let core = Core::new(sikemux_wire::protocol::BuildIdentity::default(), None).unwrap();
+    let mut policy = core.attention().policy();
+    policy.quiet_hours_enabled = false;
+    core.attention().set_policy(policy);
     let secret = SecretKey::generate();
     let host = secret.public().to_string();
     let phone = SecretKey::generate().public().to_string();

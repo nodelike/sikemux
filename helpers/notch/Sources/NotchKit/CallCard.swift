@@ -242,7 +242,7 @@ struct CallCard: View {
                 )
                 .padding(.top, 12)
             }
-            if call.kind == .production, let action = call.action {
+            if let action = call.action {
                 whatRuns(action).padding(.top, 8)
             }
             footer.padding(.top, 14)
@@ -385,8 +385,7 @@ struct CallCard: View {
                 .font(Theme.ui(13))
                 .foregroundStyle(Theme.ink)
                 .focused($fieldFocused)
-                // A production call is never sent by Return; only Go with this sends it.
-                .onSubmit { if call.kind != .production { goWithThis() } }
+                .onSubmit { goWithThis() }
         }
         .padding(.horizontal, 12)
         .frame(height: Self.row)

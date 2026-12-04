@@ -15,6 +15,7 @@ pub mod agent_vault;
 pub mod agent_view;
 mod approvals;
 pub use sikemux_workspace::server::attachments;
+mod attention_calls;
 mod backdrop;
 mod base;
 pub use sikemux_board::server::board;
@@ -101,6 +102,7 @@ mod notch;
 mod now;
 pub(crate) use sikemux_remote::server::notify;
 pub use sikemux_workspace::server::open_files;
+mod outbound_budget;
 pub mod outside;
 pub(crate) use sikemux_repo::server::overlap;
 pub(crate) use sikemux_serve::server::part;
@@ -530,6 +532,7 @@ impl ServerCore for Core {
                     repo_above: base::repo_above(),
                     desktop_holds: desktop_holds::DesktopHolds::new(),
                     person_calls,
+                    attention: sikemux_repo::server::attention::AttentionKernel::new(data_dir),
                     landing: landing::Histories::default(),
                     land_queue: Default::default(),
                     code_host_lists: Default::default(),

@@ -50,6 +50,8 @@ pub struct DeviceView {
     /// Whether this host is a laptop or a server/workstation.
     #[serde(default)]
     pub host_kind: HostKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention: Option<crate::attention::AttentionSnapshot>,
 }
 
 /// A local project chief that accepts stashes or shares, folded by the core so clients do not

@@ -82,7 +82,6 @@ object CallWords {
             NOT_DOING_ID in chosen -> WHY_NOT_DOING
             call.options.isEmpty() || call.kind == CallKind.LOOK -> "Answer in your own words…"
             chosen.isEmpty() -> "Pick one above, or answer in your own words…"
-            call.kind == CallKind.PRODUCTION -> "Add a note, then tap Go…"
             else -> ADD_NOTE
         }
 

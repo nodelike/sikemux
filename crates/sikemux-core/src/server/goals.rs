@@ -97,19 +97,6 @@ pub(crate) fn live_page_grace_until(core: &Core, agent_id: &str) -> Option<u64> 
     (epoch_ms() < *until && agents.contains(agent_id)).then_some(*until)
 }
 
-/// The first live browser tab reported on `agent_id`'s desk, if any.
-pub(crate) fn first_live_page(core: &Core, agent_id: &str) -> Option<DeskPage> {
-    core.goals()
-        .desks
-        .locked()
-        .as_ref()?
-        .1
-        .get(agent_id)?
-        .pages
-        .first()
-        .cloned()
-}
-
 /// The matching (or first) live browser tab reported on `agent_id`'s desk, if any.
 pub(crate) fn desk_page_of(core: &Core, agent_id: &str, tab_id: Option<&str>) -> Option<DeskPage> {
     let kept = core.goals().desks.locked();

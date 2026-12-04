@@ -869,10 +869,7 @@ fn choices(
             cx,
         )
         .map(|row| row.max_w(px(PROSE)));
-    let runs = (call.kind == CallKind::Production)
-        .then_some(call.action.as_deref())
-        .flatten()
-        .map(|action| runs(call, action, &t));
+    let runs = call.action.as_deref().map(|action| runs(call, action, &t));
     let go = go_row(call, (&chosen, noted), sending, next, page, through, cx);
     div()
         .flex_none()
@@ -888,11 +885,8 @@ fn choices(
 
 /// Says a call changes production, and where, beside who asks it.
 fn changes(call: &PersonCall, t: &Tokens) -> Option<gpui_kit::Div> {
-    let words = match &call.place {
-        Some(place) => t!("Production · {place}", place = place.name),
-        None if call.kind == CallKind::Production => t!("Production").to_owned(),
-        None => return None,
-    };
+    let place = call.place.as_ref()?;
+    let words = t!("Production · {place}", place = place.name);
     Some(
         div()
             .h(px(19.))
