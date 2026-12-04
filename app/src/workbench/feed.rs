@@ -376,6 +376,12 @@ impl Workbench {
         let calls_moved = self
             .view_at(&place)
             .is_none_or(|shown| shown.calls != view.calls);
+        let team_moved = here
+            && self.view_at(&place).is_none_or(|shown| {
+                shown.calls != view.calls
+                    || shown.account != view.account
+                    || shown.inbox.projects != view.inbox.projects
+            });
         let (dirty, agents_dirty) = self.diff_view(&place, &view, cx);
         if agents_dirty {
             self.view_rev = self.view_rev.wrapping_add(1);
@@ -384,6 +390,9 @@ impl Workbench {
             Place::This => {
                 crate::ui::moving_face::set_on(view.face_style.motion, cx);
                 self.feeds.this.view = Some(view);
+                if team_moved {
+                    crate::settings::team_changed(self, cx);
+                }
                 self.forget_departed(cx);
                 self.show_pins(cx);
             }
@@ -513,6 +522,9 @@ impl Workbench {
         }
         if topic == Topic::Vault {
             crate::settings::agent_vault_changed(self, cx);
+        }
+        if matches!(topic, Topic::Boards | Topic::Account | Topic::Memory) {
+            crate::settings::team_changed(self, cx);
         }
     }
 

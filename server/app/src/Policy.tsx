@@ -211,7 +211,7 @@ export function PolicyPage({ org, team }: { org: Org; team: TeamAccess }) {
             <p className="note">
               {shown.ruleAdding === "every_member"
                 ? "Anyone's new rule counts at once."
-                : "A member's new rule waits for an owner or admin."}
+                : "A member's new rule waits for an owner or admin. Rule text stays encrypted on hosts, so approvals settle inside the Sikemux app."}
             </p>
           </Setting>
 

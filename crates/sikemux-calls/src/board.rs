@@ -469,6 +469,22 @@ pub struct ShareProjectParams {
     pub children: Option<Vec<String>>,
 }
 
+/// Pauses or resumes sharing on an already-shared project without losing its org or child repos.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSharePausedParams {
+    pub project: String,
+    pub paused: bool,
+}
+
+/// Persistently dismisses a local share suggestion for one repository in one org.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DismissShareSuggestionParams {
+    pub org: String,
+    pub project_key: String,
+}
+
 /// What the person changes of how a project's board runs on its own; what it leaves out
 /// stays as it is, and a null clears it.
 #[derive(Default, Serialize, Deserialize)]

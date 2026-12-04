@@ -9,9 +9,9 @@ use gpui_kit::{
     div, px, Anchor, AnyElement, App, Context, FontWeight, IntoElement, ParentElement,
     SharedString, Styled,
 };
-use sikemux_calls::board::{BoardParams, ShareProjectParams};
+use sikemux_calls::board::{BoardParams, SetSharePausedParams, ShareProjectParams};
 use sikemux_calls::call;
-use sikemux_view::teammates::{ProjectSharing, Teammate};
+use sikemux_view::teammates::{ProjectSharing, SuggestionReason, Teammate};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::core::Ask;
@@ -39,7 +39,9 @@ fn people(count: usize) -> String {
 fn labels(sharing: &ProjectSharing) -> Vec<SharedString> {
     match &sharing.shared {
         None => vec![t!("Share").into()],
-        Some(shared) if !shared.on => vec![t!("{org} sharing paused", org = shared.name).into()],
+        Some(shared) if shared.paused || !shared.on => {
+            vec![t!("{org} sharing paused", org = shared.name).into()]
+        }
         Some(shared) => vec![
             t!(
                 "Shared with {org} · {people}",
@@ -50,6 +52,15 @@ fn labels(sharing: &ProjectSharing) -> Vec<SharedString> {
             t!("Shared with {org}", org = shared.name).into(),
             shared.name.clone().into(),
         ],
+    }
+}
+
+fn teammate_hint(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => t!("{who} shares it", who = one),
+        [first, second] => t!("{a} and {b} share it", a = first, b = second),
+        [first, rest @ ..] => t!("{a} and {n} others share it", a = first, n = rest.len()),
     }
 }
 
@@ -91,6 +102,13 @@ pub(crate) fn button(
                     let _ = handle.update(cx, |bench, cx| share(bench, org, children, cx));
                 }
             };
+            let choose_pause = |paused: bool, org_name: String| {
+                let handle = handle.clone();
+                move |_: &gpui_kit::ClickEvent, _: &mut gpui_kit::Window, cx: &mut App| {
+                    let org_name = org_name.clone();
+                    let _ = handle.update(cx, |bench, cx| set_paused(bench, paused, org_name, cx));
+                }
+            };
             if !sharing.shareable && sharing.shared.is_none() {
                 popup = popup
                     .label(t!("Share this board with"))
@@ -122,6 +140,8 @@ pub(crate) fn button(
                             let mut row = ui::MenuRow::new(child.name.clone());
                             if let Some(conflict) = &child.conflict_org {
                                 row = row.hint(t!("Shared with {org}", org = conflict));
+                            } else if !child.checked && !child.shared_by.is_empty() {
+                                row = row.hint(teammate_hint(&child.shared_by));
                             }
                             let mut item = row.item(cx).checked(child.checked);
                             if child.conflict_org.is_some() {
@@ -143,7 +163,24 @@ pub(crate) fn button(
                             popup = popup.item(item);
                         }
                     }
-                    popup = popup.separator().item(
+                    popup = popup.separator();
+                    if shared.on || shared.paused {
+                        popup = popup.item(
+                            ui::MenuRow::new(if shared.paused {
+                                t!("Resume sharing")
+                            } else {
+                                t!("Pause sharing")
+                            })
+                            .icon(if shared.paused {
+                                Icon::Resume
+                            } else {
+                                Icon::Pause
+                            })
+                            .item(cx)
+                            .on_click(choose_pause(!shared.paused, shared.name.clone())),
+                        );
+                    }
+                    popup = popup.item(
                         ui::MenuRow::new(t!("Stop sharing"))
                             .icon(Icon::Close)
                             .item(cx)
@@ -168,6 +205,35 @@ pub(crate) fn button(
                     let can_share_children = default_children
                         .as_ref()
                         .is_none_or(|list| !list.is_empty());
+                    let teammate_suggestions: Vec<_> = sharing
+                        .suggestions
+                        .iter()
+                        .filter(|s| matches!(s.reason, SuggestionReason::TeammateShared { .. }))
+                        .collect();
+                    if !teammate_suggestions.is_empty() {
+                        popup = popup.label(t!("Detected in your org"));
+                        for suggestion in teammate_suggestions {
+                            if let SuggestionReason::TeammateShared { teammates } =
+                                &suggestion.reason
+                            {
+                                let join_children =
+                                    suggestion.child_rel.clone().map(|rel| vec![rel]);
+                                let row = ui::MenuRow::new(t!(
+                                    "Join {name} in {org}",
+                                    name = suggestion.name,
+                                    org = suggestion.org_name
+                                ))
+                                .hint(teammate_hint(teammates))
+                                .icon(Icon::Users);
+                                popup =
+                                    popup.item(row.item(cx).on_click(choose(
+                                        Some(suggestion.org.clone()),
+                                        join_children,
+                                    )));
+                            }
+                        }
+                        popup = popup.separator();
+                    }
                     popup = popup.label(t!("Share this board with")).item(
                         ui::MenuRow::new(t!("Only you"))
                             .item(cx)
@@ -338,6 +404,34 @@ fn share(
             };
             bench.feeds.at_mut(&place).sharing = Some(sharing);
             bench.parts.redraw_stage(cx);
+            crate::settings::team_changed(bench, cx);
+            bench.notify(toast::success(words), cx);
+        },
+        cx,
+    );
+}
+
+fn set_paused(bench: &mut Workbench, paused: bool, org_name: String, cx: &mut Context<Workbench>) {
+    let Some(project) = bench.project() else {
+        return;
+    };
+    let project = project.path.to_string_lossy().into_owned();
+    let target = bench.target();
+    let asked = target
+        .request_typed::<call::SetProjectSharePaused>(SetSharePausedParams { project, paused });
+    bench.report(
+        asked,
+        t!("The board's sharing did not change"),
+        move |bench, sharing, cx| {
+            let place = bench.place();
+            let words = if paused {
+                t!("{org} sharing paused", org = org_name)
+            } else {
+                t!("{org} reads this board again", org = org_name)
+            };
+            bench.feeds.at_mut(&place).sharing = Some(sharing);
+            bench.parts.redraw_stage(cx);
+            crate::settings::team_changed(bench, cx);
             bench.notify(toast::success(words), cx);
         },
         cx,

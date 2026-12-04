@@ -103,6 +103,9 @@ impl Board {
     /// since this host is the project's home now, and keeps its own only when `other` had none.
     pub(super) fn merge(&mut self, other: Board, archived: &HashSet<(u64, u64)>) {
         let shared_with = other.settings.shared_with.clone();
+        if shared_with.is_some() {
+            self.share_paused = other.share_paused;
+        }
         self.settings.shared_with = shared_with.or(self.settings.shared_with.take());
         self.shared_children = other.shared_children.or(self.shared_children.take());
         let cards: Vec<Card> = (other.cards.into_iter())

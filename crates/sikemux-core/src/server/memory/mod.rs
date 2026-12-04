@@ -69,7 +69,7 @@ pub(crate) use removed::{
     chat_ready, feed_moved, show_on as rules_missing, take_note as take_removed_note,
 };
 pub(crate) use seed::{again as seed_again, keep as keep_seeded};
-pub(crate) use waiting::answered as waiting_answered;
+pub(crate) use waiting::{answered as waiting_answered, pending_org_approvals};
 
 const FOLDER: &str = "memory";
 const MAX_STORES: usize = 256;
@@ -293,6 +293,9 @@ struct State {
     /// The projects open here shared with an org, by their own store's key (one per opted-in
     /// child repo on polyrepo folders).
     shared: HashMap<String, Vec<org::Shared>>,
+    /// Org-shared repos an owner or admin can review waiting rules for without sharing locally.
+    /// Kept strictly apart from `shared` so agents never read org rules for unshared projects.
+    admin_review: Vec<org::Shared>,
     /// The projects open here shared with an org whose vault this host cannot open yet, by their
     /// own store's key, with the org's name.
     shut: HashMap<String, String>,

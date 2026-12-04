@@ -654,7 +654,14 @@ calls! { core, client, method, params;
     },
     "shareProject" = ShareProject: Full => super::shares::share(&core, params).await?,
     "unshareProject" = UnshareProject: Full => super::shares::unshare(&core, params).await?,
+    "setProjectSharePaused" = SetProjectSharePaused: Full => {
+        super::shares::set_paused(&core, params).await?
+    },
+    "dismissShareSuggestion" = DismissShareSuggestion: Full => {
+        super::shares::dismiss_suggestion(&core, params).await
+    },
     "projectSharing" = ProjectSharing: Watch => super::shares::sharing(&core, &params.project).await,
+    "teamSharing" = TeamSharing: Watch => super::shares::team_sharing(&core).await,
     "triage" = Triage: Full => {
         super::triage::triage(&core, params).await?
     },

@@ -6346,58 +6346,6 @@
       }
     },
     "Action": {},
-    "Active": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Actif"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Activo"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Aktiv"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "活跃"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "有効"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "활성"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Активна"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ativo"
-          }
-        }
-      }
-    },
     "Active {ago}": {
       "localizations": {
         "fr": {
@@ -28474,6 +28422,7 @@
         }
       }
     },
+    "Console": {},
     "Contact details": {
       "localizations": {
         "fr": {
@@ -31542,6 +31491,7 @@
         }
       }
     },
+    "Could not change pause state: {error}": {},
     "Could not check that path: {error}": {
       "localizations": {
         "fr": {
@@ -31647,6 +31597,7 @@
       }
     },
     "Could not dismiss graduation offer": {},
+    "Could not dismiss suggestion: {error}": {},
     "Could not graduate rule": {},
     "Could not install: {error}": {
       "localizations": {
@@ -32272,6 +32223,7 @@
         }
       }
     },
+    "Could not save your answer: {error}": {},
     "Could not show it: {failed}": {
       "localizations": {
         "fr": {
@@ -32376,6 +32328,7 @@
         }
       }
     },
+    "Could not stop sharing: {error}": {},
     "Could not trust sikemux.json": {
       "localizations": {
         "fr": {
@@ -32428,6 +32381,7 @@
         }
       }
     },
+    "Could not update sharing: {error}": {},
     "Could not update: {error}": {
       "localizations": {
         "fr": {
@@ -36592,6 +36546,7 @@
         }
       }
     },
+    "Detected in your org": {},
     "Developer": {
       "localizations": {
         "fr": {
@@ -39195,6 +39150,7 @@
         }
       }
     },
+    "Drop": {},
     "Drop files or folders into this session": {
       "localizations": {
         "fr": {
@@ -39456,6 +39412,7 @@
         }
       }
     },
+    "Dropped. It stays {who}'s own.": {},
     "Duplicate": {
       "localizations": {
         "fr": {
@@ -46790,6 +46747,8 @@
         }
       }
     },
+    "Folder of 1 repository": {},
+    "Folder of {count} repositories": {},
     "Folders": {
       "localizations": {
         "fr": {
@@ -58771,9 +58730,12 @@
         }
       }
     },
+    "Join": {},
     "Join org": {},
     "Join org…": {},
+    "Join {name} in {org}": {},
     "Joined {org}": {},
+    "Joined {repo} in {org}": {},
     "Jump to a file": {
       "localizations": {
         "fr": {
@@ -59658,6 +59620,7 @@
         }
       }
     },
+    "Keep": {},
     "Keep Alive": {
       "localizations": {
         "fr": {
@@ -60024,6 +59987,7 @@
         }
       }
     },
+    "Keep one repository shared, or stop sharing the folder": {},
     "Keep the side rail open": {
       "localizations": {
         "fr": {
@@ -60961,6 +60925,7 @@
       }
     },
     "Kept with you": {},
+    "Kept. Every {org} agent on {repo} follows it.": {},
     "Key": {
       "localizations": {
         "fr": {
@@ -64033,6 +63998,7 @@
         }
       }
     },
+    "Loading team sharing…": {},
     "Loading the notes for v{version}…": {
       "localizations": {
         "fr": {
@@ -75070,6 +75036,7 @@
         }
       }
     },
+    "No projects on this Mac are shared with {org} yet.": {},
     "No provider matches.": {
       "localizations": {
         "fr": {
@@ -76630,6 +76597,7 @@
         }
       }
     },
+    "Not a git repository. Open a git repo or a folder of git repos to share.": {},
     "Not a repository": {
       "localizations": {
         "fr": {
@@ -77722,6 +77690,7 @@
         }
       }
     },
+    "Not shared": {},
     "Not signed in": {
       "localizations": {
         "fr": {
@@ -79648,6 +79617,7 @@
         }
       }
     },
+    "Nothing waits for you.": {},
     "Nothing waits on you": {
       "localizations": {
         "fr": {
@@ -82146,6 +82116,7 @@
         }
       }
     },
+    "Only you see {name}": {},
     "Open": {
       "localizations": {
         "fr": {
@@ -89797,6 +89768,8 @@
         }
       }
     },
+    "Pause": {},
+    "Pause sharing": {},
     "Paused": {
       "localizations": {
         "fr": {
@@ -90005,58 +89978,7 @@
         }
       }
     },
-    "People, groups, billing and each org's policy are on app.sikemux.com": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Les personnes, les groupes, la facturation et la politique de chaque organisation sont sur app.sikemux.com"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Personas, grupos, facturación y la política de cada organización están en app.sikemux.com"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Personen, Gruppen, Abrechnung und die Richtlinie jeder Organisation findest du auf app.sikemux.com"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "人员、群组、账单和各组织的策略请在 app.sikemux.com 上管理"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "メンバー、グループ、請求、各組織のポリシーは app.sikemux.com にあります"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "사람, 그룹, 결제, 각 조직의 정책은 app.sikemux.com에서 관리합니다"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Люди, группы, оплата и политика каждой организации — на app.sikemux.com"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Pessoas, grupos, cobrança e a política de cada organização ficam em app.sikemux.com"
-          }
-        }
-      }
-    },
+    "People, groups, billing, SSO and audit are on app.sikemux.com": {},
     "Permissions": {
       "localizations": {
         "fr": {
@@ -101040,6 +100962,7 @@
       }
     },
     "Repositories in this folder": {},
+    "Repository": {},
     "Requested by {who}": {
       "localizations": {
         "fr": {
@@ -102652,6 +102575,7 @@
         }
       }
     },
+    "Resume sharing": {},
     "Resumed": {
       "localizations": {
         "fr": {
@@ -106244,6 +106168,8 @@
         }
       }
     },
+    "Same Git org ({owner}) as {repo}. Nobody shares it yet.": {},
+    "Same Git org as {repo}": {},
     "Same as the system": {
       "localizations": {
         "fr": {
@@ -112285,6 +112211,7 @@
         }
       }
     },
+    "Share with": {},
     "Share your week": {
       "localizations": {
         "fr": {
@@ -112389,6 +112316,8 @@
         }
       }
     },
+    "Shared by {who} in {org}": {},
+    "Shared projects": {},
     "Shared projects lose their rules. Each member keeps the rules they wrote, as Only you on a host that still has them, and can share them again with a tap. What members already sent stays waiting.": {
       "localizations": {
         "fr": {
@@ -114574,6 +114503,7 @@
         }
       }
     },
+    "Sign in on Account to join an org and share projects.": {},
     "Sign in on {host}": {
       "localizations": {
         "fr": {
@@ -126392,6 +126322,7 @@
     },
     "Taste asks a day, the rest roll over": {},
     "Taste asks wait for a deck": {},
+    "Team": {},
     "Team is in preview for people on nightly. On stable, this host stops showing {orgs}: no shared boards or rules, no teammates, and agents here stop using its keys. Nothing is deleted, and it all comes back on nightly. On app.sikemux.com you can still read it, leave it or hand it over.": {
       "localizations": {
         "fr": {
@@ -142316,6 +142247,7 @@
         }
       }
     },
+    "What this Mac shares with your orgs.": {},
     "What you hear of the front chat while its agent works.": {
       "localizations": {
         "fr": {
@@ -145335,6 +145267,7 @@
         }
       }
     },
+    "You and {who}": {},
     "You answered in the chat": {
       "localizations": {
         "fr": {
@@ -170514,6 +170447,10 @@
         }
       }
     },
+    "{a} and {b}": {},
+    "{a} and {b} share it": {},
+    "{a} and {n} others": {},
+    "{a} and {n} others share it": {},
     "{a} to push to {remote} · fetched {fetched}": {
       "localizations": {
         "fr": {
@@ -180508,6 +180445,7 @@
         }
       }
     },
+    "{name} is shared with {org}": {},
     "{name} is the default profile": {
       "localizations": {
         "fr": {
@@ -181600,6 +181538,7 @@
         }
       }
     },
+    "{name} will not be suggested again": {},
     "{name} · guest": {
       "localizations": {
         "fr": {
@@ -183108,6 +183047,8 @@
         }
       }
     },
+    "{org} reads this board again": {},
+    "{org} reads {name} again": {},
     "{org} sharing paused": {
       "localizations": {
         "fr": {
@@ -183160,6 +183101,7 @@
         }
       }
     },
+    "{org} sharing paused for {name}": {},
     "{org}'s admins change the key of {provider}.": {
       "localizations": {
         "fr": {
@@ -186490,6 +186432,12 @@
         }
       }
     },
+    "{who} shares it": {},
+    "{who} shares it with {org}": {},
+    "{who}'s note for {repo}": {},
+    "{who}'s note for {repo} · {org}": {},
+    "{who}'s rule for {repo}": {},
+    "{who}'s rule for {repo} · {org}": {},
     "{workers} was started by {leads}. Stop it, or keep it running on its own.": {
       "localizations": {
         "fr": {

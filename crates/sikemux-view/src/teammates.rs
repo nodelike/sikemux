@@ -31,6 +31,12 @@ pub struct SharedChildRepo {
     pub checked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflict_org: Option<String>,
+    /// Teammates who share this child repository in the org.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_by: Vec<String>,
+    /// SHA-256 identity hash used to persist suggestion dismissals.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project_key: String,
 }
 
 /// Who a project's board is shared with, and who it could be.
@@ -49,6 +55,9 @@ pub struct ProjectSharing {
     /// Discovered child repositories when the project folder is a polyrepo container.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<SharedChildRepo>,
+    /// Active local suggestions for this project or its unchecked child repositories.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggestions: Vec<ShareSuggestion>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,9 +65,11 @@ pub struct ProjectSharing {
 pub struct SharedWith {
     pub org: String,
     pub name: String,
-    /// Whether teammates read it now. Off while the org's Team plan is unpaid: the share is kept
-    /// and nothing is served until it is paid again.
+    /// Whether teammates read it now. Off while the org's Team plan is unpaid or sharing is paused.
     pub on: bool,
+    /// True when the person explicitly paused sharing on this project.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
     /// Everyone in the org, the person included.
     pub people: Vec<Teammate>,
 }
@@ -77,4 +88,87 @@ pub struct OrgChoice {
     pub name: String,
     /// How many people are in it, the person included.
     pub people: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamOrg {
+    pub org: String,
+    pub name: String,
+    pub role: crate::device::OrgRole,
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preview: bool,
+    pub people: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ApprovalEntryKind {
+    Rule,
+    Note,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingOrgApproval {
+    pub call_id: String,
+    pub org: String,
+    pub org_name: String,
+    pub member_name: String,
+    pub kind: ApprovalEntryKind,
+    pub repo_name: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_kept: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum SuggestionReason {
+    TeammateShared {
+        teammates: Vec<String>,
+    },
+    SameGitOrg {
+        git_host: String,
+        git_owner: String,
+        sibling_name: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareSuggestion {
+    pub org: String,
+    pub org_name: String,
+    pub project: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_rel: Option<String>,
+    pub project_key: String,
+    pub reason: SuggestionReason,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub parent_shared: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamProject {
+    pub project: String,
+    pub name: String,
+    pub shareable: bool,
+    pub is_polyrepo: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<SharedWith>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<SharedChildRepo>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamSharing {
+    pub orgs: Vec<TeamOrg>,
+    pub approvals: Vec<PendingOrgApproval>,
+    pub suggestions: Vec<ShareSuggestion>,
+    pub projects: Vec<TeamProject>,
 }

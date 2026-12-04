@@ -204,15 +204,22 @@ async fn answer(
             return Some(refused("they are no longer in the org"));
         }
         if let Some(project) = &asked {
-            let Some(board) = shared_board(core, &ticket.org, project) else {
-                return Some(PeerHear::Gone);
-            };
-            if sent.as_ref() != Some(&board) {
-                let frame = PeerHear::Board {
-                    board: board.clone(),
-                };
-                join::send(writer, &frame).await.ok()?;
-                sent = Some(board);
+            match shared_board_state(core, &ticket.org, project) {
+                SharedBoardState::Ready(board) => {
+                    if sent.as_ref() != Some(&board) {
+                        let frame = PeerHear::Board {
+                            board: board.clone(),
+                        };
+                        join::send(writer, &frame).await.ok()?;
+                        sent = Some(board);
+                    }
+                }
+                SharedBoardState::Paused => {
+                    return Some(refused("sharing is paused for this project"));
+                }
+                SharedBoardState::Gone => {
+                    return Some(PeerHear::Gone);
+                }
             }
         }
         let left = u64::try_from(until - now()).unwrap_or(0);
@@ -243,6 +250,9 @@ async fn answer(
                     let Some((folder, child)) = found else {
                         return Some(PeerHear::Gone);
                     };
+                    if shares::paused(core, &folder) {
+                        return Some(refused("sharing is paused for this project"));
+                    }
                     let asker = Asker {
                         org: ticket.org.clone(),
                         member: ticket.member.clone(),
@@ -309,10 +319,21 @@ fn refused(reason: impl Into<String>) -> PeerHear {
     }
 }
 
+enum SharedBoardState {
+    Ready(SharedBoard),
+    Paused,
+    Gone,
+}
+
 /// The board of the project known by `project` as `org`'s members read it, while this host keeps
 /// its record and shares it with them.
-fn shared_board(core: &Core, org: &str, project: &str) -> Option<SharedBoard> {
-    let (folder, child) = shared_folder(core, org, project)?;
+fn shared_board_state(core: &Core, org: &str, project: &str) -> SharedBoardState {
+    let Some((folder, child)) = shared_folder(core, org, project) else {
+        return SharedBoardState::Gone;
+    };
+    if shares::paused(core, &folder) {
+        return SharedBoardState::Paused;
+    }
     let tasks: Vec<TaskRow> = (board::task_rows(core, &folder).into_iter())
         .filter_map(|row| crossing(core, row))
         .collect();
@@ -330,7 +351,7 @@ fn shared_board(core: &Core, org: &str, project: &str) -> Option<SharedBoard> {
         })
         .collect();
     let active = active_intents(core, &folder, child.as_ref(), &tasks);
-    Some(SharedBoard {
+    SharedBoardState::Ready(SharedBoard {
         tasks,
         decisions,
         active,

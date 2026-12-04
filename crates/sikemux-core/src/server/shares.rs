@@ -3,17 +3,19 @@
 //! only at the person's Share tap. Nothing is shared, registered or served for an org whose Team
 //! plan is unpaid; the share stays in place.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
-use sikemux_git::remote::{ChildRepo, ProjectIdentities};
+use sikemux_git::remote::{identity_git_org, ChildRepo, ProjectIdentities};
 use sikemux_process::sync::Locked;
+use sikemux_view::changed::Topic;
 use sikemux_view::device::AccountOrg;
 use sikemux_view::teammates::{
-    OrgChoice, ProjectSharing, SharedChildRepo, SharedOrg, SharedWith, Teammate,
+    OrgChoice, ProjectSharing, ShareSuggestion, SharedChildRepo, SharedOrg, SharedWith,
+    SuggestionReason, TeamOrg, TeamProject, TeamSharing, Teammate,
 };
 
 use crate::accounts::protocol::{
@@ -209,6 +211,10 @@ pub(crate) fn shared_with(core: &Core, folder: &str) -> Option<String> {
     state.of(folder)?.settings.shared_with.clone()
 }
 
+pub(crate) fn paused(core: &Core, folder: &str) -> bool {
+    board::share_paused(core, folder)
+}
+
 pub(crate) fn project_org(core: &Core, path: &Path) -> Option<String> {
     let folder = core.workspaces().project_of(path);
     let org = shared_with(core, &folder).filter(|org| active(core, org))?;
@@ -239,11 +245,15 @@ pub(crate) struct Reconciling {
     asking_again: AtomicBool,
     held: Mutex<Vec<Held>>,
     identities: Mutex<HashMap<PathBuf, ProjectIdentities>>,
+    /// Dismissed local share suggestions, keyed by `(org_id, project_key)`, kept across restarts.
+    dismissed: Mutex<BTreeSet<(String, String)>>,
+    dismissed_kept: Kept,
 }
 
 impl Reconciling {
     pub(crate) fn new(data_dir: Option<&Path>) -> Self {
         let renames_kept = Kept::new(data_dir, "share-renames.json");
+        let dismissed_kept = Kept::new(data_dir, "share-dismissed.json");
         Self {
             running: tokio::sync::Mutex::default(),
             renames: Mutex::new(renames_kept.load()),
@@ -252,6 +262,8 @@ impl Reconciling {
             asking_again: AtomicBool::new(false),
             held: Mutex::default(),
             identities: Mutex::default(),
+            dismissed: Mutex::new(dismissed_kept.load()),
+            dismissed_kept,
         }
     }
 
@@ -259,6 +271,17 @@ impl Reconciling {
         let mut renames = self.renames.locked();
         change(&mut renames);
         self.renames_kept.save(&*renames);
+    }
+
+    fn dismiss(&self, org: String, project_key: String) {
+        let mut dismissed = self.dismissed.locked();
+        if dismissed.insert((org, project_key)) {
+            self.dismissed_kept.save(&*dismissed);
+        }
+    }
+
+    fn dismissed_snapshot(&self) -> BTreeSet<(String, String)> {
+        self.dismissed.locked().clone()
     }
 }
 
@@ -853,18 +876,22 @@ pub(crate) async fn share(
         .collect();
     if !dropped_keys.is_empty() {
         if let Some(registry) = shares::refresh(core).await {
-            let org_ids = (orgs(core).into_iter().map(|org| org.id)).chain(prev_org);
+            let org_ids = (orgs(core).into_iter().map(|org| org.id)).chain(prev_org.clone());
             for removal in removals(&registry, &dropped_keys, org_ids) {
                 let _ = shares::remove(core, &removal).await;
             }
         }
     }
     board::set_shared_children(core, folder.clone(), saved_children).await?;
+    if prev_org.as_deref() != Some(params.org.as_str()) {
+        board::set_share_paused(core, folder.clone(), false).await?;
+    }
     board::person_share(core, folder, Some(params.org.clone())).await?;
     shares::refresh(core).await;
     drop(running);
     super::peer::changed(core);
     told(core);
+    core.changed(What::Read(Topic::Boards));
     Ok(sharing(core, &params.project).await)
 }
 
@@ -934,12 +961,452 @@ pub(crate) async fn unshare(
             format!("the account didn't drop the share, so the board is still shared: {error}")
         })?;
     }
+    board::set_share_paused(core, folder.clone(), false).await?;
     board::person_share(core, folder, None).await?;
     shares::refresh(core).await;
     drop(running);
     super::peer::changed(core);
     told(core);
+    core.changed(What::Read(Topic::Boards));
     Ok(sharing(core, &params.project).await)
+}
+
+/// Pauses or resumes sharing on an already-shared project without losing its org or child selection.
+pub(crate) async fn set_paused(
+    core: &Arc<Core>,
+    params: sikemux_calls::board::SetSharePausedParams,
+) -> Result<ProjectSharing, String> {
+    let folder =
+        project_folder(core, &params.project).ok_or("the project folder is not open in Sikemux")?;
+    if shared_with(core, &folder).is_none() {
+        return Err("only a shared project can be paused".into());
+    }
+    board::set_share_paused(core, folder, params.paused).await?;
+    super::peer::changed(core);
+    told(core);
+    core.changed(What::Read(Topic::Boards));
+    Ok(sharing(core, &params.project).await)
+}
+
+/// Persistently dismisses a local share suggestion for one repository in one org.
+pub(crate) async fn dismiss_suggestion(
+    core: &Arc<Core>,
+    params: sikemux_calls::board::DismissShareSuggestionParams,
+) -> TeamSharing {
+    core.peer().shares.dismiss(params.org, params.project_key);
+    core.changed(What::Read(Topic::Boards));
+    core.changed(What::View);
+    team_sharing(core).await
+}
+
+fn folder_display_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+fn short_member_name(name: &str) -> String {
+    name.split_whitespace()
+        .next()
+        .filter(|first| !first.is_empty())
+        .unwrap_or(name)
+        .to_owned()
+}
+
+fn teammate_shares_by_org_key(
+    registry: Option<&ShareRegistry>,
+    orgs: &[AccountOrg],
+) -> HashMap<(String, String), Vec<String>> {
+    let mut map: HashMap<(String, String), Vec<String>> = HashMap::new();
+    let Some(registry) = registry else {
+        return map;
+    };
+    for list in &registry.orgs {
+        let shown = orgs
+            .iter()
+            .any(|org| org.id == list.org && org.active && !org.hidden);
+        if !shown {
+            continue;
+        }
+        let members: HashMap<&str, String> = list
+            .members
+            .iter()
+            .filter(|member| !member.you)
+            .map(|member| (member.id.as_str(), short_member_name(&member.name)))
+            .collect();
+        for share in &list.shares {
+            let Some(name) = members.get(share.member.as_str()) else {
+                continue;
+            };
+            let entry = map
+                .entry((list.org.clone(), share.project.clone()))
+                .or_default();
+            if !entry.contains(name) {
+                entry.push(name.clone());
+            }
+        }
+    }
+    for names in map.values_mut() {
+        names.sort();
+    }
+    map
+}
+
+fn resolved_shared_org(
+    core: &Core,
+    registry: Option<&ShareRegistry>,
+    folder: &str,
+    identities: Option<&ProjectIdentities>,
+) -> Option<String> {
+    let identities = identities?;
+    let setting = shared_with(core, folder);
+    let Some(registry) = registry else {
+        return setting;
+    };
+    let project_keys: Vec<String> = match identities {
+        ProjectIdentities::Single(identity) => keys(core, identity),
+        ProjectIdentities::Children(_) => {
+            let others = keys_held_by_others(core, folder);
+            opted_in_identities(core, Path::new(folder))
+                .into_iter()
+                .flat_map(|t| keys(core, &t.identity))
+                .filter(|k| setting.is_some() || !others.contains(k))
+                .collect()
+        }
+    };
+    let held = (registry.orgs.iter())
+        .find(|list| {
+            list.mine
+                .iter()
+                .any(|mine| project_keys.contains(&mine.project))
+        })
+        .map(|list| list.org.clone());
+    let list_of = |org: &str| registry.orgs.iter().find(|list| list.org == org);
+    held.or(setting.filter(|org| list_of(org).is_none()))
+}
+
+struct DetectionContext {
+    teammates: HashMap<(String, String), Vec<String>>,
+    shared_git_orgs: HashMap<(String, String, String), String>,
+    dismissed: BTreeSet<(String, String)>,
+}
+
+impl DetectionContext {
+    fn build(core: &Core, registry: Option<&ShareRegistry>, orgs: &[AccountOrg]) -> Self {
+        let teammates = teammate_shares_by_org_key(registry, orgs);
+        let dismissed = core.peer().shares.dismissed_snapshot();
+        let mut shared_git_orgs: HashMap<(String, String, String), String> = HashMap::new();
+        let mut local_projects: Vec<_> = core
+            .workspaces()
+            .projects()
+            .into_iter()
+            .filter(|known| core.hosts().copies.home_of(core, known).is_none())
+            .collect();
+        local_projects.sort_by(|a, b| a.path.cmp(&b.path));
+        for known in local_projects {
+            let folder = known.path.to_string_lossy().into_owned();
+            let identities = project_identities(core, &known.path);
+            let Some(org_id) = resolved_shared_org(core, registry, &folder, identities.as_ref())
+                .filter(|org| active(core, org) && !hidden(core, org))
+            else {
+                continue;
+            };
+            for target in opted_in_identities(core, &known.path) {
+                if let Some((git_host, git_owner)) = identity_git_org(&target.identity) {
+                    let sibling = target
+                        .child
+                        .as_ref()
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| folder_display_name(&known.path));
+                    shared_git_orgs
+                        .entry((org_id.clone(), git_host, git_owner))
+                        .or_insert(sibling);
+                }
+            }
+        }
+        Self {
+            teammates,
+            shared_git_orgs,
+            dismissed,
+        }
+    }
+
+    fn suggestions_for_project(
+        &self,
+        core: &Core,
+        orgs: &[AccountOrg],
+        folder: &str,
+        display_name: &str,
+        identities: Option<&ProjectIdentities>,
+        shared_org: Option<&str>,
+    ) -> Vec<ShareSuggestion> {
+        let Some(identities) = identities else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for org in orgs.iter().filter(|org| org.active && !org.hidden) {
+            match identities {
+                ProjectIdentities::Single(identity) => {
+                    if shared_org.is_some() {
+                        continue;
+                    }
+                    let project_key = key(identity);
+                    if self
+                        .dismissed
+                        .contains(&(org.id.clone(), project_key.clone()))
+                    {
+                        continue;
+                    }
+                    if local_conflict(core, folder, &org.id, std::slice::from_ref(&project_key))
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    let reason = if let Some(teammates) =
+                        self.teammates.get(&(org.id.clone(), project_key.clone()))
+                    {
+                        Some(SuggestionReason::TeammateShared {
+                            teammates: teammates.clone(),
+                        })
+                    } else if let Some((git_host, git_owner)) = identity_git_org(identity) {
+                        self.shared_git_orgs
+                            .get(&(org.id.clone(), git_host.clone(), git_owner.clone()))
+                            .map(|sibling_name| SuggestionReason::SameGitOrg {
+                                git_host,
+                                git_owner,
+                                sibling_name: sibling_name.clone(),
+                            })
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = reason {
+                        out.push(ShareSuggestion {
+                            org: org.id.clone(),
+                            org_name: org.name.clone(),
+                            project: folder.to_owned(),
+                            name: display_name.to_owned(),
+                            child_rel: None,
+                            project_key,
+                            reason,
+                            parent_shared: false,
+                        });
+                    }
+                }
+                ProjectIdentities::Children(all_children) => {
+                    if shared_org.is_some_and(|current| current != org.id) {
+                        continue;
+                    }
+                    let parent_shared = shared_org == Some(org.id.as_str());
+                    let selected = board::shared_children(core, folder);
+                    for child in all_children {
+                        let is_checked = parent_shared
+                            && selected
+                                .as_ref()
+                                .is_none_or(|list| list.iter().any(|rel| rel == &child.rel_path));
+                        if is_checked {
+                            continue;
+                        }
+                        let project_key = key(&child.identity);
+                        if self
+                            .dismissed
+                            .contains(&(org.id.clone(), project_key.clone()))
+                        {
+                            continue;
+                        }
+                        if local_conflict(core, folder, &org.id, std::slice::from_ref(&project_key))
+                            .is_some()
+                        {
+                            continue;
+                        }
+                        let reason = if let Some(teammates) =
+                            self.teammates.get(&(org.id.clone(), project_key.clone()))
+                        {
+                            Some(SuggestionReason::TeammateShared {
+                                teammates: teammates.clone(),
+                            })
+                        } else if let Some((git_host, git_owner)) =
+                            identity_git_org(&child.identity)
+                        {
+                            self.shared_git_orgs
+                                .get(&(org.id.clone(), git_host.clone(), git_owner.clone()))
+                                .map(|sibling_name| SuggestionReason::SameGitOrg {
+                                    git_host,
+                                    git_owner,
+                                    sibling_name: sibling_name.clone(),
+                                })
+                        } else {
+                            None
+                        };
+                        if let Some(reason) = reason {
+                            out.push(ShareSuggestion {
+                                org: org.id.clone(),
+                                org_name: org.name.clone(),
+                                project: folder.to_owned(),
+                                name: child.name.clone(),
+                                child_rel: Some(child.rel_path.clone()),
+                                project_key,
+                                reason,
+                                parent_shared,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+fn build_children(
+    core: &Core,
+    folder: &str,
+    identities: Option<&ProjectIdentities>,
+    current_org: Option<&str>,
+    detection: &DetectionContext,
+) -> Vec<SharedChildRepo> {
+    let Some(ProjectIdentities::Children(all_children)) = identities else {
+        return Vec::new();
+    };
+    let selected = board::shared_children(core, folder);
+    let org_for_conflict = current_org.unwrap_or("");
+    all_children
+        .iter()
+        .map(|child| {
+            let child_key = key(&child.identity);
+            let checked = selected
+                .as_ref()
+                .is_none_or(|list| list.iter().any(|rel| rel == &child.rel_path));
+            let conflict_org = local_conflict(
+                core,
+                folder,
+                org_for_conflict,
+                std::slice::from_ref(&child_key),
+            )
+            .map(|(org_label, _)| org_label);
+            let shared_by = current_org
+                .and_then(|org| {
+                    detection
+                        .teammates
+                        .get(&(org.to_owned(), child_key.clone()))
+                })
+                .cloned()
+                .unwrap_or_default();
+            SharedChildRepo {
+                name: child.name.clone(),
+                rel_path: child.rel_path.clone(),
+                checked,
+                conflict_org,
+                shared_by,
+                project_key: child_key,
+            }
+        })
+        .collect()
+}
+
+fn build_shared_with(
+    core: &Core,
+    registry: Option<&ShareRegistry>,
+    folder: &str,
+    shared: SharedOrg,
+) -> SharedWith {
+    let list = registry.and_then(|r| r.orgs.iter().find(|list| list.org == shared.org));
+    let is_paused = paused(core, folder);
+    SharedWith {
+        name: shared.name,
+        on: active(core, &shared.org) && !is_paused,
+        paused: is_paused,
+        people: (list.into_iter())
+            .flat_map(|list| &list.members)
+            .map(|member| Teammate {
+                member: member.id.clone(),
+                name: member.name.clone(),
+                picture: member.image_url.clone(),
+                you: member.you,
+            })
+            .collect(),
+        org: shared.org,
+    }
+}
+
+/// Cross-project Team sharing state across every known local project on this host, plus pending
+/// org rule approvals and Suggest-only local repo detections.
+pub(crate) async fn team_sharing(core: &Arc<Core>) -> TeamSharing {
+    let registry = shares::read(core).await;
+    let list = |org: &str| -> Option<&OrgShareList> {
+        (registry.as_ref()?.orgs.iter()).find(|list| list.org == org)
+    };
+    let all_orgs = orgs(core);
+    let shown: Vec<AccountOrg> = all_orgs.iter().filter(|org| !org.hidden).cloned().collect();
+    let detection = DetectionContext::build(core, registry.as_ref(), &shown);
+
+    let team_orgs: Vec<TeamOrg> = shown
+        .iter()
+        .map(|org| TeamOrg {
+            org: org.id.clone(),
+            name: org.name.clone(),
+            role: org.role,
+            active: org.active,
+            preview: org.preview,
+            people: list(&org.id).map_or(0, |list| list.members.len() as u32),
+        })
+        .collect();
+
+    let mut local_projects: Vec<_> = core
+        .workspaces()
+        .projects()
+        .into_iter()
+        .filter(|known| core.hosts().copies.home_of(core, known).is_none())
+        .collect();
+    local_projects.sort_by(|a, b| {
+        folder_display_name(&a.path)
+            .to_lowercase()
+            .cmp(&folder_display_name(&b.path).to_lowercase())
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    let mut projects = Vec::with_capacity(local_projects.len());
+    let mut suggestions = Vec::new();
+    for known in local_projects {
+        let folder = known.path.to_string_lossy().into_owned();
+        let name = folder_display_name(&known.path);
+        let identities = project_identities(core, &known.path);
+        let shareable = identities.is_some();
+        let is_polyrepo = matches!(identities, Some(ProjectIdentities::Children(_)));
+        let shared = resolved_shared_org(core, registry.as_ref(), &folder, identities.as_ref())
+            .filter(|org| !hidden(core, org))
+            .map(|org| SharedOrg {
+                name: org_name(core, &org).unwrap_or_default(),
+                org,
+            });
+        let current_org = shared.as_ref().map(|s| s.org.as_str());
+        let children = build_children(core, &folder, identities.as_ref(), current_org, &detection);
+        suggestions.extend(detection.suggestions_for_project(
+            core,
+            &shown,
+            &folder,
+            &name,
+            identities.as_ref(),
+            current_org,
+        ));
+        projects.push(TeamProject {
+            project: folder.clone(),
+            name,
+            shareable,
+            is_polyrepo,
+            shared: shared.map(|s| build_shared_with(core, registry.as_ref(), &folder, s)),
+            children,
+        });
+    }
+
+    let approvals = super::memory::pending_org_approvals(core);
+
+    TeamSharing {
+        orgs: team_orgs,
+        approvals,
+        suggestions,
+        projects,
+    }
 }
 
 /// Who the project's board is shared with, as the account holds it whichever host registered it,
@@ -950,83 +1417,51 @@ pub(crate) async fn sharing(core: &Arc<Core>, project_named: &str) -> ProjectSha
     let list = |org: &str| -> Option<&OrgShareList> {
         (registry.as_ref()?.orgs.iter()).find(|list| list.org == org)
     };
-    let orgs = orgs(core);
+    let all_orgs = orgs(core);
+    let shown: Vec<AccountOrg> = all_orgs.iter().filter(|org| !org.hidden).cloned().collect();
     let folder = project_folder(core, project_named);
     let identities = folder
         .as_deref()
         .and_then(|folder| project_identities(core, Path::new(folder)));
     let shareable = identities.is_some();
-    let shared = folder.as_deref().and_then(|folder| {
-        let identities = identities.as_ref()?;
-        let setting = shared_with(core, folder);
-        let Some(registry) = &registry else {
-            return setting;
-        };
-        let keys: Vec<String> = match identities {
-            ProjectIdentities::Single(identity) => keys(core, identity),
-            ProjectIdentities::Children(_) => {
-                let others = keys_held_by_others(core, folder);
-                opted_in_identities(core, Path::new(folder))
-                    .into_iter()
-                    .flat_map(|t| keys(core, &t.identity))
-                    .filter(|k| setting.is_some() || !others.contains(k))
-                    .collect()
-            }
-        };
-        let held = (registry.orgs.iter())
-            .find(|list| list.mine.iter().any(|mine| keys.contains(&mine.project)))
-            .map(|list| list.org.clone());
-        held.or(setting.filter(|org| list(org).is_none()))
-    });
-    let shared = shared
+    let shared = folder
+        .as_deref()
+        .and_then(|folder| {
+            resolved_shared_org(core, registry.as_ref(), folder, identities.as_ref())
+        })
         .filter(|org| !hidden(core, org))
         .map(|org| SharedOrg {
             name: org_name(core, &org).unwrap_or_default(),
             org,
         });
-    let children = match (&folder, &identities) {
-        (Some(folder), Some(ProjectIdentities::Children(all_children))) => {
-            let selected = board::shared_children(core, folder);
-            let current_org = shared.as_ref().map(|s| s.org.as_str()).unwrap_or("");
-            all_children
-                .iter()
-                .map(|child| {
-                    let child_key = key(&child.identity);
-                    let checked = selected
-                        .as_ref()
-                        .is_none_or(|list| list.iter().any(|rel| rel == &child.rel_path));
-                    let conflict_org =
-                        local_conflict(core, folder, current_org, std::slice::from_ref(&child_key))
-                            .map(|(org_label, _)| org_label);
-                    SharedChildRepo {
-                        name: child.name.clone(),
-                        rel_path: child.rel_path.clone(),
-                        checked,
-                        conflict_org,
-                    }
-                })
-                .collect()
+    let detection = DetectionContext::build(core, registry.as_ref(), &shown);
+    let current_org = shared.as_ref().map(|s| s.org.as_str());
+    let children = match folder.as_deref() {
+        Some(folder) => build_children(core, folder, identities.as_ref(), current_org, &detection),
+        None => Vec::new(),
+    };
+    let suggestions = match folder.as_deref() {
+        Some(folder) => {
+            let name = folder_display_name(Path::new(folder));
+            detection.suggestions_for_project(
+                core,
+                &shown,
+                folder,
+                &name,
+                identities.as_ref(),
+                current_org,
+            )
         }
-        _ => Vec::new(),
+        None => Vec::new(),
     };
     ProjectSharing {
         project: project_named.to_owned(),
         shareable,
-        shared: shared.map(|SharedOrg { org, name }| SharedWith {
-            name,
-            on: active(core, &org),
-            people: (list(&org).into_iter())
-                .flat_map(|list| &list.members)
-                .map(|member| Teammate {
-                    member: member.id.clone(),
-                    name: member.name.clone(),
-                    picture: member.image_url.clone(),
-                    you: member.you,
-                })
-                .collect(),
-            org,
+        shared: shared.and_then(|s| {
+            let folder = folder.as_deref()?;
+            Some(build_shared_with(core, registry.as_ref(), folder, s))
         }),
-        orgs: (orgs.iter())
+        orgs: (all_orgs.iter())
             .filter(|org| org.active)
             .map(|org| OrgChoice {
                 org: org.id.clone(),
@@ -1035,6 +1470,7 @@ pub(crate) async fn sharing(core: &Arc<Core>, project_named: &str) -> ProjectSha
             })
             .collect(),
         children,
+        suggestions,
     }
 }
 

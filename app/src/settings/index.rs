@@ -11,6 +11,7 @@ use crate::workbench::Workbench;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
     Account,
+    Team,
     Vault,
     #[default]
     General,
@@ -99,6 +100,11 @@ impl Page {
                 n!("Who you are here, and the hosts you've linked."),
                 Icon::User,
             ),
+            Team => (
+                n!("Team"),
+                n!("What this Mac shares with your orgs."),
+                Icon::Users,
+            ),
             Vault => (
                 n!("Vault"),
                 n!("What agents can fill in for you, without reading it."),
@@ -179,7 +185,7 @@ impl Page {
         GROUPS
             .iter()
             .flat_map(|(_, pages)| pages.iter().copied())
-            .chain(std::iter::once(Account))
+            .chain([Account, Team])
             .chain(FOOT)
     }
 
@@ -253,6 +259,7 @@ pub(super) const fn within(sub: Sub, entry: Entry) -> Entry {
 fn entries() -> impl Iterator<Item = &'static Entry> {
     [
         pages::account::ENTRIES,
+        pages::team::ENTRIES,
         pages::vault::ENTRIES,
         pages::general::ENTRIES,
         pages::browser_profiles::ENTRIES,
@@ -283,7 +290,7 @@ fn here(entry: &Entry, signed_in: bool, bench: &Workbench, cx: &App) -> bool {
     let mac_only = entry.sub.is_some_and(|sub| !sub.here())
         || MAC_ONLY_SECTIONS.contains(&(entry.page, entry.section))
         || MAC_ONLY_ROWS.contains(&(entry.page, entry.label));
-    (signed_in || (entry.page, entry.section) != (Account, "Orgs"))
+    (signed_in || entry.page != Team)
         && (cfg!(target_os = "macos") || !mac_only)
         && drawn_now(entry, bench, cx)
 }

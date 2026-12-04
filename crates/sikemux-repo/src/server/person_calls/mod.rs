@@ -262,6 +262,15 @@ pub fn open_keyed(core: &Core, project: &str, prefix: &str) -> Vec<(String, Stri
         .collect()
 }
 
+/// All open calls across every project raised with a key starting `prefix`, by id, with their keys.
+pub fn open_keyed_all(core: &Core, prefix: &str) -> Vec<(String, String)> {
+    (core.person_calls().book.locked().iter())
+        .filter(|kept| kept.call.state == CallState::Open)
+        .filter_map(|kept| Some((kept.call.id.clone(), kept.key.clone()?)))
+        .filter(|(_, key)| key.starts_with(prefix))
+        .collect()
+}
+
 /// The key the call `id` was raised with.
 pub fn key_of(core: &Core, id: &str) -> Option<String> {
     kept(&core.person_calls().book.locked(), id).and_then(|kept| kept.key.clone())

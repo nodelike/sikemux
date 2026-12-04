@@ -395,7 +395,10 @@ crate::calls! {
     "boardDecide" BoardDecide (crate::board::DecideParams) -> crate::board::ProjectBoard;
     "shareProject" ShareProject (crate::board::ShareProjectParams) -> sikemux_view::teammates::ProjectSharing;
     "unshareProject" UnshareProject (crate::board::BoardParams) -> sikemux_view::teammates::ProjectSharing;
+    "setProjectSharePaused" SetProjectSharePaused (crate::board::SetSharePausedParams) -> sikemux_view::teammates::ProjectSharing;
+    "dismissShareSuggestion" DismissShareSuggestion (crate::board::DismissShareSuggestionParams) -> sikemux_view::teammates::TeamSharing;
     "projectSharing" ProjectSharing (crate::board::BoardParams) -> sikemux_view::teammates::ProjectSharing;
+    "teamSharing" TeamSharing (crate::params::NoParams) -> sikemux_view::teammates::TeamSharing;
     "boardRetry" BoardRetry (crate::board::BoardCardParams) -> crate::board::ProjectBoard;
     "boardPass" BoardPass (crate::board::BoardPassParams) -> crate::board::ProjectBoard;
     "boardNote" BoardNote (crate::board::BoardNoteParams) -> crate::board::ProjectBoard;

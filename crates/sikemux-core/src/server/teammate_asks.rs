@@ -271,6 +271,9 @@ pub(crate) fn answer(
     if super::shares::shared_with(core, project).as_deref() != Some(asker.org.as_str()) {
         return Err("This project is no longer shared with your org".into());
     }
+    if super::shares::paused(core, project) {
+        return Err("Sharing is paused for this project".into());
+    }
     let (facts, holder) = crate::server::board::told_to_teammate(core, project, task)?;
     let facts_only = |line: String| Ok(json!({ "task": task, "facts": facts, "note": line }));
     if !super::shares::active(core, &asker.org) {
@@ -416,6 +419,9 @@ fn answer_board(
     }
     if super::shares::shared_with(core, project).as_deref() != Some(asker.org.as_str()) {
         return Err("This project is no longer shared with your org".into());
+    }
+    if super::shares::paused(core, project) {
+        return Err("Sharing is paused for this project".into());
     }
     let active = super::peer::active_intents_for(core, project, child);
     let board_label = match child {

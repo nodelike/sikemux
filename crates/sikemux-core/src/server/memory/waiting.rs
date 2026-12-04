@@ -11,6 +11,7 @@ use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::calls::{CallAsker, CallKind, CallOption, CallOutcome, CallResult, PersonCall};
 use sikemux_view::memory::{Knowledge, MemoryRule, Store};
+use sikemux_view::teammates::{ApprovalEntryKind, PendingOrgApproval};
 
 use super::org::Shared;
 use super::{holding, moving, tell_clients, Held, State, MAX_ENTRIES};
@@ -20,6 +21,7 @@ use crate::server::person_calls::{self, Raise, ORG_WAITING};
 use crate::server::vault::org::{
     self as vault, At, Put, PROJECT_MEMORY_DROPS, PROJECT_MEMORY_WAITING,
 };
+use crate::server::workspace_state::WorkspaceParts;
 use crate::server::Core;
 use crate::sessions::asked::may_hold_secret;
 
@@ -36,6 +38,9 @@ const MAX_WAITING: usize = 30;
 struct Mine {
     #[serde(default)]
     items: BTreeMap<String, Waiting>,
+    /// Sealed inside the org's vault so an admin reviewing without a local clone sees the repo name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repo: Option<String>,
 }
 
 /// The waiting entries an owner or admin dropped, by member and the entry's key on their list.
@@ -366,7 +371,8 @@ fn list_too_big(held: &Held, id: u64) -> bool {
     let items: BTreeMap<String, Waiting> = (held.waiting.iter().chain([&id]))
         .filter_map(|id| Some((item_key(&held.key, *id), Waiting::of(held, *id)?)))
         .collect();
-    serde_json::to_vec(&Mine { items }).map_or(0, |bytes| bytes.len()) > super::org::MAX_BODY
+    serde_json::to_vec(&Mine { items, repo: None }).map_or(0, |bytes| bytes.len())
+        > super::org::MAX_BODY
 }
 
 /// Brings the waiting list of the project whose own store is `local` in step: on the project's
@@ -389,17 +395,72 @@ pub(super) async fn sync(core: &Arc<Core>, local: &str, shared: &Shared) {
 
 /// Closes the calls this host's person had about the org's waiting entries, once they no longer
 /// own or run the org.
-fn withdraw_calls(core: &Core, local: &str, shared: &Shared) {
-    let project = {
+fn withdraw_calls(core: &Core, _local: &str, shared: &Shared) {
+    let prefix = format!("{ORG_WAITING}{}|", shared.key());
+    for (id, _) in person_calls::open_keyed_all(core, &prefix) {
+        person_calls::set_outcome(core, &id, ended(CallResult::Withdrawn));
+    }
+}
+
+/// Closes any open org-waiting call whose org store is no longer managed by this host's person.
+pub(super) fn withdraw_stale_calls(core: &Core, managed_stores: &HashSet<String>) {
+    for (id, key) in person_calls::open_keyed_all(core, ORG_WAITING) {
+        let still_managed = parse(&key).is_some_and(|(store, ..)| managed_stores.contains(store));
+        if !still_managed {
+            person_calls::set_outcome(core, &id, ended(CallResult::Withdrawn));
+        }
+    }
+}
+
+/// Whether an org-shared repo this owner/admin does not share locally has any waiting rules,
+/// pending local decisions, or open calls that need syncing.
+pub(super) fn needs_admin_sync(core: &Core, shared: &Shared) -> bool {
+    let has_local = {
         let state = core.memory().state.locked();
-        let Some(folder) = state.folder_of(local) else {
+        state
+            .held
+            .get(&shared.key())
+            .is_some_and(|held| !held.keeps.is_empty() || !held.drops.is_empty())
+    };
+    if has_local {
+        return true;
+    }
+    let prefix = format!("{ORG_WAITING}{}|", shared.key());
+    if !person_calls::open_keyed_all(core, &prefix).is_empty() {
+        return true;
+    }
+    lists(core, shared)
+        .iter()
+        .any(|(member, list)| *member != shared.member && !list.items.is_empty())
+}
+
+/// Reviews waiting rules for an org-shared repo this owner/admin does not share locally.
+pub(super) async fn judge_admin(core: &Arc<Core>, shared: &Shared) {
+    if !vault::manages_org(core, &shared.org) {
+        let prefix = format!("{ORG_WAITING}{}|", shared.key());
+        for (id, _) in person_calls::open_keyed_all(core, &prefix) {
+            person_calls::set_outcome(core, &id, ended(CallResult::Withdrawn));
+        }
+        return;
+    }
+    let id = shared.drops_id();
+    for _ in 0..TRIES {
+        let Some((at, drops)) = read::<Drops>(core, shared, &id) else {
             return;
         };
-        folder.clone()
-    };
-    let prefix = format!("{ORG_WAITING}{}|", shared.key());
-    for (id, _) in person_calls::open_keyed(core, &project, &prefix) {
-        person_calls::set_outcome(core, &id, ended(CallResult::Withdrawn));
+        let lists = lists(core, shared);
+        let mut now = drops.clone();
+        record(core, shared, &lists, &mut now);
+        ask_admin(core, shared, &lists, &now);
+        if now == drops {
+            return;
+        }
+        if !matches!(
+            write(core, shared, PROJECT_MEMORY_DROPS, &id, &at, &now).await,
+            Wrote::Stale
+        ) {
+            return;
+        }
     }
 }
 
@@ -519,6 +580,10 @@ fn settle(core: &Core, local: &str, shared: &Shared, drops: &Drops, list: &mut M
     let mine = |writer: Option<&String>| writer == Some(&shared.member);
     let in_org = org_words(&state, &shared.key(), mine);
     let theirs = org_words(&state, &shared.key(), |writer| !mine(writer));
+    let repo_label = shared
+        .child_name
+        .clone()
+        .unwrap_or_else(|| moving::project_name(&state, local));
     let Some(held) = state.held.get_mut(local) else {
         return;
     };
@@ -595,6 +660,7 @@ fn settle(core: &Core, local: &str, shared: &Shared, drops: &Drops, list: &mut M
             }
         }
     }
+    list.repo = (!list.items.is_empty()).then_some(repo_label);
     if changed {
         memory.save(&mut state, local);
         drop(state);
@@ -681,49 +747,209 @@ fn ask(core: &Core, local: &str, shared: &Shared, lists: &BTreeMap<String, Mine>
         let Some(folder) = state.folder_of(local) else {
             return;
         };
-        let in_org: HashSet<String> = (state.held.get(&shared.key()))
-            .map(|org| {
-                let rules = org.rules.iter().map(|rule| &rule.text);
-                (rules.chain(org.knowledge.iter().map(|known| &known.text)))
-                    .map(|text| text.to_lowercase())
-                    .collect()
-            })
-            .unwrap_or_default();
-        (folder.clone(), moving::project_name(&state, local), in_org)
+        let in_org = org_store_words(&state, &shared.key());
+        let name = shared
+            .child_name
+            .clone()
+            .unwrap_or_else(|| moving::project_name(&state, local));
+        (folder.clone(), name, in_org)
     };
+    ask_with(
+        core,
+        &project,
+        |_| name.clone(),
+        shared,
+        lists,
+        drops,
+        &in_org,
+    );
+}
+
+fn ask_admin(core: &Core, shared: &Shared, lists: &BTreeMap<String, Mine>, drops: &Drops) {
+    let in_org = {
+        let state = core.memory().state.locked();
+        org_store_words(&state, &shared.key())
+    };
+    let local_name = local_repo_name_for_hash(core, shared.project_hash());
+    let project = format!("org:{}", shared.org);
+    ask_with(
+        core,
+        &project,
+        |list| {
+            list.repo
+                .clone()
+                .or_else(|| local_name.clone())
+                .unwrap_or_else(|| "a shared repository".to_owned())
+        },
+        shared,
+        lists,
+        drops,
+        &in_org,
+    );
+}
+
+fn org_store_words(state: &State, store_key: &str) -> HashSet<String> {
+    (state.held.get(store_key))
+        .map(|org| {
+            let rules = org.rules.iter().map(|rule| &rule.text);
+            (rules.chain(org.knowledge.iter().map(|known| &known.text)))
+                .map(|text| text.to_lowercase())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn local_repo_name_for_hash(core: &Core, project_hash: &str) -> Option<String> {
+    for known in core.workspaces().projects() {
+        let Some(identities) = crate::server::shares::project_identities(core, &known.path) else {
+            continue;
+        };
+        match identities {
+            sikemux_git::remote::ProjectIdentities::Single(identity) => {
+                if crate::server::shares::key(&identity) == project_hash {
+                    return known
+                        .path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::to_owned);
+                }
+            }
+            sikemux_git::remote::ProjectIdentities::Children(children) => {
+                if let Some(child) = children
+                    .into_iter()
+                    .find(|c| crate::server::shares::key(&c.identity) == project_hash)
+                {
+                    return Some(child.name);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn ask_with(
+    core: &Core,
+    project: &str,
+    repo_name: impl Fn(&Mine) -> String,
+    shared: &Shared,
+    lists: &BTreeMap<String, Mine>,
+    drops: &Drops,
+    in_org: &HashSet<String>,
+) {
     let not_kept = core.memory().answers.locked().not_kept.clone();
-    let waiting: BTreeMap<String, (&String, &Waiting)> = (lists.iter())
+    let waiting: BTreeMap<String, (&String, &Waiting, String)> = (lists.iter())
         .filter(|(member, _)| **member != shared.member)
         .flat_map(|(member, list)| {
-            (list.items.iter()).map(move |(item, entry)| (member, item, entry))
+            let name = repo_name(list);
+            (list.items.iter()).map(move |(item, entry)| (member, item, entry, name.clone()))
         })
-        .filter(|(member, item, entry)| {
+        .filter(|(member, item, entry, _)| {
             let dropped = drops.items.get(&dropped_key(member, item));
             entry.may_leave().is_ok()
                 && !dropped.is_some_and(|dropped| dropped.words == words(entry.text()))
                 && !in_org.contains(&entry.text().to_lowercase())
         })
-        .map(|(member, item, entry)| (call_key(shared, member, item, entry), (member, entry)))
+        .map(|(member, item, entry, name)| {
+            (call_key(shared, member, item, entry), (member, entry, name))
+        })
         .collect();
     let prefix = format!("{ORG_WAITING}{}|", shared.key());
-    let open = person_calls::open_keyed(core, &project, &prefix);
+    let open = person_calls::open_keyed_all(core, &prefix);
     for (id, key) in &open {
         if !waiting.contains_key(key) {
             person_calls::set_outcome(core, id, ended(CallResult::Withdrawn));
         }
     }
-    for (key, (member, entry)) in waiting {
+    for (key, (member, entry, name)) in waiting {
         if open.iter().any(|(_, open)| *open == key) {
             continue;
         }
         let why = not_kept
             .get(&entry.text().to_lowercase())
             .map(String::as_str);
-        let raise = call_for(project.clone(), &name, shared, key, member, entry, why);
+        let raise = call_for(project.to_owned(), &name, shared, key, member, entry, why);
         if let Err(problem) = person_calls::raise(core, raise) {
             eprintln!("sikemux core: a waiting rule was not put to the person: {problem}");
         }
     }
+}
+
+/// Live pending org rule approval asks for Settings -> Team, mirroring Story Deck `ORG_WAITING` calls.
+pub(crate) fn pending_org_approvals(core: &Core) -> Vec<PendingOrgApproval> {
+    let open = person_calls::open_keyed_all(core, ORG_WAITING);
+    if open.is_empty() {
+        return Vec::new();
+    }
+    let not_kept = core.memory().answers.locked().not_kept.clone();
+    let state = core.memory().state.locked();
+    let mut out = Vec::new();
+    for (call_id, key) in open {
+        let Some((store, member, item, shown)) = parse(&key) else {
+            continue;
+        };
+        let found = (state.shared.iter())
+            .find_map(|(local, entries)| {
+                entries
+                    .iter()
+                    .find(|shared| shared.key() == store)
+                    .map(|shared| (Some(local.as_str()), shared))
+            })
+            .or_else(|| {
+                state
+                    .admin_review
+                    .iter()
+                    .find(|shared| shared.key() == store)
+                    .map(|shared| (None, shared))
+            });
+        let Some((local, shared)) = found else {
+            continue;
+        };
+        if !vault::manages_org(core, &shared.org) {
+            continue;
+        }
+        let Some((_, mut list)) = read::<Mine>(core, shared, &shared.waiting_id(member)) else {
+            continue;
+        };
+        let Some(entry) = list.items.remove(item) else {
+            continue;
+        };
+        if words(entry.text()) != shown {
+            continue;
+        }
+        let repo_name = shared
+            .child_name
+            .clone()
+            .or_else(|| local.map(|local| moving::project_name(&state, local)))
+            .or_else(|| list.repo.clone())
+            .or_else(|| local_repo_name_for_hash(core, shared.project_hash()))
+            .unwrap_or_else(|| "a shared repository".to_owned());
+        let member_name = (shared.members.get(member).and_then(Option::as_deref))
+            .unwrap_or("A member")
+            .to_owned();
+        let (kind, text) = match &entry {
+            Waiting::Rule { rule } => (ApprovalEntryKind::Rule, rule.text.clone()),
+            Waiting::Knowledge { knowledge } => (ApprovalEntryKind::Note, knowledge.text.clone()),
+        };
+        let refused = not_kept.get(&text.to_lowercase()).cloned();
+        out.push(PendingOrgApproval {
+            call_id,
+            org: shared.org.clone(),
+            org_name: shared.name.clone(),
+            member_name,
+            kind,
+            repo_name,
+            text,
+            not_kept: refused,
+        });
+    }
+    out.sort_by(|a, b| {
+        a.org_name
+            .cmp(&b.org_name)
+            .then_with(|| a.repo_name.cmp(&b.repo_name))
+            .then_with(|| a.member_name.cmp(&b.member_name))
+            .then_with(|| a.call_id.cmp(&b.call_id))
+    });
+    out
 }
 
 fn call_for(
@@ -920,7 +1146,7 @@ pub(crate) fn answered(core: &Arc<Core>, call: &PersonCall, key: &str) {
             tell_clients(core, false);
         }
         Some(DROP) => {
-            let Some(held) = state.held.get_mut(store) else {
+            let Ok(held) = holding(&mut state, store, Store::Org) else {
                 return;
             };
             (held.drops).insert(format!("{member}|{item}"), shown.to_owned());
@@ -947,6 +1173,7 @@ fn waiting_entry(
 ) -> Option<Waiting> {
     let shared = (state.shared.values())
         .flat_map(|entries| entries.iter())
+        .chain(state.admin_review.iter())
         .find(|shared| shared.key() == store)
         .filter(|shared| vault::manages_org(core, &shared.org))?;
     let (_, mut list) = read::<Mine>(core, shared, &shared.waiting_id(member))?;

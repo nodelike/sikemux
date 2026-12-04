@@ -366,6 +366,33 @@ pub async fn set_shared_children(
     .map_err(|error| error.to_string())
 }
 
+/// Whether the person explicitly paused sharing for this project.
+pub fn share_paused(core: &Core, project: &str) -> bool {
+    let state = core.boards().state.locked();
+    state.of(project).is_some_and(|board| board.share_paused)
+}
+
+/// Pauses or resumes sharing for this project without changing its org or child selection.
+pub async fn set_share_paused(
+    core: &Arc<Core>,
+    project: String,
+    paused: bool,
+) -> Result<(), String> {
+    let core = core.clone();
+    blocking(move || {
+        let project = project_at(&core, &project)?;
+        let mut state = core.boards().state.locked();
+        let board = state.made(&project);
+        if board.share_paused != paused {
+            board.share_paused = paused;
+            core.boards().save(&mut state, &project);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
 /// The board's share takes `now`, what the account lists, unless it changed from `was` meanwhile.
 pub async fn share_follows_account(
     core: &Arc<Core>,

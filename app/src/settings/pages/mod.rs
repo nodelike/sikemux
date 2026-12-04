@@ -24,6 +24,7 @@ pub(crate) use agents::account_dialog;
 pub(super) mod keybindings;
 pub(super) mod outside;
 pub(super) mod settled;
+pub(super) mod team;
 mod theme_file;
 pub(super) mod vault;
 mod week_card;
@@ -42,6 +43,7 @@ pub struct State {
     pub general: Option<general::Fields>,
     pub keybindings: Option<keybindings::Fields>,
     pub settled: Option<settled::Fields>,
+    pub team: Option<team::Fields>,
     pub vault: Option<vault::Fields>,
     /// The vault tab a search found before the vault page was first made.
     pub vault_section: Option<&'static str>,
@@ -115,6 +117,11 @@ pub fn prepare(bench: &Workbench, page: Page, window: &Window, cx: &mut Context<
         Some(fields) if fields.stale => Some(vault::read),
         Some(_) => None,
     };
+    let team_page: Option<Make> = match &pages.team {
+        None => Some(team::make),
+        Some(fields) if fields.stale => Some(|bench, _, cx| team::read(bench, cx)),
+        Some(_) => None,
+    };
     let missing = |made: bool, make: Make| (!made).then_some(make);
     let wanted: Vec<Make> = match page {
         Page::Vault => [agent_vault].into(),
@@ -154,6 +161,7 @@ pub fn prepare(bench: &Workbench, page: Page, window: &Window, cx: &mut Context<
         Page::Usage => [missing(pages.activity.is_some(), activity::make)].into(),
         Page::Skills | Page::Models => [agents].into(),
         Page::Account => [missing(pages.account.seen.is_some(), account::read_seen)].into(),
+        Page::Team => [team_page].into(),
         Page::About => Vec::new(),
     }
     .into_iter()
@@ -183,6 +191,7 @@ pub fn render(
         (_, Some(Sub::Archived)) => settled::render(bench, pages, &lit, this, cx),
         (_, Some(Sub::AddModels)) => agents::render(bench, pages, page, sub, &lit, this, cx),
         (Page::Account, None) => account::render(bench, &lit, this, cx),
+        (Page::Team, None) => team::render(bench, pages, &lit, this, cx),
         (Page::Vault, None) => vault::render(bench, pages, &lit, this, cx),
         (Page::General, None) => general::render(bench, pages, &lit, this, cx),
         (Page::Browser, None) => browser_profiles::render(bench, pages, &lit, this, cx),
@@ -281,6 +290,16 @@ pub fn agent_vault_changed(bench: &Workbench, cx: &mut App) {
         bench,
         cx,
         |pages| pages.vault.as_mut(),
+        |fields, _| fields.stale = true,
+    );
+}
+
+/// Marks Settings -> Team stale when boards, account, memory, or Story Deck calls change.
+pub fn team_changed(bench: &Workbench, cx: &mut App) {
+    change_form(
+        bench,
+        cx,
+        |pages| pages.team.as_mut(),
         |fields, _| fields.stale = true,
     );
 }
