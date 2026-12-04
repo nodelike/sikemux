@@ -2915,7 +2915,7 @@
       "properties": {
         "action": {
           "type": "string",
-          "enum": ["read", "list", "write", "delete", "blob_put", "blob_get", "lease_acquire", "lease_renew", "lease_release", "lint"]
+          "enum": ["read", "list", "write", "delete", "blob_put", "blob_get", "lease_acquire", "lease_renew", "lease_release"]
         },
         "scope": {
           "type": "string",

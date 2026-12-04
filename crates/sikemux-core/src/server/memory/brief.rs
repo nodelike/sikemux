@@ -49,9 +49,21 @@ struct PersonalBlock {
     testing: Vec<u64>,
 }
 
+fn is_personal_vault_card(text: &str) -> bool {
+    text.contains("vault:vlt_") || text.to_ascii_lowercase().contains("stored in vault as")
+}
+
+fn task_mentions_vault(read: &str) -> bool {
+    const TERMS: [&str; 12] = [
+        "vault", "passport", "address", "delivery", "shipping", "billing", "invoice", "gst", "kyc",
+        "identity", "checkout", "personal",
+    ];
+    TERMS.iter().any(|term| names(read, term))
+}
+
 /// Cache-stable personal rules and pinned/general personal facts kept across every project,
 /// bounded by tight caps so busy repos never crowd them out.
-fn collect_personal(state: &State, fresh_since: Option<u64>) -> PersonalBlock {
+fn collect_personal(state: &State, fresh_since: Option<u64>, include_vault: bool) -> PersonalBlock {
     let mut block = PersonalBlock {
         lines: Vec::new(),
         agent_notes: Vec::new(),
@@ -68,7 +80,7 @@ fn collect_personal(state: &State, fresh_since: Option<u64>) -> PersonalBlock {
         .chain(personal.rules.iter().filter(|rule| !rule.pinned));
     let mut rule_count = 0usize;
     for rule in ordered_rules {
-        if rule.superseded_by.is_some() {
+        if rule.superseded_by.is_some() || (!include_vault && is_personal_vault_card(&rule.text)) {
             continue;
         }
         if rule.learned.agent.is_some() {
@@ -95,7 +107,10 @@ fn collect_personal(state: &State, fresh_since: Option<u64>) -> PersonalBlock {
         }));
     let mut fact_count = 0usize;
     for known in ordered_facts {
-        if known.superseded_by.is_some() || known.stale.is_some() {
+        if known.superseded_by.is_some()
+            || known.stale.is_some()
+            || (!include_vault && is_personal_vault_card(&known.text))
+        {
             continue;
         }
         if fact_count >= MAX_PERSONAL_FACTS {
@@ -233,7 +248,7 @@ pub(crate) fn after_compaction(core: &Core, agent_id: &str) -> Option<String> {
     let mut notes = Vec::new();
     let personal_lines = {
         let state = core.memory().state.locked();
-        let personal = collect_personal(&state, None);
+        let personal = collect_personal(&state, None, is_chief);
         notes.extend(personal.agent_notes);
         for held in state.applying(&project) {
             if held.store == Store::Personal {
@@ -391,9 +406,10 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
     let (mut rules, mut knowledge, mut testing) = (Vec::new(), Vec::new(), Vec::new());
     let mut priority_notes = Vec::new();
     let mut general_notes = Vec::new();
+    let include_vault = is_chief || task_mentions_vault(&read);
     let personal_lines = {
         let state = core.memory().state.locked();
-        let personal = collect_personal(&state, Some(fresh_since));
+        let personal = collect_personal(&state, Some(fresh_since), include_vault);
         priority_notes.extend(personal.agent_notes);
         testing.extend(personal.testing);
         let included_personal_knowledge = personal.included_knowledge;
@@ -523,9 +539,6 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
         };
         let notes = cap_lines(notes, max_count, max_chars, more_notes_hint);
         sections.push(format!("{AGENT_NOTES}\n{}", notes.join("\n")));
-    }
-    if let Some(space_note) = super::space::brief_line(&project) {
-        sections.push(space_note);
     }
     if let Some(profiles) = crate::server::browser_profiles::brief_line(core, &project) {
         sections.push(profiles);
@@ -700,7 +713,7 @@ mod tests {
         }
         state.held.insert(PERSONAL.to_owned(), personal);
 
-        let block = collect_personal(&state, None);
+        let block = collect_personal(&state, None, true);
         assert_eq!(
             block.lines.len(),
             MAX_PERSONAL_RULES + MAX_PERSONAL_FACTS,

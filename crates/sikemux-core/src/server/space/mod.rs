@@ -12,7 +12,6 @@ use sha2::{Digest, Sha256};
 
 use crate::cli::protocol::HarnessRequest;
 use crate::server::connection::blocking;
-use crate::server::memory::space as memory_space;
 use crate::server::mods::data::{self, Change, Write};
 use crate::server::names::at_name_now;
 use crate::server::parts::Parts;
@@ -638,18 +637,8 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                     .release(&scope.namespace(), resource, &holder, token)?;
             Ok(json!({ "released": released }))
         }
-        "lint" => {
-            let project = core.workspaces().project_of(Path::new(&request.project));
-            if project.is_empty() {
-                return Err("project is required for lint".into());
-            }
-            let report = blocking(move || Ok(memory_space::lint(Path::new(&project))))
-                .await
-                .map_err(|error| error.to_string())?;
-            Ok(serde_json::to_value(report).unwrap_or_else(|_| json!({})))
-        }
         other => Err(format!(
-            "unknown space action '{other}'; use read, write, delete, list, blob_put, blob_get, lease_acquire, lease_renew, lease_release, or lint"
+            "unknown space action '{other}'; use read, write, delete, list, blob_put, blob_get, lease_acquire, lease_renew, or lease_release"
         )),
     }
 }

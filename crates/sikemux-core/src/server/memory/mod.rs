@@ -51,7 +51,6 @@ mod promote;
 mod record;
 mod removed;
 mod seed;
-pub(crate) mod space;
 pub(crate) mod spec;
 mod waiting;
 
@@ -2765,10 +2764,6 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
             "hint".into(),
             json!("Pass query (full-text BM25 search), pinned: true, about, or limit to inspect more."),
         );
-    }
-
-    if let Some(space_memory) = space::list_summary(&project) {
-        listed.insert("spaceMemory".into(), space_memory);
     }
 
     Ok(Value::Object(listed))

@@ -1,6 +1,6 @@
 ---
 name: sikemux-workflows
-description: Editable Sikemux workflow habits for desk browser, artifacts, agent coordination, and project memory trees.
+description: Editable Sikemux workflow habits for desk browser, artifacts, and agent coordination.
 ---
 
 # Sikemux Workflow Habits
@@ -14,4 +14,3 @@ Editable default guidance for agents working in Sikemux. Hard security, vault, p
 - **Sizing work:** Keep small or sequential work inline or in a subagent. Reuse warm workers with `agent_send`; use `agent_spawn` for independent, parallel, or long work with clear done criteria, and do not recurse. Long-running commands belong in `process_start`.
 - **Clarifying and attribution:** If a request fits more than one place in the code, ask which first. Check `who_wrote` before `git log`, `gh`, or CI APIs when finding who broke or wrote something.
 - **Open asks:** If the person answers an open ask in chat instead of the card, withdraw the card with `ask` (`action: "edit"`, `withdraw: true`).
-- **Project memory tree:** When `.sikemux/space/memory/index.md` exists, read it before editing durable project notes and keep `index.md` concise (under 200 lines) with valid relative links and zero secrets.

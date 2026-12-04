@@ -638,17 +638,9 @@ pub fn brief(core: &Core, chat: &Chat) -> Brief {
         .filter(|section| section.kind != BriefSectionKind::Seat)
         .map(|section| format!("## {}\n\n{}", heading(section.kind), section.text))
         .collect();
-    let space_pointer = if Path::new(&project)
-        .join(".sikemux/space/memory/index.md")
-        .is_file()
-    {
-        " Project memory index: `.sikemux/space/memory/index.md`."
-    } else {
-        ""
-    };
     let message = format!(
         "Sikemux carries this chat on in a fresh session. The person sees one conversation; what \
-         earlier sessions did is in Sikemux's record, which agent_read and agent_sessions search.{space_pointer} \
+         earlier sessions did is in Sikemux's record, which agent_read and agent_sessions search. \
          Below is what you need to go on.\n\n{}",
         headed.join("\n\n")
     );

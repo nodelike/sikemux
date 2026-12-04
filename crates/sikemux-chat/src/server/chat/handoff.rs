@@ -269,7 +269,6 @@ struct WorkspaceSnapshot {
     decisions: Vec<String>,
     rules: Option<String>,
     handoff_note: Option<String>,
-    space_memory_index: Option<String>,
 }
 
 fn snapshot_for(core: &Core, project: &str, agent_id: &str, cwd: &Path) -> WorkspaceSnapshot {
@@ -299,17 +298,12 @@ fn snapshot_for(core: &Core, project: &str, agent_id: &str, cwd: &Path) -> Works
                 .kept(agent_id)
                 .and_then(|kept| kept.handoff())
         });
-    let space_memory_index = [cwd, Path::new(project)]
-        .into_iter()
-        .find(|dir| dir.join(".sikemux/space/memory/index.md").is_file())
-        .map(|_| ".sikemux/space/memory/index.md".to_owned());
     WorkspaceSnapshot {
         modified_files,
         open_work,
         decisions,
         rules,
         handoff_note,
-        space_memory_index,
     }
 }
 
@@ -500,14 +494,9 @@ fn build(
         1 => " One earlier exchange is left out.".to_owned(),
         count => format!(" {count} earlier exchanges are left out."),
     };
-    let space_pointer = workspace
-        .space_memory_index
-        .as_deref()
-        .map(|path| format!(" Project memory index: `{path}`."))
-        .unwrap_or_default();
     let text = format!(
         "{opening} Below is what Sikemux picked from it to fit, not a summary.{omitted} \
-         agent_read with agent {source} reads the whole chat.{space_pointer} Its reasoning, tool results and \
+         agent_read with agent {source} reads the whole chat. Its reasoning, tool results and \
          attachments are not carried over.\n\n{}",
         sections.join("\n\n")
     );
@@ -780,7 +769,6 @@ mod tests {
             decisions,
             rules: Some("Rules:\n- #1 Consult Gemini 4 Neon, never Fable.".into()),
             handoff_note: Some("Finishing Wave 1 verification before landing Commit 1.".into()),
-            space_memory_index: None,
         };
         let said = (
             vec![("switch to antigravity".into(), "switched cleanly".into())],
