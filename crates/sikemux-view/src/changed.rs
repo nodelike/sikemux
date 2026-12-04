@@ -72,6 +72,8 @@ pub enum Topic {
     Vault,
     /// The agents a client can pick from: the built-in catalog and the custom agents added to it.
     Catalog,
+    /// Resumable baton handoff packets created, resumed, shared, or removed.
+    Batons,
     /// A topic from a newer core, which a client skips.
     #[serde(other)]
     Unknown,

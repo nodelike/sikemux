@@ -18,6 +18,7 @@ pub use sikemux_workspace::server::attachments;
 mod attention_calls;
 mod backdrop;
 mod base;
+pub mod batons;
 pub use sikemux_board::server::board;
 pub(crate) use sikemux_board::server::board_above;
 pub(crate) use sikemux_board::server::board_state;
@@ -589,6 +590,7 @@ impl ServerCore for Core {
                     peer: peer::Peer::new(data_dir),
                     agent_vault: agent_vault::AgentVault::new(data_dir),
                     space: space::SharedSpace::new(data_dir),
+                    batons: batons::Batons::new(data_dir),
                 }) as sikemux_kernel::Parts,
             ]
         });

@@ -739,6 +739,7 @@ pub(super) fn trouble(
                 });
             buttons.push(button.into_any_element());
         }
+        buttons.push(crate::batons::quota_banner_button(&agent.id, &this));
         buttons.push(match chat.resumes_at() {
             Some(at) => quiet(
                 &this,

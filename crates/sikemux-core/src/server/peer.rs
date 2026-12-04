@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sikemux_client::join;
 use sikemux_corekit::peer::{
-    PeerHear, PeerSay, SharedAgentIntent, SharedBoard, SharedDecision, PEER_ALPN,
+    PeerHear, PeerSay, SharedAgentIntent, SharedBaton, SharedBoard, SharedDecision, PEER_ALPN,
 };
 use sikemux_git::remote::ChildRepo;
 use sikemux_process::clock::{epoch_ms, epoch_secs};
@@ -260,7 +260,7 @@ async fn answer(
             return Some(refused("they are no longer in the org"));
         }
         if let Some(project) = &asked {
-            match shared_board_state(core, &ticket.org, project) {
+            match shared_board_state(core, &ticket.org, &ticket.member, project) {
                 SharedBoardState::Ready(board) => {
                     if sent.as_ref() != Some(&board) {
                         let frame = PeerHear::Board {
@@ -383,7 +383,7 @@ enum SharedBoardState {
 
 /// The board of the project known by `project` as `org`'s members read it, while this host keeps
 /// its record and shares it with them.
-fn shared_board_state(core: &Core, org: &str, project: &str) -> SharedBoardState {
+fn shared_board_state(core: &Core, org: &str, member: &str, project: &str) -> SharedBoardState {
     let Some((folder, child)) = shared_folder(core, org, project) else {
         return SharedBoardState::Gone;
     };
@@ -407,10 +407,25 @@ fn shared_board_state(core: &Core, org: &str, project: &str) -> SharedBoardState
         })
         .collect();
     let active = active_intents(core, &folder, child.as_ref(), &tasks);
+    let stopped = core.harness().mailbox.asks.teammates.stopped(&folder);
+    let trusted = !stopped.everyone
+        && !stopped.people.contains_key(member)
+        && core
+            .harness()
+            .mailbox
+            .asks
+            .teammates
+            .is_trusted(org, member);
+    let batons = if trusted {
+        super::batons::shared_batons_for(core, &folder)
+    } else {
+        Vec::new()
+    };
     SharedBoardState::Ready(SharedBoard {
         tasks,
         decisions,
         active,
+        batons,
     })
 }
 
@@ -895,6 +910,7 @@ fn keep(core: &Core, open: &Reading, person: &Teammate, board: SharedBoard) {
     core.peer().kept.save_soon(&*copies);
     drop(copies);
     core.changed(What::Read(Topic::Boards));
+    core.changed(What::Read(Topic::Batons));
 }
 
 /// Drops the copies `gone` picks, answering whether there were any.
@@ -949,6 +965,21 @@ pub(crate) fn teammate_of_host(core: &Core, host: &str) -> Option<Teammate> {
             you: false,
             ..copy.person.clone()
         })
+}
+
+/// Shared batons from connected teammates for the repository of the project at `folder`.
+pub(crate) fn batons(core: &Core, folder: &str) -> Vec<(Teammate, SharedBaton)> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for copy in copies_of(core, folder) {
+        for baton in copy.board.batons {
+            if seen.insert(baton.id.clone()) {
+                out.push((copy.person.clone(), baton));
+            }
+        }
+    }
+    out.sort_by_key(|(_, baton)| std::cmp::Reverse(baton.created_at));
+    out
 }
 
 /// The tasks on teammates' boards for the repository of the project at `folder`, in the order
@@ -2340,6 +2371,7 @@ mod tests {
                     paths: vec!["src/ads/editor.tsx".into()],
                     repo: Some("marketingiq-web".into()),
                 }],
+                batons: vec![],
             },
         );
 
@@ -2402,6 +2434,7 @@ mod tests {
                     paths: vec![],
                     repo: Some("marketingiq-web".into()),
                 }],
+                batons: vec![],
             },
         );
 

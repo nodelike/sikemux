@@ -8,6 +8,7 @@ mod activity_view;
 mod add_provider;
 mod agents;
 mod asking;
+mod batons;
 mod battery;
 mod boot;
 pub(crate) mod browser_profiles;

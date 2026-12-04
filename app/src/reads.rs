@@ -71,6 +71,8 @@ pub enum Read {
     TaskList,
     /// Who the project in front's board is shared with.
     Sharing,
+    /// Resumable baton handoff packets for the project in front.
+    Batons,
     Runs,
     ProjectConfig,
     Ports,
@@ -123,12 +125,13 @@ impl Read {
 
     /// What the core in front is watched for while its project is in front. A feed's `leave`
     /// lets go of what they answered.
-    pub const OF_THE_PROJECT_IN_FRONT: [Read; 11] = [
+    pub const OF_THE_PROJECT_IN_FRONT: [Read; 12] = [
         Read::Activity,
         Read::Mods,
         Read::Tasks,
         Read::TaskList,
         Read::Sharing,
+        Read::Batons,
         Read::Runs,
         Read::Ports,
         Read::ProjectConfig,
@@ -177,6 +180,7 @@ impl Read {
                 call::ProjectSharing::METHOD,
                 &[Topic::Boards, Topic::Account],
             ),
+            Read::Batons => (call::ListBatons::METHOD, &[Topic::Batons, Topic::Boards]),
             Read::Runs => (call::TaskRuns::METHOD, &[Topic::Runs]),
             Read::ProjectConfig => (call::ProjectConfig::METHOD, &[Topic::Tasks]),
             Read::Ports => (call::Ports::METHOD, &[Topic::Ports]),
@@ -680,6 +684,12 @@ impl Workbench {
                     return;
                 }
                 self.parts.redraw_stage(cx);
+            }
+            Read::Batons => {
+                if !keep_decoded(&mut self.feeds.at_mut(&place).batons, value, "batons") {
+                    return;
+                }
+                self.parts.redraw_set(PartSet::AGENTS | PartSet::STAGE, cx);
             }
             Read::ProjectConfig => {
                 if let Some(config) = decoded(value, "project config") {

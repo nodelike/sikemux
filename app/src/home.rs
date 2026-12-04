@@ -547,7 +547,11 @@ fn agent_header(bench: &Workbench, agent: &AgentRow, cx: &mut Context<Workbench>
                 .flatten(),
             |header, badge| header.action(badge),
         )
-        .when(has_chat, |header| header.action(share))
+        .when(has_chat, |header| {
+            header
+                .action(crate::batons::header_button(&agent.id, cx))
+                .action(share)
+        })
         .action(more)
 }
 

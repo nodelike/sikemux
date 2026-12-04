@@ -147,6 +147,26 @@ impl Handoffs {
         self.pending.locked().insert(agent_id.to_owned(), pending);
     }
 
+    /// Stages a baton handoff context onto `agent_id` for its next message.
+    pub fn stage_baton(
+        &self,
+        agent_id: &str,
+        context: ChatContext,
+        from: Option<HandoffSide>,
+        shown: Option<Handoff>,
+    ) {
+        self.set(
+            agent_id,
+            Pending {
+                context,
+                shown,
+                session: None,
+                from,
+                back: None,
+            },
+        );
+    }
+
     /// Has `agent_id`'s next message carry the brief of the fresh `session` it goes to.
     pub fn carry(&self, agent_id: &str, context: ChatContext, session: &str) {
         let pending = Pending {
@@ -540,8 +560,41 @@ pub fn side(feed: Option<&Feed>, provider: &str, model: Option<&str>) -> Handoff
     }
 }
 
+/// Extracted chat and workspace state used to assemble a resumable baton packet.
+pub struct BatonSourceData {
+    pub exchanges: Vec<(String, String)>,
+    pub commands: Vec<(String, Option<bool>)>,
+    pub modified_files: Vec<String>,
+    pub open_work: Vec<String>,
+    pub decisions: Vec<String>,
+    pub handoff_note: Option<String>,
+    pub model_label: Option<String>,
+}
+
+pub fn extract_for_baton(core: &Core, agent: &WorkspaceAgent) -> BatonSourceData {
+    let (exchanges, commands) = said(core, agent).unwrap_or_default();
+    let ws = snapshot(core, agent);
+    let model_label = side(
+        core.chats().readable(&agent.id).ok().as_deref(),
+        &agent.provider,
+        agent.model.as_deref(),
+    )
+    .model;
+    let modified_files =
+        (core.chat_above().handoff_files)(core, &agent.project, &agent.id, &agent.cwd);
+    BatonSourceData {
+        exchanges,
+        commands,
+        modified_files,
+        open_work: ws.open_work,
+        decisions: ws.decisions,
+        handoff_note: ws.handoff_note,
+        model_label,
+    }
+}
+
 /// Tells the chat's apps what its next message hands over, or that nothing waits to be.
-fn tell(core: &Core, agent_id: &str) {
+pub fn tell(core: &Core, agent_id: &str) {
     if let Some(feed) = core.chats().heard(agent_id) {
         feed.set_handoff(core.chats().handoffs.shown(agent_id));
     }

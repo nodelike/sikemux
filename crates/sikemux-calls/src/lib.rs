@@ -27,6 +27,7 @@ pub mod agent_updates;
 pub mod agent_view;
 pub mod attachments;
 pub mod attention;
+pub mod baton;
 pub mod board;
 pub mod browser_profiles;
 pub mod browser_stream;

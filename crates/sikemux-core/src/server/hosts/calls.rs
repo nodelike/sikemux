@@ -79,6 +79,7 @@ host_asks! {
     BrowserCall "browserCall" browser_mesh::BrowserCallParams;
     BrowserTunnel "browserTunnel" browser_mesh::BrowserTunnelParams;
     PortForward "portForward" browser_mesh::PortForwardParams;
+    TakeBaton "takeBaton" super::super::batons::TakeBatonParams;
 }
 
 /// Asks what became of the call `call`.
@@ -234,6 +235,9 @@ async fn dispatch(
             browser_mesh::open_tunnel_here(core, host, read::<BrowserTunnel>(params)?).await
         }
         HandOffChief::METHOD => rehome::hand_off_here(core, read::<HandOffChief>(params)?),
+        TakeBaton::METHOD => {
+            super::super::batons::take_baton_here(core, read::<TakeBaton>(params)?).await
+        }
         _ => Err(format!("this host does not know {method}")),
     }
 }

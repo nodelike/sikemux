@@ -378,6 +378,21 @@ impl AgentMenu {
             );
         }
         if record.is_some() {
+            let (bench, baton_agent) = (self.bench.clone(), id.clone());
+            popup = popup.item(
+                PopupMenuItem::new(t!("Hand off baton"))
+                    .icon(Icon::HandOff)
+                    .on_click(move |_, _, cx| {
+                        let _ = bench.update(cx, |bench, cx| {
+                            bench.create_baton(
+                                &baton_agent,
+                                sikemux_calls::baton::BatonReason::Manual,
+                                false,
+                                cx,
+                            );
+                        });
+                    }),
+            );
             let (bench, moved) = (self.bench.clone(), id.clone());
             popup = popup.item(
                 PopupMenuItem::new(t!("Move to Project…"))

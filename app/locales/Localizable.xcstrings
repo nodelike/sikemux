@@ -18377,6 +18377,13 @@
         }
       }
     },
+    "Baton picked up in a fresh worktree": {},
+    "Baton picked up on {host}": {},
+    "Baton removed": {},
+    "Baton saved for connected teammates: {title}": {},
+    "Baton saved with uncommitted edits: {title}": {},
+    "Baton saved: {title}": {},
+    "Batons": {},
     "Before": {
       "localizations": {
         "fr": {
@@ -53503,6 +53510,7 @@
         }
       }
     },
+    "Hand off baton": {},
     "Hand off to {who}": {
       "localizations": {
         "fr": {
@@ -96158,6 +96166,9 @@
         }
       }
     },
+    "Pick up baton": {},
+    "Pick up in fresh worktree": {},
+    "Pick up on {target}": {},
     "Picked for this agent": {
       "localizations": {
         "fr": {
@@ -96210,6 +96221,7 @@
         }
       }
     },
+    "Picked up baton with {target}": {},
     "Picture": {
       "localizations": {
         "fr": {
@@ -104637,6 +104649,7 @@
         }
       }
     },
+    "Remove baton": {},
     "Remove field": {
       "localizations": {
         "fr": {
@@ -113175,6 +113188,8 @@
         }
       }
     },
+    "Save baton for connected teammates": {},
+    "Save baton snapshot": {},
     "Save it": {
       "localizations": {
         "fr": {
@@ -147091,6 +147106,7 @@
         }
       }
     },
+    "Visible to connected teammates": {},
     "VoiceOver reads": {
       "localizations": {
         "fr": {

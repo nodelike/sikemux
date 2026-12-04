@@ -177,6 +177,13 @@ impl Teammates {
         }
     }
 
+    pub(crate) fn is_trusted(&self, org: &str, member: &str) -> bool {
+        let kept = self.kept.locked();
+        kept.trust
+            .get(&trust_key(org, member))
+            .is_some_and(|record| record.state == TeammateTrustState::Allowed)
+    }
+
     fn is_revoked(&self, org: Option<&str>, member: &str) -> bool {
         let kept = self.kept.locked();
         if let Some(org) = org {

@@ -640,6 +640,7 @@ impl Workbench {
                 };
                 target.watch::<call::Tasks>(Read::Tasks, of_project());
                 crate::task_list::watch(&target, path);
+                crate::batons::watch(&target, path);
                 target.watch_plain(Read::Runs);
                 target.watch::<call::ProjectConfig>(Read::ProjectConfig, of_project());
                 target.watch::<call::Ports>(
@@ -661,6 +662,7 @@ impl Workbench {
                     Read::Tasks,
                     Read::TaskList,
                     Read::Sharing,
+                    Read::Batons,
                     Read::Runs,
                     Read::ProjectConfig,
                     Read::Ports,
@@ -672,6 +674,7 @@ impl Workbench {
                 feed.tasks = None;
                 feed.task_list = None;
                 feed.sharing = None;
+                feed.batons.clear();
                 feed.runs.clear();
                 feed.ports.clear();
             }

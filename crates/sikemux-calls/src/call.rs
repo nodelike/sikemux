@@ -127,6 +127,10 @@ crate::calls! {
     "reopenAgent" ReopenAgent (crate::params::AgentParams) -> crate::launching::SessionTaken;
     "handOff" HandOff (crate::chat::HandOffParams) -> crate::chat::ChatHandedOff;
     "dropHandoff" DropHandoff (crate::chat::DropHandoffParams) -> ();
+    "createBaton" CreateBaton (crate::baton::CreateBatonParams) -> crate::baton::BatonPacket;
+    "listBatons" ListBatons (crate::baton::ListBatonsParams) -> Vec<crate::baton::BatonPacket>;
+    "resumeBaton" ResumeBaton (crate::baton::ResumeBatonParams) -> crate::baton::BatonResumed;
+    "deleteBaton" DeleteBaton (crate::baton::DeleteBatonParams) -> ();
     "keepHistory" KeepHistory (crate::chat::KeepHistoryParams) -> ();
     "rotationBrief" RotationBrief (crate::chat::RotationBriefParams) -> crate::chat::RotationBriefRead;
     "agentSessions" AgentSessions (crate::saved::SessionSearchParams) -> Vec<sikemux_agents::sessions::search::SessionMatch>;

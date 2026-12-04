@@ -810,6 +810,11 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
         (unseen, snoozed, copy, rows, pinned)
     };
     let tagged = bench.rails.tag.is_some();
+    let batons = if !tagged {
+        crate::batons::rail_rows(bench, cx)
+    } else {
+        Vec::new()
+    };
     let mut recent: Vec<_> = project
         .map(|project| bench.recent_of(&project.id))
         .unwrap_or_default()
@@ -824,7 +829,7 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
         recent.extend(other_hosts_line(bench, cx));
     }
     let quiet = rows.is_empty() && snoozed.is_empty();
-    let empty = (quiet && pinned.is_empty() && recent.is_empty()).then(|| {
+    let empty = (quiet && pinned.is_empty() && batons.is_empty() && recent.is_empty()).then(|| {
         let shown = (project.zip(other_host(bench)))
             .filter(|_| bench.filter_text().is_empty())
             .map(|(project, host)| match bench.rails.all_projects {
@@ -964,6 +969,12 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                                 .children(pinned),
                         )
                     })
+                    .when(!batons.is_empty(), |scroll| {
+                        scroll.child(
+                            folding(Group::new(t!("Batons"), ""), BATONS, bench, cx)
+                                .children(batons),
+                        )
+                    })
                     .when(!recent.is_empty(), |scroll| {
                         scroll.child(
                             folding(Group::new(t!("Recent"), ""), RECENT, bench, cx)
@@ -982,6 +993,7 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
 
 /// The keys the agent rail's groups are kept folded under.
 const PINNED: &str = "pinned";
+const BATONS: &str = "batons";
 const RECENT: &str = "recent";
 const SNOOZED: &str = "snoozed";
 

@@ -18,7 +18,7 @@ use tokio::sync::Notify;
 use super::{streams, themes, ServerConfig};
 
 use super::{
-    agent_vault, chief, device_view, finished, git, goal_summary, goals, harness, hooks,
+    agent_vault, batons, chief, device_view, finished, git, goal_summary, goals, harness, hooks,
     host_stats, hosts, inbox, layout, lifecycle, line, memory, mods, now, outside, pictures, pins,
     remote_image, session_watch, settling, space, spare, stalls, tasks, tools, triggers, updates,
     Core,
@@ -69,6 +69,7 @@ pub(crate) struct Fields {
     pub(super) peer: super::peer::Peer,
     pub(super) agent_vault: agent_vault::AgentVault,
     pub(super) space: space::SharedSpace,
+    pub(super) batons: batons::Batons,
 }
 
 pub(crate) trait Parts {
@@ -110,6 +111,7 @@ pub(crate) trait Parts {
     fn peer(&self) -> &super::peer::Peer;
     fn agent_vault(&self) -> &agent_vault::AgentVault;
     fn space(&self) -> &space::SharedSpace;
+    fn batons(&self) -> &batons::Batons;
 }
 
 impl Parts for Core {
@@ -264,11 +266,15 @@ impl Parts for Core {
     fn space(&self) -> &space::SharedSpace {
         &self.kept::<Fields>().space
     }
+
+    fn batons(&self) -> &batons::Batons {
+        &self.kept::<Fields>().batons
+    }
 }
 
 /// Walking every part of the core.
 pub(crate) trait PartCore {
-    fn parts(&self) -> [&dyn Part; 45];
+    fn parts(&self) -> [&dyn Part; 46];
 
     /// Every feature's tasks, to end when the core stops.
     fn start_parts(self: &Arc<Self>) -> Vec<JoinHandle<()>>;
@@ -280,7 +286,7 @@ pub(crate) trait PartCore {
 }
 
 impl PartCore for Core {
-    fn parts(&self) -> [&dyn Part; 45] {
+    fn parts(&self) -> [&dyn Part; 46] {
         [
             self.harness(),
             self.outside(),
@@ -294,6 +300,7 @@ impl PartCore for Core {
             self.peer(),
             self.agent_vault(),
             self.space(),
+            self.batons(),
             self.waits(),
             self.inbox(),
             self.collisions(),
