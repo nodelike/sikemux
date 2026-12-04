@@ -2,6 +2,7 @@ use crate::ui::keyed::{self, KeyedRows};
 use crate::ui::Clicks;
 use crate::workbench::actions;
 use sikemux_view::prefs::PreferenceChange;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
@@ -10,9 +11,9 @@ use gpui_kit::component::button::{Button as KitButton, ButtonVariants};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, Anchor, AnyElement, App, ClickEvent, Context, Div, DragMoveEvent, Entity, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
-    StyleRefinement, Styled, WeakEntity, Window,
+    canvas, div, px, Anchor, AnyElement, App, Bounds, ClickEvent, Context, Div, DragMoveEvent,
+    Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
+    StatefulInteractiveElement, StyleRefinement, Styled, WeakEntity, Window,
 };
 use sikemux_calls::hosts::Found as HostFound;
 use sikemux_calls::hosts::HostRow;
@@ -116,6 +117,7 @@ impl Rails {
             resizers: [cx.focus_handle(), cx.focus_handle()],
             peeking: None,
             unpeek: None,
+            peek_areas: Default::default(),
             page: TabRailPage::Agents,
             copy_leaves_uncommitted: false,
             copy_notes: HashMap::new(),
@@ -181,6 +183,9 @@ pub struct Rails {
     pub(crate) resizers: [gpui_kit::FocusHandle; 2],
     pub(crate) peeking: Option<Rail>,
     pub(crate) unpeek: Option<gpui_kit::Task<()>>,
+    /// Where each closed rail's edge was last drawn, by [`Rail`], so a rail stays out while the
+    /// pointer is over a menu it opened.
+    pub(crate) peek_areas: [Rc<Cell<Bounds<Pixels>>>; 2],
     /// Which of its pages the tab rail shows.
     pub page: TabRailPage,
     /// A new copy of a project leaves the uncommitted changes where they are, as the person
@@ -2631,7 +2636,13 @@ impl Workbench {
 
     /// Shows a closed rail over the stage while the pointer is at its edge or over it, and puts
     /// it away a moment after the pointer leaves.
-    pub(crate) fn peek(&mut self, rail: Rail, inside: bool, cx: &mut Context<Self>) {
+    pub(crate) fn peek(
+        &mut self,
+        rail: Rail,
+        inside: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if inside {
             self.rails.unpeek = None;
             if self.rails.peeking != Some(rail) {
@@ -2640,14 +2651,23 @@ impl Workbench {
             }
             return;
         }
-        self.rails.unpeek = Some(cx.spawn(async move |this, cx| {
+        let area = rail.of(&self.rails.peek_areas).clone();
+        self.rails.unpeek = Some(cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor().timer(PEEK_CLOSE).await;
-            let _ = this.update(cx, |bench, cx| {
-                if bench.rails.peeking == Some(rail) {
-                    bench.rails.peeking = None;
-                    cx.notify();
+            let closed = this.update_in(cx, |bench, window, cx| {
+                if bench.rails.peeking != Some(rail) {
+                    return true;
                 }
+                if area.get().contains(&window.mouse_position()) {
+                    return false;
+                }
+                bench.rails.peeking = None;
+                cx.notify();
+                true
             });
+            if closed.unwrap_or(true) {
+                return;
+            }
         }));
     }
 
@@ -2743,7 +2763,15 @@ impl Workbench {
             .bottom(px(crate::theme::inset()))
             .w(px(if shown > 0. { width + 20. } else { PEEK_REACH }))
             .px(SPACE_2H)
-            .on_hover(cx.listener(move |bench, inside: &bool, _, cx| bench.peek(rail, *inside, cx)))
+            .on_hover(cx.listener(move |bench, inside: &bool, window, cx| {
+                bench.peek(rail, *inside, window, cx)
+            }))
+            .child({
+                let area = rail.of(&self.rails.peek_areas).clone();
+                canvas(move |bounds, _, _| area.set(bounds), |_, _, _, _| {})
+                    .absolute()
+                    .size_full()
+            })
             .when(shown > 0., |zone| {
                 zone.occlude().child(
                     div()
