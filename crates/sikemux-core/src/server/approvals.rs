@@ -392,6 +392,65 @@ pub(crate) fn propose_budget_hold(
     ))
 }
 
+pub(crate) fn propose_external_publish(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+    tool_name: &str,
+    arguments: Value,
+    caller: Caller,
+) -> Result<Value, String> {
+    let agent_id = request
+        .agent_id
+        .clone()
+        .ok_or("this tool needs the calling agent's id")?;
+    let plugin = tool_name
+        .split_once('_')
+        .map(|(prefix, _)| prefix)
+        .unwrap_or("external")
+        .to_owned();
+    let header = format!("Confirm external publish: {tool_name}");
+    let summary = serde_json::to_string(&arguments).unwrap_or_default();
+    let preview = crate::text::clipped(&crate::text::one_line(&summary), 240);
+    let text = format!(
+        "Agent wants to post, reply, or publish externally via `{tool_name}`.\n\nArguments: {preview}"
+    );
+    let choices = vec![
+        QuestionChoice {
+            label: "Approve".into(),
+            detail: Some("Run this external publish action".into()),
+            picture: None,
+            recommended: false,
+        },
+        QuestionChoice {
+            label: "Refuse".into(),
+            detail: Some("Do not publish externally".into()),
+            picture: None,
+            recommended: true,
+        },
+    ];
+    let approval = Approval {
+        plugin,
+        method: tool_name.to_owned(),
+        agent_tool: Some(tool_name.to_owned()),
+        budget: None,
+        does: vec![Does::Approve, Does::Decline],
+        held: Some(Arc::new(Held { arguments, caller })),
+    };
+    questions::put_to_person(
+        core,
+        &agent_id,
+        &request.project,
+        header,
+        text,
+        choices,
+        approval,
+    )?;
+    core.changed(What::View);
+    Ok(json!(
+        "External publish requires the person's confirmation and has been sent for approval. Stop here and end your turn without retrying: their decision comes to you as a message."
+    ))
+}
+
 /// Does what the person picked, answering what the agent is told was done. A typed answer
 /// turns the call down.
 pub(crate) async fn settle(

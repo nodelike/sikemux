@@ -3,11 +3,12 @@
 //! hands everything that needs the window to it.
 
 use super::{CoreError, CoreResult};
+use crate::server::chat_state::ChatParts;
 use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
 use crate::server::serving::ServeCore;
 use crate::server::serving::ServeParts;
-use crate::server::workspace_state::WorkspaceParts;
+use crate::server::workspace_state::{WorkspaceCore, WorkspaceParts};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -791,6 +792,25 @@ async fn dispatch(
         "vault.fill" => super::agent_vault::tool_fill(core, request).await,
         "room.call" => super::rooms::tool(core, &request).await,
         "space.call" => super::space::tool(core, &request).await,
+        "browser.page" => {
+            let mut request = request;
+            let running = core.running_agents();
+            let mut roster: Vec<String> = core
+                .names()
+                .of(&running)
+                .into_iter()
+                .filter(|named| named.project == request.project)
+                .map(|named| named.name)
+                .filter(|name| name.len() >= 3)
+                .collect();
+            if !roster.iter().any(|name| name == "Chief") {
+                roster.push("Chief".to_owned());
+            }
+            roster.sort();
+            roster.dedup();
+            set_param(&mut request.params, "_rosterNames", json!(roster));
+            forward(core, request).await
+        }
         "sikemux.drive" => code_mode::run(core, &request).await,
         _ => forward(core, request).await,
     };
@@ -1134,6 +1154,14 @@ fn set_param(params: &mut Value, key: &str, value: Value) {
     }
 }
 
+pub(super) fn is_background_agent(core: &Core, agent_id: &str) -> bool {
+    core.names().reports_to(agent_id).is_some()
+        || core
+            .chats()
+            .get(agent_id)
+            .is_some_and(|chat| chat.feed.person_said().is_empty())
+}
+
 /// Opens what the tool names on the agent's desk, each kind with what the window needs of it.
 async fn ui_open(core: &Arc<Core>, request: HarnessRequest) -> Result<Value, String> {
     let mut request = request;
@@ -1194,6 +1222,13 @@ async fn ui_open(core: &Arc<Core>, request: HarnessRequest) -> Result<Value, Str
     }
     let project = request.project.clone();
     let agent = request.agent_id.clone();
+    if agent
+        .as_deref()
+        .is_some_and(|agent_id| is_background_agent(core, agent_id))
+    {
+        set_param(&mut request.params, "focus", Value::Bool(false));
+        set_param(&mut request.params, "background", Value::Bool(true));
+    }
     let path = text(&request.params, "path")?.map(str::to_owned);
     let line = (request.params.get("line").and_then(Value::as_u64)).map(|line| line as u32);
     let value = forward(core, request).await?;

@@ -179,9 +179,9 @@ pub(super) async fn show_page(
     let (_, kept) = pages_dir(core)?;
     let in_chat = (asker.as_deref()).is_none_or(|agent_id| core.chats().get(agent_id).is_some());
     let quiet = in_chat
-        && (asker.as_deref())
-            .and_then(|agent_id| core.chats().get(agent_id))
-            .is_some_and(|chat| chat.feed.person_said().is_empty());
+        && asker
+            .as_deref()
+            .is_some_and(|agent_id| super::is_background_agent(core, agent_id));
     let mut on_desk = false;
     let mut shut = false;
     let mut guarded = false;

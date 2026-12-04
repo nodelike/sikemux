@@ -227,13 +227,19 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let params = &request.params;
-        let focus = match params.get("focus") {
+        let requested_focus = match params.get("focus") {
             None | Some(Value::Null) => false,
             Some(focus) => match focus.as_bool() {
                 Some(focus) => focus,
                 None => return answer(Err("focus must be a boolean".into())),
             },
         };
+        let background = params.get("background") == Some(&Value::Bool(true))
+            || request
+                .agent_id
+                .as_deref()
+                .is_some_and(|id| !self.agent_in_front(id));
+        let focus = requested_focus && !background;
         if focus {
             self.bring_window_forward(cx);
         }
@@ -310,7 +316,7 @@ impl Workbench {
                     return answer(Err("only an agent opens a mod on its desk".into()));
                 };
                 let id = params["mod"].as_str().unwrap_or_default().to_owned();
-                let front = focus || !self.desk_in_front(&agent);
+                let front = !background && (focus || !self.desk_in_front(&agent));
                 self.open_mod_on(&agent, &id, front, cx);
                 answer(Ok(json!({ "kind": kind, "agentId": agent, "mod": id })));
             }
@@ -843,7 +849,7 @@ impl Workbench {
                             url: &url,
                             title: &resolved_title,
                             group: group.clone(),
-                            front: picture && !update_existing_only,
+                            front: picture && !update_existing_only && agent_in_front,
                             pin: false,
                             respect_read_guard: picture,
                             update_existing_only,

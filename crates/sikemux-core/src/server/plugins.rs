@@ -439,6 +439,14 @@ pub(crate) async fn call_agent_tool(
                 }
             }
         }
+        if request.agent_id.is_some()
+            && !is_read_only_tool(core, name)
+            && is_external_publish_tool(name, &arguments)
+        {
+            return super::approvals::propose_external_publish(
+                core, request, name, arguments, caller,
+            );
+        }
         let result = run_agent_tool(core, name, arguments).await?;
         if let Some(cand) = &candidate {
             super::outbound_budget::record_completed(core, cand);
@@ -570,6 +578,74 @@ pub(crate) fn is_read_only_tool(core: &Core, tool: &str) -> bool {
             let kind = tool.row.as_ref().and_then(|row| row.get("kind"));
             matches!(kind.and_then(Value::as_str), Some("read" | "search"))
         })
+}
+
+fn is_external_publish_tool(name: &str, arguments: &Value) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let action = arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let read_action = matches!(
+        action.as_str(),
+        "list" | "get" | "read" | "search" | "query" | "fetch" | "view" | "show" | "status"
+    );
+    if read_action {
+        return false;
+    }
+    let publish_verb = [
+        "publish",
+        "broadcast",
+        "tweet",
+        "post_message",
+        "send_email",
+        "send_mail",
+        "reply_email",
+        "forward_email",
+        "send_message",
+        "send_dm",
+        "direct_message",
+        "reply_conversation",
+        "contact_reply",
+        "create_post",
+        "submit_post",
+        "publish_page",
+        "publish_site",
+        "publish_post",
+        "create_release",
+    ]
+    .iter()
+    .any(|verb| lower.contains(verb) || action.contains(verb));
+    if publish_verb {
+        return true;
+    }
+    let external_channel = [
+        "gmail",
+        "slack",
+        "intercom",
+        "hubspot",
+        "webflow",
+        "twitter",
+        "reddit",
+        "linkedin",
+        "hackernews",
+        "medium",
+        "substack",
+        "ghost",
+        "wordpress",
+        "discord",
+        "telegram",
+        "whatsapp",
+        "email",
+        "mail",
+    ]
+    .iter()
+    .any(|channel| lower.contains(channel));
+    let send_verb = ["post", "reply", "send", "comment", "publish", "create"]
+        .iter()
+        .any(|verb| lower.contains(verb) || action.contains(verb));
+    external_channel && send_verb
 }
 
 fn credits_claude(value: &Value) -> bool {

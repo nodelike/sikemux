@@ -150,6 +150,14 @@ const PREVIEW_LINT_SCRIPT: &str = r#"
     const lowContrastSamples = [];
     const seen = new Set();
     let unfoldedWords = 0;
+    const visibleChunks = [];
+    const proseChunks = [];
+    let visibleChars = 0;
+    let proseChars = 0;
+    const MAX_AUDIT_CHARS = 200000;
+    const hasMockupAttr = (el) =>
+        Boolean(el && typeof el.hasAttribute === "function" && el.hasAttribute("data-sikemux-mockup"));
+    const isMockup = hasMockupAttr(document.body) || hasMockupAttr(document.documentElement);
     if (document.body) {
         const skip = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "SVG"]);
         const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
@@ -162,6 +170,14 @@ const PREVIEW_LINT_SCRIPT: &str = r#"
             if (!el || skip.has(el.tagName) || el.closest("script,style,noscript,template,svg")) continue;
             if (isHidden(el)) continue;
             unfoldedWords += txt.split(/\s+/).filter(Boolean).length;
+            if (visibleChars < MAX_AUDIT_CHARS) {
+                visibleChunks.push(txt);
+                visibleChars += txt.length + 1;
+            }
+            if (proseChars < MAX_AUDIT_CHARS && !el.closest("code,pre,kbd,samp")) {
+                proseChunks.push(txt);
+                proseChars += txt.length + 1;
+            }
             if (checked < 400 && !seen.has(el)) {
                 seen.add(el);
                 checked++;
@@ -207,7 +223,13 @@ const PREVIEW_LINT_SCRIPT: &str = r#"
     if (lowContrastCount > 0) {
         warnings.push({ kind: "lowContrast", count: lowContrastCount, samples: lowContrastSamples });
     }
-    return JSON.stringify({ unfoldedWords, warnings });
+    return JSON.stringify({
+        unfoldedWords,
+        isMockup,
+        visibleText: visibleChunks.join("\n"),
+        proseText: proseChunks.join("\n"),
+        warnings
+    });
 "#;
 
 const PREVIEW_MOBILE_CHECK_FN: &str = r##"
@@ -459,6 +481,169 @@ fn preview_mobile_check_script(wait_for_resize: bool) -> String {
     } else {
         format!("{PREVIEW_MOBILE_CHECK_FN}\nreturn JSON.stringify(checkMobile());")
     }
+}
+
+const MAX_WRITEUP_UNFOLDED_WORDS: u64 = 500;
+const SAFE_EMAIL_DOMAINS: &[&str] = &[
+    "example.com",
+    "example.org",
+    "example.net",
+    "test.com",
+    "test.org",
+    "localhost",
+    "invalid",
+    "placeholder.com",
+    "acme.com",
+];
+
+fn audit_preview_text(
+    visible_text: &str,
+    prose_text: &str,
+    unfolded_words: u64,
+    roster_names: &[String],
+    is_mockup: bool,
+) -> Vec<Value> {
+    let mut warnings = Vec::new();
+
+    let mut em_dash_count = 0usize;
+    let mut em_dash_samples = Vec::new();
+    for (idx, _) in prose_text.match_indices('\u{2014}') {
+        em_dash_count += 1;
+        if em_dash_samples.len() < 3 {
+            let mut start = idx.saturating_sub(24);
+            while start > 0 && !prose_text.is_char_boundary(start) {
+                start -= 1;
+            }
+            let mut end = (idx + '\u{2014}'.len_utf8() + 24).min(prose_text.len());
+            while end < prose_text.len() && !prose_text.is_char_boundary(end) {
+                end += 1;
+            }
+            if let Some(snippet) = prose_text.get(start..end) {
+                em_dash_samples.push(snippet.split_whitespace().collect::<Vec<_>>().join(" "));
+            }
+        }
+    }
+    if em_dash_count > 0 {
+        warnings.push(json!({
+            "kind": "emDash",
+            "count": em_dash_count,
+            "samples": em_dash_samples,
+            "message": "Replace em dashes (U+2014) with commas, periods, parentheses, or colons.",
+        }));
+    }
+
+    let mut unprefixed = Vec::new();
+    for name in roster_names {
+        if name.len() < 3 {
+            continue;
+        }
+        let found = prose_text.match_indices(name.as_str()).any(|(idx, _)| {
+            let before = prose_text
+                .get(..idx)
+                .and_then(|head| head.chars().next_back());
+            let after = prose_text
+                .get(idx + name.len()..)
+                .and_then(|tail| tail.chars().next());
+            let clean_before = before.is_none_or(|c| {
+                c != '@' && !c.is_alphanumeric() && !matches!(c, '_' | '-' | '/' | '.')
+            });
+            let clean_after =
+                after.is_none_or(|c| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '/'));
+            clean_before && clean_after
+        });
+        if found {
+            unprefixed.push(name.clone());
+        }
+    }
+    if !unprefixed.is_empty() {
+        warnings.push(json!({
+            "kind": "unprefixedAgentName",
+            "names": unprefixed,
+            "message": "Prefix agent names with @ everywhere they appear.",
+        }));
+    }
+
+    let mut email_count = 0usize;
+    let mut email_samples = Vec::new();
+    for token in visible_text.split_whitespace() {
+        let cleaned = token.trim_matches(|c: char| {
+            matches!(
+                c,
+                '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | ':' | '"' | '\'' | '.'
+            )
+        });
+        if let Some(masked) = real_email_masked(cleaned) {
+            email_count += 1;
+            if email_samples.len() < 3 && !email_samples.contains(&masked) {
+                email_samples.push(masked);
+            }
+        }
+    }
+    if email_count > 0 {
+        warnings.push(json!({
+            "kind": "piiEmail",
+            "count": email_count,
+            "samples": email_samples,
+            "message": "Remove real email addresses and PII from user-facing pages.",
+        }));
+    }
+
+    if !is_mockup && unfolded_words > MAX_WRITEUP_UNFOLDED_WORDS {
+        warnings.push(json!({
+            "kind": "unfoldedTooLong",
+            "unfoldedWords": unfolded_words,
+            "limit": MAX_WRITEUP_UNFOLDED_WORDS,
+            "message": "Write-ups should have at most 500 unfolded words; fold supporting detail inside <details>.",
+        }));
+    }
+
+    warnings
+}
+
+fn real_email_masked(candidate: &str) -> Option<String> {
+    let (local, domain) = candidate.split_once('@')?;
+    if local.is_empty()
+        || local.len() > 64
+        || domain.is_empty()
+        || domain.len() > 253
+        || domain.contains('@')
+    {
+        return None;
+    }
+    if !local
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"._%+-".contains(&b))
+    {
+        return None;
+    }
+    let domain_lower = domain.to_ascii_lowercase();
+    if SAFE_EMAIL_DOMAINS
+        .iter()
+        .any(|safe| domain_lower == *safe || domain_lower.ends_with(&format!(".{safe}")))
+    {
+        return None;
+    }
+    let labels: Vec<&str> = domain_lower.split('.').collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    let tld = labels.last().copied()?;
+    if !(2..=16).contains(&tld.len()) || !tld.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    for label in &labels {
+        if label.is_empty()
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return None;
+        }
+    }
+    let first = local.chars().next().unwrap_or('*');
+    Some(format!("{first}***@{domain_lower}"))
 }
 
 fn merge_mobile_check(result: &mut Value, mut warnings: Vec<Value>, mobile: Option<Value>) {
@@ -2192,13 +2377,47 @@ async fn run(
                 "console": console,
             });
             let mut warnings = Vec::new();
+            let roster_names: Vec<String> = params
+                .get("_rosterNames")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
             if let Some(lint) = lint.as_ref().and_then(Value::as_object) {
+                let unfolded_words = lint
+                    .get("unfoldedWords")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
                 if let Some(words) = lint.get("unfoldedWords") {
                     put(&mut result, "unfoldedWords", words.clone());
                 }
                 if let Some(list) = lint.get("warnings").and_then(Value::as_array) {
                     warnings.extend(list.iter().cloned());
                 }
+                let visible_text = lint
+                    .get("visibleText")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let prose_text = lint
+                    .get("proseText")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let is_mockup = lint
+                    .get("isMockup")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                warnings.extend(audit_preview_text(
+                    visible_text,
+                    prose_text,
+                    unfolded_words,
+                    &roster_names,
+                    is_mockup,
+                ));
             }
             if let Some(ran) = ran {
                 put(&mut result, "script", ran);

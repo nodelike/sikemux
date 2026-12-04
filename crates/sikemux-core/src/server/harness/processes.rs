@@ -108,6 +108,45 @@ fn sibling_checkout(core: &Core, project: &str, params: &Value) -> Option<String
         .then(|| real.to_string_lossy().into_owned())
 }
 
+fn restarts_sikemux(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    let targets_sikemux = [
+        "sikemux",
+        "sikemux-host",
+        "sikemux-gpui",
+        "sikemux-core",
+        "com.nodelike.sikemux",
+    ]
+    .iter()
+    .any(|target| lower.contains(target));
+    if !targets_sikemux {
+        return false;
+    }
+    let has_word = |word: &str| {
+        lower.match_indices(word).any(|(idx, _)| {
+            let before = lower
+                .get(..idx)
+                .and_then(|s| s.chars().next_back())
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+            let after = lower
+                .get(idx + word.len()..)
+                .and_then(|s| s.chars().next())
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+            before && after
+        })
+    };
+    let kills_process = has_word("killall")
+        || has_word("pkill")
+        || (has_word("kill") && (lower.contains("pgrep") || lower.contains("pidof")))
+        || (has_word("osascript") && (lower.contains("quit") || lower.contains("kill")))
+        || (has_word("launchctl")
+            && ["kickstart", "stop", "bootout", "kill", "unload"]
+                .iter()
+                .any(|sub| has_word(sub)))
+        || (has_word("systemctl") && ["restart", "stop", "kill"].iter().any(|sub| has_word(sub)));
+    kills_process
+}
+
 pub(super) fn launch_target(
     state: &mut State,
     project: &str,
@@ -131,6 +170,11 @@ pub(super) fn launch_target(
         None if !has_command => Err("processId or command is required".into()),
         None => {
             let command = required_text(params, "command")?;
+            if restarts_sikemux(command) {
+                return Err(
+                    "Blocked: agents may not kill, quit, or restart Sikemux (stops running agents and interrupts the user's work).".into(),
+                );
+            }
             let label = text(params, "label")?;
             if label.is_some_and(|label| label.chars().count() > 80) {
                 return Err("label must be at most 80 characters".into());
