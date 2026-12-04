@@ -322,7 +322,7 @@ internal fun ReplyActionBar(
                 modifier = Modifier.size(width = 32.dp, height = 34.dp).alpha(if (canAdd) 1f else 0.4f),
             ) { BrandMark(PhoneIcons.Plus, size = 17.dp) }
         }
-        if (secret && !secretFooter.isNullOrEmpty()) {
+        if (!secretFooter.isNullOrEmpty()) {
             Text(
                 text = secretFooter,
                 style = SikemuxTheme.typography.meta,

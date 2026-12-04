@@ -14,6 +14,7 @@ extension PersonCall {
 final class CallDraft {
     /// The options chosen; until the person touches the rows, the asker's pick.
     var chosen: [String]?
+    var explicitChosen: [String] = []
     var typed = ""
     var attachments: [Attachment] = []
     var runsOpen = false
@@ -26,11 +27,30 @@ final class CallDraft {
     /// Chooses an option, or clears the one chosen.
     func choose(_ option: String, in call: PersonCall) {
         let now = chosen(in: call)
+        let next: [String]
         if call.multi == true {
-            chosen = now.contains(option) ? now.filter { $0 != option } : now + [option]
+            next = now.contains(option) ? now.filter { $0 != option } : now + [option]
         } else {
-            chosen = now == [option] ? [] : [option]
+            next = now == [option] ? [] : [option]
         }
+        chosen = next
+        explicitChosen = next
+    }
+
+    func chooseExplicit(_ option: String, in call: PersonCall) {
+        let next: [String]
+        if call.multi == true {
+            next = explicitChosen.contains(option) ? explicitChosen.filter { $0 != option } : explicitChosen + [option]
+        } else {
+            next = explicitChosen == [option] ? [] : [option]
+        }
+        chosen = next
+        explicitChosen = next
+    }
+
+    func clearExplicit() {
+        chosen = []
+        explicitChosen = []
     }
 
     /// What answers the call as the card stands: the options chosen with the note, or the person's own words alone.

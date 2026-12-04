@@ -46,6 +46,7 @@ import java.util.Collections
 @Immutable
 data class CallDraft(
     val chosen: List<String>? = null,
+    val explicitChosen: List<String> = emptyList(),
     val typed: String = "",
     val attachments: List<Attachment> = emptyList(),
     val runsOpen: Boolean = false,
@@ -65,8 +66,23 @@ data class CallDraft(
                 now == listOf(option) -> emptyList()
                 else -> listOf(option)
             }
-        return copy(chosen = next, problem = null)
+        return copy(chosen = next, explicitChosen = next, problem = null)
     }
+
+    fun chooseExplicit(
+        option: String,
+        call: PersonCall,
+    ): CallDraft {
+        val next =
+            when {
+                call.multi == true -> if (option in explicitChosen) explicitChosen - option else explicitChosen + option
+                explicitChosen == listOf(option) -> emptyList()
+                else -> listOf(option)
+            }
+        return copy(chosen = next, explicitChosen = next, problem = null)
+    }
+
+    fun clearExplicit(): CallDraft = copy(chosen = emptyList(), explicitChosen = emptyList(), problem = null)
 
     fun answer(
         call: PersonCall,
@@ -116,6 +132,7 @@ class CallStore(
     private val seeing = Collections.synchronizedSet(HashSet<String>())
 
     val note = AwayToastController(scope)
+    val deck = StoryDeckController(hub = hub, store = this, scope = scope)
 
     val asks: StateFlow<PendingAsks> =
         combine(hub.paired, hub.selection, hub.snapshots) { paired, selection, snapshots ->

@@ -98,10 +98,10 @@ struct UnifiedHome: View {
                             facesByCore: facesByCore, crewByCore: crewByCore)
                     }
                 case .asks:
-                    tabScroll(hosts: hosts, isArtifacts: false) {
-                        UnifiedCalls(
-                            hosts: hosts, selectedProject: selectedProject, now: now, facesByCore: facesByCore)
-                    }
+                    UnifiedCalls(
+                        hosts: hosts, selectedProject: selectedProject, now: now, facesByCore: facesByCore
+                    )
+                    .padding(.bottom, homeCornerClearance)
                 case .artifacts:
                     tabScroll(hosts: hosts, isArtifacts: true) {
                         UnifiedArtifacts(
@@ -764,20 +764,13 @@ struct UnifiedHome: View {
 }
 
 private struct UnifiedCalls: View {
-    @Environment(\.palette) private var palette
     let hosts: [HostData]
     let selectedProject: SidebarProject?
     let now: Date
     let facesByCore: [String: Faces?]
 
-    private struct CallEntry: Identifiable {
-        let host: HostData
-        let call: PersonCall
-        var id: String { "\(host.core):\(call.id)" }
-    }
-
     var body: some View {
-        let open: [CallEntry] = hosts.flatMap { host in
+        let open: [StoryDeckItem] = hosts.flatMap { host in
             let paths = selectedProject?.pathsByCore[host.core] ?? []
             let ids = selectedProject?.projectIdsByCore[host.core] ?? []
             return HostCalls.of(host.core)
@@ -785,34 +778,22 @@ private struct UnifiedCalls: View {
                 .filter { call in
                     selectedProject == nil || paths.contains(call.project) || ids.contains(call.project)
                 }
-                .map { CallEntry(host: host, call: $0) }
+                .map { StoryDeckItem(core: host.core, call: $0) }
         }
         .sorted { $0.call.raisedAt > $1.call.raisedAt }
 
-        VStack(alignment: .leading, spacing: 0) {
-            if open.isEmpty {
-                EmptyState(icon: Icons.message, text: CallWords.noCalls)
-            } else {
-                VStack(spacing: 0) {
-                    ForEach(Array(open.enumerated()), id: \.element.id) { index, entry in
-                        if index > 0 {
-                            Hairline(color: palette.border).padding(.leading, 38)
-                        }
-                        AskListRow(call: entry.call, project: projectName(entry), now: now) {
-                            Router.shared.push(.call(core: entry.host.core, call: entry.call.id))
-                        }
-                        .opacity(entry.host.stale ? 0.55 : 1)
-                        .environment(\.faces, facesByCore[entry.host.core] ?? nil)
-                    }
+        let snoozed: [(core: String, call: PersonCall)] = hosts.flatMap { host in
+            let paths = selectedProject?.pathsByCore[host.core] ?? []
+            let ids = selectedProject?.projectIdsByCore[host.core] ?? []
+            return HostCalls.of(host.core)
+                .snoozed(in: nil)
+                .filter { call in
+                    selectedProject == nil || paths.contains(call.project) || ids.contains(call.project)
                 }
-                .padding(.top, 4)
-            }
+                .map { (core: host.core, call: $0) }
         }
-    }
 
-    private func projectName(_ entry: CallEntry) -> String {
-        entry.host.view?.workspace.projects.first { $0.path == entry.call.project }?.name
-            ?? folderName(entry.call.project)
+        StoryDeckView(items: open, snoozed: snoozed)
     }
 }
 

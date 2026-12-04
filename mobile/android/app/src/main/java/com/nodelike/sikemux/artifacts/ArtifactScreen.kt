@@ -55,6 +55,7 @@ fun ArtifactScreen(
     modifier: Modifier = Modifier,
     hub: Hub? = null,
     onOpenChat: ((core: String, agentId: String) -> Unit)? = null,
+    onPickAskOption: ((core: String, callId: String, optionId: String) -> Unit)? = null,
 ) {
     val lists by store.lists.collectAsStateWithLifecycle()
     val live =
@@ -123,6 +124,7 @@ fun ArtifactScreen(
                 item = shown,
                 desk = (page as? ArtifactPage.Ready)?.desk,
                 onOpenChat = onOpenChat,
+                onPickAskOption = onPickAskOption,
             )
         }
     }

@@ -28,6 +28,9 @@ internal class Router(
     private val _stashSheetOpen = MutableStateFlow(false)
     val stashSheetOpen: StateFlow<Boolean> = _stashSheetOpen.asStateFlow()
 
+    private val _playbookSheetCore = MutableStateFlow<String?>(null)
+    val playbookSheetCore: StateFlow<String?> = _playbookSheetCore.asStateFlow()
+
     private val pendingFirstSends = ConcurrentHashMap<String, NewChatStarted>()
 
     private var locked: Boolean = false
@@ -49,6 +52,10 @@ internal class Router(
     }
 
     fun pop(): Boolean {
+        if (_playbookSheetCore.value != null) {
+            _playbookSheetCore.value = null
+            return true
+        }
         if (_notifySheetOpen.value) {
             _notifySheetOpen.value = false
             return true
@@ -70,8 +77,18 @@ internal class Router(
         _accountSheetOpen.value = false
         _notifySheetOpen.value = false
         _stashSheetOpen.value = false
+        _playbookSheetCore.value = null
         _activeTab.value = tab
         _stack.value = listOf(Route.Home)
+    }
+
+    fun openPlaybookSheet(core: String) {
+        _accountSheetOpen.value = false
+        _playbookSheetCore.value = core
+    }
+
+    fun closePlaybookSheet() {
+        _playbookSheetCore.value = null
     }
 
     fun selectTab(tab: HomeTab) {

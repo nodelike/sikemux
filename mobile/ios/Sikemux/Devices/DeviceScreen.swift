@@ -206,9 +206,11 @@ struct DeviceBody: View {
                 .opacity(showOnline ? 1 : 0.5)
                 .accessibilityHint(showOnline ? "" : "Out of date until the host answers again")
             case .asks:
-                deviceTabScroll(showOnline: showOnline, isArtifacts: false) {
-                    CallsTab(core: core, view: view, scope: scope)
-                }
+                CallsTab(core: core, view: view, scope: scope)
+                    .padding(.bottom, homeCornerClearance)
+                    .pausesBackdrop()
+                    .opacity(showOnline ? 1 : 0.5)
+                    .accessibilityHint(showOnline ? "" : "Out of date until the host answers again")
             case .artifacts:
                 deviceTabScroll(showOnline: showOnline, isArtifacts: true) {
                     ArtifactsTab(core: core, view: view, scope: scope, active: true)

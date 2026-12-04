@@ -17,8 +17,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import com.nodelike.sikemux.artifacts.ArtifactHosts
-import com.nodelike.sikemux.artifacts.ArtifactItem
-import com.nodelike.sikemux.artifacts.ArtifactLife
 import com.nodelike.sikemux.artifacts.ArtifactsTab
 import com.nodelike.sikemux.asks.CallsTab
 import com.nodelike.sikemux.auth.AccountProfile
@@ -38,6 +36,7 @@ import com.nodelike.sikemux.home.SidebarArtifactRef
 import com.nodelike.sikemux.lock.LockCover
 import com.nodelike.sikemux.notify.NotifySettingsSheet
 import com.nodelike.sikemux.settings.AccountSheet
+import com.nodelike.sikemux.settings.PlaybookSheet
 import com.nodelike.sikemux.share.ShareChatScreen
 import com.nodelike.sikemux.stash.StashAdd
 import com.nodelike.sikemux.stash.StashKind
@@ -117,8 +116,9 @@ private fun AuthenticatedApp(
     val accountSheetOpen by container.router.accountSheetOpen.collectAsState()
     val notifySheetOpen by container.router.notifySheetOpen.collectAsState()
     val stashSheetOpen by container.router.stashSheetOpen.collectAsState()
+    val playbookCore by container.router.playbookSheetCore.collectAsState()
 
-    val anySheetOpen = accountSheetOpen || notifySheetOpen || stashSheetOpen
+    val anySheetOpen = accountSheetOpen || notifySheetOpen || stashSheetOpen || playbookCore != null
     BackHandler(enabled = anySheetOpen) { container.router.pop() }
 
     RouteContent(
@@ -140,6 +140,7 @@ private fun AuthenticatedApp(
         accountSheetOpen = accountSheetOpen,
         notifySheetOpen = notifySheetOpen,
         stashSheetOpen = stashSheetOpen,
+        playbookCore = playbookCore,
     )
 }
 
@@ -192,8 +193,12 @@ private fun AppOverlays(
     accountSheetOpen: Boolean,
     notifySheetOpen: Boolean,
     stashSheetOpen: Boolean,
+    playbookCore: String?,
 ) {
     val scope = rememberCoroutineScope()
+    val snapshots by container.hub.snapshots.collectAsState()
+    val attentionCore =
+        remember(snapshots) { snapshots.entries.firstOrNull { it.value.view?.attention != null }?.key }
     var pendingNewDevice by remember { mutableStateOf<WireDevice?>(null) }
     var removeProblem by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(container.accountStore) {
@@ -211,6 +216,7 @@ private fun AppOverlays(
             haptics = container.hapticsPref,
             crashReports = container.crashReports,
             onNotifications = container.router::openNotifySheet,
+            onPlaybook = attentionCore?.let { core -> { container.router.openPlaybookSheet(core) } },
             onCheckUpdates = container.updateController::checkNow,
             onUpdate = { container.updateController.startDownloadOrInstall(activity) },
             onDelete = {
@@ -219,6 +225,14 @@ private fun AppOverlays(
             },
             onClose = container.router::closeAccountSheet,
             onOpened = container.updateController::onAccountSheetOpened,
+        )
+    }
+    if (playbookCore != null) {
+        PlaybookSheet(
+            hub = container.hub,
+            core = playbookCore,
+            projectPath = null,
+            onClose = container.router::closePlaybookSheet,
         )
     }
     if (notifySheetOpen) {
@@ -334,11 +348,16 @@ private fun HomeRoute(
         backEnabled = backEnabled,
         asksTabContent = { _, singleCore, project ->
             CallsTab(
+                hub = container.hub,
                 store = container.callStore,
                 onOpen = { core, callId -> container.router.push(Route.Call(core, callId)) },
+                onOpenChat = { core, agentId -> container.router.push(Route.Chat(core, agentId)) },
+                onOpenArtifact = { core, pageId, title -> container.router.push(Route.Artifact(core, pageId, title)) },
                 core = singleCore,
                 projectPath = if (singleCore != null) project?.primaryProject?.path else null,
                 projectPaths = if (singleCore == null) project?.allPaths?.takeIf { it.isNotEmpty() } else null,
+                hostFiles = container.hostFiles,
+                onOpenPlaybook = container.router::openPlaybookSheet,
             )
         },
         artifactsTabContent = { hosts, singleCore, project ->
@@ -372,29 +391,4 @@ private fun HomeRoute(
             )
         },
     )
-}
-
-@Composable
-internal fun resolveArtifactItem(
-    container: AppContainer,
-    route: Route.Artifact,
-): ArtifactItem {
-    val lists by container.artifactStore.lists.collectAsState()
-    return remember(lists, route) {
-        lists.values
-            .asSequence()
-            .flatMap { it.items.asSequence() }
-            .firstOrNull { it.core == route.core && it.id == route.pageId }
-            ?: ArtifactItem(
-                core = route.core,
-                id = route.pageId,
-                title = route.title ?: "Artifact",
-                project = null,
-                agent = null,
-                shownAtMs = System.currentTimeMillis(),
-                versions = 0L,
-                life = ArtifactLife.WithAsk,
-                shared = null,
-            )
-    }
 }

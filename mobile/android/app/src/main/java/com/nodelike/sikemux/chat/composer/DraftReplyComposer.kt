@@ -26,16 +26,19 @@ fun DraftReplyComposer(
     problem: String? = null,
     busy: Boolean = false,
     enabled: Boolean = true,
+    allowSendTapWhenDim: Boolean = false,
     floating: Boolean = false,
     core: String? = null,
     hostFiles: HostFiles? = null,
+    topStrip: (@Composable () -> Unit)? = null,
+    footerNote: String? = null,
 ) {
     var focused by remember { mutableStateOf(false) }
     var attaching by remember { mutableStateOf(false) }
     val room = (LIMITS.MAX_ATTACHMENTS.toInt() - draft.attachments.size).coerceAtLeast(0)
     val editable = enabled && !busy
     val tapSend: () -> Unit = {
-        if (editable && canSend) onSend()
+        if (editable && (canSend || allowSendTapWhenDim)) onSend()
     }
     val attachPicked: (List<Attachment>) -> Unit = { picked ->
         draft.attach(picked, focus.caret)?.let(onProblem)
@@ -53,6 +56,7 @@ fun DraftReplyComposer(
             floating = floating,
             modifier = Modifier.onFocusChanged { focused = it.hasFocus },
         ) {
+            topStrip?.invoke()
             if (draft.attachments.isNotEmpty() || draft.chips.isNotEmpty()) {
                 ComposerAttachments(
                     attachments = draft.attachments,
@@ -73,7 +77,7 @@ fun DraftReplyComposer(
             )
             ReplyActionBar(
                 secret = false,
-                secretFooter = null,
+                secretFooter = footerNote,
                 canAdd = editable && room > 0,
                 busy = busy,
                 sendDim = !enabled || (!canSend && !busy),

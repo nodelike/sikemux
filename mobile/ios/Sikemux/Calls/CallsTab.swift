@@ -105,47 +105,14 @@ struct SnoozedAskRow: View {
 /// Open calls a host puts to the person, in the project in view or in every project: each its question with the
 /// project and how long it has waited. Tapping opens the call to answer it.
 struct CallsTab: View {
-    @Environment(\.palette) private var palette
     let core: String
     let view: DeviceView
     let scope: ProjectInfo?
 
     var body: some View {
         let calls = HostCalls.of(core)
-        let open = calls.open(in: scope)
-        let snoozed = calls.snoozed(in: scope)
-        TimelineView(.periodic(from: .now, by: 60)) { timeline in
-            VStack(alignment: .leading, spacing: 0) {
-                AwayNoteView()
-                if open.isEmpty {
-                    EmptyState(icon: Icons.message, text: CallWords.noCalls)
-                } else {
-                    VStack(spacing: 0) {
-                        ForEach(Array(open.enumerated()), id: \.element.id) { index, call in
-                            if index > 0 {
-                                Hairline(color: palette.border).padding(.leading, 38)
-                            }
-                            AskListRow(call: call, project: projectName(call), now: timeline.date) {
-                                Router.shared.push(.call(core: core, call: call.id))
-                            }
-                        }
-                    }
-                    .padding(.top, 4)
-                }
-                AwayGroup(label: String(localized: "Snoozed"), fold: .snoozedAsks, count: snoozed.count) {
-                    ForEach(snoozed, id: \.id) { call in
-                        SnoozedAskRow(call: call) {
-                            Router.shared.push(.call(core: core, call: call.id))
-                        } onUnsnooze: {
-                            calls.snooze(call, until: nil)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private func projectName(_ call: PersonCall) -> String {
-        view.workspace.projects.first { $0.path == call.project }?.name ?? folderName(call.project)
+        let open = calls.open(in: scope).map { StoryDeckItem(core: core, call: $0) }
+        let snoozed = calls.snoozed(in: scope).map { (core: core, call: $0) }
+        StoryDeckView(items: open, snoozed: snoozed, coreScope: core)
     }
 }

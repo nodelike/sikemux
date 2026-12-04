@@ -4,30 +4,21 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -35,7 +26,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -43,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nodelike.sikemux.core.CallState
 import com.nodelike.sikemux.core.HostFiles
+import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.PersonCall
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.IconActionButton
@@ -50,11 +41,10 @@ import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
-import com.nodelike.sikemux.haptics.Haptics
-import kotlinx.coroutines.delay
 
 @Composable
 fun CallScreen(
+    hub: Hub,
     store: CallStore,
     core: String,
     callId: String,
@@ -64,177 +54,59 @@ fun CallScreen(
     onSecure: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
     onOpenArtifact: (core: String, pageId: String, title: String) -> Unit = { _, _, _ -> },
+    onOpenPlaybook: ((core: String) -> Unit)? = null,
     hostFiles: HostFiles? = null,
 ) {
     val pending by store.asks.collectAsStateWithLifecycle()
-    val drafts by store.drafts.collectAsStateWithLifecycle()
-    val failures by store.answerFailures.collectAsStateWithLifecycle()
-    val replyFailure = failures["$core|$callId"]
-    val ask = pending.find(core, callId)
-    val latestBack by rememberUpdatedState(onBack)
-    LaunchedEffect(ask == null, pending.loaded) {
-        val stillOpen = store.hostCall(core, callId)?.state == CallState.OPEN
-        if (ask == null && pending.loaded && !stillOpen) latestBack()
-    }
+    val ask = pending.find(core, callId) ?: pending.findSnoozed(core, callId)
     val call = ask?.call ?: store.hostCall(core, callId)?.takeIf { it.state == CallState.OPEN }
-    val secret = call?.secret == true
-    DisposableEffect(secret) {
-        onSecure(secret)
-        onDispose { if (secret) onSecure(false) }
-    }
-    LaunchedEffect(core, callId, call != null) { call?.let { store.see(core, it) } }
-    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(AGE_TICK_MS)
-            nowMs = System.currentTimeMillis()
-        }
+    val latestBack by rememberUpdatedState(onBack)
+    LaunchedEffect(ask == null, call == null, pending.loaded) {
+        if (ask == null && call == null && pending.loaded) latestBack()
     }
     val palette = SikemuxTheme.palette
-    val uriHandler = LocalUriHandler.current
-    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val shownAsks =
+        remember(pending.asks, ask, call, core) {
+            when {
+                pending.asks.any { it.core == core && it.call.id == callId } -> pending.asks
+                ask != null -> listOf(ask) + pending.asks
+                call != null -> {
+                    val item = PendingAsk(core = core, call = call, projectName = null, hostName = null)
+                    listOf(item) + pending.asks
+                }
+                else -> pending.asks
+            }
+        }
     Column(
         modifier =
             modifier
                 .fillMaxSize()
                 .background(palette.ground)
-                .statusBarsPadding(),
+                .statusBarsPadding()
+                .navigationBarsPadding(),
     ) {
         CallHeader(
             title = call?.let(CallWords::pageTitle).orEmpty(),
             onBack = onBack,
             action = { SnoozeAction(store, core, call, onBack) },
         )
-        if (replyFailure != null) {
-            ReplyFailureBanner(
-                problem = replyFailure,
-                onDismiss = { store.clearFailure(core, callId) },
-            )
-        }
-        if (call == null) return@Column
-        val draft = drafts[call.id] ?: CallDraft()
-        val canAnswer = store.canAnswer(core)
-        val watchOnly = store.isWatchOnly(core)
-        val seen = true
-        val next = ask?.let(pending::after)
-        val crew = remember(pending, core) { AskCrew.fromView(store.hostView(core)) }
-        val ready = draft.ready(call, canAnswer, seen)
-        val go = { submitCallAnswer(store, core, call, draft, canAnswer, ready) }
-        val bottomClearance =
-            if (watchOnly) {
-                navBottom + SikemuxSpace.s4
-            } else {
-                SikemuxSpace.s4
-            }
-        CallBody(
-            core = core,
-            call = call,
-            draft = draft,
-            seen = seen,
-            canAnswer = canAnswer,
-            hasNext = next != null,
-            nowMs = nowMs,
-            crew = crew,
+        StoryDeckView(
+            hub = hub,
+            store = store,
+            asks = shownAsks,
+            snoozed = pending.snoozed,
+            loaded = pending.loaded,
+            initialCallId = callId,
+            coreScope = core,
             hostFiles = hostFiles,
-            onDraft = { change -> store.edit(call.id, change) },
-            onGo = { if (ready) go() },
-            onNext = {
-                Haptics.tabSwitch()
-                next?.let { onOpenCall(it.core, it.call.id) }
-            },
-            onOpenChat = { onOpenChat(core, CallWords.desk(call)) },
-            onOpenAgent = { agentId -> onOpenChat(core, agentId) },
-            onOpenArtifact = { pageId, title -> onOpenArtifact(core, pageId, title) },
-            onOpenLink = { url -> runCatching { uriHandler.openUri(url) } },
-            modifier =
-                Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .padding(
-                        start = SikemuxSpace.s4,
-                        end = SikemuxSpace.s4,
-                        top = SikemuxSpace.s3,
-                        bottom = bottomClearance,
-                    ),
+            onOpenChat = onOpenChat,
+            onOpenArtifact = onOpenArtifact,
+            onOpenCall = onOpenCall,
+            onOpenPlaybook = onOpenPlaybook,
+            onSecureChange = onSecure,
+            modifier = Modifier.weight(1f),
         )
-        if (!watchOnly) {
-            Box(
-                modifier =
-                    Modifier
-                        .fillMaxWidth()
-                        .background(palette.ground)
-                        .padding(top = SikemuxSpace.s2)
-                        .navigationBarsPadding()
-                        .imePadding(),
-            ) {
-                CallBottomComposer(
-                    store = store,
-                    call = call,
-                    draft = draft,
-                    secret = secret,
-                    canAnswer = canAnswer,
-                    ready = ready,
-                    onSend = go,
-                )
-            }
-        }
     }
-}
-
-private fun submitCallAnswer(
-    store: CallStore,
-    core: String,
-    call: PersonCall,
-    draft: CallDraft,
-    canAnswer: Boolean,
-    ready: Boolean,
-) {
-    val params = draft.answer(call)
-    if (params != null && ready) {
-        store.answer(core, call, params, draft.attachments)
-    } else if (draft.attachments.isNotEmpty() && !draft.sending && canAnswer) {
-        val hint = if (call.options.isEmpty()) CallWords.FILES_NEED_WORDS else CallWords.FILES_NEED_CHOICE_OR_WORDS
-        store.edit(call.id) { it.copy(problem = hint) }
-        Haptics.errorReject()
-    }
-}
-
-@Composable
-private fun CallBottomComposer(
-    store: CallStore,
-    call: PersonCall,
-    draft: CallDraft,
-    secret: Boolean,
-    canAnswer: Boolean,
-    ready: Boolean,
-    onSend: () -> Unit,
-) {
-    val hasInput = draft.typed.isNotBlank() || draft.attachments.isNotEmpty()
-    CallComposer(
-        text = draft.typed,
-        hint = CallWords.composerHint(call, draft.chosen(call)),
-        secret = secret,
-        canSend = ready && hasInput,
-        onText = { typed -> store.edit(call.id) { it.copy(typed = typed, problem = null) } },
-        onSend = onSend,
-        attachments = draft.attachments,
-        onAttach = { picked ->
-            store.edit(call.id) { it.copy(attachments = it.attachments + picked, problem = null) }
-        },
-        onRemoveAttachment = { id ->
-            store.edit(call.id) {
-                it.copy(attachments = it.attachments.filterNot { file -> file.id == id }, problem = null)
-            }
-        },
-        onProblem = { message -> store.edit(call.id) { it.copy(problem = message) } },
-        problem = draft.problem ?: if (!canAnswer) CallWords.NOT_CONNECTED else null,
-        busy = draft.sending,
-        enabled = canAnswer,
-        allowSendTapWhenDim = draft.attachments.isNotEmpty() && !ready && canAnswer,
-        floating = true,
-        modifier = Modifier.padding(start = SikemuxSpace.s3, end = SikemuxSpace.s3, bottom = SikemuxSpace.s2h),
-    )
 }
 
 @Composable
@@ -300,7 +172,7 @@ private fun SnoozeAction(
 }
 
 @Composable
-private fun ReplyFailureBanner(
+internal fun ReplyFailureBanner(
     problem: String,
     onDismiss: () -> Unit,
 ) {
@@ -333,5 +205,3 @@ private fun ReplyFailureBanner(
         )
     }
 }
-
-private const val AGE_TICK_MS = 60_000L

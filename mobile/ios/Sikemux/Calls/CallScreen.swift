@@ -8,15 +8,22 @@ struct CallScreen: View {
     @Environment(\.dismiss) private var dismiss
     let core: String
     let id: String
-    @State private var refused: String?
     @State private var shown: PersonCall?
     @State private var snoozing = false
 
     var body: some View {
         let calls = HostCalls.of(core)
         let open = calls.open(in: nil)
-        let held = open + calls.snoozed(in: nil)
+        let snoozed = calls.snoozed(in: nil)
+        let held = open + snoozed
         let call = held.first { $0.id == id } ?? shown
+        let deckItems: [StoryDeckItem] = {
+            let base = open.map { StoryDeckItem(core: core, call: $0) }
+            if let call, !base.contains(where: { $0.call.id == call.id }) {
+                return [StoryDeckItem(core: core, call: call)] + base
+            }
+            return base
+        }()
         Screen {
             Nav(call.map(CallWords.pageTitle) ?? CallWords.calls) {
                 if let call, canAnswer {
@@ -33,36 +40,14 @@ struct CallScreen: View {
                     }
                 }
             }
-            if let call {
-                let draft = calls.draft(call)
-                ScrollView {
-                    CallBody(
-                        core: core, call: call, draft: draft, canAnswer: canAnswer,
-                        next: Self.next(after: call, in: open), report: { refused = $0 }
-                    )
-                    .padding(.horizontal, 18)
-                    .padding(.top, 8)
-                    .padding(.bottom, 24)
-                    .tapPutsKeyboardAway()
-                }
-                .scrollDismissesKeyboard(.interactively)
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    if !watchOnly {
-                        CallComposer(
-                            core: core,
-                            call: call,
-                            draft: draft,
-                            canAnswer: canAnswer,
-                            problem: draft.sending ? nil : refused,
-                            report: { refused = $0 }
-                        )
-                    }
-                }
-            } else {
-                Text(CallWords.noCalls).font(Theme.ui(14)).foregroundStyle(palette.tertiary)
-                    .frame(maxWidth: .infinity).padding(.vertical, 24)
-            }
+            StoryDeckView(
+                items: deckItems,
+                snoozed: snoozed.map { (core: core, call: $0) },
+                initialCallId: id,
+                coreScope: core
+            )
         }
+        .watching(core)
         .onChange(of: Self.standing(held.first { $0.id == id }), initial: true) { before, now in
             if now != .gone && !(before == .waiting && now == .snoozed) {
                 shown = held.first { $0.id == id }
@@ -71,7 +56,13 @@ struct CallScreen: View {
             }
         }
         .sheet(shown: $snoozing) {
-            if let call { AskSnoozeSheet(core: core, call: call) { snoozing = false } }
+            if let call {
+                AskSnoozeSheet(
+                    core: core,
+                    call: call,
+                    nextDeckAtMs: StoryDeckSession.shared.nextDeckAtMs(core: core)
+                ) { snoozing = false }
+            }
         }
     }
 
@@ -85,12 +76,6 @@ struct CallScreen: View {
 
     private var watchOnly: Bool { Hub.shared.device(core)?.access == .watch }
     private var canAnswer: Bool { !watchOnly && Hub.shared.live(core).isOpen }
-
-    /// The call after `call` among those waiting, round to the first; none when it is the only one.
-    private static func next(after call: PersonCall, in open: [PersonCall]) -> PersonCall? {
-        guard let at = open.firstIndex(where: { $0.id == call.id }), open.count > 1 else { return nil }
-        return open[(at + 1) % open.count]
-    }
 }
 
 /// What a call is answered with at the bottom of its page: the shared reply composer, holding the note and files

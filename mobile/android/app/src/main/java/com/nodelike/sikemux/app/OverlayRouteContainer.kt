@@ -15,6 +15,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -26,6 +27,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.artifacts.ArtifactItem
+import com.nodelike.sikemux.artifacts.ArtifactLife
 import com.nodelike.sikemux.artifacts.ArtifactScreen
 import com.nodelike.sikemux.asks.CallScreen
 import com.nodelike.sikemux.auth.DeleteAccountScreen
@@ -173,6 +176,7 @@ internal fun OverlayRoute(
                 is Route.NewChat -> NewChatHostScreen(currentRoute, container, goBack)
                 is Route.Call ->
                     CallScreen(
+                        hub = container.hub,
                         store = container.callStore,
                         core = currentRoute.core,
                         callId = currentRoute.callId,
@@ -182,6 +186,7 @@ internal fun OverlayRoute(
                         onOpenArtifact = { core, pageId, title ->
                             container.router.push(Route.Artifact(core, pageId, title))
                         },
+                        onOpenPlaybook = container.router::openPlaybookSheet,
                         onSecure = onCallSecure,
                         hostFiles = container.hostFiles,
                     )
@@ -192,6 +197,10 @@ internal fun OverlayRoute(
                         onBack = goBack,
                         hub = container.hub,
                         onOpenChat = { core, agentId -> container.router.push(Route.Chat(core, agentId)) },
+                        onPickAskOption = { _, callId, optionId ->
+                            container.callStore.deck.selectFromArtifact(callId, optionId)
+                            goBack()
+                        },
                     )
                 is Route.Pairing ->
                     PairingScreen(
@@ -230,3 +239,28 @@ internal fun routeKey(route: Route): Any =
         is Route.ShareChat -> "share:${route.shareId}"
         Route.Home, Route.SignIn, is Route.HostSignIn, Route.DeleteAccount -> route
     }
+
+@Composable
+internal fun resolveArtifactItem(
+    container: AppContainer,
+    route: Route.Artifact,
+): ArtifactItem {
+    val lists by container.artifactStore.lists.collectAsState()
+    return remember(lists, route) {
+        lists.values
+            .asSequence()
+            .flatMap { it.items.asSequence() }
+            .firstOrNull { it.core == route.core && it.id == route.pageId }
+            ?: ArtifactItem(
+                core = route.core,
+                id = route.pageId,
+                title = route.title ?: "Artifact",
+                project = null,
+                agent = null,
+                shownAtMs = System.currentTimeMillis(),
+                versions = 0L,
+                life = ArtifactLife.WithAsk,
+                shared = null,
+            )
+    }
+}

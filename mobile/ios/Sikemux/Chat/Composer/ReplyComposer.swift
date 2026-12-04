@@ -209,15 +209,81 @@ struct DraftReplyComposer: View {
     var problem: String?
     var busy = false
     var enabled = true
+    var allowSendTapWhenDim = false
     var floating = false
     var core: String?
+    var footerNote: String?
+    var topStrip: AnyView? = nil
+
+    init(
+        draft: ComposerDraft,
+        focus: ComposerFocus,
+        hint: String,
+        canSend: Bool,
+        onSend: @escaping () -> Void,
+        onProblem: @escaping (String) -> Void = { _ in },
+        problem: String? = nil,
+        busy: Bool = false,
+        enabled: Bool = true,
+        allowSendTapWhenDim: Bool = false,
+        floating: Bool = false,
+        core: String? = nil,
+        footerNote: String? = nil
+    ) {
+        self.draft = draft
+        self.focus = focus
+        self.hint = hint
+        self.canSend = canSend
+        self.onSend = onSend
+        self.onProblem = onProblem
+        self.problem = problem
+        self.busy = busy
+        self.enabled = enabled
+        self.allowSendTapWhenDim = allowSendTapWhenDim
+        self.floating = floating
+        self.core = core
+        self.footerNote = footerNote
+        self.topStrip = nil
+    }
+
+    init<TopStrip: View>(
+        draft: ComposerDraft,
+        focus: ComposerFocus,
+        hint: String,
+        canSend: Bool,
+        onSend: @escaping () -> Void,
+        onProblem: @escaping (String) -> Void = { _ in },
+        problem: String? = nil,
+        busy: Bool = false,
+        enabled: Bool = true,
+        allowSendTapWhenDim: Bool = false,
+        floating: Bool = false,
+        core: String? = nil,
+        footerNote: String? = nil,
+        @ViewBuilder topStrip: () -> TopStrip
+    ) {
+        self.draft = draft
+        self.focus = focus
+        self.hint = hint
+        self.canSend = canSend
+        self.onSend = onSend
+        self.onProblem = onProblem
+        self.problem = problem
+        self.busy = busy
+        self.enabled = enabled
+        self.allowSendTapWhenDim = allowSendTapWhenDim
+        self.floating = floating
+        self.core = core
+        self.footerNote = footerNote
+        self.topStrip = AnyView(topStrip())
+    }
 
     @State private var focused = false
     @State private var attaching = false
 
     private var room: Int { max(0, WireLimits.maxAttachments - draft.attachments.count) }
     private var canAdd: Bool { enabled && !busy && room > 0 }
-    private var sendClickable: Bool { enabled && !busy && canSend }
+    private var sendClickable: Bool { enabled && !busy && (canSend || allowSendTapWhenDim) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -228,6 +294,9 @@ struct DraftReplyComposer: View {
                     .padding(.horizontal, 4)
             }
             ComposerCard(focused: focused, floating: floating) {
+                if let topStrip {
+                    topStrip
+                }
                 if !draft.attachments.isEmpty {
                     ComposerAttachments(
                         attachments: draft.attachments,
@@ -263,6 +332,13 @@ struct DraftReplyComposer: View {
                     .opacity(canAdd ? 1 : 0.4)
                     .accessibilityLabel(String(localized: "Add photos or files"))
                     .fixedSize()
+                    if let footerNote, !footerNote.isEmpty {
+                        Text(footerNote)
+                            .font(Theme.ui(12))
+                            .foregroundStyle(palette.tertiary)
+                            .lineLimit(1)
+                            .padding(.leading, 4)
+                    }
                     Spacer(minLength: 4)
                     Button(action: onSend) {
                         SendCircle(busy: busy, dim: !enabled || (!canSend && !busy))
