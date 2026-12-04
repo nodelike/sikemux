@@ -263,6 +263,9 @@ pub(super) struct State {
     /// The rule each agent was last sent back to over what it offered, so the same rule does not
     /// send it back again until a turn ends offering nothing a rule is about.
     pub(super) followed_rules: HashMap<String, String>,
+    /// The agents whose last turn ended saying they wait with nothing set to wake them: false when
+    /// that turn sent them back, true when they ended so again after being sent back.
+    pub(super) unwoken: HashMap<String, bool>,
     /// Oldest first.
     pub(super) answered: Vec<Answered>,
     /// Something changed that the window has not been sent yet.

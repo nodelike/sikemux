@@ -1810,7 +1810,9 @@ pub(super) fn report_to_lead(core: &Arc<Core>, agent_id: &str, ending: Ending) {
         .get(agent_id)
         .map(|chat| chat.feed.last_answer().map(TerminalAnswer::Said));
     let wrote_nothing = matches!((&ending, &chat_answer), (Ending::Finished, Some(None)));
-    let comes_back = core.agent_now(agent_id).in_background();
+    let comes_back = super::questions::sent_back_unwoken(core, agent_id)
+        || core.agent_now(agent_id).in_background();
+    let unwoken = super::questions::waits_unwoken(core, agent_id);
     core.harness().mailbox.report_begins(agent_id);
     let (core, worker) = (core.clone(), agent_id.to_owned());
     tokio::spawn(async move {
@@ -1859,7 +1861,8 @@ pub(super) fn report_to_lead(core: &Arc<Core>, agent_id: &str, ending: Ending) {
         };
         let has_open_ask =
             core.harness().questions.has_open(&worker) || core.agent_vault().has_open_for(&worker);
-        let calm = !has_open_ask && is_calm(&ending, answer.as_ref(), settled, siblings_busy);
+        let calm =
+            !has_open_ask && is_calm(&ending, answer.as_ref(), settled, siblings_busy, unwoken);
         if let Some(line) = calm
             .then(|| calm_line(&core, &worker, answer.as_ref()))
             .flatten()
@@ -1869,7 +1872,10 @@ pub(super) fn report_to_lead(core: &Arc<Core>, agent_id: &str, ending: Ending) {
             return;
         }
         let stopped_by = stopped_by.map(|by| core.names().name_or_id(&by));
-        let text = report(&core, &worker, ending, stopped_by, answer);
+        let mut text = report(&core, &worker, ending, stopped_by, answer);
+        if unwoken {
+            text.push_str("\n\nIt says it waits, but nothing is set to wake it, and Sikemux already sent it back once to set a wake. Wake it with what it needs, take over what it waits on, or close it.");
+        }
         elsewhere::send_commits(&core, &worker).await;
         messages::report(&core, worker, lead, text).await;
     });
@@ -1940,6 +1946,7 @@ fn is_calm(
     answer: Option<&TerminalAnswer>,
     settled: Settled,
     siblings_busy: bool,
+    unwoken: bool,
 ) -> bool {
     let Some(TerminalAnswer::Said(said)) = answer else {
         return false;
@@ -1951,6 +1958,7 @@ fn is_calm(
     };
     matches!(ending, Ending::Finished)
         && clean
+        && !unwoken
         && !super::questions::asks_in(said)
         && !out_of_usage(said)
 }
@@ -2132,6 +2140,12 @@ mod tests {
     fn a_turn_that_changed_nothing_reaches_its_lead_at_once() {
         let answer = TerminalAnswer::Said(FAILED_APPLY.to_owned());
         let settled = went_in(Some(WorkAt::None));
-        assert!(!is_calm(&Ending::Finished, Some(&answer), settled, true,));
+        assert!(!is_calm(
+            &Ending::Finished,
+            Some(&answer),
+            settled,
+            true,
+            false
+        ));
     }
 }

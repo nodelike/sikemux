@@ -281,6 +281,11 @@ pub async fn find(
         });
     }
     let (failing, whole) = read_run(&repo, &id, job).await?;
+    if failing.run.get("conclusion").and_then(Value::as_str) == Some("in_progress") {
+        notes.push(
+            "This run is still in progress; attributing the job(s) that already failed.".to_owned(),
+        );
+    }
     let failing = Arc::new(failing);
     if whole {
         remember_run(&key, &failing);
@@ -372,7 +377,15 @@ fn sha_and_url(run: &Value) -> (String, String) {
 async fn read_run(repo: &Repo, id: &Value, job: Option<Value>) -> Result<(Failing, bool), String> {
     let detail = timed(ASK_BUDGET, codehost::run(repo, id)).await?;
     let run = detail.get("run").unwrap_or(&Value::Null);
+    let failed_jobs: Vec<&Value> = (detail.get("jobs"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|found| ended(found) == Some(Conclusion::Failed))
+        .collect();
+    let in_progress = conclusion(run).is_none();
     match conclusion(run) {
+        None if !failed_jobs.is_empty() => {}
         None => return Err("that run has not finished; trigger_add with ci set to its address prompts you once it has, so end your turn rather than polling".into()),
         Some(found) if Conclusion::of(found) != Conclusion::Failed => {
             return Err(format!(
@@ -381,19 +394,13 @@ async fn read_run(repo: &Repo, id: &Value, job: Option<Value>) -> Result<(Failin
         }
         Some(_) => {}
     }
-    if codehost::jobs_conclusion(&detail) == Conclusion::Stopped {
+    if !in_progress && codehost::jobs_conclusion(&detail) == Conclusion::Stopped {
         return Err("that run's jobs were only cancelled, as when a newer push supersedes it or no runner took a job; no commit broke it".into());
     }
     let sha = text(run, "sha").to_owned();
     if sha.is_empty() {
         return Err("the code host did not say which commit that run built".into());
     }
-    let failed_jobs: Vec<&Value> = (detail.get("jobs"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|found| ended(found) == Some(Conclusion::Failed))
-        .collect();
     let read = failed_jobs
         .iter()
         .find(|found| job.as_ref().is_some_and(|job| found["id"] == *job))
@@ -435,7 +442,7 @@ async fn read_run(repo: &Repo, id: &Value, job: Option<Value>) -> Result<(Failin
         .ok()
     };
     let (history, log) = tokio::join!(history, log);
-    let whole = history.is_some() && (log.is_some() || !reads_log);
+    let whole = !in_progress && history.is_some() && (log.is_some() || !reads_log);
     let (passed, began) = history.unwrap_or_default();
     let (error, named) = log.as_deref().map(log::read_error).unwrap_or_default();
     let failed_jobs: Vec<&str> = failed_jobs
@@ -448,7 +455,11 @@ async fn read_run(repo: &Repo, id: &Value, job: Option<Value>) -> Result<(Failin
             "url": run["url"],
             "commit": run["shortSha"],
             "branch": run["branch"],
-            "conclusion": run["conclusion"],
+            "conclusion": if in_progress {
+                json!("in_progress")
+            } else {
+                run["conclusion"].clone()
+            },
             "at": run["createdAt"],
             "failedJobs": failed_jobs,
         }),
