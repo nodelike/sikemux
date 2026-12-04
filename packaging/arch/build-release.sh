@@ -56,8 +56,11 @@ check() {
   local missing
   missing="$(ldd /usr/lib/sikemux/sikemux | grep 'not found' || true)"
   [[ -z "$missing" ]] || fail "$1: the package's dependencies leave the app without $missing"
+  local cached
+  # Capture ldconfig output before matching so grep -q cannot SIGPIPE it under pipefail.
+  cached="$(ldconfig -p)"
   for library in libvulkan.so.1 libEGL.so.1 libwayland-client.so.0 libX11.so.6 libXext.so.6; do
-    ldconfig -p | grep -q "$library" || fail "$1: no package brings $library, which the app opens"
+    grep -Fq "$library" <<<"$cached" || fail "$1: no package brings $library, which the app opens"
   done
   echo "✓ $1: the core is setgid sikemux and its store is 770 root:sikemux"
 }
