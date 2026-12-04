@@ -154,15 +154,21 @@ fn parse_scope(core: &Core, request: &HarnessRequest) -> Result<Scope, String> {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|id| !id.is_empty())
-                .ok_or_else(|| "org scope requires orgId".to_owned())?
-                .to_owned();
+                .map(str::to_owned)
+                .or_else(|| {
+                    let project = crate::server::caller::project_of(core, request);
+                    shares::effective_shared_org(core, &project).map(|shared| shared.org)
+                })
+                .ok_or_else(|| {
+                    "org scope requires orgId (this project is not shared with an org)".to_owned()
+                })?;
             let repo_key = if request
                 .params
                 .get("projectScoped")
                 .and_then(Value::as_bool)
                 .unwrap_or(true)
             {
-                let project = core.workspaces().project_of(Path::new(&request.project));
+                let project = crate::server::caller::project_of(core, request);
                 (!project.is_empty()).then(|| repo_key_for_project(core, &project))
             } else {
                 None

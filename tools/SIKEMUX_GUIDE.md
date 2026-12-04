@@ -879,7 +879,13 @@ To learn one thing about a busy agent, pass `question` (up to 1,000
 characters) instead of reading its turns: a quick model on this host answers in
 a few sentences from what it said, and the agent is never told. The `answer` is
 that model's claim, not the agent's; weigh it. The same question within 2 minutes
-gets the first answer. Agents on this host only.
+gets the first answer.
+
+For teammates on a shared Team project, `agent_list` (and `task_list`) returns
+the project's shared `org` and `teammates` (status, shared repos, active agents,
+touched paths, and tasks). Ask a teammate's agents read-only with `agent_read`
+and `question` using their name (`"Vikas"`, `"Vikas#chief"`, or `"Vikas#42"`):
+nothing wakes or messages them.
 
 `agent_wait` waits up to 30 seconds on up to eight agents until one is `idle`,
 `done`, `needs_you` or does `any` thing; pass back its `cursor`. For longer,
@@ -1382,7 +1388,7 @@ const [tasks, tabs, ws] = await Promise.all([
 return { openTasks: tasks.cards?.length ?? 0, url: tabs.url, project: ws.project };
 ```
 
-Every call inside `sikemux_drive` (`sikemux.call(tool, params)`, `sikemux.plugin(name, args)`, `sikemux.plugins()`, `sikemux.tools()`, and namespaces `browser`, `sim`, `desktop`, `process`, `task`, `memory`, `space`, `room`, `agent`, `page`, `vault`, `workspace`, `trigger`, `git`, `ui`, `ask`, `decide`) dispatches through Sikemux's host gate with full Lethal-Trifecta egress taint, Write-Promotion Gate, Vault blind-fill, and connector approval enforcement. The response includes a step-by-step `steps` trace and `durationMs`.
+Every call inside `sikemux_drive` (`sikemux.call(tool, params)`, `sikemux.plugin(name, args)`, `sikemux.plugins()`, `sikemux.tools()`, and namespaces `browser`, `sim`, `desktop`, `process`, `task`, `memory`, `space`, `agent`, `page`, `vault`, `workspace`, `trigger`, `git`, `ui`, `ask`, `decide`) dispatches through Sikemux's host gate with full Lethal-Trifecta egress taint, Write-Promotion Gate, Vault blind-fill, and connector approval enforcement. The response includes a step-by-step `steps` trace and `durationMs`.
 
 Every tool is also a CLI verb, for use inside a process or script:
 

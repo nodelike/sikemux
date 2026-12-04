@@ -379,10 +379,16 @@ pub(super) fn chat_above() -> ChatAbove {
 
 pub(super) fn remote_above() -> RemoteAbove {
     RemoteAbove {
-        hosts_retry_now: |core| core.hosts().retry_now(),
+        hosts_retry_now: |core| {
+            core.hosts().retry_now();
+            super::peer::wake(core);
+        },
         page_shares_retry_now: harness::pages::network_back,
         page_shares_signed_in: harness::pages::signed_in,
-        hosts_wake: |core| core.hosts().wake.now(),
+        hosts_wake: |core| {
+            core.hosts().wake.now();
+            super::peer::wake(core);
+        },
         hosts_relink: |core| core.hosts().relink.now(),
         serve_link: |core, connection| Box::pin(hosts::serve(core, connection)),
         serve_peer: |core, connection| Box::pin(super::peer::serve(core, connection)),

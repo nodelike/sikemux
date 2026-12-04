@@ -949,16 +949,20 @@ pub(crate) async fn read(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
     }
     if let Some(question) = &question {
         let project = super::caller::project_of(core, request);
-        if let Some(task) = super::peer::teammate_task(core, &project, &agent) {
-            let name = core.names().name(&caller).unwrap_or_else(|| caller.clone());
-            let cli = super::agent_now::AgentNowCore::agent_now(&**core, &caller).cli();
-            return super::peer::ask(core, &project, &task, question.clone(), name, cli).await;
-        }
-        if let Some(board) = super::peer::teammate_board(core, &project, &agent) {
-            let name = core.names().name(&caller).unwrap_or_else(|| caller.clone());
-            let cli = super::agent_now::AgentNowCore::agent_now(&**core, &caller).cli();
-            return super::peer::ask_board(core, &project, &board, question.clone(), name, cli)
-                .await;
+        match super::peer::resolve_teammate(core, &project, &agent) {
+            super::peer::TeammateLookup::Task(task) => {
+                let name = core.names().name(&caller).unwrap_or_else(|| caller.clone());
+                let cli = super::agent_now::AgentNowCore::agent_now(&**core, &caller).cli();
+                return super::peer::ask(core, &project, &task, question.clone(), name, cli).await;
+            }
+            super::peer::TeammateLookup::Board(board) => {
+                let name = core.names().name(&caller).unwrap_or_else(|| caller.clone());
+                let cli = super::agent_now::AgentNowCore::agent_now(&**core, &caller).cli();
+                return super::peer::ask_board(core, &project, &board, question.clone(), name, cli)
+                    .await;
+            }
+            super::peer::TeammateLookup::Error(error) => return Err(error),
+            super::peer::TeammateLookup::NotFound => {}
         }
     }
     super::hosts::peers::find(core, &agent).await;

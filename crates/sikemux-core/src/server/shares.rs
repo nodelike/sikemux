@@ -291,6 +291,29 @@ pub(crate) fn shared_org(core: &Core, folder: &str) -> Option<SharedOrg> {
     Some(SharedOrg { org, name })
 }
 
+/// The org `folder` is shared with directly, or through an open parent polyrepo sharing one of its
+/// repository keys.
+pub(crate) fn effective_shared_org(core: &Core, folder: &str) -> Option<SharedOrg> {
+    if let Some(org) = shared_org(core, folder) {
+        return Some(org);
+    }
+    let keys = share_keys(core, Path::new(folder));
+    if keys.is_empty() {
+        return None;
+    }
+    for known in core.workspaces().projects() {
+        let known_folder = known.path.to_string_lossy();
+        let Some(org) = shared_org(core, &known_folder) else {
+            continue;
+        };
+        let known_keys = share_keys(core, &known.path);
+        if keys.iter().any(|k| known_keys.contains(k)) {
+            return Some(org);
+        }
+    }
+    None
+}
+
 /// The registry and this host's standing when a rename was found held elsewhere.
 type Waiting = (ShareRegistry, Option<Takeover>);
 
@@ -524,6 +547,9 @@ fn keys(core: &Core, identity: &str) -> Vec<String> {
 
 /// The account's registry or orgs were read again, with the registry if the account answered.
 pub(crate) fn heard(core: &Arc<Core>, registry: Option<ShareRegistry>) {
+    if let Some(registry) = &registry {
+        super::peer::note_registry(core, registry.clone());
+    }
     told(core);
     let Some(registry) = registry else {
         return;
@@ -1431,6 +1457,9 @@ fn build_shared_with(
 /// org rule approvals and Suggest-only local repo detections.
 pub(crate) async fn team_sharing(core: &Arc<Core>) -> TeamSharing {
     let registry = shares::read(core).await;
+    if let Some(registry) = &registry {
+        super::peer::note_registry(core, registry.clone());
+    }
     let list = |org: &str| -> Option<&OrgShareList> {
         (registry.as_ref()?.orgs.iter()).find(|list| list.org == org)
     };
@@ -1512,6 +1541,9 @@ pub(crate) async fn team_sharing(core: &Arc<Core>) -> TeamSharing {
 /// or leaves the setting's org out, as it does one whose Team plan is unpaid.
 pub(crate) async fn sharing(core: &Arc<Core>, project_named: &str) -> ProjectSharing {
     let registry = shares::read(core).await;
+    if let Some(registry) = &registry {
+        super::peer::note_registry(core, registry.clone());
+    }
     let list = |org: &str| -> Option<&OrgShareList> {
         (registry.as_ref()?.orgs.iter()).find(|list| list.org == org)
     };

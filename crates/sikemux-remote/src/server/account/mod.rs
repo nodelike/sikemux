@@ -129,6 +129,12 @@ impl Account {
         let heard = self.orgs_heard.load(Ordering::Acquire);
         (shown.as_ref().filter(|_| heard)).map(|shown| shown.orgs.clone())
     }
+
+    /// Sets the account view directly for in-process tests without contacting the accounts server.
+    pub fn stand_in(&self, info: AccountInfo) {
+        *self.shown.locked() = Some(info);
+        self.orgs_heard.store(true, Ordering::Release);
+    }
 }
 
 /// The keychain takes only token-like text, so the saved sign-in goes in as base64 JSON.

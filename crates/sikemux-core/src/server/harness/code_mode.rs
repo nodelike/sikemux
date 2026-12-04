@@ -223,15 +223,6 @@ const CODE_MODE_SDK_JS: &str = r#"
         delete: (params, opts) => callAction('space', 'delete', params, opts),
         lint: (params, opts) => callAction('space', 'lint', params, opts),
     };
-    globalThis.room = {
-        call: (action, params, opts) => callAction('room', action, params, opts),
-        list: (params, opts) => callAction('room', 'list', params, opts),
-        post: (params, opts) => callAction('room', 'post', params, opts),
-        read: (params, opts) => callAction('room', 'read', params, opts),
-        search: (params, opts) => callAction('room', 'search', params, opts),
-        subscribe: (params, opts) => callAction('room', 'subscribe', params, opts),
-        artifact: (params, opts) => callAction('room', 'artifact', params, opts),
-    };
     globalThis.workspace = {
         inspect: (params, opts) => callTool('workspace_inspect', params, opts),
         setupCheck: (params, opts) => callTool('setup_check', params, opts),
@@ -261,7 +252,6 @@ const CODE_MODE_SDK_JS: &str = r#"
         task: globalThis.task,
         memory: globalThis.memory,
         space: globalThis.space,
-        room: globalThis.room,
         agent: globalThis.agent,
         page: globalThis.page,
         vault: globalThis.vault,

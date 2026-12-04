@@ -565,22 +565,40 @@ fn pick_board_target(
     child: Option<&ChildRepo>,
     focus: Option<&str>,
 ) -> Option<roster::Listed> {
+    let child_dir = super::peer::child_folder(project, child);
     let mut candidates: Vec<roster::Listed> = (roster::listed(core).into_iter())
-        .filter(|agent| agent.project == project && ask_aside::askable(core, agent))
+        .filter(|agent| {
+            (agent.project == project
+                || child_dir.as_deref().is_some_and(|dir| agent.project == dir))
+                && ask_aside::askable(core, agent)
+        })
         .collect();
     if candidates.is_empty() {
         return None;
     }
     candidates.sort_by_key(|one| std::cmp::Reverse(one.active_at));
+    let child_chief_id = child_dir
+        .as_deref()
+        .and_then(|dir| super::chief::chief_at(core, dir));
     let chief_id = super::chief::chief_at(core, project);
     if let Some(focus) = focus
         .map(|text| text.trim().trim_start_matches('@'))
         .filter(|text| !text.is_empty())
     {
         if focus.eq_ignore_ascii_case("chief") {
-            return chief_id
+            return child_chief_id
                 .as_deref()
-                .and_then(|id| candidates.into_iter().find(|agent| agent.agent_id == id));
+                .and_then(|id| {
+                    candidates
+                        .iter()
+                        .find(|agent| agent.agent_id == id)
+                        .cloned()
+                })
+                .or_else(|| {
+                    chief_id
+                        .as_deref()
+                        .and_then(|id| candidates.into_iter().find(|agent| agent.agent_id == id))
+                });
         }
         return candidates.into_iter().find(|agent| {
             agent
@@ -591,16 +609,22 @@ fn pick_board_target(
         });
     }
     if let Some(child) = child {
+        if let Some(dir) = child_dir.as_deref() {
+            if let Some(found) = candidates.iter().find(|agent| agent.project == dir) {
+                return Some(found.clone());
+            }
+        }
         let prefix = format!("{}/", child.rel_path.trim_end_matches('/'));
         if let Some(found) = candidates.iter().find(|agent| {
-            super::peer::agent_edit_paths(core, project, &agent.agent_id)
-                .iter()
-                .any(|path| path.starts_with(&prefix))
+            agent.project == project
+                && super::peer::agent_edit_paths(core, project, &agent.agent_id)
+                    .iter()
+                    .any(|path| path.starts_with(&prefix))
         }) {
             return Some(found.clone());
         }
     }
-    if let Some(id) = chief_id.as_deref() {
+    if let Some(id) = child_chief_id.as_deref().or(chief_id.as_deref()) {
         if let Some(found) = candidates.iter().find(|agent| agent.agent_id == id) {
             return Some(found.clone());
         }

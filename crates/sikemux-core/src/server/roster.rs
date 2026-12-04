@@ -271,11 +271,23 @@ pub(crate) async fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         let rows = rows(&core, (!all).then_some(project.as_str()), &caller);
         let now = super::now::text_of_path(&core, &project, full);
         let hosts = hosts_summary(&core, full);
+        let org = shared_org_summary(&core, &project);
+        let teammates =
+            super::peer::teammates_summary(&core, (!all).then_some(project.as_str()), full);
         if !full {
             let lines: Vec<String> = rows.iter().map(line).collect();
             let mut out = json!({ "project": project, "now": now, "agents": lines });
-            if let (Some(hosts), Some(fields)) = (hosts, out.as_object_mut()) {
-                fields.insert("hosts".into(), hosts);
+            if let Some(fields) = out.as_object_mut() {
+                if let Some(org) = org {
+                    fields.insert("org".into(), org);
+                }
+                if let Some((teammates, hint)) = teammates {
+                    fields.insert("teammates".into(), teammates);
+                    fields.insert("teammatesHint".into(), hint.into());
+                }
+                if let Some(hosts) = hosts {
+                    fields.insert("hosts".into(), hosts);
+                }
             }
             return Ok(out);
         }
@@ -303,8 +315,17 @@ pub(crate) async fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             },
             "agents": rows,
         });
-        if let (Some(hosts), Some(fields)) = (hosts, out.as_object_mut()) {
-            fields.insert("hosts".into(), hosts);
+        if let Some(fields) = out.as_object_mut() {
+            if let Some(org) = org {
+                fields.insert("org".into(), org);
+            }
+            if let Some((teammates, hint)) = teammates {
+                fields.insert("teammates".into(), teammates);
+                fields.insert("teammatesHint".into(), hint.into());
+            }
+            if let Some(hosts) = hosts {
+                fields.insert("hosts".into(), hosts);
+            }
         }
         Ok(out)
     })
@@ -364,6 +385,17 @@ fn line(row: &Value) -> String {
         line.push_str("; can't message");
     }
     line
+}
+
+fn shared_org_summary(core: &Core, project: &str) -> Option<Value> {
+    let shared = super::shares::effective_shared_org(core, project)?;
+    let mut out = json!({ "id": shared.org, "name": shared.name });
+    if super::shares::paused(core, project) {
+        if let Some(fields) = out.as_object_mut() {
+            fields.insert("paused".into(), true.into());
+        }
+    }
+    Some(out)
 }
 
 fn hosts_summary(core: &Core, full: bool) -> Option<Value> {
@@ -912,22 +944,9 @@ pub(crate) fn resolve(
     }
 }
 
-/// Why `wanted` can't be reached when it names a teammate's task or their agent on it.
+/// Why `wanted` can't be reached when it names a teammate, their task or one of their agents.
 fn teammates_work(core: &Core, project: &str, wanted: &str) -> Option<String> {
-    if super::peer::teammate_task(core, project, wanted).is_some() {
-        return Some(format!(
-            "{wanted} is a teammate's task; agent_read with it and a question asks about it"
-        ));
-    }
-    if super::peer::teammate_board(core, project, wanted).is_some() {
-        return Some(format!(
-            "{wanted} is a teammate's shared board; another person's agents can't be messaged, read, woken or closed, only asked read-only with agent_read and a question"
-        ));
-    }
-    let holder = super::peer::held_by_teammate(core, project, wanted)?;
-    Some(format!(
-        "{holder}. Another person's agents can't be messaged, read, woken or closed; agent_read with their task or teammate target and a question asks about it"
-    ))
+    super::peer::teammate_hint(core, project, wanted)
 }
 
 /// Whether a bare name from `caller` may mean `agent`: it works in the

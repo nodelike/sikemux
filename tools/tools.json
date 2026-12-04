@@ -1801,7 +1801,7 @@
       "name": "agent_list",
       "row": {"verb": "list", "kind": "read", "icon": "agents", "target": ["{models} models", "agents"]},
       "method": "agent.list",
-      "description": "List agents and hosts.",
+      "description": "List agents, hosts, and teammates.",
       "properties": {
         "allProjects": {
           "type": "boolean"
@@ -2046,10 +2046,10 @@
       "alwaysLoad": true,
       "row": {"verb": "read", "kind": "read", "icon": "message", "target": ["{agent}"]},
       "method": "agent.read",
-      "description": "Read what an agent said.",
+      "description": "Read an agent or ask a teammate read-only.",
       "properties": {
         "agent": {
-          "description": "Or teammate's task from task_list, with a question",
+          "description": "Agent name/id, or teammate (\"Vikas\", \"Vikas#42\") with question",
           "type": "string",
           "minLength": 1,
           "maxLength": 200
@@ -2872,6 +2872,7 @@
           "enum": ["personal", "project", "org"]
         },
         "orgId": {
+          "description": "Org id (defaults to shared org)",
           "type": "string",
           "maxLength": 128
         },
