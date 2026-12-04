@@ -114,6 +114,17 @@ fn safari_version() -> Option<String> {
         .then(|| version.to_owned())
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TabHandoff {
+    pub from_agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub at_ms: u64,
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserTab {
@@ -154,6 +165,10 @@ pub struct BrowserTab {
     /// Canonical `(agent_id, title)` artifact group for in-place version replacement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_group: Option<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<TabHandoff>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub person_locked: bool,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]

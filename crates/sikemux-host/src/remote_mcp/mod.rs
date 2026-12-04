@@ -123,6 +123,7 @@ impl RemoteMcpManager {
             "why",
             "app_console",
             "desktop_drive",
+            "sikemux_drive",
             "workspace_inspect",
             "setup_check",
         ] {

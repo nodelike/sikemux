@@ -450,6 +450,12 @@ fn for_lead(question: &Question) -> (String, String) {
     if let Some(link) = &question.link {
         text.push_str(&format!("\n\n{}: {}", link.label, link.url));
     }
+    if let Some(tab) = &question.tab {
+        text.push_str(&format!(
+            "\n\nLive browser tab: {} ({})",
+            tab.tab_id, tab.url
+        ));
+    }
     if !question.choices.is_empty() {
         text.push_str("\n\nChoices:");
         for (index, choice) in question.choices.iter().enumerate() {
@@ -468,8 +474,15 @@ fn for_lead(question: &Question) -> (String, String) {
         ));
     }
     let id = &question.agent_id;
+    let tab_hint = match &question.tab {
+        Some(tab) => format!(
+            " If you pass tabId \"{}\" to ask with kind \"do\", the person takes over @{name}'s live tab directly.",
+            tab.tab_id
+        ),
+        None => String::new(),
+    };
     let note = format!(
-        "@{name} ({id}), an agent on your team, asks you this. Answer with agent_send to {id}, setting answers to {}. If only the person can answer it, ask them yourself with ask, setting about to {}, and their answer reaches @{name} too. If your turn ends with neither, it goes to the person.",
+        "@{name} ({id}), an agent on your team, asks you this. Answer with agent_send to {id}, setting answers to {}. If only the person can answer it, ask them yourself with ask, setting about to {}, and their answer reaches @{name} too.{tab_hint} If your turn ends with neither, it goes to the person.",
         question.id, question.id
     );
     (text, note)
@@ -552,11 +565,6 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         mark_pick(pick, &mut choices);
     }
     (core.harness().questions).keep_pictures(&request.project, &mut choices)?;
-    let tab = if kind == Some(CallKind::Do) {
-        resolve_and_pin_tab(core, &agent_id, tab_id_param.as_deref()).await?
-    } else {
-        None
-    };
     let about_wanted = text_param(params, "about", 200)?;
     let (about, held_question) = match &about_wanted {
         Some(wanted) => match handed_question(core, &agent_id, wanted) {
@@ -564,6 +572,33 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             None => (about_of(core, &agent_id, wanted).await, None),
         },
         None => (None, None),
+    };
+    let inherited_tab_id = if tab_id_param.is_none() {
+        held_question.as_deref().and_then(|id| {
+            core.harness()
+                .questions
+                .state
+                .locked()
+                .open
+                .iter()
+                .find(|open| open.id == id)
+                .and_then(|open| open.tab.as_ref().map(|tab| tab.tab_id.clone()))
+        })
+    } else {
+        None
+    };
+    let tab = if kind == Some(CallKind::Do) {
+        let effective_tab_id = tab_id_param.as_deref().or(inherited_tab_id.as_deref());
+        let primary = resolve_and_pin_tab(core, &agent_id, effective_tab_id).await?;
+        match (primary, effective_tab_id, about.as_ref()) {
+            (Some(found), _, _) => Some(found),
+            (None, None, Some(about)) if about.agent_id != agent_id => {
+                resolve_and_pin_tab(core, &about.agent_id, None).await?
+            }
+            _ => None,
+        }
+    } else {
+        None
     };
     let (pages, unknown_pages): (Vec<_>, Vec<_>) = (pages_wanted.iter())
         .map(|id| page_of(core, id).ok_or(id.clone()))
@@ -1121,19 +1156,36 @@ pub(crate) fn ask_from_cli(core: &Arc<Core>, agent_id: &str, input: &Value) -> S
 }
 
 /// Resolves and pins `requested_tab_id` (or the calling agent's active open browser tab when
-/// omitted) in the host window's `BrowserManager`.
+/// omitted) in the host window's `BrowserManager`. Leads may pass a teammate's live `tabId`
+/// from the same project so the person takes over that worker's tab without reload.
 async fn resolve_and_pin_tab(
     core: &Arc<Core>,
     agent_id: &str,
     requested_tab_id: Option<&str>,
 ) -> Result<Option<CallTab>, String> {
+    let mut allowed_agents = vec![agent_id.to_owned()];
+    if requested_tab_id.is_some() {
+        let project = core.workspaces().agent(agent_id).map(|a| a.project);
+        let roster = super::roster::listed(core);
+        for agent in roster {
+            if agent.reach != super::roster::Reach::Remote
+                && agent.agent_id != agent_id
+                && project.as_deref().is_some_and(|p| p == agent.project)
+            {
+                allowed_agents.push(agent.agent_id);
+            }
+        }
+    }
     if core.window().is_open() {
         let request = json!({
             "id": format!("takeover-pin-{}", uuid::Uuid::new_v4().simple()),
             "project": "/",
             "agentId": agent_id,
             "method": "browser.takeover.pin",
-            "params": { "tabId": requested_tab_id },
+            "params": {
+                "tabId": requested_tab_id,
+                "allowedAgents": allowed_agents,
+            },
         });
         if let Ok(call) = core.window().call(
             WindowCall::Harness { request },
@@ -1157,17 +1209,22 @@ async fn resolve_and_pin_tab(
             }
         }
     }
-    match super::goals::desk_page_of(core, agent_id, requested_tab_id) {
-        Some(page) if page.url != "about:blank" => Ok(Some(CallTab {
-            agent_id: agent_id.to_owned(),
-            tab_id: page.id,
-            profile_id: None,
-            url: page.url,
-        })),
-        _ if requested_tab_id.is_some() => {
-            Err("that tabId is not one of your open browser tabs".into())
+    for candidate in &allowed_agents {
+        if let Some(page) = super::goals::desk_page_of(core, candidate, requested_tab_id) {
+            if page.url != "about:blank" {
+                return Ok(Some(CallTab {
+                    agent_id: candidate.clone(),
+                    tab_id: page.id,
+                    profile_id: None,
+                    url: page.url,
+                }));
+            }
         }
-        _ => Ok(None),
+    }
+    if requested_tab_id.is_some() {
+        Err("that tabId is not one of your open browser tabs".into())
+    } else {
+        Ok(None)
     }
 }
 

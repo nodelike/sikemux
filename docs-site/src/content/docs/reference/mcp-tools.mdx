@@ -31,6 +31,7 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 | `browser record` | Record this tab to MP4, or stop. |
 | `browser wait` | Wait for text, selector, URL, or idle network. |
 | `browser close_tab` | Close one of your tabs. |
+| `browser handoff` | Hand off or claim a live tab across agents without reloading or stealing focus. |
 
 ## sim
 
@@ -230,3 +231,9 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 | Tool | What it does |
 |---|---|
 | `desktop_drive` | Drive desktop apps (JS). |
+
+## sikemux
+
+| Tool | What it does |
+|---|---|
+| `sikemux_drive` | Run multi-step async JS across Sikemux tools. |

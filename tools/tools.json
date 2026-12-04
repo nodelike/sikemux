@@ -852,6 +852,46 @@
       "required": []
     },
     {
+      "name": "browser_handoff",
+      "row": {"verb": "hand off", "kind": "move", "icon": "tabs", "target": ["tab {tabId} to {to}", "tab from {from}", "tab {tabId}"]},
+      "method": "browser.handoff",
+      "description": "Hand off or claim a live tab across agents without reloading or stealing focus.",
+      "properties": {
+        "tabId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "to": {
+          "description": "Target agent (@Name or agent id) to receive this live tab.",
+          "type": "string",
+          "maxLength": 128
+        },
+        "from": {
+          "description": "Source agent (@Name or agent id) to claim a live tab from.",
+          "type": "string",
+          "maxLength": 128
+        },
+        "note": {
+          "description": "Short context note attached to the handoff.",
+          "type": "string",
+          "maxLength": 400
+        },
+        "focus": {
+          "description": "Activate on the target desk (default false; never steals focus in background).",
+          "type": "boolean"
+        },
+        "notify": {
+          "description": "Send a brief Sikemux message to the receiving agent when handing off.",
+          "type": "boolean"
+        },
+        "releasePersonLock": {
+          "description": "Clear the person-touched lock on the tab so it can be driven.",
+          "type": "boolean"
+        }
+      },
+      "required": []
+    },
+    {
       "name": "sim_devices",
       "row": {"verb": "list", "kind": "read", "icon": "phone", "target": ["simulators"]},
       "method": "sim.devices",
@@ -3127,6 +3167,27 @@
           "type": "integer",
           "minimum": 100,
           "maximum": 60000
+        }
+      },
+      "required": ["script"]
+    },
+    {
+      "name": "sikemux_drive",
+      "row": {"verb": "script", "kind": "execute", "icon": "steps", "target": ["{script}"]},
+      "method": "sikemux.drive",
+      "description": "Run multi-step async JS across Sikemux tools.",
+      "properties": {
+        "script": {
+          "description": "Async JS using sikemux.call/browser/task/space/plugin; return JSON",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40000
+        },
+        "timeoutMs": {
+          "description": "Default 45000",
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 115000
         }
       },
       "required": ["script"]

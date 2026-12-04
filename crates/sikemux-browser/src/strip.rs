@@ -24,6 +24,7 @@ pub struct TabPage {
     pub preview: bool,
     pub pinned: bool,
     pub artifact_group: Option<(String, String)>,
+    pub handoff: Option<crate::TabHandoff>,
 }
 
 /// Which tab is shown and in what order the strip lists them. Kept apart from
@@ -265,6 +266,8 @@ impl TabStrip {
                         preview: page.preview,
                         pinned: page.pinned,
                         artifact_group: page.artifact_group.clone(),
+                        handoff: page.handoff.clone(),
+                        person_locked: self.yours(id),
                     })
                 })
                 .collect(),

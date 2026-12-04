@@ -647,6 +647,9 @@ fn is_background_call(
     manager: &BrowserManager,
     agent_id: &str,
 ) -> bool {
+    if method == "browser.handoff" && params.get("focus").and_then(Value::as_bool) != Some(true) {
+        return true;
+    }
     if params.get("background").and_then(Value::as_bool) == Some(true) {
         return true;
     }
@@ -721,6 +724,143 @@ async fn run(
     };
     let req_tab = requested_tab(params);
     match method {
+        "browser.handoff" => {
+            let focus = params
+                .get("focus")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let release_lock = params
+                .get("releasePersonLock")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let note = text("note").filter(|s| !s.trim().is_empty());
+            let caller_label = text("_callerLabel");
+            let to_agent_id = text("_resolvedToAgentId");
+            let to_label = text("_resolvedToLabel");
+            let from_agent_id = text("_resolvedFromAgentId");
+            let from_label = text("_resolvedFromLabel");
+            let now_ms = sikemux_process::clock::epoch_ms();
+
+            if let Some(target_id) = to_agent_id {
+                let id = match req_tab {
+                    Some(id) => id.to_owned(),
+                    None => resolve_tab(manager, agent_id, None)?.0,
+                };
+                if !release_lock {
+                    crate::person::leave_be(&id)?;
+                } else {
+                    manager.release_person_lock(&id);
+                }
+                let handoff = crate::TabHandoff {
+                    from_agent_id: agent_id.to_owned(),
+                    from_label: caller_label.clone(),
+                    note: note.clone(),
+                    at_ms: now_ms,
+                };
+                let tab = manager
+                    .transfer_tab(&id, &target_id, focus, Some(handoff.clone()))
+                    .map_err(|error| error.to_string())?;
+                return Ok(json!({
+                    "ok": true,
+                    "action": "transferred",
+                    "tabId": tab.id,
+                    "url": tab.url,
+                    "title": tab.title,
+                    "from": caller_label.unwrap_or_else(|| agent_id.to_owned()),
+                    "to": to_label.unwrap_or(target_id),
+                    "focus": focus,
+                    "note": note,
+                    "handoff": handoff,
+                }));
+            }
+
+            if let Some(source_id) = from_agent_id {
+                let id = match req_tab {
+                    Some(id) => {
+                        if manager.owner_of(id).as_deref() != Some(source_id.as_str()) {
+                            return Err(format!(
+                                "tab {id} is not open on {}'s desk",
+                                from_label.as_deref().unwrap_or(&source_id)
+                            ));
+                        }
+                        id.to_owned()
+                    }
+                    None => manager.active_tab_id(&source_id).ok_or_else(|| {
+                        format!(
+                            "{} has no open browser tabs to hand off",
+                            from_label.as_deref().unwrap_or(&source_id)
+                        )
+                    })?,
+                };
+                if !release_lock {
+                    crate::person::leave_be(&id)?;
+                } else {
+                    manager.release_person_lock(&id);
+                }
+                let handoff = crate::TabHandoff {
+                    from_agent_id: source_id.clone(),
+                    from_label: from_label.clone(),
+                    note: note.clone(),
+                    at_ms: now_ms,
+                };
+                let tab = manager
+                    .transfer_tab(&id, agent_id, focus, Some(handoff.clone()))
+                    .map_err(|error| error.to_string())?;
+                return Ok(json!({
+                    "ok": true,
+                    "action": "claimed",
+                    "tabId": tab.id,
+                    "url": tab.url,
+                    "title": tab.title,
+                    "from": from_label.unwrap_or(source_id),
+                    "to": caller_label.unwrap_or_else(|| agent_id.to_owned()),
+                    "focus": focus,
+                    "note": note,
+                    "handoff": handoff,
+                }));
+            }
+
+            if release_lock {
+                let id = match req_tab {
+                    Some(id) => id.to_owned(),
+                    None => resolve_tab(manager, agent_id, None)?.0,
+                };
+                manager.release_person_lock(&id);
+                let page = manager.page(agent_id, &id);
+                return Ok(json!({
+                    "ok": true,
+                    "action": "unlocked",
+                    "tabId": id,
+                    "url": page.as_ref().map(|p| p.url.as_str()).unwrap_or_default(),
+                    "title": page.as_ref().map(|p| p.title.as_str()).unwrap_or_default(),
+                }));
+            }
+
+            let tabs = manager
+                .snapshot(agent_id)
+                .map(|s| s.tabs)
+                .unwrap_or_default();
+            let list: Vec<Value> = tabs
+                .into_iter()
+                .map(|tab| {
+                    let pinned = manager.is_takeover_pinned(&tab.id);
+                    json!({
+                        "tabId": tab.id,
+                        "url": tab.url,
+                        "title": tab.title,
+                        "active": tab.active,
+                        "personLocked": tab.person_locked,
+                        "takeoverPinned": pinned,
+                        "handoff": tab.handoff,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "ok": true,
+                "action": "status",
+                "tabs": list,
+            }))
+        }
         "browser.tab.close" => {
             let id = match req_tab {
                 Some(id) => id.to_owned(),

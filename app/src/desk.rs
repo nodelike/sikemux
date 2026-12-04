@@ -3328,6 +3328,58 @@ impl Workbench {
         self.parts.redraw_stage(cx);
     }
 
+    /// Releases the person lock on a live tab so its desk's agent can drive it immediately.
+    pub(crate) fn hand_tab_to_agent(
+        &mut self,
+        agent_id: &str,
+        tab_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(engine) = self.desks.read(cx).engine.clone() {
+            engine.release_person_lock(tab_id);
+        }
+        self.read_strips(cx);
+        self.parts.redraw_stage(cx);
+        let msg = match self.agent_handle(agent_id) {
+            Some(who) => t!("Handed to @{who} · ready to drive", who = who),
+            None => t!("Handed to agent · ready to drive").to_owned(),
+        };
+        self.notify(toast::success(msg), cx);
+    }
+
+    /// Transfers a live tab to another agent's desk without reloading or stealing focus.
+    pub(crate) fn transfer_tab_to_agent(
+        &mut self,
+        from_agent_id: &str,
+        tab_id: &str,
+        to_agent_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let from_label = self
+            .agent_handle(from_agent_id)
+            .map(|who| format!("@{who}"));
+        let handoff = sikemux_browser::TabHandoff {
+            from_agent_id: from_agent_id.to_owned(),
+            from_label,
+            note: Some("Handed over by you".to_owned()),
+            at_ms: sikemux_process::clock::epoch_ms(),
+        };
+        if let Some(engine) = self.desks.read(cx).engine.clone() {
+            engine.release_person_lock(tab_id);
+            if let Err(error) = engine.transfer_tab(tab_id, to_agent_id, false, Some(handoff)) {
+                self.notify(toast::error(error.to_string()), cx);
+                return;
+            }
+        }
+        self.read_strips(cx);
+        self.parts.redraw_stage(cx);
+        let msg = match self.agent_handle(to_agent_id) {
+            Some(who) => t!("Handed tab to @{who}", who = who),
+            None => t!("Handed tab to agent").to_owned(),
+        };
+        self.notify(toast::success(msg), cx);
+    }
+
     /// Opens what was typed in a new page, for a desk whose pages are all closed.
     fn open_typed(&self, agent: &str, input: &str, cx: &App) {
         let Some(engine) = self.desks.read(cx).engine.clone() else {
@@ -4315,6 +4367,93 @@ fn blind_fill_pill(
     )
 }
 
+fn handoff_pill(
+    bench: &Workbench,
+    agent: &str,
+    is_projected: bool,
+    front: Option<&sikemux_browser::BrowserTab>,
+    cx: &mut Context<Workbench>,
+) -> Option<AnyElement> {
+    if is_projected {
+        return None;
+    }
+    let tab = front?;
+    if tab.local_file.is_some() || tab.url.is_empty() || tab.url == sikemux_browser::BLANK_URL {
+        return None;
+    }
+    let t = Tokens::get(cx);
+    if tab.person_locked {
+        let owner = agent.to_owned();
+        let tab_id = tab.id.clone();
+        let label = match bench.agent_handle(agent) {
+            Some(who) => t!("Hand to @{who}", who = who),
+            None => t!("Hand to agent").to_owned(),
+        };
+        let tip = t!("Release your hold on this tab so the agent can drive it");
+        return Some(
+            div()
+                .id(SharedString::from(format!("handoff-pill-{}", tab.id)))
+                .flex_none()
+                .h(px(22.))
+                .px(SPACE_2)
+                .flex()
+                .items_center()
+                .gap(SPACE_1)
+                .rounded(px(11.))
+                .bg(t.accent.opacity(0.12))
+                .hover(|s| s.bg(t.accent.opacity(0.22)))
+                .border(crate::theme::border())
+                .border_color(t.accent.opacity(0.32))
+                .text_size(crate::theme::ui_text(crate::theme::TEXT_2XS))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.accent)
+                .tooltip(ui::tooltip(tip))
+                .clicks(cx.listener(move |bench, _, _, cx| {
+                    bench.hand_tab_to_agent(&owner, &tab_id, cx);
+                }))
+                .child(ui::icon(Icon::HandOff, 12.).text_color(t.accent))
+                .child(label)
+                .into_any_element(),
+        );
+    }
+    let handoff = tab.handoff.as_ref()?;
+    let from_who = handoff
+        .from_label
+        .clone()
+        .or_else(|| {
+            bench
+                .agent_handle(&handoff.from_agent_id)
+                .map(|who| format!("@{who}"))
+        })
+        .unwrap_or_else(|| t!("an agent").to_owned());
+    let label = t!("From {who}", who = from_who.as_str());
+    let tip = match handoff.note.as_deref() {
+        Some(note) if !note.is_empty() => format!("{label}: {note}"),
+        _ => t!("Handed over from {who}", who = from_who.as_str()),
+    };
+    Some(
+        div()
+            .id(SharedString::from(format!("handoff-from-{}", tab.id)))
+            .flex_none()
+            .h(px(22.))
+            .px(SPACE_2)
+            .flex()
+            .items_center()
+            .gap(SPACE_1)
+            .rounded(px(11.))
+            .bg(t.surface_raised)
+            .border(crate::theme::border())
+            .border_color(t.border)
+            .text_size(crate::theme::ui_text(crate::theme::TEXT_2XS))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.text_secondary)
+            .tooltip(ui::tooltip(tip))
+            .child(ui::icon(Icon::HandOff, 12.).text_color(t.text_tertiary))
+            .child(label)
+            .into_any_element(),
+    )
+}
+
 /// The pages, files and terminals of a desk, the one in front under the address bar while it
 /// is a page, or what can be opened while the desk holds nothing.
 fn pages_desk(
@@ -4438,6 +4577,13 @@ fn pages_desk(
             ),
         })
         .children(shown_front.map(|tab| width::chip(bench, front_owner, &tab.id, cx)))
+        .children(handoff_pill(
+            bench,
+            front_owner,
+            is_projected,
+            shown_front,
+            cx,
+        ))
         .children(blind_fill_pill(bench, front_owner, shown_front, cx))
         .when(opening.is_none(), |bar| {
             bar.child(snip_toggle(bench, agent, cx))
@@ -5511,35 +5657,89 @@ fn tab_menu(
                 url,
                 artifact: None,
             } => {
-                let other_tabs = bench
+                let (other_tabs, person_locked, own_handle, peers) = bench
                     .upgrade()
                     .map(|workbench| {
-                        workbench
+                        let wb = workbench.read(cx);
+                        let others = wb.desk_artifact_tab_counts(&agent, Some(id), cx).1;
+                        let locked = wb
+                            .desks
                             .read(cx)
-                            .desk_artifact_tab_counts(&agent, Some(id), cx)
-                            .1
+                            .strips
+                            .get(&agent)
+                            .and_then(|strip| strip.tabs.iter().find(|t| t.id == *id))
+                            .is_some_and(|t| t.person_locked);
+                        let handle = wb.agent_handle(&agent);
+                        let peers: Vec<(String, String)> = wb
+                            .agent_by_id(&agent)
+                            .map(|row| {
+                                wb.agents_of(&row.project)
+                                    .into_iter()
+                                    .filter(|peer| peer.id != agent)
+                                    .take(5)
+                                    .map(|peer| {
+                                        let label = wb
+                                            .agent_handle(&peer.id)
+                                            .map(|who| format!("@{who}"))
+                                            .unwrap_or(peer.title);
+                                        (peer.id, label)
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        (others, locked, handle, peers)
                     })
-                    .unwrap_or(0);
+                    .unwrap_or_default();
                 let (bench_others, agent_others, tab_others) =
                     (bench.clone(), agent.clone(), id.clone());
-                popup
-                    .item(
-                        PopupMenuItem::new(t!("Copy Link"))
-                            .icon(Icon::Copy)
-                            .disabled(url.is_empty() || url == sikemux_browser::BLANK_URL)
-                            .on_click(copy(url.clone(), t!("Copied link"))),
-                    )
-                    .separator()
-                    .item(
-                        PopupMenuItem::new(t!("Close other tabs"))
-                            .disabled(other_tabs == 0)
-                            .on_click(move |_, _, cx| {
-                                let _ = bench_others.update(cx, |bench, cx| {
-                                    bench.close_other_desk_tabs(&agent_others, &tab_others, cx);
-                                });
-                            }),
-                    )
-                    .item(close)
+                let mut menu = popup;
+                if person_locked {
+                    let hand_label = match own_handle {
+                        Some(who) => t!("Hand to @{who}", who = who),
+                        None => t!("Hand to agent").to_owned(),
+                    };
+                    let (bench_hand, agent_hand, tab_hand) =
+                        (bench.clone(), agent.clone(), id.clone());
+                    menu = menu.item(PopupMenuItem::new(hand_label).icon(Icon::HandOff).on_click(
+                        move |_, _, cx| {
+                            let _ = bench_hand.update(cx, |bench, cx| {
+                                bench.hand_tab_to_agent(&agent_hand, &tab_hand, cx);
+                            });
+                        },
+                    ));
+                }
+                for (peer_id, peer_label) in &peers {
+                    let label = t!("Hand off to {who}", who = peer_label.as_str());
+                    let (bench_xfer, from_agent, tab_xfer, to_agent) =
+                        (bench.clone(), agent.clone(), id.clone(), peer_id.clone());
+                    menu = menu.item(PopupMenuItem::new(label).icon(Icon::HandOff).on_click(
+                        move |_, _, cx| {
+                            let _ = bench_xfer.update(cx, |bench, cx| {
+                                bench.transfer_tab_to_agent(&from_agent, &tab_xfer, &to_agent, cx);
+                            });
+                        },
+                    ));
+                }
+                if person_locked || !peers.is_empty() {
+                    menu = menu.separator();
+                }
+                menu.item(
+                    PopupMenuItem::new(t!("Copy Link"))
+                        .icon(Icon::Copy)
+                        .disabled(url.is_empty() || url == sikemux_browser::BLANK_URL)
+                        .on_click(copy(url.clone(), t!("Copied link"))),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new(t!("Close other tabs"))
+                        .disabled(other_tabs == 0)
+                        .on_click(move |_, _, cx| {
+                            let _ = bench_others.update(cx, |bench, cx| {
+                                bench.close_other_desk_tabs(&agent_others, &tab_others, cx);
+                            });
+                        }),
+                )
+                .item(close)
             }
             DeskTab::Projected { owner, id, url } => {
                 let return_label = match bench
@@ -5815,6 +6015,8 @@ mod tests {
             preview: false,
             pinned: false,
             artifact_group: None,
+            handoff: None,
+            person_locked: false,
         }
     }
 

@@ -944,6 +944,148 @@ impl BrowserManager {
         for agent in agents.values_mut() {
             agent.strip.kept.remove(tab_id);
         }
+        drop(agents);
+        self.announce();
+    }
+
+    /// Moves live tab `tab_id` from its current owner to `target_agent_id` without reloading.
+    pub fn transfer_tab(
+        &self,
+        tab_id: &str,
+        target_agent_id: &str,
+        activate: bool,
+        handoff: Option<crate::TabHandoff>,
+    ) -> BrowserResult<crate::BrowserTab> {
+        validate_agent_id(target_agent_id)?;
+        let owner = self
+            .owner_of(tab_id)
+            .ok_or(Error::BadArg("unknown browser tab"))?;
+        if owner == target_agent_id {
+            let mut agents = self.agents.locked();
+            let agent = agents
+                .get_mut(&owner)
+                .ok_or(Error::BadArg("unknown browser tab"))?;
+            if let Some(page) = agent.strip.pages.get_mut(tab_id) {
+                if handoff.is_some() {
+                    page.handoff = handoff;
+                }
+            }
+            if activate {
+                agent.strip.activate(tab_id);
+            }
+            drop(agents);
+            self.relayout(&owner);
+            self.announce();
+            return self
+                .snapshot(&owner)?
+                .tabs
+                .into_iter()
+                .find(|tab| tab.id == tab_id)
+                .ok_or(Error::BadArg("unknown browser tab"));
+        }
+
+        let projected_desk = self.projected_to(tab_id);
+        if projected_desk.is_some() {
+            self.unproject_tab(tab_id);
+        }
+
+        {
+            let mut agents = self.agents.locked();
+            let Some(source) = agents.get_mut(&owner) else {
+                return Err(Error::BadArg("unknown browser tab"));
+            };
+            let Some(mut page) = source.strip.pages.remove(tab_id) else {
+                return Err(Error::BadArg("unknown browser tab"));
+            };
+            if let Some(index) = source.strip.order.iter().position(|entry| entry == tab_id) {
+                source.strip.order.remove(index);
+                if source.strip.active.as_deref() == Some(tab_id) {
+                    source.strip.active = source
+                        .strip
+                        .order
+                        .get(index)
+                        .or_else(|| source.strip.order.get(index.wrapping_sub(1)))
+                        .cloned();
+                }
+            }
+            let acting = source.strip.acting.remove(tab_id);
+            let settling = source.strip.settling.remove(tab_id);
+            let unloaded = source.strip.unloaded.remove(tab_id);
+            let revealing = source.strip.revealing.remove(tab_id);
+            let hidden_since = source.strip.hidden_since.remove(tab_id);
+            source.strip.kept.remove(tab_id);
+            let driven = source.strip.driven.remove(tab_id);
+            source.strip.background.remove(tab_id);
+
+            let view = source.views.remove(tab_id);
+            let viewport = source.viewports.remove(tab_id);
+            let zoom = source.zooms.remove(tab_id);
+            let all_widths = source.all_widths.remove(tab_id);
+            source.applied.remove(tab_id);
+            let focus_lent = source.focus_lent.remove(tab_id);
+            let scroll_y = source.scroll_y.remove(tab_id);
+            source.cleared.take_if(|(id, _)| id == tab_id);
+
+            if source.strip.order.is_empty()
+                && source.active_projected.is_none()
+                && source.bounds.is_none()
+            {
+                agents.remove(&owner);
+            }
+
+            if handoff.is_some() {
+                page.handoff = handoff;
+            }
+            let target = agents.entry(target_agent_id.to_owned()).or_default();
+            target
+                .strip
+                .insert_tab(tab_id.to_owned(), page, activate, !activate);
+            if let Some(mark) = acting {
+                target.strip.acting.insert(tab_id.to_owned(), mark);
+            }
+            if let Some(mark) = settling {
+                target.strip.settling.insert(tab_id.to_owned(), mark);
+            }
+            if unloaded {
+                target.strip.unloaded.insert(tab_id.to_owned());
+            }
+            if let Some(mark) = revealing {
+                target.strip.revealing.insert(tab_id.to_owned(), mark);
+            }
+            if let Some(since) = hidden_since {
+                target.strip.hidden_since.insert(tab_id.to_owned(), since);
+            }
+            if driven {
+                target.strip.driven.insert(tab_id.to_owned());
+            }
+            if let Some(view) = view {
+                target.views.insert(tab_id.to_owned(), view);
+            }
+            if let Some(viewport) = viewport {
+                target.viewports.insert(tab_id.to_owned(), viewport);
+            }
+            if let Some(zoom) = zoom {
+                target.zooms.insert(tab_id.to_owned(), zoom);
+            }
+            if all_widths {
+                target.all_widths.insert(tab_id.to_owned());
+            }
+            if focus_lent {
+                target.focus_lent.insert(tab_id.to_owned());
+            }
+            if let Some(scroll_y) = scroll_y {
+                target.scroll_y.insert(tab_id.to_owned(), scroll_y);
+            }
+        }
+
+        self.relayout(&owner);
+        self.relayout(target_agent_id);
+        self.announce();
+        self.snapshot(target_agent_id)?
+            .tabs
+            .into_iter()
+            .find(|tab| tab.id == tab_id)
+            .ok_or(Error::BadArg("unknown browser tab"))
     }
 
     /// Completes a human takeover: unpins, unprojects back to the owner, clears person locks,

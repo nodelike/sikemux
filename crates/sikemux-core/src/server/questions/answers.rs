@@ -263,19 +263,21 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
         .collect();
     askers.sort_unstable();
     askers.dedup();
+    let mut released_by_tab: HashMap<String, Option<String>> = HashMap::new();
+    for letter in &letters {
+        if let Some(call_tab) = &letter.question.tab {
+            if !released_by_tab.contains_key(&call_tab.tab_id) {
+                let current_url = release_takeover_tab(core, &call_tab.tab_id).await;
+                released_by_tab.insert(call_tab.tab_id.clone(), current_url);
+            }
+        }
+    }
     let mut failed = None;
     for asker in askers {
         let own: Vec<&Letter> = letters
             .iter()
             .filter(|letter| letter.question.agent_id == asker)
             .collect();
-        let mut released_urls: HashMap<String, Option<String>> = HashMap::new();
-        for letter in &own {
-            if let Some(call_tab) = &letter.question.tab {
-                let current_url = release_takeover_tab(core, &call_tab.tab_id).await;
-                released_urls.insert(letter.question.id.clone(), current_url);
-            }
-        }
         let sent = own
             .iter()
             .map(|letter| {
@@ -294,14 +296,23 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
                     _ => "The person answered the question you asked; go on with it.".to_owned(),
                 });
                 if let Some(call_tab) = &question.tab {
-                    let live_url = released_urls
-                        .get(&question.id)
+                    let live_url = released_by_tab
+                        .get(&call_tab.tab_id)
                         .and_then(|url| url.as_deref())
                         .unwrap_or(&call_tab.url);
-                    note.push_str(&format!(
-                        " Your browser tab ({}) has been handed back at {live_url}; you can resume driving it immediately.",
-                        call_tab.tab_id
-                    ));
+                    if call_tab.agent_id == asker {
+                        note.push_str(&format!(
+                            " Your browser tab ({}) has been handed back at {live_url}; you can resume driving it immediately.",
+                            call_tab.tab_id
+                        ));
+                    } else {
+                        let owner_label =
+                            crate::server::names::at_name_now(core, &call_tab.agent_id);
+                        note.push_str(&format!(
+                            " Browser tab ({}) has been handed back to {owner_label} at {live_url}.",
+                            call_tab.tab_id
+                        ));
+                    }
                 }
                 (
                     answered(question, &question.asked, *private),

@@ -886,27 +886,47 @@ impl Workbench {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|id| !id.is_empty());
+        let allowed_agents: Vec<String> = request
+            .params
+            .get("allowedAgents")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_else(|| vec![agent_id.clone()]);
         let resolved = match requested {
             Some(tab_id) => match engine.page(&agent_id, tab_id) {
-                Some(page) => Some((tab_id.to_owned(), page)),
-                None => {
-                    return answer(Err(format!(
-                        "tab {tab_id} is not one of your open browser tabs"
-                    )));
-                }
+                Some(page) => Some((agent_id, tab_id.to_owned(), page)),
+                None => match engine
+                    .owner_of(tab_id)
+                    .filter(|owner| allowed_agents.iter().any(|allowed| allowed == owner))
+                {
+                    Some(owner) => engine
+                        .page(&owner, tab_id)
+                        .map(|page| (owner, tab_id.to_owned(), page)),
+                    None => {
+                        return answer(Err(format!(
+                            "tab {tab_id} is not one of your open browser tabs"
+                        )));
+                    }
+                },
             },
             None => engine.active_tab_id(&agent_id).and_then(|tab_id| {
                 let page = engine.page(&agent_id, &tab_id)?;
                 let valid = !page.url.is_empty()
                     && page.url != sikemux_browser::BLANK_URL
                     && !engine.shows_page(&page.url);
-                valid.then_some((tab_id, page))
+                valid.then_some((agent_id, tab_id, page))
             }),
         };
-        let tab = resolved.map(|(tab_id, page)| {
+        let tab = resolved.map(|(owner_agent_id, tab_id, page)| {
             engine.pin_takeover(&tab_id);
             sikemux_view::calls::CallTab {
-                agent_id,
+                agent_id: owner_agent_id,
                 tab_id,
                 profile_id: page.profile_id,
                 url: page.url,

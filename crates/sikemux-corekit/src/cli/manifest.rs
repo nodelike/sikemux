@@ -2,7 +2,7 @@
 //! them. The core serves them to agents' tool servers, so a tool server that
 //! outlived an update still offers what the running Sikemux handles.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use serde_json::{json, Value};
@@ -30,8 +30,54 @@ static SERVED: LazyLock<Result<Value, String>> = LazyLock::new(|| {
         .map(|manifest| json!({ "manifest": manifest, "guide": GUIDE }))
 });
 
+static TOOL_METHODS: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
+    let mut map = HashMap::new();
+    if let Ok(manifest) = PARSED.as_ref() {
+        if let Some(tools) = manifest.get("tools").and_then(Value::as_array) {
+            for tool in tools {
+                if let (Some(name), Some(method)) = (
+                    tool.get("name").and_then(Value::as_str),
+                    tool.get("method").and_then(Value::as_str),
+                ) {
+                    map.insert(name.to_owned(), method.to_owned());
+                }
+            }
+        }
+    }
+    map
+});
+
+static TOOL_NAMES: LazyLock<Vec<String>> = LazyLock::new(|| {
+    let mut names = Vec::new();
+    if let Ok(manifest) = PARSED.as_ref() {
+        if let Some(tools) = manifest.get("tools").and_then(Value::as_array) {
+            for tool in tools {
+                if let Some(name) = tool.get("name").and_then(Value::as_str) {
+                    names.push(name.to_owned());
+                }
+            }
+        }
+    }
+    names
+});
+
+static BUILT_IN_METHODS: LazyLock<HashSet<String>> =
+    LazyLock::new(|| TOOL_METHODS.values().cloned().collect());
+
 pub fn served() -> Result<Value, String> {
     SERVED.clone()
+}
+
+pub fn tool_method(name: &str) -> Option<&'static str> {
+    TOOL_METHODS.get(name).map(String::as_str)
+}
+
+pub fn is_built_in_method(method: &str) -> bool {
+    BUILT_IN_METHODS.contains(method)
+}
+
+pub fn built_in_tool_names() -> &'static [String] {
+    &TOOL_NAMES
 }
 
 pub fn instructions_for(guide: &str, simulator: bool) -> String {

@@ -507,10 +507,16 @@ A tab the person typed in during the last minute, such as one they are paying
 or signing in on, is never moved: navigating or reloading it is refused, so
 open a new tab instead. When a page needs human input (CAPTCHA, OTP, sign-in,
 2FA or manual verification), do not pause in prose waiting for them to find
-your tab — raise `ask` with `kind: "do"`, a short `title`, and `tabId`
+your tab: raise `ask` with `kind: "do"`, a short `title`, and `tabId`
 (leaving `tabId` out auto-captures your active tab), then end your turn. That
 pins the live tab across turn end and memory pressure, routes it straight to
-the person, and hands it back with zero wait once they finish.
+the person, and hands it back with zero wait once they finish. Leads can also
+pass a teammate's `tabId` directly to `ask` with `kind: "do"`.
+
+Use `browser_handoff` to transfer a live signed-in tab to another agent (`to: "@Worker"`)
+or claim a teammate's live tab (`from: "@Worker"`) without reloading or stealing focus
+(`focus` defaults to `false`). Attach `note` for context and pass `notify: true` if you
+want Sikemux to send the receiver a brief handoff notice.
 
 Every browser tool takes an optional `tabId` so you can read and drive multiple
 tabs in parallel without switching the active tab. Keep to a few tabs and close
@@ -1390,6 +1396,21 @@ Available methods:
 - **Kill-switch & cancellation:** Physical Escape (macOS Input Monitoring / Windows `WH_KEYBOARD_LL` / X11) or cancelling the tool call immediately aborts in-flight input and releases all held keys/buttons via RAII.
 
 ## shell: The same operations from a shell
+
+### Unified Code Mode (`sikemux_drive`)
+
+Use `sikemux_drive` to compose multi-step read, inspect, and act flows across Sikemux's tools in one turn using sandboxed async JS (32 MiB RAM, 512 KiB stack, 45 s default timeout, 200 steps, `Promise.all` parallel fan-out):
+
+```js
+const [tasks, tabs, ws] = await Promise.all([
+  task.list(),
+  browser.state(),
+  workspace.inspect(),
+]);
+return { openTasks: tasks.cards?.length ?? 0, url: tabs.url, project: ws.project };
+```
+
+Every call inside `sikemux_drive` (`sikemux.call(tool, params)`, `sikemux.plugin(name, args)`, `sikemux.plugins()`, `sikemux.tools()`, and namespaces `browser`, `sim`, `desktop`, `process`, `task`, `memory`, `space`, `room`, `agent`, `page`, `vault`, `workspace`, `trigger`, `git`, `ui`, `ask`, `decide`) dispatches through Sikemux's host gate with full Lethal-Trifecta egress taint, Write-Promotion Gate, Vault blind-fill, and connector approval enforcement. The response includes a step-by-step `steps` trace and `durationMs`.
 
 Every tool is also a CLI verb, for use inside a process or script:
 

@@ -257,6 +257,17 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         },
     ),
     (
+        "browser_handoff",
+        Spec {
+            verb: "hand off",
+            kind: "move",
+            icon: "tabs",
+            target: &["tab {tabId} to {to}", "tab from {from}", "tab {tabId}"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
         "sim_devices",
         Spec {
             verb: "list",
@@ -1025,6 +1036,17 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         Spec {
             verb: "drive",
             kind: "edit",
+            icon: "steps",
+            target: &["{script}"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "sikemux_drive",
+        Spec {
+            verb: "script",
+            kind: "execute",
             icon: "steps",
             target: &["{script}"],
             detail: &[],

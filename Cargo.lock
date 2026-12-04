@@ -10056,6 +10056,7 @@ dependencies = [
  "portable-pty",
  "reqwest",
  "ring",
+ "rquickjs",
  "rusqlite",
  "rustix",
  "semver",

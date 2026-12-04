@@ -46,6 +46,7 @@ use super::{session, Core};
 use crate::launch::PermissionMode;
 use crate::skills;
 
+mod code_mode;
 mod inspect;
 mod methods;
 mod opened;
@@ -739,6 +740,7 @@ async fn dispatch(
             }
             forward(core, request).await
         }
+        "browser.handoff" => browser_handoff(core, request).await,
         "browser.record" => {
             let agent_id = request.agent_id.clone();
             let answer = forward(core, request).await?;
@@ -782,6 +784,7 @@ async fn dispatch(
         "vault.fill" => super::agent_vault::tool_fill(core, request).await,
         "room.call" => super::rooms::tool(core, &request).await,
         "space.call" => super::space::tool(core, &request).await,
+        "sikemux.drive" => code_mode::run(core, &request).await,
         _ => forward(core, request).await,
     };
     if outcome.is_ok() {
@@ -802,6 +805,111 @@ async fn dispatch(
         }
     }
     outcome
+}
+
+async fn browser_handoff(core: &Arc<Core>, mut request: HarnessRequest) -> Result<Value, String> {
+    let caller_id = request
+        .agent_id
+        .clone()
+        .ok_or_else(|| "browser_handoff must be called by an agent".to_owned())?;
+    let to_raw = request
+        .params
+        .get("to")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let from_raw = request
+        .params
+        .get("from")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if to_raw.is_some() && from_raw.is_some() {
+        return Err("browser_handoff accepts either `to` or `from`, not both".into());
+    }
+    let notify = request
+        .params
+        .get("notify")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let note = request
+        .params
+        .get("note")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let caller_label = super::names::at_name_now(core, &caller_id);
+    let agents = super::roster::listed(core);
+    let mut resolved_to: Option<(String, String)> = None;
+    let mut resolved_from: Option<(String, String)> = None;
+
+    if let Some(target) = &to_raw {
+        let agent = super::roster::resolve(core, &agents, target, &request.project, &caller_id)?;
+        if agent.reach == super::roster::Reach::Remote {
+            return Err("browser_handoff only transfers tabs between agents on this host".into());
+        }
+        let label = agent
+            .name
+            .as_deref()
+            .map(super::names::at_name)
+            .unwrap_or_else(|| agent.agent_id.clone());
+        resolved_to = Some((agent.agent_id, label));
+    }
+    if let Some(source) = &from_raw {
+        let agent = super::roster::resolve(core, &agents, source, &request.project, &caller_id)?;
+        if agent.reach == super::roster::Reach::Remote {
+            return Err("browser_handoff only claims tabs from agents on this host".into());
+        }
+        let label = agent
+            .name
+            .as_deref()
+            .map(super::names::at_name)
+            .unwrap_or_else(|| agent.agent_id.clone());
+        resolved_from = Some((agent.agent_id, label));
+    }
+
+    if let Value::Object(params) = &mut request.params {
+        params.insert("_callerLabel".to_owned(), json!(caller_label));
+        if let Some((ref id, ref label)) = resolved_to {
+            params.insert("_resolvedToAgentId".to_owned(), json!(id));
+            params.insert("_resolvedToLabel".to_owned(), json!(label));
+        }
+        if let Some((ref id, ref label)) = resolved_from {
+            params.insert("_resolvedFromAgentId".to_owned(), json!(id));
+            params.insert("_resolvedFromLabel".to_owned(), json!(label));
+        }
+    }
+
+    let answer = forward(core, request).await?;
+    if notify {
+        if let Some((to_id, _)) = resolved_to {
+            let tab_id = answer
+                .get("tabId")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let url = answer
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let mut text = format!(
+                "{caller_label} handed live browser tab {tab_id} ({url}) to your desk without reloading."
+            );
+            if let Some(note) = &note {
+                text.push_str(&format!(" Note: {note}"));
+            }
+            let _ = messages::work_from_sikemux(
+                core,
+                to_id,
+                text,
+                "because a teammate handed a live browser tab to you",
+            )
+            .await;
+        }
+    }
+    Ok(answer)
 }
 
 fn record_visual_verification_receipt(
