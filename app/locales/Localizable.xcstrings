@@ -6449,6 +6449,7 @@
         }
       }
     },
+    "Action": {},
     "Active": {
       "localizations": {
         "fr": {
@@ -7125,58 +7126,10 @@
         }
       }
     },
-    "Add a note · ⏎ sends and closes · ⌘⏎ keeps it open": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ajouter une note · ⏎ envoie et ferme · ⌘⏎ la garde ouverte"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Añade una nota · ⏎ envía y cierra · ⌘⏎ la deja abierta"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Notiz hinzufügen · ⏎ sendet und schließt · ⌘⏎ lässt es offen"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "添加备注 · ⏎ 发送并关闭 · ⌘⏎ 保持打开"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "メモを追加 · ⏎ で送信して閉じる · ⌘⏎ で開いたまま"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "메모 추가 · ⏎ 보내고 닫기 · ⌘⏎ 열어 둠"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Добавьте заметку · ⏎ отправляет и закрывает · ⌘⏎ оставляет открытым"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Adicione uma nota · ⏎ envia e fecha · ⌘⏎ mantém aberta"
-          }
-        }
-      }
-    },
+    "Add a limit": {},
+    "Add a line or a pick": {},
+    "Add a note to go with your pick…": {},
+    "Add a note, or press ⏎ to send…": {},
     "Add a note…": {
       "localizations": {
         "fr": {
@@ -8321,6 +8274,7 @@
         }
       }
     },
+    "Add pick: {label}": {},
     "Add process": {
       "localizations": {
         "fr": {
@@ -9881,6 +9835,7 @@
         }
       }
     },
+    "After matching picks at {pct}% agreement": {},
     "Against it:": {
       "localizations": {
         "fr": {
@@ -11597,6 +11552,7 @@
         }
       }
     },
+    "All clear": {},
     "All harnesses": {
       "localizations": {
         "fr": {
@@ -12533,6 +12489,7 @@
         }
       }
     },
+    "Already sent": {},
     "Also in": {
       "localizations": {
         "fr": {
@@ -12897,6 +12854,7 @@
         }
       }
     },
+    "Always rings": {},
     "Always show": {
       "localizations": {
         "fr": {
@@ -13833,6 +13791,10 @@
         }
       }
     },
+    "Answers with {label}": {},
+    "Answers with {label} + note": {},
+    "Answers with {label} + note + {count} files": {},
+    "Answers with {label} + {count} files": {},
     "Any other app": {
       "localizations": {
         "fr": {
@@ -15393,6 +15355,8 @@
         }
       }
     },
+    "Ask @{name}": {},
+    "Ask a question without approving…": {},
     "Ask about line {ln}, or say what to fix": {
       "localizations": {
         "fr": {
@@ -16277,6 +16241,7 @@
         }
       }
     },
+    "Asks @{name}, approves nothing": {},
     "Asks before it acts": {
       "localizations": {
         "fr": {
@@ -16641,6 +16606,8 @@
         }
       }
     },
+    "Attention": {},
+    "Attention settings were not saved": {},
     "Auto": {
       "localizations": {
         "fr": {
@@ -17058,6 +17025,7 @@
       }
     },
     "Back to Ask": {},
+    "Back to Asks": {},
     "Back — {keys}": {
       "localizations": {
         "fr": {
@@ -23042,6 +23010,7 @@
         }
       }
     },
+    "Chose {label}": {},
     "Clear Terminal": {
       "localizations": {
         "fr": {
@@ -25903,6 +25872,7 @@
         }
       }
     },
+    "Closes as {label}": {},
     "Cloud": {
       "localizations": {
         "fr": {
@@ -27515,6 +27485,7 @@
         }
       }
     },
+    "Confirmation": {},
     "Conflicted": {
       "localizations": {
         "fr": {
@@ -31831,6 +31802,8 @@
         }
       }
     },
+    "Could not dismiss graduation offer": {},
+    "Could not graduate rule": {},
     "Could not install: {error}": {
       "localizations": {
         "fr": {
@@ -34535,6 +34508,8 @@
         }
       }
     },
+    "Daily cap": {},
+    "Daily cap set to {count}": {},
     "Daily totals and crashes. Never your code, chats or file names.": {
       "localizations": {
         "fr": {
@@ -34951,6 +34926,7 @@
         }
       }
     },
+    "Decision decks": {},
     "Decisions": {
       "localizations": {
         "fr": {
@@ -35003,6 +34979,7 @@
         }
       }
     },
+    "Deck done": {},
     "Decline": {
       "localizations": {
         "fr": {
@@ -37551,6 +37528,7 @@
         }
       }
     },
+    "Discord": {},
     "Disk": {
       "localizations": {
         "fr": {
@@ -37915,6 +37893,7 @@
         }
       }
     },
+    "Do": {},
     "Do this only if no host that has it is coming back.": {
       "localizations": {
         "fr": {
@@ -38487,6 +38466,7 @@
         }
       }
     },
+    "Done, hand back to @{name}": {},
     "Don’t sync this sign-in to your other hosts.": {
       "localizations": {
         "fr": {
@@ -39683,6 +39663,7 @@
         }
       }
     },
+    "Drop pick (keeps your draft)": {},
     "Drop {message} from the queue": {
       "localizations": {
         "fr": {
@@ -41191,6 +41172,7 @@
         }
       }
     },
+    "Email": {},
     "Emulator": {
       "localizations": {
         "fr": {
@@ -41867,6 +41849,7 @@
         }
       }
     },
+    "Evening deck set to {time}": {},
     "Every": {
       "localizations": {
         "fr": {
@@ -49252,6 +49235,7 @@
         }
       }
     },
+    "GitHub comments": {},
     "GitHub: {error}": {
       "localizations": {
         "fr": {
@@ -50136,6 +50120,7 @@
         }
       }
     },
+    "Go with {label}": {},
     "Goal": {
       "localizations": {
         "fr": {
@@ -50500,6 +50485,8 @@
         }
       }
     },
+    "Graduated to Playbook": {},
+    "Graduation threshold set to {count} picks": {},
     "Graphics": {
       "localizations": {
         "fr": {
@@ -51811,6 +51798,7 @@
         }
       }
     },
+    "Held asks wait until morning": {},
     "Help": {
       "localizations": {
         "fr": {
@@ -52591,6 +52579,7 @@
         }
       }
     },
+    "Hold 0.8s to approve": {},
     "Hold right ⌥ to dictate": {
       "localizations": {
         "fr": {
@@ -52643,6 +52632,8 @@
         }
       }
     },
+    "Hold the button to approve": {},
+    "Hold to {label}": {},
     "Home": {
       "localizations": {
         "fr": {
@@ -53839,6 +53830,7 @@
         }
       }
     },
+    "In 1 hour": {},
     "In a tab on the desk": {
       "localizations": {
         "fr": {
@@ -60186,6 +60178,8 @@
         }
       }
     },
+    "Keep asking": {},
+    "Keep holding to approve": {},
     "Keep in Downloads": {
       "localizations": {
         "fr": {
@@ -61330,6 +61324,7 @@
         }
       }
     },
+    "Kept with you": {},
     "Key": {
       "localizations": {
         "fr": {
@@ -62682,6 +62677,7 @@
         }
       }
     },
+    "Later": {},
     "Lay the tables out again": {
       "localizations": {
         "fr": {
@@ -62994,6 +62990,7 @@
         }
       }
     },
+    "Let @Chief decide": {},
     "Let agents drive simulators and Android devices": {
       "localizations": {
         "fr": {
@@ -64764,6 +64761,9 @@
         }
       }
     },
+    "Look asks are marked seen": {},
+    "Look asks are marked seen for you": {},
+    "Look asks wait for you": {},
     "Looking for agents…": {
       "localizations": {
         "fr": {
@@ -65700,6 +65700,7 @@
         }
       }
     },
+    "Mark as done": {},
     "Marked as still standing.": {
       "localizations": {
         "fr": {
@@ -66376,6 +66377,7 @@
         }
       }
     },
+    "Message @{name}": {},
     "Message @{name} about this artifact": {
       "localizations": {
         "fr": {
@@ -66480,6 +66482,7 @@
         }
       }
     },
+    "Message the agent (keeps ask open)…": {},
     "Message {topic}… Use @name to wake an agent": {
       "localizations": {
         "fr": {
@@ -66532,6 +66535,7 @@
         }
       }
     },
+    "Message, ask stays open": {},
     "Messaging {what}": {
       "localizations": {
         "fr": {
@@ -67208,6 +67212,7 @@
         }
       }
     },
+    "Money": {},
     "More": {
       "localizations": {
         "fr": {
@@ -67520,6 +67525,7 @@
         }
       }
     },
+    "Morning deck set to {time}": {},
     "Motion": {
       "localizations": {
         "fr": {
@@ -68769,6 +68775,7 @@
         }
       }
     },
+    "Moved to the {time} deck": {},
     "Moved to {store}": {
       "localizations": {
         "fr": {
@@ -72097,6 +72104,8 @@
         }
       }
     },
+    "Next deck": {},
+    "Next deck {time}": {},
     "Next match": {
       "localizations": {
         "fr": {
@@ -78753,6 +78762,8 @@
         }
       }
     },
+    "Note to @{name}": {},
+    "Note to @{name}, ask stays open": {},
     "Nothing": {
       "localizations": {
         "fr": {
@@ -80781,6 +80792,7 @@
         }
       }
     },
+    "Offer to delegate": {},
     "Older ones may be missing.": {
       "localizations": {
         "fr": {
@@ -81145,6 +81157,7 @@
         }
       }
     },
+    "On this artifact": {},
     "On this desk": {
       "localizations": {
         "fr": {
@@ -88529,6 +88542,7 @@
         }
       }
     },
+    "Outbound": {},
     "Outdated": {
       "localizations": {
         "fr": {
@@ -88737,6 +88751,8 @@
         }
       }
     },
+    "Over limit": {},
+    "Overflow set to {mode}": {},
     "Overrule": {
       "localizations": {
         "fr": {
@@ -89257,6 +89273,7 @@
         }
       }
     },
+    "PICK": {},
     "PR": {
       "localizations": {
         "fr": {
@@ -91027,6 +91044,7 @@
         }
       }
     },
+    "Pick": {},
     "Pick a Time…": {
       "localizations": {
         "fr": {
@@ -91235,58 +91253,7 @@
         }
       }
     },
-    "Pick one above, or answer in your own words…": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Choisissez-en une ci-dessus, ou répondez avec vos propres mots…"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Elige una arriba o responde con tus propias palabras…"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Wähle oben eine aus oder antworte in eigenen Worten …"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "在上方选一项，或用你自己的话回答…"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "上から選ぶか、自分の言葉で回答…"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "위에서 하나 고르거나 직접 답하기…"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Выберите выше или ответьте своими словами…"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Escolha uma acima ou responda com suas próprias palavras…"
-          }
-        }
-      }
-    },
+    "Pick one above, or write a line": {},
     "Pick the model": {
       "localizations": {
         "fr": {
@@ -93524,58 +93491,6 @@
         }
       }
     },
-    "Production": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Production"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Producción"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Produktion"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "生产环境"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "本番"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "프로덕션"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Продакшен"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Produção"
-          }
-        }
-      }
-    },
     "Production · {place}": {
       "localizations": {
         "fr": {
@@ -95656,6 +95571,7 @@
         }
       }
     },
+    "Question, stays held": {},
     "Questions? Ask on Discord": {
       "localizations": {
         "fr": {
@@ -95864,6 +95780,11 @@
         }
       }
     },
+    "Quiet hours": {},
+    "Quiet hours enabled": {},
+    "Quiet hours end at {time}": {},
+    "Quiet hours paused": {},
+    "Quiet hours start at {time}": {},
     "Quit": {
       "localizations": {
         "fr": {
@@ -109233,6 +109154,7 @@
         }
       }
     },
+    "Say why you're not doing it": {},
     "Say why you're not doing it…": {
       "localizations": {
         "fr": {
@@ -110585,6 +110507,7 @@
         }
       }
     },
+    "See context and details": {},
     "See every release": {
       "localizations": {
         "fr": {
@@ -110793,6 +110716,7 @@
         }
       }
     },
+    "Seen for me": {},
     "Seen {ago}": {
       "localizations": {
         "fr": {
@@ -111157,6 +111081,7 @@
         }
       }
     },
+    "Send Not doing": {},
     "Send Selection to Agent…": {
       "localizations": {
         "fr": {
@@ -111469,6 +111394,7 @@
         }
       }
     },
+    "Send reply": {},
     "Send to @{name} · @Chief is told": {
       "localizations": {
         "fr": {
@@ -111677,6 +111603,7 @@
         }
       }
     },
+    "Send with {label}": {},
     "Send {p} pins": {
       "localizations": {
         "fr": {
@@ -112041,6 +111968,7 @@
         }
       }
     },
+    "Sent to @{name} in your words · no pick": {},
     "Sent to {agent} with {reference}": {
       "localizations": {
         "fr": {
@@ -112665,6 +112593,7 @@
         }
       }
     },
+    "Set to {rate}": {},
     "Set up": {
       "localizations": {
         "fr": {
@@ -119375,6 +119304,7 @@
         }
       }
     },
+    "Single click, no approval": {},
     "Skills": {
       "localizations": {
         "fr": {
@@ -119427,6 +119357,7 @@
         }
       }
     },
+    "Slack": {},
     "Sleep": {
       "localizations": {
         "fr": {
@@ -120207,6 +120138,7 @@
         }
       }
     },
+    "Snooze until {when}": {},
     "Snooze until, such as fri 2pm or in 90m": {
       "localizations": {
         "fr": {
@@ -120363,6 +120295,9 @@
         }
       }
     },
+    "Snoozed for 1 hour, back at {time}": {},
+    "Snoozed to the {time} deck": {},
+    "Snoozed until tomorrow {time}": {},
     "Snoozed until {time}": {
       "localizations": {
         "fr": {
@@ -120415,6 +120350,7 @@
         }
       }
     },
+    "Snoozed until {when}": {},
     "Soft washes of the theme's colours.": {
       "localizations": {
         "fr": {
@@ -121404,6 +121340,7 @@
         }
       }
     },
+    "Stable releases": {},
     "Staff": {
       "localizations": {
         "fr": {
@@ -127228,6 +127165,7 @@
         }
       }
     },
+    "Take over live": {},
     "Take over tab": {
       "localizations": {
         "fr": {
@@ -127540,6 +127478,7 @@
         }
       }
     },
+    "Target": {},
     "Task #{id}": {
       "localizations": {
         "fr": {
@@ -127696,6 +127635,8 @@
         }
       }
     },
+    "Taste asks a day, the rest roll over": {},
+    "Taste asks wait for a deck": {},
     "Team is in preview for people on nightly. On stable, this host stops showing {orgs}: no shared boards or rules, no teammates, and agents here stop using its keys. Nothing is deleted, and it all comes back on nightly. On app.sikemux.com you can still read it, leave it or hand it over.": {
       "localizations": {
         "fr": {
@@ -127904,6 +127845,7 @@
         }
       }
     },
+    "Tells @{name}, closes nothing": {},
     "Terminal": {
       "localizations": {
         "fr": {
@@ -134820,6 +134762,8 @@
         }
       }
     },
+    "Tomorrow": {},
+    "Tomorrow {time}": {},
     "Tool calls failed": {
       "localizations": {
         "fr": {
@@ -137160,6 +137104,7 @@
         }
       }
     },
+    "Undone": {},
     "Unfold all": {
       "localizations": {
         "fr": {
@@ -137836,6 +137781,7 @@
         }
       }
     },
+    "Until {when}": {},
     "Up to date with {remote}": {
       "localizations": {
         "fr": {
@@ -140749,6 +140695,7 @@
         }
       }
     },
+    "View rule": {},
     "Virtual devices": {
       "localizations": {
         "fr": {
@@ -140853,6 +140800,7 @@
         }
       }
     },
+    "WHY": {},
     "Wait for the agent to finish before opening {other}": {
       "localizations": {
         "fr": {
@@ -142674,6 +142622,7 @@
         }
       }
     },
+    "Went with the pick: {label}": {},
     "What @{name} opened": {
       "localizations": {
         "fr": {
@@ -142882,6 +142831,7 @@
         }
       }
     },
+    "What agents decide without asking.": {},
     "What agents may do, and the ones you run.": {
       "localizations": {
         "fr": {
@@ -142934,6 +142884,7 @@
         }
       }
     },
+    "What agents may send, and how often.": {},
     "What agents read when choosing a profile": {
       "localizations": {
         "fr": {
@@ -144026,6 +143977,7 @@
         }
       }
     },
+    "When agents may reach you.": {},
     "When its address is called": {
       "localizations": {
         "fr": {
@@ -144806,58 +144758,6 @@
         }
       }
     },
-    "Why it came up": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Pourquoi cela est remonté"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Por qué surgió"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Warum es aufkam"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "为何出现"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "取り上げられた理由"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "표시된 이유"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Почему это всплыло"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Por que surgiu"
-          }
-        }
-      }
-    },
     "Why this change?": {
       "localizations": {
         "fr": {
@@ -145222,6 +145122,7 @@
         }
       }
     },
+    "With pick: {label}": {},
     "Won't start": {
       "localizations": {
         "fr": {
@@ -146106,6 +146007,7 @@
         }
       }
     },
+    "Write in your own words, or pick one above…": {},
     "Write into AGENTS.md": {
       "localizations": {
         "fr": {
@@ -148082,6 +147984,7 @@
         }
       }
     },
+    "Your last {matches} of {total} picks matched ({pct}%), {overrules} overruled.": {},
     "Your last {n} exchanges, word for word": {
       "localizations": {
         "fr": {
@@ -148446,6 +148349,8 @@
         }
       }
     },
+    "Your words only, no pick": {},
+    "Your words, no pick": {},
     "Yours": {
       "localizations": {
         "fr": {
@@ -149590,6 +149495,7 @@
         }
       }
     },
+    "ask me": {},
     "asked": {
       "localizations": {
         "fr": {
@@ -152658,6 +152564,7 @@
         }
       }
     },
+    "digest": {},
     "dima or /Users/you/.local/bin/dima": {
       "localizations": {
         "fr": {
@@ -155623,6 +155530,7 @@
         }
       }
     },
+    "in one channel": {},
     "in use": {
       "localizations": {
         "fr": {
@@ -160563,6 +160471,7 @@
         }
       }
     },
+    "on one thread": {},
     "on staging": {
       "localizations": {
         "fr": {
@@ -166335,6 +166244,7 @@
         }
       }
     },
+    "then": {},
     "think": {
       "localizations": {
         "fr": {
@@ -166699,6 +166609,8 @@
         }
       }
     },
+    "to": {},
+    "to one contact": {},
     "to open one": {
       "localizations": {
         "fr": {
@@ -172471,6 +172383,8 @@
         }
       }
     },
+    "{count} / {secs} s": {},
+    "{count} a day": {},
     "{count} active": {
       "localizations": {
         "fr": {
@@ -172783,6 +172697,7 @@
         }
       }
     },
+    "{count} an hour": {},
     "{count} asks": {
       "localizations": {
         "fr": {
@@ -173823,6 +173738,7 @@
         }
       }
     },
+    "{count} in {hours} h": {},
     "{count} latest exchanges": {
       "localizations": {
         "fr": {
@@ -174863,6 +174779,7 @@
         }
       }
     },
+    "{count} picks": {},
     "{count} pictures": {
       "localizations": {
         "fr": {
@@ -177307,6 +177224,8 @@
         }
       }
     },
+    "{decided} decided · next deck {time}": {},
+    "{decided} decided, {snoozed} snoozed · next deck {time}": {},
     "{depth} + this folder": {
       "localizations": {
         "fr": {
@@ -178919,6 +178838,8 @@
         }
       }
     },
+    "{label} + note": {},
+    "{label} + note · sent": {},
     "{label} did not add the project": {
       "localizations": {
         "fr": {
@@ -179439,6 +179360,7 @@
         }
       }
     },
+    "{label} selected · nothing sent yet": {},
     "{label} still reads as signed out. Try again, or check the output above.": {
       "localizations": {
         "fr": {
@@ -186667,6 +186589,7 @@
         }
       }
     },
+    "{title} is back on the deck": {},
     "{title} on {host}": {
       "localizations": {
         "fr": {

@@ -1623,7 +1623,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         match About::of(agent) {
-            Some(About::Call(call)) => return self.reply(call, cx),
+            Some(About::Call(call)) => return self.reply(call, window, cx),
             Some(About::Page { .. }) => return self.write_about_page(agent, primary, window, cx),
             None => {}
         }

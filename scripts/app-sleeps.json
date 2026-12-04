@@ -5,6 +5,8 @@
   "app/src/agents/setup.rs": 1,
   "app/src/battery.rs": 1,
   "app/src/boot.rs": 2,
+  "app/src/calls.rs": 1,
+  "app/src/calls/page.rs": 1,
   "app/src/chat.rs": 1,
   "app/src/chat/app.rs": 4,
   "app/src/chat/draft.rs": 1,

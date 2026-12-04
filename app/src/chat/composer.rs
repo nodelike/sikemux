@@ -143,8 +143,12 @@ pub struct Composer {
     aside: Option<(AsideRoom, DrawAside)>,
     /// Controls of the composer's owner at the start of the bar, after the attach button.
     leading: Option<AnyElement>,
+    /// Optional chip row drawn at the top of the composer above the input.
+    header: Option<AnyElement>,
     /// Words on the send button in place of its arrow.
     send_label: Option<SharedString>,
+    /// Allows sending even while the draft text and attachments are empty (e.g. a bound pick chip).
+    can_send_empty: bool,
     /// The chat's text size, as a share of its designed size.
     text_scale: f32,
     /// What the agent predicts the person sends next, which the empty draft says with Tab
@@ -191,7 +195,9 @@ impl Composer {
             heard: None,
             aside: None,
             leading: None,
+            header: None,
             send_label: None,
+            can_send_empty: false,
             text_scale: 1.,
             suggestion: None,
             slim: false,
@@ -218,6 +224,16 @@ impl Composer {
 
     pub fn leading(mut self, leading: AnyElement) -> Self {
         self.leading = Some(leading);
+        self
+    }
+
+    pub fn header(mut self, header: AnyElement) -> Self {
+        self.header = Some(header);
+        self
+    }
+
+    pub fn can_send_empty(mut self, allow: bool) -> Self {
+        self.can_send_empty = allow;
         self
     }
 
@@ -363,7 +379,9 @@ impl RenderOnce for Composer {
             }
             None => (None, None, None, None),
         };
-        let drafted = tiles.is_some() || !self.draft.read(cx).value().trim().is_empty();
+        let drafted = self.can_send_empty
+            || tiles.is_some()
+            || !self.draft.read(cx).value().trim().is_empty();
         let text_size = px(14.5 * self.text_scale);
         let suggestion = (self.suggestion)
             .filter(|_| self.draft.read(cx).value().is_empty())
@@ -575,6 +593,7 @@ impl RenderOnce for Composer {
                         .rounded(theme::radius_3())
                         .bg(fill)
                         .when(!self.slim, |box_| box_.backdrop_blur(px(COMPOSER_BLUR)))
+                        .children(self.header)
                         .children(tiles)
                         .child(
                             div()

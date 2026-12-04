@@ -20,8 +20,8 @@ use gpui_kit::{
 use gpui_transcript::DocSelect;
 use sikemux_calls::call;
 use sikemux_view::calls::{
-    AnswerCallParams, CallAnswer, CallClient, CallKind, CallResult, CallState, CallTab, CallWhy,
-    PersonCall, SnoozeCallParams, DO_DONE, DO_NOT_DOING, LOOK_SEEN,
+    AnswerCallParams, CallAnswer, CallClient, CallKind, CallOption, CallResult, CallState, CallTab,
+    CallWhy, PersonCall, SnoozeCallParams, DO_DONE, DO_NOT_DOING, LOOK_SEEN,
 };
 use sikemux_view::device::DeviceView;
 
@@ -70,15 +70,56 @@ pub(crate) fn kind_mark(kind: CallKind, cx: &App) -> AnyElement {
     let t = Tokens::get(cx);
     let (icon, color) = match kind {
         CallKind::Taste => (Icon::Eye, t.text_tertiary),
-        CallKind::Access => (Icon::Lock, t.text_tertiary),
+        CallKind::Money => (Icon::CreditCard, t.text_tertiary),
+        CallKind::Access => (Icon::Key, t.text_tertiary),
         CallKind::Do => (Icon::Hand, t.text_tertiary),
         CallKind::Look => (Icon::Window, t.text_tertiary),
-        CallKind::Money | CallKind::Unknown => (Icon::Bell, t.text_tertiary),
+        CallKind::Unknown => (Icon::Bell, t.text_tertiary),
     };
     ui::icon(icon, 13.)
         .text_color(color)
         .flex_none()
         .into_any_element()
+}
+
+pub(crate) fn is_gated(call: &PersonCall) -> bool {
+    matches!(call.kind, CallKind::Money | CallKind::Access)
+}
+
+pub(crate) fn option_requires_hold(call: &PersonCall, option: Option<&CallOption>) -> bool {
+    if !is_gated(call) {
+        return false;
+    }
+    let Some(opt) = option else {
+        return true;
+    };
+    let id = opt.id.trim().to_ascii_lowercase();
+    if matches!(
+        id.as_str(),
+        "hold" | "cancel" | "no" | "decline" | "skip" | "keep" | "none"
+    ) {
+        return false;
+    }
+    let label = opt.label.trim().to_ascii_lowercase();
+    if label.starts_with("hold ")
+        || label.starts_with("cancel")
+        || label.starts_with("don't ")
+        || label.starts_with("do not ")
+        || label.starts_with("no ")
+        || label.starts_with("keep ")
+        || label.contains("$0")
+    {
+        return false;
+    }
+    true
+}
+
+pub(crate) fn short_option_label(option: &CallOption) -> String {
+    let trimmed = option.label.trim();
+    match trimmed.char_indices().nth(26) {
+        Some((cut, _)) => format!("{}…", trimmed.get(..cut).unwrap_or(trimmed).trim_end()),
+        None => trimmed.to_owned(),
+    }
 }
 
 const CARD_WIDTH: f32 = 452.;
@@ -100,9 +141,11 @@ const PICTURE_RETRY_AFTER: Duration = Duration::from_secs(30);
 #[derive(Default)]
 pub struct Cards {
     held: HashMap<String, Held>,
-    /// The options chosen on each call the person touched; the rest show their asker's pick.
+    /// The options explicitly chosen by the person on each call (never pre-bound to the agent's pick).
     chosen: HashMap<String, Vec<String>>,
     sending: HashSet<String>,
+    pending: HashMap<String, PendingCommit>,
+    session_outcomes: Vec<DeckOutcome>,
     /// The call picked in the popover, shown open there and answered by its agent's chat; with
     /// none picked the popover shows the newest and a chat answers its agent's oldest.
     opened: Option<String>,
@@ -130,16 +173,75 @@ struct Held {
     _typed: Subscription,
 }
 
+struct PendingCommit {
+    _timer: gpui_kit::Task<()>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DeckOutcome {
+    pub id: String,
+    pub title: String,
+    pub label: String,
+    pub later: bool,
+    pub place: Place,
+}
+
 /// Return in a card's field: answer the call with what the card holds.
 pub struct GoWith(pub String);
 
 impl EventEmitter<GoWith> for Cards {}
 
 impl Cards {
-    fn chosen(&self, call: &PersonCall) -> Vec<String> {
-        match self.chosen.get(&call.id) {
-            Some(chosen) => chosen.clone(),
-            None => call.pick.iter().cloned().collect(),
+    pub(crate) fn chosen(&self, call: &PersonCall) -> Vec<String> {
+        self.chosen.get(&call.id).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn effective_pick<'a>(&self, call: &'a PersonCall) -> Option<&'a CallOption> {
+        if let Some(id) = self.chosen.get(&call.id).and_then(|v| v.first()) {
+            if let Some(opt) = call.options.iter().find(|opt| &opt.id == id) {
+                return Some(opt);
+            }
+        }
+        if let Some(pick) = call.pick.as_deref() {
+            if let Some(opt) = call.options.iter().find(|opt| opt.id == pick) {
+                return Some(opt);
+            }
+        }
+        match call.kind {
+            CallKind::Taste | CallKind::Money | CallKind::Access => call.options.first(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_chosen(&mut self, id: &str, option: String, cx: &mut Context<Self>) {
+        self.chosen.insert(id.to_owned(), vec![option]);
+        cx.notify();
+    }
+
+    pub(crate) fn clear_chosen(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.chosen.remove(id).is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn is_pending(&self, id: &str) -> bool {
+        self.pending.contains_key(id)
+    }
+
+    pub(crate) fn session_outcomes(&self) -> &[DeckOutcome] {
+        &self.session_outcomes
+    }
+
+    pub(crate) fn record_outcome(&mut self, outcome: DeckOutcome, cx: &mut Context<Self>) {
+        self.session_outcomes.retain(|item| item.id != outcome.id);
+        self.session_outcomes.push(outcome);
+        cx.notify();
+    }
+
+    pub(crate) fn clear_session_outcomes(&mut self, cx: &mut Context<Self>) {
+        if !self.session_outcomes.is_empty() {
+            self.session_outcomes.clear();
+            cx.notify();
         }
     }
 
@@ -728,6 +830,129 @@ impl Workbench {
             Some(page) => self.open_call_page(id, &page, cx),
             None => self.seen_look(id, cx),
         }
+    }
+
+    /// Sends the answer `params` holds with a 3-second Undo window before dispatching to the core.
+    pub(crate) fn commit_call_undoable(
+        &mut self,
+        params: AnswerCallParams,
+        outcome_label: String,
+        toast_msg: String,
+        cx: &mut Context<Self>,
+    ) {
+        let id = params.id.clone();
+        let Some((place, call)) = self.call_at(&id) else {
+            return;
+        };
+        let title = prose::plain_name(call);
+        let cards = self.calls.clone();
+        if cards.read(cx).sending(&id) || cards.read(cx).is_pending(&id) {
+            return;
+        }
+        let dispatch_id = id.clone();
+        let dispatch_params = params.clone();
+        let timer = cx.spawn(async move |bench, cx| {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let _ = bench.update(cx, |bench, cx| {
+                let still_pending = bench.calls.update(cx, |cards, cx| {
+                    let removed = cards.pending.remove(&dispatch_id).is_some();
+                    if removed {
+                        cx.notify();
+                    }
+                    removed
+                });
+                if still_pending {
+                    bench.send_answer(dispatch_params, cx);
+                }
+            });
+        });
+        cards.update(cx, |cards, cx| {
+            cards
+                .pending
+                .insert(id.clone(), PendingCommit { _timer: timer });
+            cards.record_outcome(
+                DeckOutcome {
+                    id: id.clone(),
+                    title,
+                    label: outcome_label,
+                    later: false,
+                    place: place.clone(),
+                },
+                cx,
+            );
+        });
+        let (handle, undo_id) = (cx.entity().downgrade(), id);
+        self.notify(
+            crate::toast::undoable(toast_msg, move |_, cx| {
+                let _ = handle.update(cx, |bench, cx| bench.undo_call(&undo_id, cx));
+            }),
+            cx,
+        );
+    }
+
+    pub(crate) fn undo_call(&mut self, id: &str, cx: &mut Context<Self>) {
+        let (cancelled_pending, snoozed_outcome) = self.calls.update(cx, |cards, cx| {
+            let cancelled = cards.pending.remove(id).is_some();
+            let outcome = cards
+                .session_outcomes
+                .iter()
+                .position(|item| item.id == id)
+                .map(|ix| cards.session_outcomes.remove(ix));
+            if cancelled || outcome.is_some() {
+                cards.opened = Some(id.to_owned());
+                cx.notify();
+            }
+            (cancelled, outcome)
+        });
+        if cancelled_pending {
+            self.notify(crate::toast::info(t!("Undone")), cx);
+            return;
+        }
+        if let Some(outcome) = snoozed_outcome.filter(|item| item.later) {
+            self.snooze_call_at(outcome.place, outcome.id, None, false, cx);
+            self.notify(
+                crate::toast::info(t!("{title} is back on the deck", title = outcome.title)),
+                cx,
+            );
+            return;
+        }
+        self.notify(crate::toast::info(t!("Already sent")), cx);
+    }
+
+    /// Snoozes call `id` from the Story Deck, recording it in the deck session for All clear + Undo.
+    pub(crate) fn snooze_call_deck(
+        &mut self,
+        id: &str,
+        until: u64,
+        label: String,
+        toast_msg: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((place, call)) = self.call_at(id) else {
+            return;
+        };
+        let title = prose::plain_name(call);
+        let id_owned = id.to_owned();
+        self.calls.update(cx, |cards, cx| {
+            cards.record_outcome(
+                DeckOutcome {
+                    id: id_owned.clone(),
+                    title,
+                    label,
+                    later: true,
+                    place: place.clone(),
+                },
+                cx,
+            );
+        });
+        self.snooze_call_at(place, id_owned.clone(), Some(until), false, cx);
+        let handle = cx.entity().downgrade();
+        self.notify(
+            crate::toast::undoable(toast_msg, move |_, cx| {
+                let _ = handle.update(cx, |bench, cx| bench.undo_call(&id_owned, cx));
+            }),
+            cx,
+        );
     }
 
     /// Sends the answer `params` holds, once, its card sending until the core replies.

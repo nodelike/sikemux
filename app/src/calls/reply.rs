@@ -5,15 +5,23 @@
 
 use std::rc::Rc;
 
-use gpui_kit::{AnyElement, App, Context, Entity, IntoElement, SharedString, Window};
+use gpui_kit::base::Button as BaseButton;
+use gpui_kit::{
+    div, px, AnyElement, App, Context, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+};
 use sikemux_calls::call;
 use sikemux_calls::chat::PromptChatParams;
-use sikemux_view::calls::{AnswerCallParams, PersonCall};
+use sikemux_view::calls::{AnswerCallParams, CallKind, PersonCall, DO_NOT_DOING};
 use sikemux_view::chat::{ARTIFACT_URI, CALL_URI};
 use sikemux_wire::protocol::ChatContext;
 
+use super::{is_gated, short_option_label};
 use crate::chat::composer::Act;
 use crate::chat::ComposerView;
+use crate::icons::Icon;
+use crate::theme::{self, radius_2, Tokens, SPACE_1H};
+use crate::ui;
 use crate::workbench::Workbench;
 
 const CALL: &str = "call:";
@@ -50,18 +58,18 @@ pub(crate) fn page_owner(id: &str, agent: &str) -> String {
     format!("{PAGE}{id}:{agent}")
 }
 
-/// The composer named `owner`, with the draft, the files and the menus alone.
+/// The composer named `owner`, with the draft, the files, the binding chip, and the menus.
 pub(crate) fn composer(
     bench: &Workbench,
     owner: &str,
     cx: &mut Context<Workbench>,
 ) -> Option<AnyElement> {
-    let _ = About::of(owner)?;
+    let about = About::of(owner)?;
     let on_send: Act = {
         let (this, owner) = (cx.weak_entity(), owner.to_owned());
         Rc::new(move |window: &mut Window, cx: &mut App| {
             this.update(cx, |bench, cx| match About::of(&owner) {
-                Some(About::Call(id)) => bench.reply(id, cx),
+                Some(About::Call(id)) => bench.reply(id, window, cx),
                 _ => bench.write_about_page(&owner, false, window, cx),
             })
             .ok();
@@ -70,8 +78,244 @@ pub(crate) fn composer(
     let on_stop: Act = Rc::new(|_: &mut Window, _: &mut App| {});
     let (composer, offering) =
         crate::chat::drafting(bench, owner, "", String::new(), (on_send, on_stop), cx)?;
-    let composer = composer.slim();
+    let (header, summary, can_send_empty) = composer_binding(bench, owner, about, cx);
+    let mut composer = composer.slim().can_send_empty(can_send_empty);
+    if let Some(header) = header {
+        composer = composer.header(header);
+    }
+    if let Some(summary) = summary {
+        let t = Tokens::get(cx);
+        let note = div()
+            .min_w_0()
+            .truncate()
+            .text_size(theme::ui_text(11.5))
+            .text_color(t.text_tertiary)
+            .child(summary)
+            .into_any_element();
+        composer = composer.leading(note);
+    }
     Some(crate::chat::mounted(owner, composer, offering, cx).into_any_element())
+}
+
+fn chip_row(chip: AnyElement) -> AnyElement {
+    div()
+        .w_full()
+        .pb(px(6.))
+        .flex()
+        .items_center()
+        .gap(SPACE_1H)
+        .child(chip)
+        .into_any_element()
+}
+
+fn context_chip(icon: Icon, text: impl Into<SharedString>, t: &Tokens) -> AnyElement {
+    div()
+        .h(px(22.))
+        .px(px(8.))
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .rounded(radius_2())
+        .bg(t.surface_hover.opacity(0.65))
+        .border(theme::border())
+        .border_color(t.line_soft)
+        .text_size(theme::ui_text(11.5))
+        .text_color(t.text_secondary)
+        .child(ui::icon(icon, 11.5).text_color(t.text_tertiary))
+        .child(text.into())
+        .into_any_element()
+}
+
+fn bound_pick_chip(
+    id_suffix: &str,
+    label: SharedString,
+    call_id: String,
+    cards: Entity<super::Cards>,
+    t: &Tokens,
+) -> AnyElement {
+    let accent = t.accent;
+    let close_hover = t.surface_hover;
+    div()
+        .h(px(22.))
+        .pl(px(8.))
+        .pr(px(4.))
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .rounded(radius_2())
+        .bg(Hsla { a: 0.14, ..accent })
+        .border(theme::border())
+        .border_color(Hsla { a: 0.35, ..accent })
+        .text_size(theme::ui_text(11.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(t.text_primary)
+        .child(ui::icon(Icon::Check, 11.5).text_color(accent))
+        .child(label)
+        .child(
+            BaseButton::new(SharedString::from(format!("call-chip-unsel-{id_suffix}")))
+                .size(px(16.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .hover(move |s| s.bg(close_hover))
+                .tooltip(ui::tooltip(t!("Drop pick (keeps your draft)")))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    cards.update(cx, |cards, cx| cards.clear_chosen(&call_id, cx));
+                })
+                .child(ui::icon(Icon::Close, 10.).text_color(t.text_tertiary)),
+        )
+        .into_any_element()
+}
+
+fn suggest_pick_chip(
+    call_id: String,
+    option_id: String,
+    label: SharedString,
+    cards: Entity<super::Cards>,
+    t: &Tokens,
+) -> AnyElement {
+    let hover = t.surface_hover;
+    let ink = t.text_primary;
+    BaseButton::new(SharedString::from(format!("call-chip-add-{call_id}")))
+        .h(px(22.))
+        .px(px(8.))
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .rounded(radius_2())
+        .border(theme::border())
+        .border_color(t.line)
+        .bg(t.surface_sunken.opacity(0.6))
+        .text_size(theme::ui_text(11.5))
+        .text_color(t.text_secondary)
+        .hover(move |s| s.bg(hover).text_color(ink))
+        .on_click(move |_, _, cx| {
+            cards.update(cx, |cards, cx| {
+                cards.set_chosen(&call_id, option_id.clone(), cx)
+            });
+        })
+        .child(ui::icon(Icon::Plus, 11.).text_color(t.text_tertiary))
+        .child(label)
+        .into_any_element()
+}
+
+fn composer_binding(
+    bench: &Workbench,
+    owner: &str,
+    about: About<'_>,
+    cx: &App,
+) -> (Option<AnyElement>, Option<SharedString>, bool) {
+    let t = Tokens::get(cx);
+    let (has_text, file_count) = match bench.composing(owner) {
+        Some(composing) => (
+            !composing.draft.read(cx).value().trim().is_empty(),
+            composing.outgoing(cx).0.len(),
+        ),
+        None => (false, 0),
+    };
+    match about {
+        About::Page { id, agent } => {
+            let chip = chip_row(context_chip(Icon::File, t!("On this artifact"), t));
+            let sum = match bench.asked_about(id, agent, cx) {
+                Some(call) => t!("Note to @{name}, ask stays open", name = call.asker.name),
+                None => {
+                    let name = bench
+                        .agent_by_id(agent)
+                        .and_then(|row| row.name)
+                        .unwrap_or_else(|| "agent".to_owned());
+                    t!("Note to @{name}", name = name)
+                }
+            };
+            (Some(chip), Some(sum.into()), false)
+        }
+        About::Call(id) => {
+            let Some((_, call)) = bench.call_at(id) else {
+                return (None, None, false);
+            };
+            let cards = bench.calls.clone();
+            let explicit = cards
+                .read(cx)
+                .chosen(call)
+                .into_iter()
+                .next()
+                .and_then(|opt_id| call.options.iter().find(|opt| opt.id == opt_id));
+            if is_gated(call) {
+                let chip = chip_row(context_chip(Icon::Lock, t!("Question, stays held"), t));
+                let sum = t!("Asks @{name}, approves nothing", name = call.asker.name);
+                return (Some(chip), Some(sum.into()), false);
+            }
+            if call.kind == CallKind::Do {
+                if let Some(opt) = explicit {
+                    let chip = chip_row(bound_pick_chip(
+                        &call.id,
+                        opt.label.clone().into(),
+                        call.id.clone(),
+                        cards,
+                        t,
+                    ));
+                    let sum = t!("Closes as {label}", label = opt.label);
+                    let can_empty = opt.id != DO_NOT_DOING;
+                    return (Some(chip), Some(sum.into()), can_empty);
+                }
+                let chip = chip_row(context_chip(
+                    Icon::Message,
+                    t!("Message, ask stays open"),
+                    t,
+                ));
+                let sum = t!("Tells @{name}, closes nothing", name = call.asker.name);
+                return (Some(chip), Some(sum.into()), false);
+            }
+            if let Some(opt) = explicit {
+                let short = short_option_label(opt);
+                let chip = chip_row(bound_pick_chip(
+                    &call.id,
+                    t!("With pick: {label}", label = short).into(),
+                    call.id.clone(),
+                    cards,
+                    t,
+                ));
+                let sum = match (has_text, file_count) {
+                    (true, 0) => t!("Answers with {label} + note", label = short),
+                    (true, n) => t!(
+                        "Answers with {label} + note + {count} files",
+                        label = short,
+                        count = n
+                    ),
+                    (false, 0) => t!("Answers with {label}", label = short),
+                    (false, n) => t!(
+                        "Answers with {label} + {count} files",
+                        label = short,
+                        count = n
+                    ),
+                };
+                return (Some(chip), Some(sum.into()), true);
+            }
+            let chip = call
+                .pick
+                .as_deref()
+                .and_then(|pick_id| call.options.iter().find(|opt| opt.id == pick_id))
+                .map(|pick_opt| {
+                    let short = short_option_label(pick_opt);
+                    chip_row(suggest_pick_chip(
+                        call.id.clone(),
+                        pick_opt.id.clone(),
+                        t!("Add pick: {label}", label = short).into(),
+                        cards,
+                        t,
+                    ))
+                });
+            let sum = if has_text {
+                Some(t!("Your words only, no pick").into())
+            } else if file_count > 0 {
+                Some(t!("Add a line or a pick").into())
+            } else {
+                None
+            };
+            (chip, sum, false)
+        }
+    }
 }
 
 /// What tells the asker of `call` that the message is about it and leaves it open, carried as
@@ -134,50 +378,122 @@ impl Workbench {
         }
     }
 
-    /// Whether call `id`'s composer holds words.
-    pub(crate) fn noted(&self, id: &str, cx: &App) -> bool {
-        (self.composing(&owner(id)))
-            .is_some_and(|composing| !composing.draft.read(cx).value().trim().is_empty())
+    /// Whether call `id`'s composer holds words or attached files.
+    pub(crate) fn composer_busy(&self, id: &str, cx: &App) -> bool {
+        (self.composing(&owner(id))).is_some_and(|composing| {
+            !composing.draft.read(cx).value().trim().is_empty()
+                || !composing.outgoing(cx).0.is_empty()
+        })
     }
 
-    /// Answers call `id` from its page: the choice made there with what its composer holds as
-    /// the note, or with none made those words alone, and the composer's files either way. A
-    /// call for a secret has no composer and is answered from its field.
-    pub(crate) fn reply(&mut self, id: &str, cx: &mut Context<Self>) {
+    /// Answers call `id` from its page. Plain words on a gated (money/access) ask or an unselected
+    /// do ask always go through `follow_up` so they can never accidentally approve or close it.
+    pub(crate) fn reply(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(composing) = self.chats.replies.get(&owner(id)) else {
             return self.go_with(id, cx);
         };
         let Some((_, call)) = self.call_at(id) else {
             return;
         };
+        let call = call.clone();
+        let explicit = self.calls.read(cx).chosen(&call).into_iter().next();
+        if is_gated(&call) || (call.kind == CallKind::Do && explicit.is_none()) {
+            self.follow_up(id, window, cx);
+            return;
+        }
         let words = composing.content(cx).text().trim().to_owned();
         let words = (!words.is_empty()).then_some(words);
         let paths = composing.outgoing(cx).0;
-        let option = self.calls.read(cx).chosen(call).into_iter().next();
-        let id = id.to_owned();
-        let params = match (option, words) {
+        if explicit.as_deref() == Some(DO_NOT_DOING) && words.is_none() {
+            let note = t!("Say why you're not doing it");
+            self.notify(crate::toast::info(note), cx);
+            return;
+        }
+        let id_owned = id.to_owned();
+        let (params, outcome_label, toast_msg) = match (explicit, words) {
             (None, None) => {
-                if !paths.is_empty() {
-                    let note = t!("Pick a choice or write a line to go with the files");
-                    self.notify(crate::toast::info(note), cx);
-                }
+                let note = if !paths.is_empty() {
+                    t!("Pick a choice or write a line to go with the files")
+                } else {
+                    t!("Pick one above, or write a line")
+                };
+                self.notify(crate::toast::info(note), cx);
                 return;
             }
-            (None, words) => AnswerCallParams {
-                id,
-                words,
-                paths,
-                ..AnswerCallParams::default()
-            },
-            (option, note) => AnswerCallParams {
-                id,
-                option,
-                note,
-                paths,
-                ..AnswerCallParams::default()
-            },
+            (None, words) => (
+                AnswerCallParams {
+                    id: id_owned,
+                    words,
+                    paths,
+                    ..AnswerCallParams::default()
+                },
+                t!("Your words, no pick").to_owned(),
+                t!(
+                    "Sent to @{name} in your words · no pick",
+                    name = call.asker.name
+                ),
+            ),
+            (Some(option_id), note) => {
+                let label = call
+                    .options
+                    .iter()
+                    .find(|opt| opt.id == option_id)
+                    .map(short_option_label)
+                    .unwrap_or_else(|| option_id.clone());
+                let has_note = note.is_some();
+                let outcome = if has_note {
+                    t!("{label} + note", label = label)
+                } else {
+                    label.clone()
+                };
+                let toast = if has_note {
+                    t!("{label} + note · sent", label = label)
+                } else {
+                    t!("Chose {label}", label = label)
+                };
+                (
+                    AnswerCallParams {
+                        id: id_owned,
+                        option: Some(option_id),
+                        note,
+                        paths,
+                        ..AnswerCallParams::default()
+                    },
+                    outcome,
+                    toast,
+                )
+            }
         };
-        self.send_answer(params, cx);
+        self.emptied(&owner(id), window, cx);
+        self.commit_call_undoable(params, outcome_label, toast_msg, cx);
+    }
+
+    /// Commits a 1-gesture pick (or explicitly selected option) from the Story Deck CTA with 3s Undo.
+    pub(crate) fn commit_deck_pick(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some((_, call)) = self.call_at(id) else {
+            return;
+        };
+        let call = call.clone();
+        let explicit = self.calls.read(cx).chosen(&call).into_iter().next();
+        let picked = match explicit.as_deref() {
+            Some(opt_id) => call.options.iter().find(|opt| opt.id == opt_id),
+            None => self.calls.read(cx).effective_pick(&call),
+        };
+        let Some(opt) = picked else {
+            return;
+        };
+        let label = short_option_label(opt);
+        let toast = if explicit.is_none() {
+            t!("Went with the pick: {label}", label = label)
+        } else {
+            t!("Chose {label}", label = label)
+        };
+        let params = AnswerCallParams {
+            id: call.id.clone(),
+            option: Some(opt.id.clone()),
+            ..AnswerCallParams::default()
+        };
+        self.commit_call_undoable(params, label, toast, cx);
     }
 
     /// Sends what call `id`'s composer holds to its asker's chat as a note on the call, and

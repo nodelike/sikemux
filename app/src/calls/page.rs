@@ -8,19 +8,30 @@ use super::*;
 use crate::chat::composer::{self, Act};
 use crate::ui::selectable;
 use crate::ui::Clicks;
-use gpui_kit::{FocusHandle, ScrollHandle, StatefulInteractiveElement};
+use chrono::{Duration as ChronoDuration, Local, NaiveTime, TimeZone};
+use gpui_kit::{
+    FocusHandle, KeyDownEvent, MouseButton, ScrollHandle, StatefulInteractiveElement, Task,
+};
 use gpui_transcript::DocSelect;
 use sikemux_view::calls::{
     CallChange, CallChangedFile, CallLink, CallOpened, CallOption, DO_NOT_DOING,
 };
 use std::path::Path;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 const COLUMN: f32 = 720.;
 const SIDE: f32 = 24.;
 const PROSE: f32 = 620.;
 const ATTACHMENT_HEIGHT: f32 = 240.;
-const OPTION_PICTURE_HEIGHT: f32 = 176.;
+const HERO_PREVIEW_HEIGHT: f32 = 220.;
+const HOLD_DURATION: Duration = Duration::from_millis(800);
+const CUSTOM_SNOOZE_TIMES: [(u32, u32, &str); 4] = [
+    (9, 0, "09:00"),
+    (13, 0, "13:00"),
+    (17, 30, "17:30"),
+    (21, 0, "21:00"),
+];
 /// The hover group of a call's row in a chat, which offers Open in Asks while hovered.
 const CHAT_ROW: &str = "call-chat-row";
 
@@ -52,18 +63,22 @@ pub(crate) fn snoozed_on_desk(bench: &Workbench, agent: &str) -> Vec<PersonCall>
         .collect()
 }
 
-/// The Calls page of one agent's desk: Option A Linear queue (list view → detail view with back
-/// navigation, prev/next stepping, inline hover snooze, and collapsed Snoozed fold).
+/// The Calls page of one agent's desk: queue list -> Story Deck card view with progress segments,
+/// hero-first previews, inline Why/Against drawer, 0.8s hold-to-confirm on gated asks, and All clear.
 pub struct Page {
     bench: WeakEntity<Workbench>,
     cards: Entity<Cards>,
     agent: String,
-    /// When set, the ask open in the detail view; when none, the queue list is shown.
     detail: Option<String>,
-    /// Whether `detail` was an active (non-snoozed) ask on the last render, so answering or
-    /// snoozing it returns cleanly to the list.
     detail_was_active: bool,
-    /// Whether the collapsed Snoozed section in the list is expanded.
+    last_detail_pos: usize,
+    deck_done: bool,
+    why_open: bool,
+    snooze_open: bool,
+    snooze_custom: bool,
+    snooze_day: usize,
+    snooze_time: usize,
+    hold: Option<HoldState>,
     snoozed_open: bool,
     list_scroll: ScrollHandle,
     scroll: ScrollHandle,
@@ -72,6 +87,13 @@ pub struct Page {
     rendered: Option<Rc<RenderedCall>>,
     _cards: Subscription,
     _vault: Subscription,
+}
+
+struct HoldState {
+    call_id: String,
+    started: Instant,
+    completed: bool,
+    _task: Task<()>,
 }
 
 impl Page {
@@ -89,6 +111,14 @@ impl Page {
                 agent,
                 detail: None,
                 detail_was_active: false,
+                last_detail_pos: 0,
+                deck_done: false,
+                why_open: false,
+                snooze_open: false,
+                snooze_custom: false,
+                snooze_day: 1,
+                snooze_time: 0,
+                hold: None,
                 snoozed_open: false,
                 list_scroll: ScrollHandle::new(),
                 scroll: ScrollHandle::new(),
@@ -104,6 +134,11 @@ impl Page {
     pub(crate) fn open_detail(&mut self, id: &str, cx: &mut Context<Self>) {
         self.detail = Some(id.to_owned());
         self.detail_was_active = false;
+        self.deck_done = false;
+        self.why_open = false;
+        self.snooze_open = false;
+        self.snooze_custom = false;
+        self.hold = None;
         self.rendered = None;
         self.select.clear();
         self.scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
@@ -114,9 +149,213 @@ impl Page {
     pub(crate) fn back_to_list(&mut self, cx: &mut Context<Self>) {
         self.detail = None;
         self.detail_was_active = false;
+        self.deck_done = false;
+        self.why_open = false;
+        self.snooze_open = false;
+        self.snooze_custom = false;
+        self.hold = None;
         self.rendered = None;
         self.select.clear();
         cx.notify();
+    }
+
+    fn clear_deck_done(&mut self, cx: &mut Context<Self>) {
+        self.deck_done = false;
+        self.cards
+            .update(cx, |cards, cx| cards.clear_session_outcomes(cx));
+        cx.notify();
+    }
+
+    fn toggle_why(&mut self, cx: &mut Context<Self>) {
+        self.why_open = !self.why_open;
+        if self.why_open {
+            self.snooze_open = false;
+            self.snooze_custom = false;
+        }
+        cx.notify();
+    }
+
+    fn toggle_snooze(&mut self, cx: &mut Context<Self>) {
+        self.snooze_open = !self.snooze_open;
+        if !self.snooze_open {
+            self.snooze_custom = false;
+        }
+        cx.notify();
+    }
+
+    fn close_overlays(&mut self, cx: &mut Context<Self>) {
+        self.why_open = false;
+        self.snooze_open = false;
+        self.snooze_custom = false;
+        cx.notify();
+    }
+
+    fn hold_progress(&self, call_id: &str) -> f32 {
+        match &self.hold {
+            Some(hold) if hold.call_id == call_id => {
+                (hold.started.elapsed().as_secs_f32() / HOLD_DURATION.as_secs_f32()).clamp(0., 1.)
+            }
+            _ => 0.,
+        }
+    }
+
+    fn start_hold(&mut self, call_id: String, cx: &mut Context<Self>) {
+        let bench = self.bench.clone();
+        let target_id = call_id.clone();
+        let started = Instant::now();
+        let task = cx.spawn(async move |page, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(32))
+                .await;
+            let elapsed = started.elapsed();
+            let done = elapsed >= HOLD_DURATION;
+            let keep_going = page
+                .update(cx, |page, cx| {
+                    let Some(hold) = page.hold.as_mut() else {
+                        return false;
+                    };
+                    if hold.call_id != target_id {
+                        return false;
+                    }
+                    if done {
+                        hold.completed = true;
+                        page.hold = None;
+                        let _ = bench.update(cx, |bench, cx| {
+                            bench.commit_deck_pick(&target_id, cx);
+                        });
+                        cx.notify();
+                        return false;
+                    }
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !keep_going {
+                break;
+            }
+        });
+        self.hold = Some(HoldState {
+            call_id,
+            started,
+            completed: false,
+            _task: task,
+        });
+        cx.notify();
+    }
+
+    fn cancel_hold(&mut self, call_id: &str, cx: &mut Context<Self>) {
+        let cancelled =
+            matches!(&self.hold, Some(hold) if hold.call_id == call_id && !hold.completed);
+        if cancelled {
+            self.hold = None;
+            let _ = self.bench.update(cx, |bench, cx| {
+                bench.notify(crate::toast::info(t!("Keep holding to approve")), cx);
+            });
+            cx.notify();
+        }
+    }
+
+    fn snooze_to_next_deck(&mut self, call_id: &str, cx: &mut Context<Self>) {
+        let until = next_deck_until(&self.bench, cx);
+        let clock = ui::time::clock(until);
+        let label = t!("Next deck {time}", time = clock);
+        let toast = t!("Moved to the {time} deck", time = clock);
+        self.snooze_open = false;
+        self.snooze_custom = false;
+        let _ = self.bench.update(cx, |bench, cx| {
+            bench.snooze_call_deck(call_id, until, label, toast, cx);
+        });
+        cx.notify();
+    }
+
+    fn handle_key(
+        &mut self,
+        event: &KeyDownEvent,
+        open: &PersonCall,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let m = &event.keystroke.modifiers;
+        if m.platform || m.control || m.alt {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let composer_busy = self
+            .bench
+            .upgrade()
+            .is_some_and(|bench| bench.read(cx).composer_busy(&open.id, cx));
+        if key.len() == 1 {
+            if let Some(digit) = key.chars().next().and_then(|c| c.to_digit(10)) {
+                if (1..=9).contains(&digit) {
+                    let ix = (digit - 1) as usize;
+                    if let Some(opt) = open.options.get(ix) {
+                        let id = open.id.clone();
+                        let opt_id = opt.id.clone();
+                        self.cards
+                            .update(cx, |cards, cx| cards.set_chosen(&id, opt_id, cx));
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+            }
+        }
+        match key {
+            "enter" => {
+                if composer_busy {
+                    let id = open.id.clone();
+                    let _ = self
+                        .bench
+                        .update(cx, |bench, cx| bench.reply(&id, window, cx));
+                } else {
+                    let active_opt = self.cards.read(cx).effective_pick(open);
+                    if option_requires_hold(open, active_opt) {
+                        let _ = self.bench.update(cx, |bench, cx| {
+                            bench.notify(crate::toast::info(t!("Hold the button to approve")), cx);
+                        });
+                    } else if open.kind == CallKind::Look {
+                        let id = open.id.clone();
+                        let _ = self.bench.update(cx, |bench, cx| {
+                            if open.page.is_some() {
+                                bench.open_look(&id, cx);
+                            } else {
+                                bench.seen_look(&id, cx);
+                            }
+                        });
+                    } else if open.kind == CallKind::Do
+                        && open.tab.is_some()
+                        && self.cards.read(cx).chosen(open).is_empty()
+                    {
+                        let id = open.id.clone();
+                        let _ = self
+                            .bench
+                            .update(cx, |bench, cx| bench.take_over_call_tab(&id, cx));
+                    } else if !open.options.is_empty() {
+                        let id = open.id.clone();
+                        let _ = self
+                            .bench
+                            .update(cx, |bench, cx| bench.commit_deck_pick(&id, cx));
+                    }
+                }
+                cx.stop_propagation();
+            }
+            "s" | "S" if !composer_busy => {
+                self.snooze_to_next_deck(&open.id, cx);
+                cx.stop_propagation();
+            }
+            "space" => {
+                self.toggle_why(cx);
+                cx.stop_propagation();
+            }
+            "escape" => {
+                if self.snooze_open || self.why_open {
+                    self.close_overlays(cx);
+                } else {
+                    self.back_to_list(cx);
+                }
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
     }
 }
 
@@ -126,7 +365,7 @@ impl Render for Page {
         let Some(bench) = self.bench.upgrade() else {
             return div().into_any_element();
         };
-        let (calls, snoozed, target, vault_cards) = {
+        let (all_calls, snoozed, target, vault_cards) = {
             let read = bench.read(cx);
             (
                 on_desk(read, &self.agent),
@@ -135,6 +374,13 @@ impl Render for Page {
                 crate::chat::vault_cards::cards_for(read, &self.agent, bench.downgrade(), cx),
             )
         };
+        let calls: Vec<PersonCall> = {
+            let cards = self.cards.read(cx);
+            all_calls
+                .into_iter()
+                .filter(|call| !cards.is_pending(&call.id))
+                .collect()
+        };
         let through = Through {
             target: &target,
             cards: &self.cards,
@@ -142,11 +388,10 @@ impl Render for Page {
         };
         let this = cx.entity().downgrade();
 
-        // Resolve Detail view vs List view; if an active detail ask was answered or snoozed,
-        // return cleanly to the list.
         let detail_view = if let Some(id) = self.detail.clone() {
             if let Some(pos) = calls.iter().position(|call| call.id == id) {
                 self.detail_was_active = true;
+                self.last_detail_pos = pos;
                 let prev = pos
                     .checked_sub(1)
                     .and_then(|i| calls.get(i))
@@ -164,14 +409,48 @@ impl Render for Page {
                     self.detail_was_active = false;
                     None
                 }
+            } else if !calls.is_empty() {
+                let next_pos = self.last_detail_pos.min(calls.len() - 1);
+                if let Some(next_call) = calls.get(next_pos).cloned() {
+                    self.detail = Some(next_call.id.clone());
+                    self.why_open = false;
+                    self.snooze_open = false;
+                    self.snooze_custom = false;
+                    self.hold = None;
+                    self.rendered = None;
+                    self.select.clear();
+                    let prev = next_pos
+                        .checked_sub(1)
+                        .and_then(|i| calls.get(i))
+                        .map(|call| call.id.clone());
+                    let next = calls.get(next_pos + 1).map(|call| call.id.clone());
+                    Some((next_call, Some((next_pos + 1, calls.len(), prev, next))))
+                } else {
+                    None
+                }
             } else {
                 self.detail = None;
                 self.detail_was_active = false;
+                self.why_open = false;
+                self.snooze_open = false;
+                self.snooze_custom = false;
+                self.hold = None;
+                if !self.cards.read(cx).session_outcomes().is_empty() {
+                    self.deck_done = true;
+                }
                 None
             }
         } else {
             None
         };
+
+        if detail_view.is_none() && self.deck_done {
+            let outcomes = self.cards.read(cx).session_outcomes().to_vec();
+            if !outcomes.is_empty() {
+                return all_clear_view(&outcomes, &this, &self.bench, &t, cx);
+            }
+            self.deck_done = false;
+        }
 
         let Some((open, nav)) = detail_view else {
             self.rendered = None;
@@ -212,16 +491,30 @@ impl Render for Page {
                 .into_any_element();
         };
 
-        let header = detail_header(&open, nav.as_ref(), &this, &self.bench, &t, cx);
-        let next = nav.as_ref().and_then(|(_, _, _, next)| next.clone());
+        let outcomes_count = self.cards.read(cx).session_outcomes().len();
+        let header = detail_header(
+            &open,
+            nav.as_ref(),
+            self.snooze_open,
+            &this,
+            &self.bench,
+            &t,
+            cx,
+        );
+        let progress = nav
+            .as_ref()
+            .map(|(pos, total, _, _)| story_segments(outcomes_count, *pos - 1, *total, &t));
         let (rendered, changed) = RenderedCall::sync(&mut self.rendered, &open);
         if changed {
             self.select.clear();
         }
         let styles = ProseStyles::page(&open, through, window, cx);
         let prose = Prose::new(&rendered, styles, self.select.clone(), self.focus.clone());
-        let question = question(&open, through, &prose, window, cx);
-        let answering = Answering::new(&open, next, &this, through, &prose, window, cx);
+        let hold_progress = self.hold_progress(&open.id);
+        let card = story_card(&open, self.why_open, &this, through, &prose, window, cx);
+        let answering = Answering::new(&open, hold_progress, &this, through, window, cx);
+        let key_page = this.clone();
+        let key_open = open.clone();
         let shown = div()
             .id(SharedString::from(format!("calls-page-{}", open.id)))
             .key_context(prose::CONTEXT)
@@ -230,6 +523,10 @@ impl Render for Page {
             .track_scroll(&self.scroll)
             .track_focus(&self.focus)
             .on_action(prose.copy_action())
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                let _ =
+                    key_page.update(cx, |page, cx| page.handle_key(event, &key_open, window, cx));
+            })
             .child(
                 div()
                     .w_full()
@@ -237,11 +534,23 @@ impl Render for Page {
                     .min_h_full()
                     .mx_auto()
                     .px(px(SIDE))
-                    .pt(px(SIDE))
+                    .pt(px(18.))
                     .flex()
                     .flex_col()
-                    .child(ui::pinned_foot(question, answering.choices)),
+                    .child(ui::pinned_foot(card, answering.actions)),
             );
+        let snooze_overlay = self.snooze_open.then(|| {
+            snooze_dropdown(
+                &open,
+                self.snooze_custom,
+                self.snooze_day,
+                self.snooze_time,
+                &this,
+                &self.bench,
+                &t,
+                cx,
+            )
+        });
         let body = div()
             .relative()
             .flex_1()
@@ -254,7 +563,9 @@ impl Render for Page {
             .flex()
             .flex_col()
             .child(header)
-            .child(body);
+            .children(progress)
+            .child(body)
+            .children(snooze_overlay);
         match answering.with {
             With::Composer(composer) => {
                 let words = t!("Drop files to send with your answer");
@@ -296,6 +607,7 @@ fn list_header(active_count: usize, t: &Tokens, _cx: &App) -> gpui_kit::Div {
 fn detail_header(
     call: &PersonCall,
     nav: Option<&(usize, usize, Option<String>, Option<String>)>,
+    snooze_open: bool,
     page: &WeakEntity<Page>,
     bench: &WeakEntity<Workbench>,
     t: &Tokens,
@@ -383,6 +695,28 @@ fn detail_header(
                     })
                     .child(icon)
             };
+            let page_snz = page.clone();
+            let snz_btn = BaseButton::new("calls-detail-snooze-trigger")
+                .h(px(24.))
+                .px(px(8.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(5.))
+                .rounded(radius_2())
+                .text_size(theme::ui_text(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .map(|btn| match snooze_open {
+                    true => btn.bg(t.surface_chosen).text_color(t.text_primary),
+                    false => btn
+                        .text_color(t.text_secondary)
+                        .hover(move |s| s.bg(hover).text_color(ink)),
+                })
+                .on_click(move |_, _, cx| {
+                    let _ = page_snz.update(cx, |page, cx| page.toggle_snooze(cx));
+                })
+                .child(ui::icon(Icon::Clock, 12.5).text_color(t.text_tertiary))
+                .child(t!("Snooze"));
             div()
                 .flex_none()
                 .flex()
@@ -409,7 +743,7 @@ fn detail_header(
                     false,
                     t!("Next ask"),
                 ))
-                .child(super::snooze_control(call, bench, "call-detail", 22., cx))
+                .child(snz_btn)
                 .into_any_element()
         }
         None => {
@@ -466,6 +800,530 @@ fn detail_header(
             .child(right),
         t,
     )
+}
+
+fn story_segments(done: usize, current_ix: usize, remaining: usize, t: &Tokens) -> gpui_kit::Div {
+    let total = (done + remaining).max(1);
+    let current = done + current_ix;
+    let bars = (0..total).map(|ix| {
+        let color = if ix < done {
+            Hsla {
+                a: 0.45,
+                ..t.accent
+            }
+        } else if ix == current {
+            t.accent
+        } else {
+            t.line
+        };
+        div().flex_1().h(px(2.5)).rounded_full().bg(color)
+    });
+    div()
+        .w_full()
+        .max_w(px(COLUMN + 2. * SIDE))
+        .mx_auto()
+        .px(px(SIDE))
+        .pt(px(8.))
+        .pb(px(2.))
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .children(bars)
+}
+
+fn next_deck_until(bench: &WeakEntity<Workbench>, cx: &App) -> u64 {
+    if let Some(until) = bench.upgrade().and_then(|bench| {
+        let read = bench.read(cx);
+        read.view_at(&read.place())
+            .and_then(|v| v.attention.as_ref())
+            .and_then(|a| a.next_deck_at)
+    }) {
+        if until > ui::time::now_ms() {
+            return until;
+        }
+    }
+    let now = Local::now();
+    let today = now.date_naive();
+    for (h, m) in [(10, 30), (17, 30)] {
+        if let Some(naive) = NaiveTime::from_hms_opt(h, m, 0).map(|t| today.and_time(t)) {
+            if let Some(dt) = Local.from_local_datetime(&naive).single() {
+                if dt > now {
+                    return dt.timestamp_millis().max(0) as u64;
+                }
+            }
+        }
+    }
+    let tomorrow = today + ChronoDuration::days(1);
+    NaiveTime::from_hms_opt(10, 30, 0)
+        .and_then(|t| Local.from_local_datetime(&tomorrow.and_time(t)).single())
+        .map(|dt| dt.timestamp_millis().max(0) as u64)
+        .unwrap_or_else(|| ui::time::now_ms() + 3_600_000)
+}
+
+fn tomorrow_morning_until() -> u64 {
+    let tomorrow = Local::now().date_naive() + ChronoDuration::days(1);
+    NaiveTime::from_hms_opt(9, 0, 0)
+        .and_then(|t| Local.from_local_datetime(&tomorrow.and_time(t)).single())
+        .map(|dt| dt.timestamp_millis().max(0) as u64)
+        .unwrap_or_else(|| ui::time::now_ms() + 12 * 3_600_000)
+}
+
+fn custom_snooze_days() -> Vec<(String, chrono::NaiveDate)> {
+    let today = Local::now().date_naive();
+    (0..4)
+        .map(|offset| {
+            let date = today + ChronoDuration::days(offset);
+            let label = date.format("%a %-d").to_string();
+            (label, date)
+        })
+        .collect()
+}
+
+fn custom_snooze_until(day_ix: usize, time_ix: usize) -> (u64, String) {
+    let days = custom_snooze_days();
+    let (day_label, date) = days
+        .get(day_ix)
+        .or_else(|| days.first())
+        .cloned()
+        .unwrap_or_else(|| (String::new(), Local::now().date_naive()));
+    let (h, m, time_label) = CUSTOM_SNOOZE_TIMES
+        .get(time_ix)
+        .copied()
+        .unwrap_or(CUSTOM_SNOOZE_TIMES[0]);
+    let ts = NaiveTime::from_hms_opt(h, m, 0)
+        .and_then(|t| Local.from_local_datetime(&date.and_time(t)).single())
+        .map(|dt| dt.timestamp_millis().max(0) as u64)
+        .unwrap_or_else(|| ui::time::now_ms() + 3_600_000);
+    let short_day = day_label.split_whitespace().next().unwrap_or(&day_label);
+    (ts, format!("{short_day} {time_label}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn snooze_dropdown(
+    call: &PersonCall,
+    custom_open: bool,
+    day_ix: usize,
+    time_ix: usize,
+    page: &WeakEntity<Page>,
+    bench: &WeakEntity<Workbench>,
+    t: &Tokens,
+    cx: &App,
+) -> AnyElement {
+    let hover = t.surface_hover;
+    let ink = t.text_primary;
+    let deck_until = next_deck_until(bench, cx);
+    let deck_clock = ui::time::clock(deck_until);
+    let hour_until = ui::time::now_ms() + 3_600_000;
+    let hour_clock = ui::time::clock(hour_until);
+    let tom_until = tomorrow_morning_until();
+    let tom_clock = ui::time::clock(tom_until);
+
+    let preset_row = |id: &'static str,
+                      icon: Icon,
+                      title: String,
+                      hint: String,
+                      until: u64,
+                      outcome: String,
+                      toast: String| {
+        let (page, bench, call_id) = (page.clone(), bench.clone(), call.id.clone());
+        BaseButton::new(id)
+            .w_full()
+            .h(px(30.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .rounded(radius_2())
+            .text_size(theme::ui_text(12.5))
+            .text_color(t.text_primary)
+            .hover(move |s| s.bg(hover))
+            .on_click(move |_, _, cx| {
+                let _ = page.update(cx, |page, cx| page.close_overlays(cx));
+                let _ = bench.update(cx, |bench, cx| {
+                    bench.snooze_call_deck(&call_id, until, outcome.clone(), toast.clone(), cx);
+                });
+            })
+            .child(ui::icon(icon, 13.).text_color(t.text_tertiary))
+            .child(div().flex_1().child(title))
+            .child(
+                div()
+                    .text_size(theme::ui_text(11.5))
+                    .font_features(theme::tabular())
+                    .text_color(t.text_tertiary)
+                    .child(hint),
+            )
+    };
+
+    let page_custom = page.clone();
+    let custom_toggle = BaseButton::new("calls-snooze-custom-toggle")
+        .w_full()
+        .h(px(30.))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .rounded(radius_2())
+        .text_size(theme::ui_text(12.5))
+        .text_color(t.text_primary)
+        .hover(move |s| s.bg(hover))
+        .on_click(move |_, _, cx| {
+            let _ = page_custom.update(cx, |page, cx| {
+                page.snooze_custom = !page.snooze_custom;
+                cx.notify();
+            });
+        })
+        .child(ui::icon(Icon::Clock, 13.).text_color(t.text_tertiary))
+        .child(div().flex_1().child(t!("Custom")))
+        .child(
+            ui::icon(Icon::Chevron, 11.)
+                .text_color(t.text_tertiary)
+                .when(custom_open, |ic| {
+                    ic.with_transformation(gpui_kit::Transformation::rotate(gpui_kit::Radians(
+                        std::f32::consts::FRAC_PI_2,
+                    )))
+                }),
+        );
+
+    let custom_panel = custom_open.then(|| {
+        let days = custom_snooze_days();
+        let day_btns = days.into_iter().enumerate().map(|(ix, (label, _))| {
+            let on = ix == day_ix;
+            let page = page.clone();
+            BaseButton::new(SharedString::from(format!("calls-snz-day-{ix}")))
+                .flex_1()
+                .h(px(26.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(radius_2())
+                .border(theme::border())
+                .text_size(theme::ui_text(11.5))
+                .map(|b| match on {
+                    true => b
+                        .bg(t.surface_chosen)
+                        .border_color(t.border_strong)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ink),
+                    false => b
+                        .bg(t.surface_sunken)
+                        .border_color(t.line_soft)
+                        .text_color(t.text_secondary)
+                        .hover(move |s| s.bg(hover)),
+                })
+                .on_click(move |_, _, cx| {
+                    let _ = page.update(cx, |page, cx| {
+                        page.snooze_day = ix;
+                        cx.notify();
+                    });
+                })
+                .child(label)
+        });
+        let time_btns = CUSTOM_SNOOZE_TIMES
+            .iter()
+            .enumerate()
+            .map(|(ix, (_, _, label))| {
+                let on = ix == time_ix;
+                let page = page.clone();
+                BaseButton::new(SharedString::from(format!("calls-snz-time-{ix}")))
+                    .flex_1()
+                    .h(px(26.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(radius_2())
+                    .border(theme::border())
+                    .text_size(theme::ui_text(11.5))
+                    .font_features(theme::tabular())
+                    .map(|b| match on {
+                        true => b
+                            .bg(t.surface_chosen)
+                            .border_color(t.border_strong)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ink),
+                        false => b
+                            .bg(t.surface_sunken)
+                            .border_color(t.line_soft)
+                            .text_color(t.text_secondary)
+                            .hover(move |s| s.bg(hover)),
+                    })
+                    .on_click(move |_, _, cx| {
+                        let _ = page.update(cx, |page, cx| {
+                            page.snooze_time = ix;
+                            cx.notify();
+                        });
+                    })
+                    .child(*label)
+            });
+        let (until, chosen_label) = custom_snooze_until(day_ix, time_ix);
+        let (page_apply, bench_apply, call_id) = (page.clone(), bench.clone(), call.id.clone());
+        let apply = Button::new(
+            "calls-snz-custom-apply",
+            t!("Snooze until {when}", when = chosen_label),
+            Variant::Primary,
+        )
+        .sized(28., 10., 12.)
+        .on_click(move |_, _, cx| {
+            let _ = page_apply.update(cx, |page, cx| page.close_overlays(cx));
+            let outcome = t!("Until {when}", when = chosen_label);
+            let toast = t!("Snoozed until {when}", when = chosen_label);
+            let _ = bench_apply.update(cx, |bench, cx| {
+                bench.snooze_call_deck(&call_id, until, outcome, toast, cx);
+            });
+        });
+        div()
+            .pt(px(6.))
+            .mt(px(4.))
+            .border_t(theme::border())
+            .border_color(t.line_soft)
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(div().flex().gap(px(4.)).children(day_btns))
+            .child(div().flex().gap(px(4.)).children(time_btns))
+            .child(div().pt(px(2.)).flex().justify_end().child(apply))
+    });
+
+    let page_bg = page.clone();
+    div()
+        .id("calls-snooze-backdrop")
+        .absolute()
+        .inset_0()
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            let _ = page_bg.update(cx, |page, cx| page.close_overlays(cx));
+        })
+        .child(
+            div()
+                .id("calls-snooze-menu")
+                .absolute()
+                .top(px(42.))
+                .right(px(16.))
+                .w(px(252.))
+                .p(px(6.))
+                .rounded(theme::radius_3())
+                .bg(t.surface_overlay)
+                .border(theme::border())
+                .border_color(t.border)
+                .shadow(t.shadow_float())
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(preset_row(
+                    "calls-snz-deck",
+                    Icon::Stack,
+                    t!("Next deck").to_owned(),
+                    deck_clock.clone(),
+                    deck_until,
+                    t!("Next deck {time}", time = deck_clock),
+                    t!("Snoozed to the {time} deck", time = deck_clock),
+                ))
+                .child(preset_row(
+                    "calls-snz-1h",
+                    Icon::Clock,
+                    t!("In 1 hour").to_owned(),
+                    hour_clock.clone(),
+                    hour_until,
+                    t!("Until {time}", time = hour_clock),
+                    t!("Snoozed for 1 hour, back at {time}", time = hour_clock),
+                ))
+                .child(preset_row(
+                    "calls-snz-tom",
+                    Icon::Moon,
+                    t!("Tomorrow").to_owned(),
+                    tom_clock.clone(),
+                    tom_until,
+                    t!("Tomorrow {time}", time = tom_clock),
+                    t!("Snoozed until tomorrow {time}", time = tom_clock),
+                ))
+                .child(custom_toggle)
+                .children(custom_panel),
+        )
+        .into_any_element()
+}
+
+fn all_clear_view(
+    outcomes: &[DeckOutcome],
+    page: &WeakEntity<Page>,
+    bench: &WeakEntity<Workbench>,
+    t: &Tokens,
+    cx: &App,
+) -> AnyElement {
+    let decided = outcomes.iter().filter(|o| !o.later).count();
+    let snoozed = outcomes.iter().filter(|o| o.later).count();
+    let next_clock = ui::time::clock(next_deck_until(bench, cx));
+    let summary = if snoozed > 0 {
+        t!(
+            "{decided} decided, {snoozed} snoozed · next deck {time}",
+            decided = decided,
+            snoozed = snoozed,
+            time = next_clock
+        )
+    } else {
+        t!(
+            "{decided} decided · next deck {time}",
+            decided = decided,
+            time = next_clock
+        )
+    };
+    let hover = t.surface_hover;
+    let ink = t.text_primary;
+    let page_back = page.clone();
+    let head = header_bar(
+        div()
+            .child(
+                BaseButton::new("calls-clear-back")
+                    .h(px(24.))
+                    .pl(px(4.))
+                    .pr(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .rounded(radius_2())
+                    .text_size(theme::ui_text(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text_secondary)
+                    .hover(move |s| s.bg(hover).text_color(ink))
+                    .on_click(move |_, _, cx| {
+                        let _ = page_back.update(cx, |page, cx| page.clear_deck_done(cx));
+                    })
+                    .child(ui::icon(Icon::ArrowLeft, 13.))
+                    .child(t!("Asks")),
+            )
+            .child(
+                div()
+                    .pl(px(8.))
+                    .border_l(theme::border())
+                    .border_color(t.border)
+                    .text_size(theme::ui_text(12.5))
+                    .text_color(t.text_tertiary)
+                    .child(t!("Deck done")),
+            ),
+        t,
+    );
+    let rows = outcomes.iter().enumerate().map(|(ix, item)| {
+        let (bench_undo, page_undo, id) = (bench.clone(), page.clone(), item.id.clone());
+        let label_color = if item.later { t.warn } else { t.text_secondary };
+        div()
+            .w_full()
+            .py(px(9.))
+            .px(px(12.))
+            .when(ix > 0, |row| {
+                row.border_t(theme::border()).border_color(t.line_soft)
+            })
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(theme::ui_text(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text_primary)
+                    .child(item.title.clone()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(theme::ui_text(12.))
+                    .text_color(label_color)
+                    .child(item.label.clone()),
+            )
+            .child(
+                BaseButton::new(SharedString::from(format!("calls-clear-undo-{ix}")))
+                    .h(px(24.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .rounded(radius_2())
+                    .border(theme::border())
+                    .border_color(t.border)
+                    .text_size(theme::ui_text(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text_secondary)
+                    .hover(move |s| s.bg(hover).text_color(ink))
+                    .on_click(move |_, _, cx| {
+                        let _ = bench_undo.update(cx, |bench, cx| bench.undo_call(&id, cx));
+                        let _ = page_undo.update(cx, |page, cx| page.open_detail(&id, cx));
+                    })
+                    .child(t!("Undo")),
+            )
+    });
+    let page_done = page.clone();
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .child(head)
+        .child(story_segments(outcomes.len(), 0, 0, t))
+        .child(
+            div()
+                .flex_1()
+                .w_full()
+                .max_w(px(520.))
+                .mx_auto()
+                .px(px(SIDE))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(14.))
+                .child(
+                    div()
+                        .size(px(48.))
+                        .rounded_full()
+                        .bg(Hsla {
+                            a: 0.14,
+                            ..t.accent
+                        })
+                        .border(theme::border())
+                        .border_color(Hsla {
+                            a: 0.35,
+                            ..t.accent
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(ui::icon(Icon::Check, 22.).text_color(t.accent)),
+                )
+                .child(
+                    div()
+                        .text_size(theme::ui_text(18.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.text_primary)
+                        .child(t!("All clear")),
+                )
+                .child(
+                    div()
+                        .text_size(theme::ui_text(12.5))
+                        .text_color(t.text_tertiary)
+                        .child(summary),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .mt(px(8.))
+                        .rounded(theme::radius_3())
+                        .border(theme::border())
+                        .border_color(t.border)
+                        .bg(t.surface_raised)
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .children(rows),
+                )
+                .child(
+                    div().pt(px(8.)).child(
+                        Button::new("calls-clear-done", t!("Back to Asks"), Variant::Ghost)
+                            .sized(30., 14., 12.5)
+                            .on_click(move |_, _, cx| {
+                                let _ = page_done.update(cx, |page, cx| page.clear_deck_done(cx));
+                            }),
+                    ),
+                ),
+        )
+        .into_any_element()
 }
 
 fn queue_list(
@@ -575,9 +1433,11 @@ impl Workbench {
 
 impl Render for Foot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = Tokens::get(cx).clone();
         let made = self.bench.update(cx, |bench, cx| {
             let page = bench.page_on_desk(&self.agent, cx)?;
-            let hint = match bench.asked_about(&page, &self.agent, cx) {
+            let ask = bench.asked_about(&page, &self.agent, cx);
+            let hint = match &ask {
                 Some(call) => t!("Message @{name} about this ask", name = call.asker.name),
                 None => {
                     let name = bench.agent_by_id(&self.agent)?.name.unwrap_or_default();
@@ -586,40 +1446,120 @@ impl Render for Foot {
             };
             let owner = reply::page_owner(&page, &self.agent);
             let view = bench.reply_view(&owner, hint.into(), window, cx)?;
-            Some((owner, view))
+            let cards = bench.calls.clone();
+            bench.with_engine(cx, |engine| {
+                engine.set_foot(&self.agent, 0.);
+                Ok(())
+            });
+            Some((owner, view, ask, cards))
         });
-        let Some((owner, view)) = made.ok().flatten() else {
+        let Some((owner, view, ask, cards)) = made.ok().flatten() else {
             return div().into_any_element();
         };
+        let quick_pick = ask
+            .filter(|call| !call.options.is_empty() && call.kind != CallKind::Look)
+            .map(|call| quick_pick_bar(&call, &self.agent, &cards, &self.bench, &t, cx));
         let composer = view.into_element().isolated().into_any_element();
         let words = t!("Drop files to send with your message");
         let column = takes_files(column(composer).occlude(), &owner, words, &self.bench, cx);
-        let (bench, agent) = (self.bench.clone(), self.agent.clone());
         div()
-            .absolute()
-            .left_0()
-            .right_0()
-            .bottom_0()
+            .flex_none()
+            .w_full()
+            .bg(t.surface)
+            .border_t(theme::border())
+            .border_color(t.border)
+            .pt(px(6.))
             .px(px(SIDE) - theme::SPACE_4)
-            .on_children_prepainted(move |bounds, _, cx| {
-                let height = bounds
-                    .first()
-                    .map_or(0., |column| column.size.height.into());
-                let Some(bench) = bench.upgrade() else { return };
-                bench.read(cx).with_engine(cx, |engine| {
-                    engine.set_foot(&agent, height);
-                    Ok(())
-                });
-            })
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .children(quick_pick)
             .child(column)
             .into_any_element()
     }
 }
 
-/// What answers an open call: its choices, and under them its composer or the field its secret
-/// is typed in.
+fn quick_pick_bar(
+    call: &PersonCall,
+    agent: &str,
+    cards: &Entity<Cards>,
+    bench: &WeakEntity<Workbench>,
+    t: &Tokens,
+    cx: &App,
+) -> gpui_kit::Div {
+    let chosen = cards.read(cx).chosen(call);
+    let hover = t.surface_hover;
+    let ink = t.text_primary;
+    let pills = call.options.iter().enumerate().map(|(ix, opt)| {
+        let on = chosen.contains(&opt.id);
+        let picked = call.pick.as_deref() == Some(opt.id.as_str());
+        let short = short_option_label(opt);
+        let (cards, bench, call_id, opt_id, agent, label_copy) = (
+            cards.clone(),
+            bench.clone(),
+            call.id.clone(),
+            opt.id.clone(),
+            agent.to_owned(),
+            short.clone(),
+        );
+        BaseButton::new(SharedString::from(format!("foot-qp-{}-{ix}", call.id)))
+            .h(px(24.))
+            .px(px(9.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(5.))
+            .rounded(radius_2())
+            .border(theme::border())
+            .text_size(theme::ui_text(12.))
+            .map(|b| match on {
+                true => b
+                    .bg(Hsla {
+                        a: 0.14,
+                        ..t.accent
+                    })
+                    .border_color(Hsla { a: 0.4, ..t.accent })
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ink),
+                false => b
+                    .bg(t.surface_composer)
+                    .border_color(t.border)
+                    .text_color(t.text_secondary)
+                    .hover(move |s| s.bg(hover).text_color(ink)),
+            })
+            .on_click(move |_, _, cx| {
+                cards.update(cx, |cards, cx| {
+                    cards.set_chosen(&call_id, opt_id.clone(), cx)
+                });
+                let _ = bench.update(cx, |bench, cx| {
+                    bench.open_in_asks(&call_id, &agent, cx);
+                    bench.notify(
+                        crate::toast::info(t!(
+                            "{label} selected · nothing sent yet",
+                            label = label_copy
+                        )),
+                        cx,
+                    );
+                });
+            })
+            .when(picked, |b| b.child(pick_mark(t)))
+            .child(short)
+    });
+    div()
+        .w_full()
+        .max_w(px(COLUMN) + theme::SPACE_4 * 2.)
+        .mx_auto()
+        .px(theme::SPACE_4)
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.))
+        .child(ui::caps(t!("Pick"), cx))
+        .children(pills)
+}
+
 struct Answering {
-    choices: gpui_kit::Div,
+    actions: gpui_kit::Div,
     with: With,
 }
 
@@ -631,10 +1571,9 @@ enum With {
 impl Answering {
     fn new(
         open: &PersonCall,
-        next: Option<String>,
+        hold_progress: f32,
         page: &WeakEntity<Page>,
         through: Through,
-        prose: &Prose<'_>,
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
@@ -662,7 +1601,7 @@ impl Answering {
                     .flatten()
             }
         };
-        let choices = choices(open, next, page, through, prose, window, cx).pb(SPACE_3_PX);
+        let actions = deck_actions(open, hold_progress, page, through, cx);
         let with = match reply {
             Some(view) => With::Composer(view.into_element().isolated().into_any_element()),
             None => match &field {
@@ -670,12 +1609,10 @@ impl Answering {
                 None => With::Secret(div().into_any_element()),
             },
         };
-        Self { choices, with }
+        Self { actions, with }
     }
 }
 
-/// A composer or a field in line with the column above it: a composer keeps a margin of its own
-/// inside.
 fn composer_row(answered_with: AnyElement) -> gpui_kit::Div {
     div()
         .flex_none()
@@ -692,8 +1629,6 @@ fn column(answered_with: AnyElement) -> gpui_kit::Div {
         .child(answered_with)
 }
 
-/// `area` taking files dropped on it into the composer named `owner`, `words` saying so while
-/// they are dragged.
 fn takes_files(
     area: gpui_kit::Div,
     owner: &str,
@@ -711,20 +1646,27 @@ fn takes_files(
     .into_any_element()
 }
 
-/// What the empty composer of `call` says: what its words will be, and how files join them.
 fn reply_hint(call: &PersonCall, chosen: &[String]) -> &'static str {
-    let worded = call.options.is_empty() || call.kind == CallKind::Look;
-    if not_doing(chosen) {
-        return t!("Say why you're not doing it…");
+    if is_gated(call) {
+        return t!("Ask a question without approving…");
     }
+    if call.kind == CallKind::Do {
+        if not_doing(chosen) {
+            return t!("Say why you're not doing it…");
+        }
+        return match chosen.is_empty() {
+            true => t!("Message the agent (keeps ask open)…"),
+            false => t!("Add a note, or press ⏎ to send…"),
+        };
+    }
+    let worded = call.options.is_empty() || call.kind == CallKind::Look;
     match (worded, chosen.is_empty()) {
         (true, _) => t!("Answer or drop a screenshot · ⏎ sends and closes · ⌘⏎ keeps it open"),
-        (false, true) => t!("Pick one above, or answer in your own words…"),
-        (false, false) => t!("Add a note · ⏎ sends and closes · ⌘⏎ keeps it open"),
+        (false, true) => t!("Write in your own words, or pick one above…"),
+        (false, false) => t!("Add a note to go with your pick…"),
     }
 }
 
-/// Whether the choice made is not to do what a do call asks, which takes a reason.
 fn not_doing(chosen: &[String]) -> bool {
     chosen.iter().any(|id| id == DO_NOT_DOING)
 }
@@ -733,16 +1675,58 @@ fn markdown_block(drawn: AnyElement) -> gpui_kit::Div {
     prose::block(drawn, Some(px(PROSE)))
 }
 
-/// What the open call asks: who asks, the question, what it links, why it came up and what its
-/// asker opened.
-fn question(
+fn kbd_chip(key: &str, on_accent: bool, t: &Tokens) -> gpui_kit::Div {
+    let (bg, border, fg) = if on_accent {
+        (
+            Hsla {
+                a: 0.18,
+                ..t.on_accent
+            },
+            Hsla {
+                a: 0.25,
+                ..t.on_accent
+            },
+            t.on_accent,
+        )
+    } else {
+        (t.surface_sunken, t.line_soft, t.text_tertiary)
+    };
+    div()
+        .h(px(18.))
+        .min_w(px(18.))
+        .px(px(5.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .bg(bg)
+        .border(theme::border())
+        .border_color(border)
+        .font_family(theme::mono_font())
+        .text_size(theme::ui_text(10.5))
+        .text_color(fg)
+        .child(key.to_owned())
+}
+
+fn story_card(
     call: &PersonCall,
+    why_open: bool,
+    page: &WeakEntity<Page>,
     through: Through,
     prose: &Prose<'_>,
     window: &mut Window,
     cx: &mut App,
 ) -> gpui_kit::Div {
     let t = Tokens::get(cx).clone();
+    let (chosen, sending, active_opt) = {
+        let cards = through.cards.read(cx);
+        (
+            cards.chosen(call),
+            cards.sending(&call.id),
+            cards.effective_pick(call).cloned(),
+        )
+    };
     let open_chat = {
         let (bench, agent) = (through.bench.clone(), call.desk().to_owned());
         Button::new(
@@ -766,17 +1750,10 @@ fn question(
         .children(changes(call, &t))
         .child(div().ml_auto().child(open_chat));
     let who = who(call, through, Some(tail.into_any_element()), cx);
-    let tab = call.tab.as_ref().map(|tab| {
-        div().mt(px(16.)).child(tab_tile(
-            SharedString::from(format!("call-page-tab-{}", call.id)),
-            call,
-            tab,
-            None,
-            through,
-            &t,
-            cx,
-        ))
-    });
+    let question = prose
+        .question("call-page", &call.id, px(10.), Some(px(PROSE)), window, cx)
+        .mt(px(12.));
+    let hero = hero_preview(call, active_opt.as_ref(), through, &t, cx);
     let link = (call.link.as_ref())
         .filter(|link| {
             !call.tab.as_ref().is_some_and(|tab| {
@@ -784,106 +1761,433 @@ fn question(
                 same_site_as_tab(tab, live_url.as_deref(), &link.url)
             })
         })
-        .map(|link| div().mt(px(16.)).child(link_tile(call, link, through, &t)));
-    let pages = SharedString::from(format!("call-page-pages-{}", call.id));
-    let page =
-        linked_page(pages, call, None, through, cx).map(|page| div().mt(px(16.)).child(page));
-    let context = prose.rendered.context.as_ref().map(|context| {
-        markdown_block(prose.pen.markdown(
-            SharedString::from(format!("call-page-context-{}", call.id)),
-            context,
-            window,
-            cx,
-        ))
-    });
-    let evidence = prose
-        .rendered
-        .evidence
-        .iter()
-        .enumerate()
-        .map(|(ix, evidence)| {
-            markdown_block(prose.pen.markdown_with(
-                &prose.styles.evidence,
-                SharedString::from(format!("call-page-evidence-{ix}-{}", call.id)),
-                evidence,
-                window,
-                cx,
-            ))
-        });
-    let why: Vec<gpui_kit::Div> = context.into_iter().chain(evidence).collect();
-    let why = (!why.is_empty()).then(|| {
+        .map(|link| div().mt(px(12.)).child(link_tile(call, link, through, &t)));
+    let tiles = (!call.options.is_empty() && call.kind != CallKind::Look).then(|| {
         div()
-            .mt(px(28.))
-            .child(section(t!("Why it came up"), None, &t, cx))
-            .child(
-                prose.selectable(
-                    div()
-                        .mt(px(10.))
-                        .flex()
-                        .flex_col()
-                        .gap(SPACE_2)
-                        .children(why),
-                ),
-            )
+            .mt(px(14.))
+            .child(tiles(call, &chosen, sending, through, &t))
     });
-    let opened = opened_by(call, through, &t, cx);
-    let question = prose
-        .question("call-page", &call.id, px(10.), Some(px(PROSE)), window, cx)
-        .mt(px(14.));
+    let why = why_strip_and_drawer(call, why_open, page, through, prose, window, &t, cx);
+
     div()
         .flex_none()
-        .pb(px(6.))
+        .pb(px(10.))
         .flex()
         .flex_col()
         .child(who)
         .child(question)
-        .children(tab)
+        .children(hero)
         .children(link)
-        .children(page)
+        .children(tiles)
         .children(why)
-        .children(opened)
 }
 
-/// What answers the open call: its choices, the point against its pick, what a yes runs, and Go.
-fn choices(
+fn hero_preview(
     call: &PersonCall,
-    next: Option<String>,
+    active_opt: Option<&CallOption>,
+    through: Through,
+    t: &Tokens,
+    cx: &mut App,
+) -> Option<gpui_kit::Div> {
+    let pictured_opts: Vec<(usize, &CallOption)> = call
+        .options
+        .iter()
+        .enumerate()
+        .filter(|(_, opt)| !call.secret && opt.picture.is_some())
+        .collect();
+    if !pictured_opts.is_empty() {
+        let active_ix = active_opt
+            .and_then(|opt| pictured_opts.iter().position(|(_, item)| item.id == opt.id))
+            .unwrap_or(0);
+        let &(_, shown_opt) = pictured_opts.get(active_ix)?;
+        let shown = shown_opt.picture.as_deref().map(|path| {
+            picture(
+                SharedString::from(format!("call-hero-pic-{}-{active_ix}", call.id)),
+                path,
+                shown_opt.label.clone(),
+                Fill::Contain,
+                through.bench,
+                t,
+            )
+            .size_full()
+            .rounded(px(4.))
+            .border_0()
+        });
+        let dots = pictured_opts.iter().enumerate().map(|(ix, (_, opt))| {
+            let on = ix == active_ix;
+            let (cards, call_id, opt_id) = (through.cards.clone(), call.id.clone(), opt.id.clone());
+            BaseButton::new(SharedString::from(format!(
+                "call-hero-dot-{}-{ix}",
+                call.id
+            )))
+            .size(px(8.))
+            .rounded_full()
+            .bg(if on { t.accent } else { t.line })
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                cards.update(cx, |cards, cx| {
+                    cards.set_chosen(&call_id, opt_id.clone(), cx)
+                });
+            })
+        });
+        let open_art = call.page.as_ref().map(|linked| {
+            let (bench, id, page_id) = (through.bench.clone(), call.id.clone(), linked.id.clone());
+            let hover = t.surface_hover;
+            BaseButton::new(SharedString::from(format!("call-hero-open-{}", call.id)))
+                .h(px(24.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .rounded(radius_2())
+                .bg(t.surface_raised.opacity(0.92))
+                .border(theme::border())
+                .border_color(t.border)
+                .text_size(theme::ui_text(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text_primary)
+                .hover(move |s| s.bg(hover))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    let _ = bench.update(cx, |bench, cx| bench.open_call_page(&id, &page_id, cx));
+                })
+                .child(ui::icon(Icon::Maximize, 11.5).text_color(t.text_secondary))
+                .child(t!("Open"))
+        });
+        return Some(
+            div()
+                .mt(px(14.))
+                .relative()
+                .w_full()
+                .h(px(HERO_PREVIEW_HEIGHT))
+                .rounded(theme::radius_3())
+                .border(theme::border())
+                .border_color(t.border)
+                .bg(t.surface_sunken)
+                .overflow_hidden()
+                .p(px(12.))
+                .children(shown)
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(10.))
+                        .bottom(px(10.))
+                        .h(px(24.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .rounded(radius_2())
+                        .bg(t.surface_raised.opacity(0.92))
+                        .border(theme::border())
+                        .border_color(t.line_soft)
+                        .child(
+                            div()
+                                .text_size(theme::ui_text(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text_secondary)
+                                .child(short_option_label(shown_opt)),
+                        )
+                        .children(dots),
+                )
+                .when_some(open_art, |frame, btn| {
+                    frame.child(div().absolute().right(px(10.)).bottom(px(10.)).child(btn))
+                }),
+        );
+    }
+
+    if let Some(tab) = call.tab.as_ref() {
+        return Some(div().mt(px(14.)).child(tab_tile(
+            SharedString::from(format!("call-page-tab-{}", call.id)),
+            call,
+            tab,
+            None,
+            through,
+            t,
+            cx,
+        )));
+    }
+
+    if let Some(page) = linked_page(
+        SharedString::from(format!("call-page-pages-{}", call.id)),
+        call,
+        None,
+        through,
+        cx,
+    ) {
+        return Some(div().mt(px(14.)).child(page));
+    }
+
+    if is_gated(call) {
+        let icon = match call.kind {
+            CallKind::Money => Icon::CreditCard,
+            CallKind::Access => Icon::Key,
+            _ => Icon::Lock,
+        };
+        let headline = active_opt
+            .map(|opt| opt.label.clone())
+            .unwrap_or_else(|| prose::plain_name(call));
+        let sub = active_opt.and_then(|opt| opt.detail.clone());
+        let place_row = call
+            .place
+            .as_ref()
+            .map(|place| fact_kv_row(t!("Target"), place.name.clone(), t));
+        let action_row = call
+            .action
+            .as_ref()
+            .map(|action| fact_kv_row(t!("Action"), action.clone(), t));
+        let requires_hold = option_requires_hold(call, active_opt);
+        let gate_row = fact_kv_row(
+            t!("Confirmation"),
+            if requires_hold {
+                t!("Hold 0.8s to approve").to_owned()
+            } else {
+                t!("Single click, no approval").to_owned()
+            },
+            t,
+        );
+        return Some(
+            div()
+                .mt(px(14.))
+                .w_full()
+                .p(px(16.))
+                .rounded(theme::radius_3())
+                .border(theme::border())
+                .border_color(if requires_hold {
+                    Hsla { a: 0.35, ..t.warn }
+                } else {
+                    t.border
+                })
+                .bg(t.surface_sunken)
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .size(px(34.))
+                                .flex_none()
+                                .rounded(radius_2())
+                                .bg(Hsla {
+                                    a: 0.12,
+                                    ..if requires_hold { t.warn } else { t.accent }
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(ui::icon(icon, 16.).text_color(if requires_hold {
+                                    t.warn
+                                } else {
+                                    t.text_secondary
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(theme::ui_text(14.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.text_primary)
+                                        .child(headline),
+                                )
+                                .children(sub.map(|s| {
+                                    div()
+                                        .text_size(theme::ui_text(12.))
+                                        .text_color(t.text_tertiary)
+                                        .child(s)
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .pt(px(8.))
+                        .border_t(theme::border())
+                        .border_color(t.line_soft)
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.))
+                        .children(place_row)
+                        .children(action_row)
+                        .child(gate_row),
+                ),
+        );
+    }
+
+    None
+}
+
+fn fact_kv_row(label: &str, value: String, t: &Tokens) -> gpui_kit::Div {
+    div()
+        .flex()
+        .items_baseline()
+        .gap(px(10.))
+        .child(
+            div()
+                .w(px(96.))
+                .flex_none()
+                .text_size(theme::ui_text(11.5))
+                .text_color(t.text_tertiary)
+                .child(label.to_owned()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(theme::ui_text(12.))
+                .font_family(theme::mono_font())
+                .text_color(t.text_secondary)
+                .child(value),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn why_strip_and_drawer(
+    call: &PersonCall,
+    why_open: bool,
     page: &WeakEntity<Page>,
     through: Through,
     prose: &Prose<'_>,
     window: &mut Window,
+    t: &Tokens,
     cx: &mut App,
-) -> gpui_kit::Div {
-    let t = Tokens::get(cx).clone();
-    let (chosen, sending) = {
-        let cards = through.cards.read(cx);
-        (cards.chosen(call), cards.sending(&call.id))
+) -> Option<gpui_kit::Div> {
+    let summary_text = call
+        .context
+        .as_deref()
+        .or(call.against.as_deref())
+        .or_else(|| call.evidence.first().map(|e| e.what.as_str()));
+    let has_drawer = summary_text.is_some() || !call.opened.is_empty() || call.action.is_some();
+    if !has_drawer {
+        return None;
+    }
+    let tag = if call.pick.is_some() {
+        t!("PICK")
+    } else {
+        t!("WHY")
     };
-    let noted = (through.bench.upgrade()).is_some_and(|bench| bench.read(cx).noted(&call.id, cx));
-    let tiles = (!call.options.is_empty() && call.kind != CallKind::Look)
-        .then(|| tiles(call, &chosen, sending, through, &t));
-    let against = prose
-        .against_row(
-            SharedString::from(format!("call-page-against-{}", call.id)),
-            window,
-            cx,
-        )
-        .map(|row| row.max_w(px(PROSE)));
-    let runs = call.action.as_deref().map(|action| runs(call, action, &t));
-    let go = go_row(call, (&chosen, noted), sending, next, page, through, cx);
-    div()
-        .flex_none()
-        .pt(px(14.))
+    let preview_line = summary_text
+        .map(|s| s.lines().next().unwrap_or(s).trim().to_owned())
+        .unwrap_or_else(|| t!("See context and details").to_owned());
+    let hover = t.surface_hover;
+    let page_toggle = page.clone();
+    let strip = BaseButton::new(SharedString::from(format!("call-why-strip-{}", call.id)))
+        .w_full()
+        .min_h(px(34.))
+        .px(px(12.))
+        .py(px(7.))
         .flex()
-        .flex_col()
-        .gap(px(14.))
-        .children(tiles)
-        .children(against)
-        .children(runs)
-        .children(go)
+        .items_center()
+        .gap(px(8.))
+        .rounded(theme::radius_3())
+        .border(theme::border())
+        .border_color(if why_open {
+            t.border_strong
+        } else {
+            t.line_soft
+        })
+        .bg(if why_open {
+            t.surface_raised
+        } else {
+            t.surface_sunken.opacity(0.7)
+        })
+        .hover(move |s| s.bg(hover))
+        .on_click(move |_, _, cx| {
+            let _ = page_toggle.update(cx, |page, cx| page.toggle_why(cx));
+        })
+        .child(
+            div()
+                .flex_none()
+                .text_size(theme::ui_text(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if call.pick.is_some() {
+                    t.accent
+                } else {
+                    t.text_secondary
+                })
+                .child(tag),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(theme::ui_text(12.5))
+                .text_color(t.text_secondary)
+                .child(preview_line),
+        )
+        .child(kbd_chip("Space", false, t));
+
+    let drawer = why_open.then(|| {
+        let against = prose
+            .against_row(
+                SharedString::from(format!("call-page-against-{}", call.id)),
+                window,
+                cx,
+            )
+            .map(|row| row.max_w(px(PROSE)));
+        let context = prose.rendered.context.as_ref().map(|context| {
+            markdown_block(prose.pen.markdown(
+                SharedString::from(format!("call-page-context-{}", call.id)),
+                context,
+                window,
+                cx,
+            ))
+        });
+        let evidence = prose
+            .rendered
+            .evidence
+            .iter()
+            .enumerate()
+            .map(|(ix, evidence)| {
+                markdown_block(prose.pen.markdown_with(
+                    &prose.styles.evidence,
+                    SharedString::from(format!("call-page-evidence-{ix}-{}", call.id)),
+                    evidence,
+                    window,
+                    cx,
+                ))
+            });
+        let why_blocks: Vec<gpui_kit::Div> = context.into_iter().chain(evidence).collect();
+        let why_body = (!why_blocks.is_empty())
+            .then(|| prose.selectable(div().flex().flex_col().gap(SPACE_2).children(why_blocks)));
+        let runs = call.action.as_deref().map(|action| runs(call, action, t));
+        let opened = opened_by(call, through, t, cx);
+        div()
+            .mt(px(8.))
+            .p(px(14.))
+            .rounded(theme::radius_3())
+            .border(theme::border())
+            .border_color(t.line_soft)
+            .bg(t.surface_sunken)
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .children(against)
+            .children(why_body)
+            .children(runs)
+            .children(opened)
+    });
+
+    Some(
+        div()
+            .mt(px(14.))
+            .flex()
+            .flex_col()
+            .child(strip)
+            .children(drawer),
+    )
 }
 
-/// Says a call changes production, and where, beside who asks it.
 fn changes(call: &PersonCall, t: &Tokens) -> Option<gpui_kit::Div> {
     let place = call.place.as_ref()?;
     let words = t!("Production · {place}", place = place.name);
@@ -902,7 +2206,6 @@ fn changes(call: &PersonCall, t: &Tokens) -> Option<gpui_kit::Div> {
     )
 }
 
-/// The call's choices as tiles, each a full-width row.
 fn tiles(
     call: &PersonCall,
     chosen: &[String],
@@ -910,64 +2213,24 @@ fn tiles(
     through: Through,
     t: &Tokens,
 ) -> gpui_kit::Div {
-    let pictured = !call.secret && call.options.iter().any(|option| option.picture.is_some());
     let tiles = call.options.iter().enumerate().map(|(ix, option)| {
         let on = chosen.contains(&option.id);
-        tile(call, (ix, option), (on, pictured), sending, through, t)
+        tile(call, (ix, option), on, sending, through, t)
     });
-    div().flex().flex_col().gap(px(10.)).children(tiles)
+    div().flex().flex_col().gap(px(8.)).children(tiles)
 }
 
-/// One choice of `call`, its picture over its words when the call's choices have pictures. A
-/// click chooses it and sends nothing; a click on its picture opens that full size.
 fn tile(
     call: &PersonCall,
     (ix, option): (usize, &CallOption),
-    (on, pictured): (bool, bool),
+    on: bool,
     sending: bool,
     through: Through,
     t: &Tokens,
 ) -> AnyElement {
-    let Through { cards, bench, .. } = through;
+    let Through { cards, .. } = through;
     let picked = call.pick.as_ref() == Some(&option.id);
-    let preview = pictured.then(|| {
-        let shown = option.picture.as_deref().map(|path| {
-            picture(
-                SharedString::from(format!("call-option-picture-{}-{ix}", call.id)),
-                path,
-                option.label.clone(),
-                Fill::Contain,
-                bench,
-                t,
-            )
-            .size_full()
-            .rounded(px(3.))
-            .border_0()
-        });
-        let pick = picked.then(|| {
-            div()
-                .absolute()
-                .top(SPACE_2)
-                .right(SPACE_2)
-                .h(px(20.))
-                .px(SPACE_1H)
-                .flex()
-                .items_center()
-                .rounded(radius_2())
-                .bg(t.surface_raised)
-                .child(pick_mark(t))
-        });
-        div()
-            .relative()
-            .h(px(OPTION_PICTURE_HEIGHT))
-            .w_full()
-            .p(SPACE_3_PX)
-            .bg(t.surface_sunken)
-            .border_b(crate::theme::border())
-            .border_color(t.line_soft)
-            .children(shown)
-            .children(pick)
-    });
+    let num_key = (ix < 9).then(|| kbd_chip(&(ix + 1).to_string(), false, t));
     let name = div()
         .flex()
         .items_center()
@@ -985,12 +2248,14 @@ fn tile(
                     option.label.clone(),
                 )),
         )
-        .children((picked && !pictured).then(|| pick_mark(t)));
+        .children(picked.then(|| pick_mark(t)))
+        .children(num_key);
     let detail = option.detail.clone().map(|detail| {
         div()
-            .mt(px(5.))
+            .mt(px(4.))
+            .pl(px(23.))
             .text_size(theme::ui_text(12.5))
-            .line_height(relative(1.5))
+            .line_height(relative(1.45))
             .text_color(t.text_tertiary)
             .child(selectable::plain(
                 SharedString::from(format!("call-option-detail-{}-{ix}", call.id)),
@@ -1021,21 +2286,17 @@ fn tile(
             }
             cards.update(cx, |cards, cx| cards.choose(&held, &id, cx));
         })
-        .children(preview)
         .child(
             div()
                 .w_full()
                 .px(px(14.))
-                .pt(SPACE_3_PX)
-                .pb(px(13.))
+                .py(px(11.))
                 .child(name)
                 .children(detail),
         )
         .into_any_element()
 }
 
-/// The place a call links, as a row: a click opens it as a link in the asker's chat opens, and
-/// clears a look call.
 fn link_tile(call: &PersonCall, link: &CallLink, through: Through, t: &Tokens) -> AnyElement {
     let mark = crate::chat::link::service_mark(&link.url).unwrap_or(Icon::Globe);
     let url = (link.label != link.url).then(|| {
@@ -1096,7 +2357,6 @@ fn link_tile(call: &PersonCall, link: &CallLink, through: Through, t: &Tokens) -
         .into_any_element()
 }
 
-/// What a production call runs on a yes, in full under its name.
 fn runs(call: &PersonCall, action: &str, t: &Tokens) -> gpui_kit::Div {
     div()
         .flex()
@@ -1127,167 +2387,279 @@ fn runs(call: &PersonCall, action: &str, t: &Tokens) -> gpui_kit::Div {
         )
 }
 
-/// Under the choices: Next call, which turns to the next one waiting, and the button that
-/// answers this one with the choice made. A call with no choices is answered from its composer.
-fn go_row(
+fn deck_actions(
     call: &PersonCall,
-    (chosen, noted): (&[String], bool),
-    sending: bool,
-    next: Option<String>,
+    hold_progress: f32,
     page: &WeakEntity<Page>,
     through: Through,
     cx: &App,
-) -> Option<gpui_kit::Div> {
+) -> gpui_kit::Div {
+    let t = Tokens::get(cx);
     let bench = through.bench;
+    let (chosen, sending, active_opt) = {
+        let cards = through.cards.read(cx);
+        (
+            cards.chosen(call),
+            cards.sending(&call.id),
+            cards.effective_pick(call).cloned(),
+        )
+    };
+    let composer_busy = bench
+        .upgrade()
+        .is_some_and(|b| b.read(cx).composer_busy(&call.id, cx));
     let takeover_state = call.tab.as_ref().and_then(|tab| {
         bench
             .upgrade()
             .map(|strong| tab_takeover_state(strong.read(cx), through.target.place(), tab, cx))
     });
-    let mut extra: Option<Button> = None;
-    let go = match (call.kind, &call.page, &call.tab, takeover_state) {
-        (CallKind::Look, Some(_), ..) => Some(go_button(
-            call,
-            t!("Open artifact").into(),
-            true,
-            sending,
-            bench,
-            Workbench::open_look,
-        )),
-        (CallKind::Look, None, ..) => Some(go_button(
-            call,
-            t!("Seen").into(),
-            true,
-            sending,
-            bench,
-            Workbench::seen_look,
-        )),
-        (CallKind::Do, _, Some(tab), Some(TabTakeoverState::Waiting)) if !not_doing(chosen) => {
-            let (bench_done, id_done, owner_done, tab_done) = (
-                bench.clone(),
-                call.id.clone(),
-                tab.agent_id.clone(),
-                tab.tab_id.clone(),
-            );
-            extra = Some(
-                Button::new(
-                    SharedString::from(format!("call-page-done-quiet-{}", call.id)),
-                    t!("Done"),
-                    Variant::Ghost,
-                )
-                .sized(30., 10., 12.5)
-                .disabled(sending)
-                .on_click(move |_, _, cx| {
-                    bench_done
-                        .update(cx, |bench, cx| {
-                            bench.finish_takeover(Some(&id_done), &owner_done, &tab_done, cx)
-                        })
-                        .ok();
-                }),
-            );
-            let (bench_take, id_take) = (bench.clone(), call.id.clone());
-            Some(
-                Button::new(
-                    SharedString::from(format!("call-page-takeover-{}", call.id)),
-                    t!("Take over tab"),
-                    Variant::Primary,
-                )
-                .icon(Icon::Hand)
-                .disabled(sending)
-                .on_click(move |_, _, cx| {
-                    bench_take
-                        .update(cx, |bench, cx| bench.take_over_call_tab(&id_take, cx))
-                        .ok();
-                }),
-            )
-        }
-        (CallKind::Do, _, Some(tab), Some(TabTakeoverState::Projected)) if !not_doing(chosen) => {
-            let (bench_ret, owner_ret, tab_ret) =
-                (bench.clone(), tab.agent_id.clone(), tab.tab_id.clone());
-            extra = Some(
-                Button::new(
-                    SharedString::from(format!("call-page-return-{}", call.id)),
-                    t!("Return unfinished"),
-                    Variant::Ghost,
-                )
-                .sized(30., 10., 12.5)
-                .disabled(sending)
-                .on_click(move |_, _, cx| {
-                    bench_ret
-                        .update(cx, |bench, cx| {
-                            bench.return_takeover_unfinished(&owner_ret, &tab_ret, cx)
-                        })
-                        .ok();
-                }),
-            );
-            let (bench_done, id_done, owner_done, tab_done) = (
-                bench.clone(),
-                call.id.clone(),
-                tab.agent_id.clone(),
-                tab.tab_id.clone(),
-            );
-            Some(
-                Button::new(
-                    SharedString::from(format!("call-page-done-{}", call.id)),
-                    t!("Done"),
-                    Variant::Primary,
-                )
-                .icon(Icon::Check)
-                .disabled(sending)
-                .on_click(move |_, _, cx| {
-                    bench_done
-                        .update(cx, |bench, cx| {
-                            bench.finish_takeover(Some(&id_done), &owner_done, &tab_done, cx)
-                        })
-                        .ok();
-                }),
-            )
-        }
-        (CallKind::Do, ..) => {
-            let option =
-                (chosen.first()).and_then(|id| call.options.iter().find(|option| &option.id == id));
-            let words: SharedString = match option {
-                Some(option) => option.label.clone().into(),
-                None => t!("Done").into(),
-            };
-            let ready = option.is_some() && (noted || !not_doing(chosen));
-            Some(go_button(
-                call,
-                words,
-                ready,
-                sending,
-                bench,
-                Workbench::reply,
-            ))
-        }
-        _ => (!call.options.is_empty()).then(|| {
-            let (words, ready) = (t!("Go with this").into(), !chosen.is_empty());
-            go_button(call, words, ready, sending, bench, Workbench::reply)
-        }),
-    }
-    .map(|go| go.sized(30., 14., 13.));
-    let next = next.map(|next| {
-        let page = page.clone();
-        Button::new(
-            SharedString::from(format!("call-next-{}", call.id)),
-            t!("Next ask"),
-            Variant::Ghost,
-        )
-        .sized(30., 10., 12.5)
-        .on_click(move |_, _, cx| {
-            let _ = page.update(cx, |page, cx| page.open_detail(&next, cx));
-        })
-    });
-    (go.is_some() || next.is_some()).then(|| {
-        div()
+    let hover = t.surface_hover;
+    let ink = t.text_primary;
+
+    let later = (!call.snoozed()).then(|| {
+        let (page_snz, id_snz) = (page.clone(), call.id.clone());
+        BaseButton::new(SharedString::from(format!("call-deck-later-{}", call.id)))
+            .h(px(34.))
+            .px(px(12.))
             .flex()
             .items_center()
-            .justify_end()
-            .gap(SPACE_1H)
-            .children(next)
-            .children(extra)
-            .children(go)
-    })
+            .gap(px(7.))
+            .rounded(theme::radius_3())
+            .border(theme::border())
+            .border_color(t.border)
+            .bg(t.surface_composer)
+            .text_size(theme::ui_text(13.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.text_secondary)
+            .hover(move |s| s.bg(hover).text_color(ink))
+            .disabled(sending)
+            .on_click(move |_, _, cx| {
+                let _ = page_snz.update(cx, |page, cx| page.snooze_to_next_deck(&id_snz, cx));
+            })
+            .child(t!("Later"))
+            .child(kbd_chip("S", false, t))
+            .into_any_element()
+    });
+
+    let main_btn: Option<AnyElement> = if composer_busy {
+        let (bench_send, id_send) = (bench.clone(), call.id.clone());
+        let label = if is_gated(call) {
+            t!("Ask @{name}", name = call.asker.name)
+        } else if call.kind == CallKind::Do && chosen.is_empty() {
+            t!("Message @{name}", name = call.asker.name)
+        } else if let Some(opt) = chosen
+            .first()
+            .and_then(|id| call.options.iter().find(|o| &o.id == id))
+        {
+            t!("Send with {label}", label = short_option_label(opt))
+        } else {
+            t!("Send reply").to_owned()
+        };
+        Some(
+            accent_deck_button(
+                SharedString::from(format!("call-deck-send-{}", call.id)),
+                label,
+                Some("⏎"),
+                sending,
+                t,
+            )
+            .on_click(move |_, window, cx| {
+                let _ = bench_send.update(cx, |bench, cx| bench.reply(&id_send, window, cx));
+            })
+            .into_any_element(),
+        )
+    } else if call.kind == CallKind::Look {
+        let (bench_look, id_look, has_page) = (bench.clone(), call.id.clone(), call.page.is_some());
+        let label = if has_page {
+            t!("Open artifact").to_owned()
+        } else {
+            t!("Seen").to_owned()
+        };
+        Some(
+            accent_deck_button(
+                SharedString::from(format!("call-deck-look-{}", call.id)),
+                label,
+                Some("⏎"),
+                sending,
+                t,
+            )
+            .on_click(move |_, _, cx| {
+                let _ = bench_look.update(cx, |bench, cx| {
+                    if has_page {
+                        bench.open_look(&id_look, cx);
+                    } else {
+                        bench.seen_look(&id_look, cx);
+                    }
+                });
+            })
+            .into_any_element(),
+        )
+    } else if let (CallKind::Do, Some(tab), true) =
+        (call.kind, call.tab.as_ref(), chosen.is_empty())
+    {
+        match takeover_state {
+            Some(TabTakeoverState::Projected) => {
+                let (bench_done, id_done, owner_done, tab_done) = (
+                    bench.clone(),
+                    call.id.clone(),
+                    tab.agent_id.clone(),
+                    tab.tab_id.clone(),
+                );
+                Some(
+                    accent_deck_button(
+                        SharedString::from(format!("call-deck-done-{}", call.id)),
+                        t!("Done, hand back to @{name}", name = call.asker.name),
+                        Some("⏎"),
+                        sending,
+                        t,
+                    )
+                    .on_click(move |_, _, cx| {
+                        let _ = bench_done.update(cx, |bench, cx| {
+                            bench.finish_takeover(Some(&id_done), &owner_done, &tab_done, cx)
+                        });
+                    })
+                    .into_any_element(),
+                )
+            }
+            _ => {
+                let (bench_take, id_take) = (bench.clone(), call.id.clone());
+                Some(
+                    accent_deck_button(
+                        SharedString::from(format!("call-deck-take-{}", call.id)),
+                        t!("Take over live").to_owned(),
+                        Some("⏎"),
+                        sending,
+                        t,
+                    )
+                    .on_click(move |_, _, cx| {
+                        let _ = bench_take
+                            .update(cx, |bench, cx| bench.take_over_call_tab(&id_take, cx));
+                    })
+                    .into_any_element(),
+                )
+            }
+        }
+    } else if let Some(opt) = active_opt.as_ref() {
+        let short = short_option_label(opt);
+        if option_requires_hold(call, Some(opt)) {
+            let (page_down, page_up, page_out) = (page.clone(), page.clone(), page.clone());
+            let (id_down, id_up, id_out) = (call.id.clone(), call.id.clone(), call.id.clone());
+            let hold_label = t!("Hold to {label}", label = short);
+            let fill_pct = (hold_progress * 100.).clamp(0., 100.);
+            let fill = (hold_progress > 0.).then(|| {
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(gpui_kit::relative(fill_pct / 100.))
+                    .bg(Hsla {
+                        a: 0.28,
+                        ..t.on_accent
+                    })
+            });
+            Some(
+                div()
+                    .id(SharedString::from(format!("call-deck-hold-{}", call.id)))
+                    .relative()
+                    .h(px(34.))
+                    .px(px(14.))
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .rounded(theme::radius_3())
+                    .bg(t.accent)
+                    .text_size(theme::ui_text(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.on_accent)
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        let _ = page_down.update(cx, |page, cx| {
+                            page.start_hold(id_down.clone(), cx);
+                        });
+                    })
+                    .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                        let _ = page_up.update(cx, |page, cx| page.cancel_hold(&id_up, cx));
+                    })
+                    .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                        let _ = page_out.update(cx, |page, cx| page.cancel_hold(&id_out, cx));
+                    })
+                    .children(fill)
+                    .child(ui::icon(Icon::Lock, 12.5).text_color(t.on_accent))
+                    .child(hold_label)
+                    .into_any_element(),
+            )
+        } else {
+            let (bench_go, id_go) = (bench.clone(), call.id.clone());
+            let is_not_doing = opt.id == DO_NOT_DOING;
+            let label = match call.kind {
+                CallKind::Taste => t!("Go with {label}", label = short),
+                CallKind::Do if is_not_doing => t!("Send Not doing").to_owned(),
+                CallKind::Do => t!("Mark as done").to_owned(),
+                _ => short,
+            };
+            Some(
+                accent_deck_button(
+                    SharedString::from(format!("call-deck-go-{}", call.id)),
+                    label,
+                    Some("⏎"),
+                    sending,
+                    t,
+                )
+                .on_click(move |_, window, cx| {
+                    let _ = bench_go.update(cx, |bench, cx| {
+                        if is_not_doing {
+                            bench.reply(&id_go, window, cx);
+                        } else {
+                            bench.commit_deck_pick(&id_go, cx);
+                        }
+                    });
+                })
+                .into_any_element(),
+            )
+        }
+    } else {
+        None
+    };
+
+    div()
+        .flex_none()
+        .pt(px(14.))
+        .pb(px(10.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(SPACE_2)
+        .child(div().flex().items_center().gap(SPACE_1H).children(later))
+        .child(div().flex().items_center().gap(SPACE_1H).children(main_btn))
+}
+
+fn accent_deck_button(
+    id: SharedString,
+    label: String,
+    kbd: Option<&str>,
+    disabled: bool,
+    t: &Tokens,
+) -> BaseButton {
+    let hover = Hsla {
+        l: (t.accent.l + 0.04).min(1.),
+        ..t.accent
+    };
+    BaseButton::new(id)
+        .h(px(34.))
+        .px(px(14.))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .rounded(theme::radius_3())
+        .bg(t.accent)
+        .text_size(theme::ui_text(13.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(t.on_accent)
+        .disabled(disabled)
+        .when(!disabled, |b| b.hover(move |s| s.bg(hover)))
+        .child(label)
+        .children(kbd.map(|k| kbd_chip(k, true, t)))
 }
 
 /// What a call for a secret is answered with, in the composer's place: its masked field, which

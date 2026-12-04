@@ -4660,7 +4660,6 @@ fn pages_desk(
             })
             .when(no_pages, |body| body.child(on_this_desk(bench, agent, cx)))
         })
-        .children(foot)
         .children(address::overlay(bench, agent, cx));
     let dialog_bar = dialog::banner(bench, front_owner, shown_front, cx);
     div()
@@ -4672,6 +4671,7 @@ fn pages_desk(
         .children(ribbon)
         .children(dialog_bar)
         .child(body)
+        .children(foot)
         .into_any_element()
 }
 
