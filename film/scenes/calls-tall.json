@@ -11,7 +11,7 @@
         "input": {
           "kind": "taste",
           "title": "Returns policy",
-          "question": "Which returns policy should the checkout show?\nPick 30 days: it is what most shops near ours show, and the warehouse would see about 9 returns a day, well under its 40.\nAgainst: 11 returns last month came back after a month, nearly all gifts, and 30 days would turn those away.",
+          "question": "Which returns policy should the checkout show?\n\nPick 30 days: it is what most shops near ours show, and the warehouse would see about 9 returns a day, well under its 40.\n\nAgainst: 11 returns last month came back after a month, nearly all gifts, and 30 days would turn those away.",
           "pick": "30 days, what most shops nearby show",
           "link": {
             "label": "Returns report",
