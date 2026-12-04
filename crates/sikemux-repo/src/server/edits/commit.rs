@@ -367,7 +367,11 @@ fn push_turn(
     checked_before_push(core, runtime, from, &turn.agent)?;
     let agents = std::slice::from_ref(&turn.agent);
     match turn.force {
-        true => super::push::force_push(core, from, agents, "origin"),
+        true => {
+            let pushed = super::push::force_push(core, from, agents, "origin")?;
+            core.activity_log().core_used("check.override");
+            Ok(pushed)
+        }
         false => super::push::push(core, from, agents, "origin"),
     }
 }

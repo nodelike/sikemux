@@ -501,6 +501,7 @@ fn activity_events(
             "tokens": day.tokens.iter().map(total).sum::<i64>(),
             "agents": agents(&day.agents),
             "features": features(&day.features),
+            "governance": governance(&day.features),
             "answers": answers(&day.answers, |answers| answers.count),
             "answer_seconds": answers(&day.answers, |answers| answers.ms / 1000),
             "ask_outcomes": ask_outcomes(&day.ask_outcomes),
@@ -565,6 +566,22 @@ fn features(used: &[(String, String, i64)]) -> serde_json::Map<String, Value> {
             via => (format!("{feature}@{via}"), json!(count)),
         })
         .collect()
+}
+
+fn governance(used: &[(String, String, i64)]) -> Value {
+    let core_count = |name: &str| -> i64 {
+        used.iter()
+            .filter(|(feature, via, _)| via == "core" && feature == name)
+            .map(|(_, _, count)| *count)
+            .sum()
+    };
+    json!({
+        "rule_said_again": core_count("rule.saidAgain"),
+        "rule_now_check": core_count("rule.nowCheck"),
+        "check_blocked_pre_land": core_count("check.blocked_pre_land"),
+        "check_override": core_count("check.override"),
+        "brief_dropped_items": core_count("brief.dropped_items"),
+    })
 }
 
 /// Calls answered by kind, named with the client when it was not the app, as [`features`] are.

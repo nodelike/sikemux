@@ -16,6 +16,7 @@ use crate::server::access::Peer;
 use crate::server::board::project_at;
 use crate::server::connection::blocking;
 use crate::server::parts::Parts;
+use crate::server::workspace_state::WorkspaceParts;
 use crate::server::Core;
 
 const MAX_ANCHORED_PATHS: usize = 12;
@@ -459,6 +460,9 @@ fn check_stale_sync(core: &Core, project: &str, id: u64, verify: bool) -> Result
     }
     core.memory().save(&mut state, &key);
     drop(state);
+    if verify {
+        core.activity_log().core_used("check.override");
+    }
     tell_clients(core, stale_moved);
     Ok(())
 }

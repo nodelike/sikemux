@@ -267,10 +267,11 @@ pub(crate) fn after_compaction(core: &Core, agent_id: &str) -> Option<String> {
     let is_chief = crate::server::chief::is_chief(core, agent_id);
     let mut rules = Vec::new();
     let mut notes = Vec::new();
+    let mut dropped_items = 0usize;
     let personal_lines = {
         let state = core.memory().state.locked();
         let personal = collect_personal(&state, None, is_chief);
-        let _ = personal.dropped_non_pinned;
+        dropped_items += personal.dropped_non_pinned;
         notes.extend(personal.agent_notes);
         for held in state.applying(&project) {
             if held.store == Store::Personal {
@@ -290,6 +291,8 @@ pub(crate) fn after_compaction(core: &Core, agent_id: &str) -> Option<String> {
                 if rule.learned.agent.is_some() && !rule.pinned {
                     if notes.len() < MAX_AGENT_NOTES {
                         notes.push(agent_note(rule.id, &rule.text, &rule.learned));
+                    } else {
+                        dropped_items += 1;
                     }
                 } else {
                     rules.push(format_binding_rule(
@@ -330,6 +333,8 @@ pub(crate) fn after_compaction(core: &Core, agent_id: &str) -> Option<String> {
         for rule in agent_rules {
             if notes.len() < MAX_AGENT_NOTES {
                 notes.push(agent_note(rule.id, &rule.text, &rule.learned));
+            } else {
+                dropped_items += 1;
             }
         }
         let goal_rules: Vec<String> = binding_rules
@@ -350,8 +355,13 @@ pub(crate) fn after_compaction(core: &Core, agent_id: &str) -> Option<String> {
         } else {
             (MAX_AFTER_COMPACT_NOTES, MAX_AFTER_COMPACT_NOTES_CHARS)
         };
-        let (notes, _) = cap_lines(notes, max_count, max_chars, more_notes_hint);
+        let (notes, omitted) = cap_lines(notes, max_count, max_chars, more_notes_hint);
+        dropped_items += omitted;
         sections.push(format!("{AGENT_NOTES}\n{}", notes.join("\n")));
+    }
+    if dropped_items > 0 {
+        core.activity_log()
+            .core_used_count("brief.dropped_items", dropped_items as i64);
     }
     (!sections.is_empty()).then(|| {
         format!(
@@ -613,10 +623,12 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
     let (mut rules, mut knowledge, mut testing) = (Vec::new(), Vec::new(), Vec::new());
     let mut priority_notes = Vec::new();
     let mut general_notes = Vec::new();
+    let mut dropped_items = 0usize;
     let include_vault = is_chief || task_mentions_vault(&read);
     let personal_lines = {
         let state = core.memory().state.locked();
         let personal = collect_personal(&state, Some(fresh_since), include_vault);
+        dropped_items += personal.dropped_non_pinned;
         priority_notes.extend(personal.agent_notes);
         testing.extend(personal.testing);
         let included_personal_knowledge = personal.included_knowledge;
@@ -685,6 +697,7 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
                 } else {
                     if !known.pinned {
                         if non_pinned_knowledge >= MAX_KNOWLEDGE {
+                            dropped_items += 1;
                             continue;
                         }
                         non_pinned_knowledge += 1;
@@ -742,7 +755,8 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
         }
     }
     let goal = goal.as_ref().map(|goal| goal.card);
-    let decisions = decided(core, &project, goal, &task);
+    let (decisions, dropped_decisions) = decided(core, &project, goal, &task);
+    dropped_items += dropped_decisions;
     if !decisions.is_empty() {
         sections.push(format!("Decided:\n{}", decisions.join("\n")));
     }
@@ -754,8 +768,13 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
         } else {
             (MAX_WORKER_AGENT_NOTES, MAX_WORKER_AGENT_NOTES_CHARS)
         };
-        let (notes, _) = cap_lines(notes, max_count, max_chars, more_notes_hint);
+        let (notes, omitted) = cap_lines(notes, max_count, max_chars, more_notes_hint);
+        dropped_items += omitted;
         sections.push(format!("{AGENT_NOTES}\n{}", notes.join("\n")));
+    }
+    if dropped_items > 0 {
+        core.activity_log()
+            .core_used_count("brief.dropped_items", dropped_items as i64);
     }
     if let Some(profiles) = crate::server::browser_profiles::brief_line(core, &project) {
         sections.push(profiles);
@@ -765,7 +784,7 @@ fn body(core: &Core, reader: Reader) -> Option<String> {
 
 /// Pinned standing decisions always lead, followed by FTS5/BM25 matches for `task` (or newest
 /// goal/project decisions when `task` is empty or matches nothing).
-fn decided(core: &Core, project: &str, goal: Option<u64>, task: &str) -> Vec<String> {
+fn decided(core: &Core, project: &str, goal: Option<u64>, task: &str) -> (Vec<String>, usize) {
     let standing = super::spec::standing_decisions(core, project);
     let mut picked: Vec<&Decision> = standing.iter().filter(|d| d.pinned).collect();
     let mut seen: HashSet<u64> = picked.iter().map(|d| d.id).collect();
@@ -798,6 +817,7 @@ fn decided(core: &Core, project: &str, goal: Option<u64>, task: &str) -> Vec<Str
     };
     picked.extend(extra);
 
+    let total_picked = picked.len();
     let mut kept = Vec::new();
     let mut non_pinned_kept = 0usize;
     let mut non_pinned_chars = 0usize;
@@ -818,11 +838,12 @@ fn decided(core: &Core, project: &str, goal: Option<u64>, task: &str) -> Vec<Str
         non_pinned_chars += add;
         kept.push(line);
     }
+    let dropped_from_picked = total_picked.saturating_sub(kept.len());
     let left = standing.len().saturating_sub(kept.len());
     if left > 0 {
         kept.push(more_decisions_hint(left));
     }
-    kept
+    (kept, dropped_from_picked)
 }
 
 fn fallback_decisions<'a>(

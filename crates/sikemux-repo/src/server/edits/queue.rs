@@ -846,6 +846,7 @@ async fn check(core: &Arc<Core>, key: &Key, batch: Vec<Waiting>) -> Option<Stack
         .collect();
     if let Some((laid, why)) = failing_land_check(core, key, &stacked, &ranges, &mut checkout).await
     {
+        core.activity_log().core_used("check.blocked_pre_land");
         send_back(core, key, &laid.waiting, &why);
         return None;
     }
@@ -936,6 +937,7 @@ async fn check(core: &Arc<Core>, key: &Key, batch: Vec<Waiting>) -> Option<Stack
             return Some(stacked);
         }
         Ok(ran) => {
+            core.activity_log().core_used("check.blocked_pre_land");
             record_land_receipt(
                 core,
                 &key.0,
@@ -1372,6 +1374,7 @@ async fn check_from(
             .await
             .is_none()
         {
+            core.activity_log().core_used("check.blocked_pre_land");
             return Err(why);
         }
     }
@@ -1380,6 +1383,7 @@ async fn check_from(
         let path = checkout.at(core, repo, head).await?;
         let ran = checks::run_in_queue(core, repo, path, &command, agent).await?;
         if !ran.passed {
+            core.activity_log().core_used("check.blocked_pre_land");
             record_land_receipt(
                 core,
                 repo,
