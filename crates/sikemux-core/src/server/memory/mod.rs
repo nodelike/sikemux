@@ -54,8 +54,8 @@ mod seed;
 pub(crate) mod spec;
 mod waiting;
 
-pub(crate) use anchor::check_stale;
-pub(crate) use brief::{after_compaction, brief, for_chat};
+pub(crate) use anchor::{check_stale, on_land_diff};
+pub(crate) use brief::{after_compaction, brief, for_chat, jit_for_paths, jit_for_text};
 pub(crate) use check::settle;
 pub(crate) use now_check::{set_aside, why as set_aside_why, SetAside};
 pub(crate) use personal_sync::{sync_personal, COLLECTION as PERSONAL_SYNC_COLLECTION};
@@ -169,6 +169,10 @@ struct Held {
     /// Signed hash-chained Kernel Spec ledger covering both rules and decisions.
     #[serde(default, skip_serializing_if = "spec::SpecLedger::is_empty")]
     spec: spec::SpecLedger,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    said_again_log: BTreeMap<u64, Vec<u64>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    graduation_prompted: BTreeSet<u64>,
 }
 
 impl Held {
@@ -199,6 +203,8 @@ impl Held {
             tombstones: BTreeMap::new(),
             decisions: Vec::new(),
             spec: spec::SpecLedger::default(),
+            said_again_log: BTreeMap::new(),
+            graduation_prompted: BTreeSet::new(),
         }
     }
 
@@ -248,6 +254,13 @@ impl Held {
         }
         self.spec.merge_from(from.spec);
         self.spec.refresh_prefix_hash(&self.rules, &self.decisions);
+        for (rule_id, mut times) in from.said_again_log {
+            let entry = self.said_again_log.entry(rule_id).or_default();
+            entry.append(&mut times);
+            entry.sort_unstable();
+            entry.dedup();
+        }
+        self.graduation_prompted.extend(from.graduation_prompted);
     }
 }
 
@@ -278,6 +291,7 @@ struct State {
     /// The projects open here shared with an org whose vault this host cannot open yet, by their
     /// own store's key, with the org's name.
     shut: HashMap<String, String>,
+    jit_delivered: HashMap<String, HashSet<u64>>,
 }
 
 impl State {
@@ -625,6 +639,10 @@ fn woke(core: &Arc<Core>) {
 /// Current global memory revision counter (rules, knowledge, and project decisions).
 pub(crate) fn revision(core: &Core) -> u64 {
     core.memory().revision()
+}
+
+pub(crate) fn agent_closed(core: &Core, agent_id: &str) {
+    core.memory().state.locked().jit_delivered.remove(agent_id);
 }
 
 /// Returns `(current_rev, delta)` for `project` since `since_rev`, emitting only the lines that

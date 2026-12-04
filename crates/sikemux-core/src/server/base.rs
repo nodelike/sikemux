@@ -99,6 +99,7 @@ pub(super) fn workspace_above() -> WorkspaceAbove {
         },
         agent_closed: |core, agent_id| {
             chat::rotation::forget(core, agent_id);
+            memory::agent_closed(core, agent_id);
             finished::moved(core);
             messages::recheck_calm_for_child(core, agent_id);
             core.line().agent_closed(core, agent_id);
@@ -342,6 +343,7 @@ pub(super) fn chat_above() -> ChatAbove {
         memory_for_chat: memory::for_chat,
         memory_revision: memory::revision,
         memory_delta: memory::delta_since,
+        memory_jit: memory::jit_for_text,
         questions_ask_for_dialog: questions::ask_for_dialog,
         turn_state_now: turn_state::now,
         agent_accounts_turn_ended: agent_accounts::turn_ended,
@@ -562,6 +564,7 @@ pub(super) fn repo_above() -> RepoAbove {
             Box::pin(account_calls::answered(core, call, key))
         },
         memory_call_answered: super::memory::waiting_answered,
+        memory_land_diff: memory::on_land_diff,
     }
 }
 

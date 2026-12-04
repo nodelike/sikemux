@@ -6,6 +6,7 @@
 //! leaves a line with Undo in the chief's chat, or the acting agent's where there is no chief, and
 //! a rule that leaves is kept apart, with who and when, until the person brings it back.
 
+use crate::server::repo_state::RepoParts;
 use crate::server::workspace_state::WorkspaceParts;
 use std::path::Path;
 
@@ -14,10 +15,12 @@ use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::chat::RuleChange;
 use sikemux_view::memory::{Learned, MemoryRule, Store};
+use sikemux_view::proof::{ProofKind, RiskTier};
 
 use super::{tell_clients, Core, State};
 use crate::git::Git;
 use crate::server::parts::Parts;
+use crate::server::repo_above::ReceiptInput;
 
 /// A rule of the person's that left the list, kept apart.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -34,6 +37,8 @@ pub(crate) struct SetAside {
 
 const NOW_A_CHECK: &str = "now a check";
 const SAID_AGAIN: &str = "said again";
+const SAID_AGAIN_WINDOW_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+const GRADUATION_THRESHOLD: usize = 2;
 
 /// What `wrong` on a rule of the person's asks of the core, when it is one of the chief's two
 /// labels: the rule said again, or now a check with the commit named after the label.
@@ -65,26 +70,65 @@ fn chief_of(core: &Core, project: &str, by: &Learned, doing: &str) -> Result<Str
 /// rule in each of the chief's turns; the rule is unchanged.
 fn said_again(core: &Core, project: &str, id: u64, by: &Learned) -> Result<(), String> {
     let chief = chief_of(core, project, by, "names a rule said again")?;
-    let first = {
+    let (first, prompt_graduation) = {
         let mut state = core.memory().state.locked();
-        let persons = (state.applying(project))
-            .flat_map(|held| held.rules.iter())
-            .find(|rule| rule.id == id)
-            .is_some_and(|rule| rule.learned.agent.is_none());
-        if !persons {
+        let found = (state.applying(project)).find_map(|held| {
+            held.rules.iter().find(|rule| rule.id == id).map(|rule| {
+                (
+                    held.key.clone(),
+                    rule.learned.agent.is_none(),
+                    rule.text.clone(),
+                )
+            })
+        });
+        let Some((key, true, rule_text)) = found else {
             return Err(format!(
                 "#{id} is an agent's note, not a rule of the person's, so it is not counted"
             ));
-        }
-        let (turn, rules) = state.said_again.entry(chief).or_default();
+        };
+        let (turn, rules) = state.said_again.entry(chief.clone()).or_default();
         if *turn != by.turn {
             *turn = by.turn;
             rules.clear();
         }
-        rules.insert(id)
+        let first = rules.insert(id);
+        let mut prompt = None;
+        if first {
+            let now = epoch_ms();
+            let cutoff = now.saturating_sub(SAID_AGAIN_WINDOW_MS);
+            if let Some(held) = state.held.get_mut(&key) {
+                let times = held.said_again_log.entry(id).or_default();
+                times.retain(|at| *at >= cutoff);
+                times.push(now);
+                let count = times.len();
+                if count >= GRADUATION_THRESHOLD && held.graduation_prompted.insert(id) {
+                    prompt = Some((chief.clone(), rule_text, count));
+                }
+                core.memory().save(&mut state, &key);
+            }
+        }
+        (first, prompt)
     };
     if first {
         core.activity_log().core_used("rule.saidAgain");
+    }
+    if let Some((chief_id, rule_text, count)) = prompt_graduation {
+        if let (Some(core_arc), Ok(runtime)) = (core.arc(), tokio::runtime::Handle::try_current()) {
+            let summary = crate::text::clipped(&crate::text::one_line(&rule_text), 180);
+            let message = format!(
+                "Rule #{id} has been flagged `said again` {count} times in the last 30 days: \"{summary}\".\n\n\
+                 Graduate it to a deterministic check (lint, compiler, landCheck, or runtime guard) and retire it with `memory_update(id: {id}, wrong: \"now a check: <sha>\")`, or retire/delete it if it is no longer needed."
+            );
+            runtime.spawn(async move {
+                let _ = crate::server::messages::work_from_sikemux(
+                    &core_arc,
+                    chief_id,
+                    message,
+                    "because a repeated rule is ready to graduate into a check",
+                )
+                .await;
+            });
+        }
     }
     Ok(())
 }
@@ -167,17 +211,51 @@ fn retire(core: &Core, project: &str, id: u64, rest: &str, by: &Learned) -> Resu
         let at = (held.rules.iter())
             .position(|kept| kept.id == id)
             .ok_or_else(|| format!("#{id} is no longer kept"))?;
-        let rule = held.rules.remove(at);
+        let retired_rule = held.rules.remove(at);
+        let payload = format!("now-a-check:{commit}:{}", retired_rule.text);
+        held.said_again_log.remove(&id);
+        held.graduation_prompted.remove(&id);
         held.set_aside.push(SetAside {
-            rule,
+            rule: retired_rule,
             commit: Some(commit.clone()),
             at: epoch_ms(),
             by: chief.clone(),
         });
+        super::spec::sign_rule(
+            held,
+            id,
+            super::spec::SpecAction::Retired,
+            super::spec::SpecSigner::Agent,
+            &payload,
+        );
         core.memory().save(&mut state, &key);
     }
     tell_clients(core, false);
     core.activity_log().core_used("rule.nowCheck");
+    let tree_hash = git()
+        .trimmed(&["rev-parse", &format!("{commit}^{{tree}}")])
+        .unwrap_or_else(|_| commit.clone());
+    (core.repo_above().board_record_receipt)(
+        core,
+        project,
+        ReceiptInput {
+            kind: ProofKind::LandCheck,
+            tier: RiskTier::Standard,
+            command: format!(
+                "rule #{id} graduated to check ({})",
+                commit.get(..9).unwrap_or(&commit)
+            ),
+            exit_code: 0,
+            tree_hash,
+            commit: Some(commit.clone()),
+            agents: vec![chief.clone()],
+            duration_ms: 0,
+            output_excerpt: Some(crate::text::clipped(
+                &crate::text::one_line(&rule.text),
+                240,
+            )),
+        },
+    );
     let line = line(
         core,
         project,

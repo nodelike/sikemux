@@ -168,4 +168,6 @@ pub struct RepoAbove {
     pub accounts_call_answered: for<'a> fn(&'a Arc<Core>, &'a PersonCall, &'a str) -> Doing<'a, ()>,
     /// The person kept or dropped an entry waiting on an org's list, keyed `key`.
     pub memory_call_answered: fn(&Arc<Core>, &PersonCall, &str),
+    /// Flags narrowly anchored memory entries whose files changed in a landed diff.
+    pub memory_land_diff: fn(&Core, &str, &[String], &str),
 }

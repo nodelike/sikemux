@@ -1231,7 +1231,17 @@ async fn ui_open(core: &Arc<Core>, request: HarnessRequest) -> Result<Value, Str
     }
     let path = text(&request.params, "path")?.map(str::to_owned);
     let line = (request.params.get("line").and_then(Value::as_u64)).map(|line| line as u32);
-    let value = forward(core, request).await?;
+    let mut value = forward(core, request).await?;
+    if kind.as_deref() == Some("file") {
+        if let (Some(agent_id), Some(file_path)) = (agent.as_deref(), path.as_deref()) {
+            let paths = [file_path.to_owned()];
+            if let Some(note) = super::memory::jit_for_paths(core, agent_id, &project, &paths) {
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("jitContext".to_owned(), Value::String(note));
+                }
+            }
+        }
+    }
     if let (Some(agent), Some(kind)) = (&agent, &kind) {
         opened::keep(core, agent, kind, path, line, &project).await;
     }

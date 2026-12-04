@@ -44,6 +44,9 @@ pub(crate) fn extract_anchored_paths(project: &Path, text: &str, about: &[String
 
     for raw in about {
         if let Some(clean) = normalize_repo_path(raw) {
+            if is_too_broad_anchor(project, &clean) {
+                continue;
+            }
             let valid = if dir_exists {
                 project.join(&clean).exists()
             } else {
@@ -63,7 +66,7 @@ pub(crate) fn extract_anchored_paths(project: &Path, text: &str, about: &[String
             let Some(clean) = normalize_repo_path(token) else {
                 continue;
             };
-            if !looks_like_path(&clean) {
+            if !looks_like_path(&clean) || is_too_broad_anchor(project, &clean) {
                 continue;
             }
             if project.join(&clean).exists() && seen.insert(clean.clone()) {
@@ -78,7 +81,47 @@ pub(crate) fn extract_anchored_paths(project: &Path, text: &str, about: &[String
     out
 }
 
-fn normalize_repo_path(raw: &str) -> Option<String> {
+pub(super) fn extract_text_paths(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for token in text.split_whitespace() {
+        let Some(clean) = normalize_repo_path(token) else {
+            continue;
+        };
+        if !looks_like_path(&clean) {
+            continue;
+        }
+        if seen.insert(clean.clone()) {
+            out.push(clean);
+            if out.len() >= MAX_ANCHORED_PATHS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn is_too_broad_anchor(project: &Path, clean: &str) -> bool {
+    let depth = clean.split('/').count();
+    let has_file_ext = has_known_extension(clean);
+    if depth <= 1 {
+        return !has_file_ext || (project.is_dir() && project.join(clean).is_dir());
+    }
+    if depth == 2 {
+        if project.is_dir() {
+            return project.join(clean).is_dir();
+        }
+        return !has_file_ext;
+    }
+    false
+}
+
+fn has_known_extension(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    PATH_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
+}
+
+pub(super) fn normalize_repo_path(raw: &str) -> Option<String> {
     let trimmed = raw
         .trim_matches(|c: char| {
             matches!(
@@ -112,12 +155,99 @@ fn normalize_repo_path(raw: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-fn looks_like_path(s: &str) -> bool {
+pub(super) fn looks_like_path(s: &str) -> bool {
     if s.contains('/') {
         return true;
     }
-    let lower = s.to_ascii_lowercase();
-    PATH_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
+    has_known_extension(s)
+}
+
+fn anchor_matches_changed(anchor: &str, changed: &str) -> bool {
+    changed == anchor
+        || changed
+            .strip_prefix(anchor)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+pub(crate) fn on_land_diff(core: &Core, project: &str, changed_files: &[String], new_sha: &str) {
+    let changed: Vec<String> = changed_files
+        .iter()
+        .filter_map(|file| normalize_repo_path(file))
+        .collect();
+    if changed.is_empty() {
+        return;
+    }
+    let project_dir = Path::new(project);
+    let now = epoch_ms();
+    let mut state = core.memory().state.locked();
+    let key = state.key_of(project);
+    let Some(held) = state.held.get_mut(&key) else {
+        return;
+    };
+    let mut stale_moved = false;
+    let mut mutated = false;
+    for known in &mut held.knowledge {
+        if known.superseded_by.is_some() || known.anchored_paths.is_empty() {
+            continue;
+        }
+        let hits: Vec<String> = known
+            .anchored_paths
+            .iter()
+            .filter(|anchor| {
+                !is_too_broad_anchor(project_dir, anchor)
+                    && changed
+                        .iter()
+                        .any(|file| anchor_matches_changed(anchor, file))
+            })
+            .cloned()
+            .collect();
+        if hits.is_empty() {
+            continue;
+        }
+        let was_stale = known.stale.is_some();
+        known.stale = Some(Stale::CodeChanged {
+            since: now,
+            paths: hits,
+            sha: new_sha.to_owned(),
+        });
+        stale_moved |= !was_stale;
+        mutated = true;
+    }
+    for rule in &mut held.rules {
+        if rule.superseded_by.is_some()
+            || rule.learned.agent.is_none()
+            || rule.anchored_paths.is_empty()
+        {
+            continue;
+        }
+        let hits: Vec<String> = rule
+            .anchored_paths
+            .iter()
+            .filter(|anchor| {
+                !is_too_broad_anchor(project_dir, anchor)
+                    && changed
+                        .iter()
+                        .any(|file| anchor_matches_changed(anchor, file))
+            })
+            .cloned()
+            .collect();
+        if hits.is_empty() {
+            continue;
+        }
+        let was_stale = rule.stale.is_some();
+        rule.stale = Some(Stale::CodeChanged {
+            since: now,
+            paths: hits,
+            sha: new_sha.to_owned(),
+        });
+        stale_moved |= !was_stale;
+        mutated = true;
+    }
+    if mutated {
+        core.memory().save(&mut state, &key);
+        drop(state);
+        tell_clients(core, stale_moved);
+    }
 }
 
 pub(crate) fn head_sha(project: &Path) -> Option<String> {

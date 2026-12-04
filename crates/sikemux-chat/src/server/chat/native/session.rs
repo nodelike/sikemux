@@ -1073,9 +1073,9 @@ impl<B: Backend> Running<'_, B> {
                         .context
                         .extend(cap::after_compaction_context(&core, &self.chat));
                 }
+                let project = core.workspaces().project_of(&self.chat.launch.cwd);
                 let seen = self.chat.seen_mem_rev();
                 if seen > 0 {
-                    let project = core.workspaces().project_of(&self.chat.launch.cwd);
                     let (now_rev, delta) = (core.chat_above().memory_delta)(&core, &project, seen);
                     if let Some(delta_text) = delta {
                         replay
@@ -1089,6 +1089,20 @@ impl<B: Backend> Running<'_, B> {
                     } else if now_rev > seen {
                         self.chat.set_seen_mem_rev(now_rev);
                     }
+                }
+                if let Some(jit) = (core.chat_above().memory_jit)(
+                    &core,
+                    self.chat.agent_id(),
+                    &project,
+                    &replay.text,
+                ) {
+                    replay
+                        .context
+                        .push(crate::sessions::for_agent::sikemux_context(
+                            "memory-jit",
+                            "Path-scoped context",
+                            &jit,
+                        ));
                 }
                 replay
                     .context

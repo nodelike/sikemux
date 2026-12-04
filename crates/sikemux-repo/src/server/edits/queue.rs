@@ -1293,6 +1293,19 @@ fn landed(
         onto = laid.tip.clone();
         landed.push((waiting.clone(), laid.commits.clone(), stays));
     }
+    if let Ok(raw_diff) = git(
+        repo,
+        &["diff", "-z", "--name-only", &stacked.tip, &final_tip],
+    ) {
+        let changed: Vec<String> = raw_diff
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if !changed.is_empty() {
+            (core.repo_above().memory_land_diff)(core, &project, &changed, &final_tip);
+        }
+    }
     (landed, rebased)
 }
 
