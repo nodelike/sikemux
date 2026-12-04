@@ -603,12 +603,28 @@ function flattened(type, where) {
   fail(`${where} flattens what is not a struct`);
 }
 
+function unwrapBox(text, where) {
+  let current = text.trim();
+  for (;;) {
+    const generic = /^([\w:]+)\s*<(.*)>$/s.exec(current);
+    if (!generic || generic[1].split("::").at(-1) !== "Box") return current;
+    const args = splitTop(generic[2]);
+    if (args.length !== 1)
+      fail(`${where} holds ${text}, which needs one type argument`);
+    current = args[0].trim();
+  }
+}
+
 /** The fields of the struct a tagged enum's variant holds, which serde puts beside the tag. */
 function heldFields(text, file, where) {
-  const path = text.trim().split("::");
+  const path = unwrapBox(text, where).split("::");
   const held = lookup(file, path.at(-1), path.slice(0, -1));
   if (!held)
     fail(`${where} holds ${text}, which is not declared in any source`);
+  if (held.kind === "type") {
+    const alias = /^=\s*(.*);$/s.exec(held.body);
+    return heldFields(alias[1], held.file, where);
+  }
   const inner = parse(held);
   if (inner.kind !== "struct") fail(`${where} holds what is not a struct`);
   return inner.fields;

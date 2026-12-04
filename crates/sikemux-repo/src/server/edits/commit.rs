@@ -267,7 +267,17 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
             }
             false => None,
         };
-        let pushed = match push && !land {
+        let push_already_landed = push
+            && land
+            && own.as_ref().is_some_and(|tree| {
+                matches!(&queued, Some(Landing::Here(queued)) if queued.is_empty())
+                    && tree
+                        .base
+                        .as_deref()
+                        .is_some_and(|base| super::queue::ahead_of_origin(&tree.repo, base))
+            });
+        let should_push = (push && !land) || push_already_landed;
+        let pushed = match should_push {
             true => {
                 let from = match own {
                     Some(tree)
@@ -291,7 +301,7 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
             }
             false => None,
         };
-        let still_pushing = (push && !land && not_pushed.is_none() && pushed.is_none()).then(|| {
+        let still_pushing = (should_push && not_pushed.is_none() && pushed.is_none()).then(|| {
             "The push is still running, often the repository's pre-push hook, or goes after another agent's from the same checkout, and has no time limit. End your turn or go on with other work: Sikemux wakes you with how it went and the end of the hook's output once it ends.".to_owned()
         });
         Ok(CallResult::Git(Box::new(Done {

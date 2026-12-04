@@ -122,6 +122,10 @@ impl Queued {
     pub fn note(&self) -> &str {
         &self.note
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.commits.is_empty()
+    }
 }
 
 /// What a new land of an agent did to the one it had in line already.
@@ -213,6 +217,9 @@ fn put_in_line(
             Some(at)
                 if (line.waiting.get(at)).is_some_and(|earlier| earlier.head == waiting.head) =>
             {
+                if let Some(earlier) = line.waiting.get_mut(at) {
+                    earlier.push |= waiting.push;
+                }
                 (at, None)
             }
             Some(at) => {
@@ -279,6 +286,24 @@ fn local_only(repo: &Path, branch: &str) -> String {
 fn on_remote(repo: &Path, branch: &str) -> bool {
     let remote = format!("refs/remotes/origin/{branch}");
     git(repo, &["rev-parse", "--verify", "-q", &remote]).is_ok()
+}
+
+pub fn ahead_of_origin(repo: &Path, branch: &str) -> bool {
+    let current = git(repo, &["symbolic-ref", "--short", "-q", "HEAD"])
+        .ok()
+        .map(line);
+    if current.as_deref() != Some(branch) {
+        return false;
+    }
+    let local = format!("refs/heads/{branch}");
+    let remote = format!("refs/remotes/origin/{branch}");
+    git(
+        repo,
+        &["rev-list", "--count", &format!("{remote}..{local}")],
+    )
+    .ok()
+    .and_then(|count| count.trim().parse::<usize>().ok())
+    .is_some_and(|count| count > 0)
 }
 
 /// Where the agent's commits wait to land.
