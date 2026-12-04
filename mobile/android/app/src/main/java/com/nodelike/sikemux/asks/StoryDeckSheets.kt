@@ -50,6 +50,8 @@ internal fun StoryWhySheet(
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
     val pages = remember(call.page, call.morePages) { CallWords.pages(call) }
+    val parsed = remember(call) { StoryDeckRules.parseQuestion(call) }
+    val pickOption = remember(call) { StoryDeckRules.pickOption(call) }
 
     SikemuxSheet(onDismissRequest = onDismiss) {
         Column(
@@ -60,41 +62,32 @@ internal fun StoryWhySheet(
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = SikemuxSpace.s2, vertical = SikemuxSpace.s1),
         ) {
-            Text(text = "Why it came up", style = typography.ui(17f, FontWeight.SemiBold), color = palette.ink)
-            val lines =
-                buildList {
-                    call.context?.takeIf { it.isNotBlank() }?.let(::add)
-                    call.brief?.let { brief ->
-                        listOf(brief.tried, brief.shows, brief.cannotUndo).filter { it.isNotBlank() }.forEach(::add)
-                    }
-                    call.evidence.orEmpty().forEach { if (it.what.isNotBlank()) add(it.what) }
-                }
-            SelectionContainer {
-                Column(verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s2)) {
-                    lines.forEach { line ->
-                        CallMarkdownText(
-                            raw = line,
-                            strong = palette.ink,
-                            style = typography.ui(14f),
-                            color = palette.secondary,
-                            crew = crew,
-                            onOpenUrl = onOpenLink,
-                            onOpenAgent = onOpenAgent,
-                        )
-                    }
-                }
+            Text(
+                text = pickOption?.label ?: CallWords.title(call),
+                style = typography.ui(17f, FontWeight.SemiBold),
+                color = palette.ink,
+            )
+            val questionParagraphs = collectQuestionParagraphs(parsed, pickOption?.label)
+            if (questionParagraphs.isNotEmpty()) {
+                StoryWhyMarkdownList(questionParagraphs, crew, onOpenLink, onOpenAgent)
             }
-            call.against?.takeIf { it.isNotBlank() }?.let { against ->
-                SectionLabel(text = CallWords.AGAINST_IT)
-                CallMarkdownText(
-                    raw = against,
-                    strong = palette.ink,
-                    style = typography.ui(14f),
-                    color = palette.secondary,
-                    crew = crew,
-                    onOpenUrl = onOpenLink,
-                    onOpenAgent = onOpenAgent,
+            val whyLines = collectWhyLines(call, parsed)
+            if (whyLines.isNotEmpty()) {
+                Text(
+                    text = if (call.pick != null || parsed.inlinePick != null) "WHY THIS PICK" else "WHY IT CAME UP",
+                    style = typography.ui(11.5f, FontWeight.SemiBold),
+                    color = palette.live,
                 )
+                StoryWhyMarkdownList(whyLines, crew, onOpenLink, onOpenAgent)
+            }
+            val againstLines = collectAgainstLines(call, parsed)
+            if (againstLines.isNotEmpty()) {
+                SectionLabel(text = "Against it")
+                StoryWhyMarkdownList(againstLines, crew, onOpenLink, onOpenAgent)
+            }
+            if (call.options.size > 1) {
+                SectionLabel(text = "Options")
+                StoryWhyOptionsList(call, crew, onOpenLink, onOpenAgent)
             }
             call.action?.takeIf { it.isNotBlank() }?.let { action ->
                 SectionLabel(text = CallWords.WHAT_RUNS)
@@ -122,6 +115,90 @@ internal fun StoryWhySheet(
                     },
                 )
             }
+        }
+    }
+}
+
+private fun collectQuestionParagraphs(
+    parsed: StoryDeckQuestion,
+    pickLabel: String?,
+): List<String> =
+    buildList {
+        parsed.heading?.takeIf { it.isNotBlank() && it != pickLabel }?.let(::add)
+        parsed.body?.takeIf { it.isNotBlank() }?.let(::add)
+        addAll(parsed.extraLines.filter { it.isNotBlank() })
+    }
+
+private fun collectWhyLines(
+    call: PersonCall,
+    parsed: StoryDeckQuestion,
+): List<String> =
+    buildList {
+        parsed.inlinePick?.takeIf { it.isNotBlank() }?.let(::add)
+        call.context?.takeIf { it.isNotBlank() }?.let(::add)
+        call.brief?.let { brief ->
+            listOf(brief.tried, brief.shows, brief.cannotUndo).filter { it.isNotBlank() }.forEach(::add)
+        }
+        call.evidence.orEmpty().forEach { if (it.what.isNotBlank()) add(it.what) }
+    }.distinct()
+
+private fun collectAgainstLines(
+    call: PersonCall,
+    parsed: StoryDeckQuestion,
+): List<String> =
+    listOfNotNull(
+        parsed.inlineAgainst?.takeIf { it.isNotBlank() },
+        call.against?.takeIf { it.isNotBlank() },
+    ).distinct()
+
+@Composable
+private fun StoryWhyMarkdownList(
+    lines: List<String>,
+    crew: AskCrew,
+    onOpenLink: (String) -> Unit,
+    onOpenAgent: (String) -> Unit,
+) {
+    val palette = SikemuxTheme.palette
+    val typography = SikemuxTheme.typography
+    SelectionContainer {
+        Column(verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h)) {
+            lines.forEach { line ->
+                CallMarkdownText(
+                    raw = line,
+                    strong = palette.ink,
+                    style = typography.ui(14f),
+                    color = palette.secondary,
+                    crew = crew,
+                    onOpenUrl = onOpenLink,
+                    onOpenAgent = onOpenAgent,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StoryWhyOptionsList(
+    call: PersonCall,
+    crew: AskCrew,
+    onOpenLink: (String) -> Unit,
+    onOpenAgent: (String) -> Unit,
+) {
+    val palette = SikemuxTheme.palette
+    val typography = SikemuxTheme.typography
+    Column(verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h)) {
+        call.options.forEach { option ->
+            val detail = option.detail?.takeIf { it.isNotBlank() }
+            val line = if (detail != null) "**${option.label}**: $detail" else "**${option.label}**"
+            CallMarkdownText(
+                raw = line,
+                strong = palette.ink,
+                style = typography.ui(13.5f),
+                color = palette.secondary,
+                crew = crew,
+                onOpenUrl = onOpenLink,
+                onOpenAgent = onOpenAgent,
+            )
         }
     }
 }

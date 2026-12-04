@@ -5,22 +5,37 @@ struct StoryDeckProgressBar: View {
     let total: Int
     let currentIndex: Int
     let hasPlaybook: Bool
+    var onBack: (() -> Void)? = nil
     let onOpenPlaybook: () -> Void
 
     var body: some View {
         let bars = max(1, min(10, total))
         HStack(spacing: 8) {
+            if let onBack {
+                Button {
+                    Haptics.tap()
+                    onBack()
+                } label: {
+                    IconView(icon: Icons.chevron, size: 18)
+                        .rotationEffect(.degrees(180))
+                        .foregroundStyle(palette.secondary)
+                        .frame(width: 38, height: 38)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PressFade())
+                .accessibilityLabel("Back")
+            }
             HStack(spacing: 4) {
                 ForEach(0..<bars, id: \.self) { idx in
                     let fill: Color =
                         if idx < currentIndex {
-                            palette.accent.opacity(0.55)
+                            palette.tertiary
                         } else if idx == currentIndex {
                             palette.accent
                         } else {
-                            palette.border
+                            palette.borderStrong
                         }
-                    Capsule().fill(fill).frame(height: 3)
+                    Capsule().fill(fill).frame(height: 2.5)
                 }
             }
             Text("\(min(currentIndex + 1, total)) of \(total)")
@@ -32,20 +47,68 @@ struct StoryDeckProgressBar: View {
                     Haptics.tap()
                     onOpenPlaybook()
                 } label: {
-                    IconView(icon: Icons.settings, size: 15)
+                    IconView(icon: Icons.settings, size: 16)
                         .foregroundStyle(palette.secondary)
-                        .frame(width: 30, height: 30)
+                        .frame(width: 34, height: 34)
                         .contentShape(Circle())
                 }
                 .buttonStyle(PressFade())
                 .accessibilityLabel("Attention and Playbook")
             }
         }
+        .frame(maxWidth: .infinity, minHeight: 42)
+    }
+}
+
+struct StoryDeckEmptyTopBar: View {
+    @Environment(\.palette) private var palette
+    let hasPlaybook: Bool
+    var onBack: (() -> Void)? = nil
+    let onOpenPlaybook: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if let onBack {
+                Button {
+                    Haptics.tap()
+                    onBack()
+                } label: {
+                    IconView(icon: Icons.chevron, size: 18)
+                        .rotationEffect(.degrees(180))
+                        .foregroundStyle(palette.secondary)
+                        .frame(width: 38, height: 38)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PressFade())
+                .accessibilityLabel("Back")
+            }
+            Text(CallWords.calls)
+                .font(Theme.ui(16, .semibold))
+                .tracking(-0.25)
+                .foregroundStyle(palette.ink)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+            if hasPlaybook {
+                Button {
+                    Haptics.tap()
+                    onOpenPlaybook()
+                } label: {
+                    IconView(icon: Icons.settings, size: 16)
+                        .foregroundStyle(palette.secondary)
+                        .frame(width: 34, height: 34)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(PressFade())
+                .accessibilityLabel("Attention and Playbook")
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 42)
     }
 }
 
 struct StoryDeckMetaRow: View {
     @Environment(\.palette) private var palette
+    @Environment(\.crew) private var crew
     let core: String
     let call: PersonCall
     let canSnooze: Bool
@@ -53,32 +116,54 @@ struct StoryDeckMetaRow: View {
     let onSnooze: () -> Void
 
     var body: some View {
-        let highStakes = StoryDeckRules.isHighStakes(call)
         let kindLabel = StoryDeckRules.kindLabel(call)
+        let asker =
+            crew?.agent(call.asker.agentId)
+            ?? Crew.Named(
+                id: call.asker.agentId,
+                written: call.asker.name.hasPrefix("@") ? call.asker.name : "@\(call.asker.name)",
+                chief: call.asker.chief == true,
+                provider: call.asker.cli,
+                face: nil,
+                project: nil
+            )
         HStack(spacing: 6) {
-            CallWho(core: core, call: call)
-                .fixedSize(horizontal: true, vertical: false)
-            Text(kindLabel)
-                .font(Theme.ui(11.5, .medium))
-                .foregroundStyle(highStakes ? palette.warn : palette.secondary)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(highStakes ? palette.warn.opacity(0.14) : palette.raised)
-                )
-            Spacer(minLength: 4)
+            HStack(spacing: 6) {
+                AgentPill(agent: asker, size: 13)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Text(Format.age(Format.date(millis: call.raisedAt)))
+                    .font(Theme.ui(12.5))
+                    .monospacedDigit()
+                    .foregroundStyle(palette.warn)
+                    .fixedSize()
+                Text(kindLabel)
+                    .font(Theme.ui(11, .medium))
+                    .foregroundStyle(palette.warn)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(palette.warn.opacity(0.12))
+                    )
+            }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+
             Button(action: onOpenChat) {
                 Text(CallWords.openChat)
                     .font(Theme.ui(12.5, .medium))
                     .foregroundStyle(palette.secondary)
                     .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 9)
+                    .fixedSize()
+                    .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.raised))
+                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(palette.composer))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(palette.border, lineWidth: 1)
+                    )
             }
             .buttonStyle(PressFade())
             if canSnooze {
@@ -95,6 +180,7 @@ struct StoryDeckMetaRow: View {
                 .accessibilityLabel("Snooze ask")
             }
         }
+        .frame(maxWidth: .infinity)
     }
 }
 
@@ -111,15 +197,17 @@ struct StoryPrimaryActionButton: View {
     @State private var completedHold = false
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         if !holdRequired {
             Button(action: onCommit) {
                 Text(label)
-                    .font(Theme.ui(15, .semibold))
+                    .font(Theme.ui(15.5, .semibold))
                     .foregroundStyle(palette.ground)
                     .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.horizontal, 14)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 46)
+                    .frame(height: 48)
                     .background(shape.fill(palette.accent))
             }
             .buttonStyle(PressFade())
@@ -133,9 +221,10 @@ struct StoryPrimaryActionButton: View {
                         .fill(palette.warn)
                         .frame(width: geo.size.width * fillProgress)
                     Text(label)
-                        .font(Theme.ui(15, .semibold))
+                        .font(Theme.ui(15.5, .semibold))
                         .foregroundStyle(fillProgress > 0.55 ? palette.ground : palette.ink)
                         .lineLimit(1)
+                        .truncationMode(.tail)
                         .padding(.horizontal, 14)
                         .frame(maxWidth: .infinity)
                 }
@@ -199,24 +288,84 @@ struct StoryWhySheet: View {
     var body: some View {
         let pages = CallWords.pages(call)
         let callCrew = crew?.writtenBy(CallWords.desk(call))
+        let parsed = StoryDeckRules.parseQuestion(call)
+        let pickOption = StoryDeckRules.pickOption(call)
+        let questionLines: [String] = {
+            var list: [String] = []
+            if let heading = parsed.heading, !heading.isEmpty, heading != pickOption?.label {
+                list.append(heading)
+            }
+            if let body = parsed.body, !body.isEmpty { list.append(body) }
+            list.append(contentsOf: parsed.extraLines.filter { !$0.isEmpty })
+            return list
+        }()
+        let whyLines: [String] = {
+            var list: [String] = []
+            if let inlinePick = parsed.inlinePick, !inlinePick.isEmpty { list.append(inlinePick) }
+            if let context = call.context, !context.isEmpty { list.append(context) }
+            if let brief = call.brief {
+                list.append(contentsOf: [brief.tried, brief.shows, brief.cannotUndo].filter { !$0.isEmpty })
+            }
+            list.append(contentsOf: (call.evidence ?? []).map(\.what).filter { !$0.isEmpty })
+            return Array(NSOrderedSet(array: list).compactMap { $0 as? String })
+        }()
+        let againstLines: [String] = {
+            var list: [String] = []
+            if let inlineAgainst = parsed.inlineAgainst, !inlineAgainst.isEmpty { list.append(inlineAgainst) }
+            if let against = call.against, !against.isEmpty, !list.contains(against) { list.append(against) }
+            return list
+        }()
+
         VStack(alignment: .leading, spacing: 12) {
-            Text("Why it came up")
+            Text(pickOption?.label ?? CallWords.title(call))
                 .font(Theme.ui(17, .semibold))
                 .foregroundStyle(palette.ink)
-            if let context = call.context, !context.isEmpty {
-                CallMarksText(line: context, strong: palette.ink, size: 14, color: palette.secondary, crew: callCrew)
+            if let about = call.about {
+                let handle = about.name.hasPrefix("@") ? about.name : "@\(about.name)"
+                Text("About \(handle)")
+                    .font(Theme.meta)
+                    .foregroundStyle(palette.tertiary)
             }
-            if let brief = call.brief {
-                ForEach([brief.tried, brief.shows, brief.cannotUndo].filter { !$0.isEmpty }, id: \.self) { line in
-                    CallMarksText(line: line, strong: palette.ink, size: 14, color: palette.secondary, crew: callCrew)
+            if !questionLines.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(questionLines.enumerated()), id: \.offset) { _, line in
+                        CallMarksText(
+                            line: line, strong: palette.ink, size: 14, color: palette.secondary, crew: callCrew
+                        )
+                    }
                 }
             }
-            ForEach(Array((call.evidence ?? []).filter { !$0.what.isEmpty }.enumerated()), id: \.offset) { _, item in
-                CallMarksText(line: item.what, strong: palette.ink, size: 14, color: palette.secondary, crew: callCrew)
+            if !whyLines.isEmpty {
+                Text((call.pick != nil || parsed.inlinePick != nil) ? "WHY THIS PICK" : "WHY IT CAME UP")
+                    .font(Theme.ui(11.5, .semibold))
+                    .foregroundStyle(palette.live)
+                ForEach(Array(whyLines.enumerated()), id: \.offset) { _, line in
+                    CallMarksText(
+                        line: line, strong: palette.ink, size: 14, color: palette.secondary, crew: callCrew
+                    )
+                }
             }
-            if let against = call.against, !against.isEmpty {
-                SectionLabel(CallWords.againstIt).padding(.horizontal, -8)
-                CallMarksText(line: against, strong: palette.ink, size: 14, color: palette.secondary, crew: callCrew)
+            if !againstLines.isEmpty {
+                SectionLabel("Against it").padding(.horizontal, -8)
+                ForEach(Array(againstLines.enumerated()), id: \.offset) { _, against in
+                    CallMarksText(
+                        line: against, strong: palette.ink, size: 14, color: palette.secondary, crew: callCrew
+                    )
+                }
+            }
+            if call.options.count > 1 {
+                SectionLabel("Options").padding(.horizontal, -8)
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(call.options, id: \.id) { option in
+                        let detail = option.detail?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let line =
+                            (detail?.isEmpty == false)
+                            ? "**\(option.label)**: \(detail!)" : "**\(option.label)**"
+                        CallMarksText(
+                            line: line, strong: palette.ink, size: 13.5, color: palette.secondary, crew: callCrew
+                        )
+                    }
+                }
             }
             if let action = call.action, !action.isEmpty {
                 SectionLabel(CallWords.whatRuns).padding(.horizontal, -8)

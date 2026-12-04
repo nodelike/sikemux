@@ -36,6 +36,7 @@ fun CallsTab(
     projectPaths: Set<String>? = null,
     hostFiles: HostFiles? = null,
     onOpenPlaybook: ((core: String) -> Unit)? = null,
+    onBack: (() -> Unit)? = null,
     onSecureChange: (Boolean) -> Unit = {},
 ) {
     val pending by store.asks.collectAsStateWithLifecycle()
@@ -69,6 +70,7 @@ fun CallsTab(
         onOpenArtifact = onOpenArtifact,
         onOpenCall = onOpen,
         onOpenPlaybook = onOpenPlaybook,
+        onBack = onBack,
         onSecureChange = onSecureChange,
         modifier = modifier,
     )

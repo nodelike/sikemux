@@ -8,6 +8,7 @@ struct StoryDeckComposerBar: View {
     let canAnswer: Bool
     var problem: String?
     let report: (String?) -> Void
+    var onExpandedChange: (Bool) -> Void = { _ in }
 
     @State private var composerDraft = ComposerDraft.ephemeral()
     @StateObject private var focus = ComposerFocus()
@@ -43,6 +44,10 @@ struct StoryDeckComposerBar: View {
             let hasFiles = !composerDraft.attachments.isEmpty
             let hasWordsOrPick = Self.canSubmit(mode: mode, explicitChoice: draft.explicitChosen, hasText: hasText)
             let canSend = canAnswer && !draft.sending && hasWordsOrPick
+            let compactChip: AnyView? =
+                (mode == .withPick || mode == .doOptionBound)
+                ? AnyView(boundPickChip(compact: true))
+                : nil
             DraftReplyComposer(
                 draft: composerDraft,
                 focus: focus,
@@ -57,6 +62,9 @@ struct StoryDeckComposerBar: View {
                 floating: true,
                 core: core,
                 footerNote: StoryDeckRules.composerFooterNote(mode, hasText: hasText, hasFiles: hasFiles),
+                compactWhenIdle: true,
+                compactChip: compactChip,
+                onExpandedChange: onExpandedChange,
                 topStrip: { bindingStrip }
             )
             .onChange(of: composerDraft.text) { _, next in
@@ -75,30 +83,8 @@ struct StoryDeckComposerBar: View {
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         switch mode {
         case .withPick, .doOptionBound:
-            let label = draft.explicitChosen
-                .compactMap { id in call.options.first { $0.id == id }.map(StoryDeckRules.shortLabel) }
-                .joined(separator: ", ")
             HStack {
-                HStack(spacing: 6) {
-                    Text("With pick: \(label.isEmpty ? "Selected" : label)")
-                        .font(Theme.ui(12, .semibold))
-                        .foregroundStyle(palette.accent)
-                        .lineLimit(1)
-                    Button {
-                        Haptics.select()
-                        draft.clearExplicit()
-                    } label: {
-                        IconView(icon: Icons.close, size: 11)
-                            .foregroundStyle(palette.accent)
-                            .frame(width: 16, height: 16)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Drop pick")
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(shape.fill(palette.accentSoft))
-                .overlay(shape.strokeBorder(palette.accent.opacity(0.55), lineWidth: 1))
+                boundPickChip(compact: false)
                 Spacer(minLength: 4)
             }
             .padding(.horizontal, 4)
@@ -135,6 +121,35 @@ struct StoryDeckComposerBar: View {
         case .plainNoteOnly, .secretAnswer:
             EmptyView()
         }
+    }
+
+    private func boundPickChip(compact: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let label = draft.explicitChosen
+            .compactMap { id in call.options.first { $0.id == id }.map(StoryDeckRules.shortLabel) }
+            .joined(separator: ", ")
+        let shown = label.isEmpty ? "Selected" : label
+        return HStack(spacing: 4) {
+            Text(compact ? shown : "With pick: \(shown)")
+                .font(Theme.ui(12, .semibold))
+                .foregroundStyle(palette.accent)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Button {
+                Haptics.select()
+                draft.clearExplicit()
+            } label: {
+                IconView(icon: Icons.close, size: 11)
+                    .foregroundStyle(palette.accent)
+                    .frame(width: 16, height: 16)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Drop pick")
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(shape.fill(palette.accentSoft))
+        .overlay(shape.strokeBorder(palette.accent.opacity(0.55), lineWidth: 1))
     }
 
     private func bindingInfoChip(_ text: String, tint: Color) -> some View {

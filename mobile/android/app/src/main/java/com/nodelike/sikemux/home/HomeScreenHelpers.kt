@@ -15,6 +15,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.ActiveHostSelection
 import com.nodelike.sikemux.core.HostJoinState
 import com.nodelike.sikemux.core.HostJoins
@@ -171,8 +172,10 @@ internal fun HomeMainSurface(
 ) {
     val activeBackdrop = activeEntry?.device?.backdrop
     val activeBackdropLook = remember(activeBackdrop?.look) { resolveBackdropLook(activeBackdrop?.look) }
-    val showCorner = !isSearching && selectedUnpaired == null && (pendingAsksCount > 0 || onNewChat != null)
-    val clearance = if (showCorner) cornerClearance else SikemuxSpace.s4
+    val showCorner = shouldShowHomeCorner(activeTab, isSearching, selectedUnpaired, pendingAsksCount, onNewChat != null)
+    val idleClearance = if (activeTab == HomeTab.Asks) 0.dp else SikemuxSpace.s4
+    val clearance = if (showCorner) cornerClearance else idleClearance
+    val showHomeChrome = shouldShowHomeChrome(activeTab, isSearching, selectedUnpaired)
 
     Box(modifier = Modifier.fillMaxSize().background(SikemuxTheme.palette.ground)) {
         if (shouldRenderBackdrop(activeEntry, activeBackdrop)) {
@@ -180,47 +183,47 @@ internal fun HomeMainSurface(
         }
 
         Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
-            HomeTopBar(
-                activeTab = activeTab,
-                singleHost = singleHost,
-                activeEntry = activeEntry,
-                searching = isSearching,
-                onOpenSidebar = onOpenSidebar,
-                onSearch = onStartSearch,
-                limitsStore = limitsStore,
-                onOpenLimits = onOpenLimits,
-            )
-
-            if (!singleHost) {
-                HostSwitcher(
-                    hosts = hostEntries,
-                    unpaired = unpaired,
-                    joinStates = joinStates,
-                    selectedCore = selectedCore,
-                    onSelect = onSelectHost,
-                    onOpenHosts = onOpenHosts,
-                    onManageHost = onManageHost,
-                )
-            }
-
-            if (selectedProject != null && selectedUnpaired == null && !isSearching) {
-                ActiveProjectScopeBar(
-                    project = selectedProject,
+            if (showHomeChrome) {
+                HomeTopBar(
+                    activeTab = activeTab,
+                    singleHost = singleHost,
+                    activeEntry = activeEntry,
+                    searching = isSearching,
                     onOpenSidebar = onOpenSidebar,
-                    onClear = { onSelectProject(null) },
+                    onSearch = onStartSearch,
+                    limitsStore = limitsStore,
+                    onOpenLimits = onOpenLimits,
+                )
+
+                if (!singleHost) {
+                    HostSwitcher(
+                        hosts = hostEntries,
+                        unpaired = unpaired,
+                        joinStates = joinStates,
+                        selectedCore = selectedCore,
+                        onSelect = onSelectHost,
+                        onOpenHosts = onOpenHosts,
+                        onManageHost = onManageHost,
+                    )
+                }
+
+                if (selectedProject != null && selectedUnpaired == null && !isSearching) {
+                    ActiveProjectScopeBar(
+                        project = selectedProject,
+                        onOpenSidebar = onOpenSidebar,
+                        onClear = { onSelectProject(null) },
+                    )
+                }
+
+                UpdatePill(
+                    state = updateState,
+                    onAction = callbacks.onUpdateAction,
+                    dismissedVersionCode = dismissedUpdateVersionCode,
+                    onDismiss = callbacks.onUpdateDismiss,
+                    modifier =
+                        Modifier.fillMaxWidth().padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s1),
                 )
             }
-
-            UpdatePill(
-                state = updateState,
-                onAction = callbacks.onUpdateAction,
-                dismissedVersionCode = dismissedUpdateVersionCode,
-                onDismiss = callbacks.onUpdateDismiss,
-                modifier =
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s1),
-            )
 
             CompositionLocalProvider(LocalBottomBarClearance provides clearance) {
                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {

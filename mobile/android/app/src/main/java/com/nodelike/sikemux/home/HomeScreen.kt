@@ -110,6 +110,26 @@ fun HomeScreen(
     )
 }
 
+private fun homeSidebarGestureEnabled(
+    searching: Boolean,
+    sheetsClosed: Boolean,
+    tab: HomeTab,
+): Boolean = !searching && sheetsClosed && tab != HomeTab.Asks
+
+internal fun shouldShowHomeChrome(
+    tab: HomeTab,
+    searching: Boolean,
+    unpaired: AccountHostInfo?,
+): Boolean = tab != HomeTab.Asks || searching || unpaired != null
+
+internal fun shouldShowHomeCorner(
+    tab: HomeTab,
+    searching: Boolean,
+    unpaired: AccountHostInfo?,
+    pendingAsks: Int,
+    hasNewChat: Boolean,
+): Boolean = !searching && unpaired == null && tab != HomeTab.Asks && (pendingAsks > 0 || hasNewChat)
+
 @Composable
 private fun HomePairedContent(
     hostEntries: List<UnifiedHostEntry>,
@@ -228,7 +248,7 @@ private fun HomePairedContent(
             activeTab = activeTab,
             data = sidebarData.data,
             hub = hub,
-            gestureEnabled = !isSearching && sheetsClosed,
+            gestureEnabled = homeSidebarGestureEnabled(isSearching, sheetsClosed, activeTab),
             backEnabled = backEnabled && sheetsClosed,
             actions = sidebarActions,
             modifier = modifier,

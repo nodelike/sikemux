@@ -8,8 +8,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -23,11 +24,18 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.nodelike.sikemux.core.CallKind
+import com.nodelike.sikemux.core.CallOption
 import com.nodelike.sikemux.core.HostFiles
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.PersonCall
+import com.nodelike.sikemux.design.BrandMark
+import com.nodelike.sikemux.design.Hairline
+import com.nodelike.sikemux.design.PhoneIcons
+import com.nodelike.sikemux.design.SikemuxMark
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
@@ -47,8 +55,6 @@ internal fun StoryDeckCardBody(
     swipeOffset: Float,
     swipeAllowedRight: Boolean,
     onSelectOption: (String) -> Unit,
-    onCommitPrimary: () -> Unit,
-    onReleasedHoldEarly: () -> Unit,
     onOpenWhy: () -> Unit,
     onOpenSnooze: () -> Unit,
     onOpenChat: () -> Unit,
@@ -57,25 +63,24 @@ internal fun StoryDeckCardBody(
     onOpenLink: (String) -> Unit,
     onTakeOverTab: () -> Unit,
 ) {
-    val palette = SikemuxTheme.palette
+    val parsed = remember(call) { StoryDeckRules.parseQuestion(call) }
+    val dragBorder = swipeBorderTint(swipeOffset, swipeAllowedRight)
     val shape = RoundedCornerShape(SikemuxRadius.card)
-    val borderTint = swipeBorderTint(swipeOffset, swipeAllowedRight)
-
-    Box(
-        modifier =
+    val dragChrome =
+        if (dragBorder != Color.Transparent) {
+            Modifier.clip(shape).border(1.dp, dragBorder, shape)
+        } else {
             Modifier
-                .fillMaxSize()
-                .clip(shape)
-                .background(palette.overlay)
-                .border(1.dp, borderTint, shape),
-    ) {
+        }
+
+    Box(modifier = Modifier.fillMaxSize().then(dragChrome)) {
         Column(
-            verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s3),
+            verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s2h),
             modifier =
                 Modifier
                     .fillMaxSize()
                     .verticalScroll(rememberScrollState())
-                    .padding(SikemuxSpace.s3h),
+                    .padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s1),
         ) {
             StoryDeckMetaRow(
                 call = call,
@@ -98,25 +103,25 @@ internal fun StoryDeckCardBody(
                 onSelectOption = onSelectOption,
             )
             StoryDeckQuestionSection(
-                call = call,
+                parsed = parsed,
                 crew = crew,
                 onOpenLink = onOpenLink,
                 onOpenAgent = onOpenAgent,
-                onOpenWhy = onOpenWhy,
             )
-            StoryDeckOptionsAndPrimary(
-                core = core,
-                call = call,
-                draft = draft,
-                crew = crew,
-                canAnswer = canAnswer,
-                onSelectOption = onSelectOption,
-                onCommitPrimary = onCommitPrimary,
-                onReleasedHoldEarly = onReleasedHoldEarly,
-                onOpenLink = onOpenLink,
-                onOpenAgent = onOpenAgent,
-            )
-            Spacer(modifier = Modifier.padding(bottom = SikemuxSpace.s1))
+            if (call.kind != CallKind.LOOK && call.options.isNotEmpty()) {
+                StoryDeckOptionsGroup(
+                    call = call,
+                    draft = draft,
+                    onSelectOption = onSelectOption,
+                )
+            }
+            if (StoryDeckRules.hasWhyContent(call, parsed)) {
+                StoryDeckWhyRow(
+                    call = call,
+                    parsed = parsed,
+                    onOpenWhy = onOpenWhy,
+                )
+            }
         }
         SwipeStampOverlay(swipeOffset = swipeOffset, swipeAllowedRight = swipeAllowedRight)
     }
@@ -124,107 +129,181 @@ internal fun StoryDeckCardBody(
 
 @Composable
 private fun StoryDeckQuestionSection(
-    call: PersonCall,
+    parsed: StoryDeckQuestion,
     crew: AskCrew,
     onOpenLink: (String) -> Unit,
     onOpenAgent: (String) -> Unit,
-    onOpenWhy: () -> Unit,
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
-    val (headline, rest) = remember(call) { CallWords.questionLines(call) }
     Column(verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s1)) {
-        CallMarkdownText(
-            raw = headline,
-            strong = palette.ink,
-            style = typography.ui(20f, FontWeight.SemiBold),
-            color = palette.ink,
-            crew = crew,
-            onOpenUrl = onOpenLink,
-            onOpenAgent = onOpenAgent,
-        )
-        rest.take(2).forEach { line ->
+        parsed.heading?.let { heading ->
             CallMarkdownText(
-                raw = line,
+                raw = heading,
                 strong = palette.ink,
-                style = typography.ui(14.5f),
-                color = palette.secondary,
+                style = typography.ui(17.5f, FontWeight.SemiBold).copy(lineHeight = 22.sp),
+                color = palette.ink,
                 crew = crew,
                 onOpenUrl = onOpenLink,
                 onOpenAgent = onOpenAgent,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
         }
-    }
-    if (StoryDeckRules.hasWhyContent(call)) {
-        Row(horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2)) {
-            Text(
-                text = if (call.against != null) "Why and against" else "Why it came up",
-                style = typography.ui(12.5f, FontWeight.Medium),
-                color = palette.secondary,
-                modifier =
-                    Modifier
-                        .clip(RoundedCornerShape(SikemuxRadius.chip))
-                        .background(palette.raised)
-                        .border(1.dp, palette.border, RoundedCornerShape(SikemuxRadius.chip))
-                        .clickable(role = Role.Button) {
-                            Haptics.select()
-                            onOpenWhy()
-                        }.padding(horizontal = SikemuxSpace.s2h, vertical = SikemuxSpace.s1),
+        parsed.body?.let { body ->
+            val hasHeading = parsed.heading != null
+            CallMarkdownText(
+                raw = body,
+                strong = palette.ink,
+                style =
+                    if (hasHeading) {
+                        typography.ui(13.5f).copy(lineHeight = 19.sp)
+                    } else {
+                        typography.ui(15.5f, FontWeight.SemiBold).copy(lineHeight = 21.sp)
+                    },
+                color = if (hasHeading) palette.secondary else palette.ink,
+                crew = crew,
+                onOpenUrl = onOpenLink,
+                onOpenAgent = onOpenAgent,
+                maxLines = if (hasHeading) 2 else 3,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
 }
 
 @Composable
-private fun StoryDeckOptionsAndPrimary(
-    core: String,
+private fun StoryDeckOptionsGroup(
     call: PersonCall,
     draft: CallDraft,
-    crew: AskCrew,
-    canAnswer: Boolean,
     onSelectOption: (String) -> Unit,
-    onCommitPrimary: () -> Unit,
-    onReleasedHoldEarly: () -> Unit,
-    onOpenLink: (String) -> Unit,
-    onOpenAgent: (String) -> Unit,
 ) {
-    if (call.kind != CallKind.LOOK && call.options.isNotEmpty()) {
-        Column(verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s2)) {
-            call.options.forEach { option ->
-                CallOptionTile(
-                    core = core,
-                    option = option,
-                    chosen = option.id in draft.explicitChosen,
-                    picked = option.id == call.pick,
-                    multi = call.multi == true,
-                    enabled = !draft.sending,
-                    crew = crew,
-                    onOpenLink = onOpenLink,
-                    onOpenAgent = onOpenAgent,
-                    hostFiles = null,
-                    onChoose = { onSelectOption(option.id) },
+    val palette = SikemuxTheme.palette
+    val shape = RoundedCornerShape(14.dp)
+    val multi = call.multi == true
+    val enabled = !draft.sending
+
+    Column(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .background(palette.composer)
+                .border(1.dp, palette.border, shape),
+    ) {
+        call.options.forEachIndexed { index, option ->
+            if (index > 0) Hairline(color = palette.border)
+            StoryDeckOptionRow(
+                option = option,
+                chosen = option.id in draft.explicitChosen,
+                picked = option.id == call.pick,
+                multi = multi,
+                enabled = enabled,
+                onChoose = { onSelectOption(option.id) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun StoryDeckOptionRow(
+    option: CallOption,
+    chosen: Boolean,
+    picked: Boolean,
+    multi: Boolean,
+    enabled: Boolean,
+    onChoose: () -> Unit,
+) {
+    val palette = SikemuxTheme.palette
+    val typography = SikemuxTheme.typography
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 44.dp)
+                .background(if (chosen) palette.selected else Color.Transparent)
+                .clickable(enabled = enabled, role = if (multi) Role.Checkbox else Role.RadioButton, onClick = onChoose)
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+    ) {
+        CallChoiceMark(chosen = chosen, multi = multi)
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = option.label,
+                style = typography.ui(14.5f, FontWeight.Medium).copy(lineHeight = 19.sp),
+                color = palette.ink,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            option.detail?.takeIf { it.isNotBlank() }?.let { detail ->
+                Text(
+                    text = stripCallMarkdown(detail),
+                    style = typography.ui(12.5f).copy(lineHeight = 16.sp),
+                    color = palette.tertiary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
+        if (picked) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier =
+                    Modifier
+                        .clip(RoundedCornerShape(SikemuxRadius.chip))
+                        .background(palette.accentSoft)
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+            ) {
+                SikemuxMark(size = 10.dp, tint = palette.accent)
+                Text(text = CallWords.PICK, style = typography.chip, color = palette.accent)
+            }
+        }
     }
-    val hasPrimaryAction = call.kind == CallKind.LOOK || call.kind == CallKind.DO || call.options.isNotEmpty()
-    if (!hasPrimaryAction) return
-    val primaryOption =
-        remember(call, draft.explicitChosen) { StoryDeckRules.primaryOption(call, draft.explicitChosen) }
-    val holdRequired = remember(call, primaryOption) { StoryDeckRules.requiresHoldToConfirm(call, primaryOption?.id) }
-    val primaryLabel =
-        remember(call, draft.explicitChosen) { StoryDeckRules.primaryActionLabel(call, draft.explicitChosen) }
-    val needsReason =
-        call.kind == CallKind.DO &&
-            CallWords.NOT_DOING_ID in draft.explicitChosen &&
-            draft.typed.isBlank()
-    StoryPrimaryActionButton(
-        label = primaryLabel,
-        holdRequired = holdRequired,
-        enabled = canAnswer && !draft.sending && !needsReason,
-        onCommit = onCommitPrimary,
-        onReleasedEarly = onReleasedHoldEarly,
-    )
+}
+
+@Composable
+private fun StoryDeckWhyRow(
+    call: PersonCall,
+    parsed: StoryDeckQuestion,
+    onOpenWhy: () -> Unit,
+) {
+    val palette = SikemuxTheme.palette
+    val typography = SikemuxTheme.typography
+    val preview = remember(call, parsed) { StoryDeckRules.whyPreview(call, parsed) }
+    val tag = if (parsed.inlinePick != null || call.pick != null) "PICK" else "WHY"
+    val tagColor = if (tag == "PICK") palette.live else palette.secondary
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
+        verticalAlignment = Alignment.CenterVertically,
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 34.dp)
+                .clip(RoundedCornerShape(SikemuxRadius.control))
+                .clickable(role = Role.Button) {
+                    Haptics.select()
+                    onOpenWhy()
+                }.padding(horizontal = SikemuxSpace.s1, vertical = 6.dp),
+    ) {
+        Text(
+            text = tag,
+            style = typography.ui(11.5f, FontWeight.SemiBold),
+            color = tagColor,
+        )
+        val fallback =
+            if (call.against != null || parsed.inlineAgainst != null) "Why and against" else "Why it came up"
+        Text(
+            text = preview ?: fallback,
+            style = typography.ui(13f),
+            color = palette.tertiary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        BrandMark(vector = PhoneIcons.Chevron, size = 12.dp, tint = palette.tertiary)
+    }
 }
 
 @Composable
@@ -253,7 +332,7 @@ private fun BoxScope.SwipeStampOverlay(
         modifier =
             Modifier
                 .align(if (swipeOffset > 0f) Alignment.TopStart else Alignment.TopEnd)
-                .padding(SikemuxSpace.s3)
+                .padding(SikemuxSpace.s4)
                 .clip(RoundedCornerShape(SikemuxRadius.chip))
                 .background(palette.ground.copy(alpha = 0.92f))
                 .border(1.dp, stampColor, RoundedCornerShape(SikemuxRadius.chip))
@@ -271,6 +350,6 @@ private fun swipeBorderTint(
         swipeOffset > 40f && swipeAllowedRight -> palette.live
         swipeOffset > 40f && !swipeAllowedRight -> palette.warn
         swipeOffset < -40f -> palette.accent
-        else -> palette.border
+        else -> Color.Transparent
     }
 }

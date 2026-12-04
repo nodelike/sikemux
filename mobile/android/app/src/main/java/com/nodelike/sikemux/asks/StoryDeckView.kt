@@ -2,12 +2,19 @@ package com.nodelike.sikemux.asks
 
 import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -23,6 +30,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.nodelike.sikemux.core.CallKind
 import com.nodelike.sikemux.core.HostFiles
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.design.LocalAnimationsActive
@@ -50,6 +58,7 @@ fun StoryDeckView(
     onOpenArtifact: (core: String, pageId: String, title: String) -> Unit,
     onOpenCall: (core: String, callId: String) -> Unit,
     onOpenPlaybook: ((core: String) -> Unit)? = null,
+    onBack: (() -> Unit)? = null,
     onSecureChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -65,6 +74,7 @@ fun StoryDeckView(
     var whyOpen by remember { mutableStateOf(false) }
     var snoozeOpen by remember { mutableStateOf(false) }
     var takeoverOpen by remember { mutableStateOf(false) }
+    var composerExpanded by remember { mutableStateOf(false) }
 
     val orderedAsks =
         remember(asks, skippedKeys) {
@@ -91,11 +101,26 @@ fun StoryDeckView(
         whyOpen = false
         snoozeOpen = false
         takeoverOpen = false
+        composerExpanded = false
     }
 
     Column(modifier = modifier.fillMaxSize()) {
         AwayNoteBanner(store.note, modifier = Modifier.padding(horizontal = SikemuxSpace.s4))
+        val topBarMod =
+            Modifier.padding(
+                start = if (onBack != null) SikemuxSpace.s2 else SikemuxSpace.s4,
+                end = SikemuxSpace.s2,
+                top = SikemuxSpace.s1,
+                bottom = SikemuxSpace.s1,
+            )
         if (currentAsk == null) {
+            val fallbackPlaybookCore = remember(snapshots, coreScope) { resolvePlaybookCore(snapshots, coreScope) }
+            StoryDeckEmptyTopBar(
+                hasPlaybook = fallbackPlaybookCore != null && onOpenPlaybook != null,
+                onOpenPlaybook = { fallbackPlaybookCore?.let { onOpenPlaybook?.invoke(it) } },
+                onBack = onBack,
+                modifier = topBarMod,
+            )
             if (!loaded) return@Column
             StoryAllClearView(
                 recent = recent,
@@ -115,21 +140,15 @@ fun StoryDeckView(
         val canAnswer = store.canAnswer(core)
         val watchOnly = store.isWatchOnly(core)
         val crew = remember(snapshots, core) { AskCrew.fromView(store.hostView(core)) }
-        val playbookCore =
-            remember(snapshots, coreScope, core) {
-                if (snapshots[core]?.view?.attention != null) {
-                    core
-                } else {
-                    snapshots.entries.firstOrNull { it.value.view?.attention != null }?.key
-                }
-            }
+        val playbookCore = remember(snapshots, core) { resolvePlaybookCore(snapshots, core) }
 
         StoryDeckProgressBar(
             total = orderedAsks.size,
             currentIndex = safeIndex,
             hasPlaybook = playbookCore != null && onOpenPlaybook != null,
             onOpenPlaybook = { playbookCore?.let { onOpenPlaybook?.invoke(it) } },
-            modifier = Modifier.padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s2),
+            onBack = onBack,
+            modifier = topBarMod,
         )
         failures["$core|${call.id}"]?.let { problem ->
             ReplyFailureBanner(problem = problem, onDismiss = { store.clearFailure(core, call.id) })
@@ -160,22 +179,16 @@ fun StoryDeckView(
         )
 
         if (!watchOnly) {
-            StoryDeckComposer(
+            StoryDeckBottomDock(
                 store = store,
                 core = core,
                 call = call,
                 draft = draft,
                 canAnswer = canAnswer,
+                composerExpanded = composerExpanded,
+                bottomClearance = bottomClearance,
                 hostFiles = hostFiles,
-                modifier =
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(
-                            start = SikemuxSpace.s3,
-                            end = SikemuxSpace.s3,
-                            top = SikemuxSpace.s2,
-                            bottom = SikemuxSpace.s2 + bottomClearance,
-                        ).imePadding(),
+                onExpandedChange = { composerExpanded = it },
             )
         }
 
@@ -194,6 +207,66 @@ fun StoryDeckView(
             onDismissTakeover = { takeoverOpen = false },
             onOpenChat = onOpenChat,
             onOpenArtifact = onOpenArtifact,
+        )
+    }
+}
+
+@Composable
+private fun StoryDeckBottomDock(
+    store: CallStore,
+    core: String,
+    call: com.nodelike.sikemux.core.PersonCall,
+    draft: CallDraft,
+    canAnswer: Boolean,
+    composerExpanded: Boolean,
+    bottomClearance: androidx.compose.ui.unit.Dp,
+    hostFiles: HostFiles?,
+    onExpandedChange: (Boolean) -> Unit,
+) {
+    val hasPrimaryAction = call.kind == CallKind.LOOK || call.kind == CallKind.DO || call.options.isNotEmpty()
+    val primaryOption =
+        remember(call, draft.explicitChosen) { StoryDeckRules.primaryOption(call, draft.explicitChosen) }
+    val holdRequired =
+        remember(call, primaryOption) { StoryDeckRules.requiresHoldToConfirm(call, primaryOption?.id) }
+    val primaryLabel =
+        remember(call, draft.explicitChosen) { StoryDeckRules.primaryActionLabel(call, draft.explicitChosen) }
+    val needsReason =
+        call.kind == CallKind.DO &&
+            CallWords.NOT_DOING_ID in draft.explicitChosen &&
+            draft.typed.isBlank()
+    val insets = WindowInsets.navigationBars.union(WindowInsets.ime).only(WindowInsetsSides.Bottom)
+
+    Column(
+        verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .windowInsetsPadding(insets)
+                .padding(
+                    start = SikemuxSpace.s3,
+                    end = SikemuxSpace.s3,
+                    top = SikemuxSpace.s1h,
+                    bottom = SikemuxSpace.s2 + bottomClearance,
+                ),
+    ) {
+        if (hasPrimaryAction && !composerExpanded) {
+            StoryPrimaryActionButton(
+                label = primaryLabel,
+                holdRequired = holdRequired,
+                enabled = canAnswer && !draft.sending && !needsReason,
+                onCommit = { commitDeckPrimary(store, core, call, draft, canAnswer) },
+                onReleasedEarly = { store.note.show(AwayNoteState(text = StoryDeckRules.KEEP_HOLDING)) },
+            )
+        }
+        StoryDeckComposer(
+            store = store,
+            core = core,
+            call = call,
+            draft = draft,
+            canAnswer = canAnswer,
+            hostFiles = hostFiles,
+            onExpandedChange = onExpandedChange,
+            modifier = Modifier.fillMaxWidth(),
         )
     }
 }
@@ -228,7 +301,6 @@ private fun SwipeableDeckCardHost(
     Box(
         modifier =
             modifier
-                .padding(horizontal = SikemuxSpace.s4)
                 .graphicsLayer {
                     translationX = dragOffsetX.value
                     rotationZ = (dragOffsetX.value / 42f).coerceIn(-6f, 6f)
@@ -277,8 +349,6 @@ private fun SwipeableDeckCardHost(
                 Haptics.select()
                 store.edit(call.id) { it.chooseExplicit(optionId, call) }
             },
-            onCommitPrimary = { commitDeckPrimary(store, core, call, draft, canAnswer) },
-            onReleasedHoldEarly = { store.note.show(AwayNoteState(text = StoryDeckRules.KEEP_HOLDING)) },
             onOpenWhy = onOpenWhy,
             onOpenSnooze = onOpenSnooze,
             onOpenChat = { onOpenChat(core, CallWords.desk(call)) },
@@ -304,5 +374,12 @@ private fun rememberDeckClock(): Long {
     }
     return nowMs
 }
+
+private fun resolvePlaybookCore(
+    snapshots: Map<String, com.nodelike.sikemux.core.HostSnapshot>,
+    preferred: String?,
+): String? =
+    preferred?.takeIf { snapshots[it]?.view?.attention != null }
+        ?: snapshots.entries.firstOrNull { it.value.view?.attention != null }?.key
 
 private const val AGE_TICK_MS = 60_000L

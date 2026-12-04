@@ -108,11 +108,12 @@ struct CallsTab: View {
     let core: String
     let view: DeviceView
     let scope: ProjectInfo?
+    var onBack: (() -> Void)? = nil
 
     var body: some View {
         let calls = HostCalls.of(core)
         let open = calls.open(in: scope).map { StoryDeckItem(core: core, call: $0) }
         let snoozed = calls.snoozed(in: scope).map { (core: core, call: $0) }
-        StoryDeckView(items: open, snoozed: snoozed, coreScope: core)
+        StoryDeckView(items: open, snoozed: snoozed, coreScope: core, onBack: onBack)
     }
 }

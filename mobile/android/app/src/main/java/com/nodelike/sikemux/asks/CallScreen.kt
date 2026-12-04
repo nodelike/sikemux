@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -19,24 +18,17 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nodelike.sikemux.core.CallState
 import com.nodelike.sikemux.core.HostFiles
 import com.nodelike.sikemux.core.Hub
-import com.nodelike.sikemux.core.PersonCall
-import com.nodelike.sikemux.design.BrandMark
-import com.nodelike.sikemux.design.IconActionButton
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
@@ -85,11 +77,6 @@ fun CallScreen(
                 .statusBarsPadding()
                 .navigationBarsPadding(),
     ) {
-        CallHeader(
-            title = call?.let(CallWords::pageTitle).orEmpty(),
-            onBack = onBack,
-            action = { SnoozeAction(store, core, call, onBack) },
-        )
         StoryDeckView(
             hub = hub,
             store = store,
@@ -103,70 +90,9 @@ fun CallScreen(
             onOpenArtifact = onOpenArtifact,
             onOpenCall = onOpenCall,
             onOpenPlaybook = onOpenPlaybook,
+            onBack = onBack,
             onSecureChange = onSecure,
             modifier = Modifier.weight(1f),
-        )
-    }
-}
-
-@Composable
-private fun CallHeader(
-    title: String,
-    onBack: () -> Unit,
-    action: @Composable () -> Unit,
-) {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1),
-        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 6.dp),
-    ) {
-        IconActionButton(onClick = onBack, contentDescription = CallWords.BACK, tint = palette.ink) {
-            BrandMark(vector = PhoneIcons.Back, size = 18.dp)
-        }
-        Text(
-            text = title,
-            style = typography.ui(16f, FontWeight.SemiBold),
-            color = palette.ink,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
-        action()
-    }
-}
-
-@Composable
-private fun SnoozeAction(
-    store: CallStore,
-    core: String,
-    call: PersonCall?,
-    onBack: () -> Unit,
-) {
-    if (call == null || !store.canAnswer(core)) return
-    if (call.snoozed) {
-        UnsnoozeButton(onClick = { store.snooze(core, call, null) })
-        return
-    }
-    var snoozing by remember(call.id) { mutableStateOf(false) }
-    IconActionButton(
-        onClick = { snoozing = true },
-        contentDescription = "Snooze",
-        tint = SikemuxTheme.palette.secondary,
-    ) {
-        BrandMark(vector = PhoneIcons.Clock, size = 18.dp)
-    }
-    if (snoozing) {
-        AskSnoozeSheet(
-            store = store,
-            core = core,
-            onDismiss = { snoozing = false },
-            onPick = { until ->
-                snoozing = false
-                store.snooze(core, call, until)
-                onBack()
-            },
         )
     }
 }

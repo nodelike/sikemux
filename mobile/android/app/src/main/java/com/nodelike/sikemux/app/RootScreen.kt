@@ -358,6 +358,7 @@ private fun HomeRoute(
                 projectPaths = if (singleCore == null) project?.allPaths?.takeIf { it.isNotEmpty() } else null,
                 hostFiles = container.hostFiles,
                 onOpenPlaybook = container.router::openPlaybookSheet,
+                onBack = { container.router.selectTab(HomeTab.Agents) },
             )
         },
         artifactsTabContent = { hosts, singleCore, project ->

@@ -4,12 +4,10 @@ import UIKit
 /// One call on a page of its own, as the Mac opens a call in its own tab: the call as the page's content, and the
 /// composer it is answered with at the bottom.
 struct CallScreen: View {
-    @Environment(\.palette) private var palette
     @Environment(\.dismiss) private var dismiss
     let core: String
     let id: String
     @State private var shown: PersonCall?
-    @State private var snoozing = false
 
     var body: some View {
         let calls = HostCalls.of(core)
@@ -25,26 +23,12 @@ struct CallScreen: View {
             return base
         }()
         Screen {
-            Nav(call.map(CallWords.pageTitle) ?? CallWords.calls) {
-                if let call, canAnswer {
-                    if call.snoozed {
-                        Button {
-                            calls.snooze(call, until: nil)
-                        } label: {
-                            Text("Unsnooze").font(Theme.ui(14, .medium)).foregroundStyle(palette.secondary)
-                                .padding(.horizontal, 12).frame(height: 40).contentShape(Rectangle())
-                        }
-                        .buttonStyle(PressFade())
-                    } else {
-                        IconButton(icon: Icons.clock, label: "Snooze") { snoozing = true }
-                    }
-                }
-            }
             StoryDeckView(
                 items: deckItems,
                 snoozed: snoozed.map { (core: core, call: $0) },
                 initialCallId: id,
-                coreScope: core
+                coreScope: core,
+                onBack: { dismiss() }
             )
         }
         .watching(core)
@@ -53,15 +37,6 @@ struct CallScreen: View {
                 shown = held.first { $0.id == id }
             } else if shown != nil {
                 dismiss()
-            }
-        }
-        .sheet(shown: $snoozing) {
-            if let call {
-                AskSnoozeSheet(
-                    core: core,
-                    call: call,
-                    nextDeckAtMs: StoryDeckSession.shared.nextDeckAtMs(core: core)
-                ) { snoozing = false }
             }
         }
     }
@@ -73,9 +48,6 @@ struct CallScreen: View {
         guard let call else { return .gone }
         return call.snoozed ? .snoozed : .waiting
     }
-
-    private var watchOnly: Bool { Hub.shared.device(core)?.access == .watch }
-    private var canAnswer: Bool { !watchOnly && Hub.shared.live(core).isOpen }
 }
 
 /// What a call is answered with at the bottom of its page: the shared reply composer, holding the note and files

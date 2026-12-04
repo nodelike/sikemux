@@ -73,6 +73,7 @@ struct UnifiedHome: View {
     let unpaired: [WireDevice]
     let section: HomeSection
     var selectedProject: SidebarProject? = nil
+    var onExitAsks: (() -> Void)? = nil
 
     @State private var showAllRecent = false
     @State private var resuming: String?
@@ -99,9 +100,9 @@ struct UnifiedHome: View {
                     }
                 case .asks:
                     UnifiedCalls(
-                        hosts: hosts, selectedProject: selectedProject, now: now, facesByCore: facesByCore
+                        hosts: hosts, selectedProject: selectedProject, now: now, facesByCore: facesByCore,
+                        onExitAsks: onExitAsks
                     )
-                    .padding(.bottom, homeCornerClearance)
                 case .artifacts:
                     tabScroll(hosts: hosts, isArtifacts: true) {
                         UnifiedArtifacts(
@@ -768,6 +769,7 @@ private struct UnifiedCalls: View {
     let selectedProject: SidebarProject?
     let now: Date
     let facesByCore: [String: Faces?]
+    var onExitAsks: (() -> Void)? = nil
 
     var body: some View {
         let open: [StoryDeckItem] = hosts.flatMap { host in
@@ -793,7 +795,7 @@ private struct UnifiedCalls: View {
                 .map { (core: host.core, call: $0) }
         }
 
-        StoryDeckView(items: open, snoozed: snoozed)
+        StoryDeckView(items: open, snoozed: snoozed, onBack: onExitAsks)
     }
 }
 

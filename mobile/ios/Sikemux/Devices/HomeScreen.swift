@@ -107,13 +107,14 @@ struct HomeScreen: View {
                 fullAccess: fullAccess,
                 selectedProject: selectedProject
             )
-            let showCorner = !isSearching && selectedUnpaired == nil && (pendingAsks > 0 || onNewChat != nil)
+            let showCorner =
+                !isSearching && selectedUnpaired == nil && section != .asks && (pendingAsks > 0 || onNewChat != nil)
 
             HomeSidebarOverlay(
                 open: $drawerOpen,
                 section: section,
                 data: sidebarData,
-                gestureEnabled: !isSearching && !hostsShown && !limitsShown && !accountShown,
+                gestureEnabled: !isSearching && !hostsShown && !limitsShown && !accountShown && section != .asks,
                 onSelectSection: { section = $0 },
                 onSelectProject: { key in
                     if let core = activePairedCore {
@@ -155,7 +156,8 @@ struct HomeScreen: View {
                                     manageHost = device
                                     hostsShown = true
                                 },
-                                onOpenLimits: { limitsShown = true }
+                                onOpenLimits: { limitsShown = true },
+                                onExitAsks: { section = .agents }
                             )
                         }
                     } else {
@@ -194,7 +196,8 @@ struct HomeScreen: View {
                                             manageHost = device
                                             hostsShown = true
                                         },
-                                        onOpenLimits: { limitsShown = true }
+                                        onOpenLimits: { limitsShown = true },
+                                        onExitAsks: { section = .agents }
                                     )
                                 }
                                 .opacity(isThis ? 1 : 0)
@@ -261,34 +264,36 @@ struct HomeScreen: View {
         devices: [PairedDevice], unpaired: [WireDevice], selectedProject: SidebarProject?
     ) -> some View {
         Screen {
-            HomeTopBar(
-                title: section.title,
-                offlineDot: nil,
-                showSearch: false,
-                limitsCoreFilter: nil,
-                onOpenSidebar: { drawerOpen = true },
-                onSearch: {},
-                onOpenLimits: { limitsShown = true }
-            )
-
-            HostSwitcher(
-                devices: devices, accountHosts: accountHosts.hosts, unpaired: unpaired, selectedCore: nil,
-                onSelect: selectCore,
-                onOpenHosts: {
-                    manageHost = nil
-                    hostsShown = true
-                },
-                onManageHost: { device in
-                    manageHost = device
-                    hostsShown = true
-                })
-
-            if let selectedProject {
-                ActiveProjectScopeBar(
-                    project: selectedProject,
+            if section != .asks {
+                HomeTopBar(
+                    title: section.title,
+                    offlineDot: nil,
+                    showSearch: false,
+                    limitsCoreFilter: nil,
                     onOpenSidebar: { drawerOpen = true },
-                    onClear: { unifiedProjectKey = nil }
+                    onSearch: {},
+                    onOpenLimits: { limitsShown = true }
                 )
+
+                HostSwitcher(
+                    devices: devices, accountHosts: accountHosts.hosts, unpaired: unpaired, selectedCore: nil,
+                    onSelect: selectCore,
+                    onOpenHosts: {
+                        manageHost = nil
+                        hostsShown = true
+                    },
+                    onManageHost: { device in
+                        manageHost = device
+                        hostsShown = true
+                    })
+
+                if let selectedProject {
+                    ActiveProjectScopeBar(
+                        project: selectedProject,
+                        onOpenSidebar: { drawerOpen = true },
+                        onClear: { unifiedProjectKey = nil }
+                    )
+                }
             }
 
             UnifiedHome(
@@ -296,7 +301,8 @@ struct HomeScreen: View {
                 accountHosts: accountHosts.hosts,
                 unpaired: unpaired,
                 section: section,
-                selectedProject: selectedProject
+                selectedProject: selectedProject,
+                onExitAsks: { section = .agents }
             )
         }
     }
@@ -396,6 +402,7 @@ private struct ScopedHostHome: View {
     let onOpenHosts: () -> Void
     let onManageHost: (PairedDevice) -> Void
     let onOpenLimits: () -> Void
+    let onExitAsks: () -> Void
 
     var body: some View {
         let live = Hub.shared.live(core)
@@ -407,31 +414,33 @@ private struct ScopedHostHome: View {
         let many = devices.count + unpaired.count > 1
 
         Screen {
-            HomeTopBar(
-                title: section.title,
-                offlineDot: many ? nil : (online: showOnline, connecting: connecting),
-                showSearch: view != nil && status.online && !searching && section != .artifacts,
-                limitsCoreFilter: core,
-                onOpenSidebar: onOpenSidebar,
-                onSearch: { searching = true },
-                onOpenLimits: onOpenLimits
-            )
-
-            if many {
-                HostSwitcher(
-                    devices: devices, accountHosts: accountHosts, unpaired: unpaired, selectedCore: selectedCore,
-                    onSelect: onSelect, onOpenHosts: onOpenHosts, onManageHost: onManageHost)
-            }
-
-            if let selectedProject, !searching {
-                ActiveProjectScopeBar(
-                    project: selectedProject,
+            if section != .asks || searching {
+                HomeTopBar(
+                    title: section.title,
+                    offlineDot: many ? nil : (online: showOnline, connecting: connecting),
+                    showSearch: view != nil && status.online && !searching && section != .artifacts,
+                    limitsCoreFilter: core,
                     onOpenSidebar: onOpenSidebar,
-                    onClear: onClearProject
+                    onSearch: { searching = true },
+                    onOpenLimits: onOpenLimits
                 )
+
+                if many {
+                    HostSwitcher(
+                        devices: devices, accountHosts: accountHosts, unpaired: unpaired, selectedCore: selectedCore,
+                        onSelect: onSelect, onOpenHosts: onOpenHosts, onManageHost: onManageHost)
+                }
+
+                if let selectedProject, !searching {
+                    ActiveProjectScopeBar(
+                        project: selectedProject,
+                        onOpenSidebar: onOpenSidebar,
+                        onClear: onClearProject
+                    )
+                }
             }
 
-            DeviceBody(core: core, searching: $searching, section: section)
+            DeviceBody(core: core, searching: $searching, section: section, onExitAsks: onExitAsks)
                 .id(core)
         }
         .onChange(of: core) {

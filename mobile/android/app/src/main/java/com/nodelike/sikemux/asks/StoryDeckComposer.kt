@@ -45,6 +45,7 @@ internal fun StoryDeckComposer(
     draft: CallDraft,
     canAnswer: Boolean,
     hostFiles: HostFiles?,
+    onExpandedChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val mode = remember(call, draft.explicitChosen) { StoryDeckRules.composerMode(call, draft.explicitChosen) }
@@ -70,6 +71,23 @@ internal fun StoryDeckComposer(
     val hasWordsOrPick = composerCanSubmit(mode, draft.explicitChosen, hasText)
     val canSend = canAnswer && !draft.sending && hasWordsOrPick
     val footerNote = remember(mode, hasText, hasFiles) { StoryDeckRules.composerFooterNote(mode, hasText, hasFiles) }
+
+    val compactBoundChip: (@Composable () -> Unit)? =
+        if (mode == DeckComposerMode.WithPick || mode == DeckComposerMode.DoOptionBound) {
+            {
+                BoundPickChip(
+                    call = call,
+                    explicitChoice = draft.explicitChosen,
+                    compact = true,
+                    onDropPick = {
+                        Haptics.select()
+                        store.edit(call.id) { it.clearExplicit() }
+                    },
+                )
+            }
+        } else {
+            null
+        }
 
     DraftReplyComposer(
         draft = composerDraft,
@@ -98,6 +116,9 @@ internal fun StoryDeckComposer(
         core = core,
         hostFiles = hostFiles,
         footerNote = footerNote,
+        compactWhenIdle = true,
+        compactChip = compactBoundChip,
+        onExpandedChange = onExpandedChange,
         topStrip = {
             StoryComposerBindingStrip(
                 call = call,
@@ -238,43 +259,16 @@ private fun StoryComposerBindingStrip(
     val shape = RoundedCornerShape(SikemuxRadius.chip)
     when (mode) {
         DeckComposerMode.WithPick, DeckComposerMode.DoOptionBound -> {
-            val label =
-                explicitChoice
-                    .mapNotNull { id -> call.options.firstOrNull { it.id == id }?.let(StoryDeckRules::shortLabel) }
-                    .joinToString(", ")
-                    .ifEmpty { "Selected" }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth().padding(horizontal = SikemuxSpace.s1, vertical = SikemuxSpace.s0),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h),
-                    modifier =
-                        Modifier
-                            .clip(shape)
-                            .background(palette.accentSoft)
-                            .border(1.dp, palette.accent.copy(alpha = 0.55f), shape)
-                            .padding(horizontal = SikemuxSpace.s2, vertical = 4.dp),
-                ) {
-                    Text(
-                        text = "With pick: $label",
-                        style = typography.ui(12f, FontWeight.SemiBold),
-                        color = palette.accent,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    BrandMark(
-                        vector = PhoneIcons.Close,
-                        size = 12.dp,
-                        tint = palette.accent,
-                        contentDescription = "Drop pick",
-                        modifier =
-                            Modifier.size(
-                                16.dp,
-                            ).clickable(role = Role.Button, onClick = onDropPick).padding(2.dp),
-                    )
-                }
+                BoundPickChip(
+                    call = call,
+                    explicitChoice = explicitChoice,
+                    compact = false,
+                    onDropPick = onDropPick,
+                )
             }
         }
         DeckComposerMode.OfferPick -> {
@@ -308,6 +302,50 @@ private fun StoryComposerBindingStrip(
         DeckComposerMode.HeldQuestion -> BindingInfoChip(text = "Question, stays held", accent = palette.warn)
         DeckComposerMode.DoMessageOpen -> BindingInfoChip(text = "Message, ask stays open", accent = palette.secondary)
         DeckComposerMode.PlainNoteOnly, DeckComposerMode.SecretAnswer -> Unit
+    }
+}
+
+@Composable
+private fun BoundPickChip(
+    call: PersonCall,
+    explicitChoice: List<String>,
+    compact: Boolean,
+    onDropPick: () -> Unit,
+) {
+    val palette = SikemuxTheme.palette
+    val typography = SikemuxTheme.typography
+    val shape = RoundedCornerShape(SikemuxRadius.chip)
+    val label =
+        explicitChoice
+            .mapNotNull { id -> call.options.firstOrNull { it.id == id }?.let(StoryDeckRules::shortLabel) }
+            .joinToString(", ")
+            .ifEmpty { "Selected" }
+    val text = if (compact) label else "With pick: $label"
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1),
+        modifier =
+            Modifier
+                .clip(shape)
+                .background(palette.accentSoft)
+                .border(1.dp, palette.accent.copy(alpha = 0.55f), shape)
+                .padding(horizontal = SikemuxSpace.s2, vertical = 4.dp),
+    ) {
+        Text(
+            text = text,
+            style = typography.ui(12f, FontWeight.SemiBold),
+            color = palette.accent,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        BrandMark(
+            vector = PhoneIcons.Close,
+            size = 11.dp,
+            tint = palette.accent,
+            contentDescription = "Drop pick",
+            modifier =
+                Modifier.size(16.dp).clickable(role = Role.Button, onClick = onDropPick).padding(2.dp),
+        )
     }
 }
 

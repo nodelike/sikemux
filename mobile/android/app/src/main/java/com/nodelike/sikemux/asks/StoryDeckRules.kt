@@ -26,6 +26,15 @@ data class DeckDecisionRecord(
     val undoable: Boolean = false,
 )
 
+@Immutable
+data class StoryDeckQuestion(
+    val heading: String?,
+    val body: String?,
+    val inlinePick: String?,
+    val inlineAgainst: String?,
+    val extraLines: List<String>,
+)
+
 object StoryDeckRules {
     const val UNDO_WINDOW_MS = 3_000L
     const val HOLD_CONFIRM_MS = 800L
@@ -143,10 +152,115 @@ object StoryDeckRules {
             DeckComposerMode.OfferPick, DeckComposerMode.PlainNoteOnly -> "Note only, approves nothing"
         }
 
-    fun hasWhyContent(call: PersonCall): Boolean =
+    private val headingPrefix = Regex("^#{1,6}\\s+")
+    private val inlinePickPrefix =
+        Regex(
+            "^(?:\\*{1,2}|#{1,6}\\s*)?(?:why this pick|pick|why|recommendation)" +
+                "\\s*[:.\\-—–]\\s*(?:\\*{1,2}\\s*)?",
+            RegexOption.IGNORE_CASE,
+        )
+    private val inlineAgainstPrefix =
+        Regex(
+            "^(?:\\*{1,2}|#{1,6}\\s*)?(?:strongest point against|against it|against|tradeoff|risk)" +
+                "\\s*[:.\\-—–]\\s*(?:\\*{1,2}\\s*)?",
+            RegexOption.IGNORE_CASE,
+        )
+
+    fun parseQuestion(call: PersonCall): StoryDeckQuestion {
+        val rawLines = call.question.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val pickLines = mutableListOf<String>()
+        val againstLines = mutableListOf<String>()
+        val mainLines = mutableListOf<String>()
+
+        for (line in rawLines) {
+            val pickMatch = inlinePickPrefix.find(line)
+            val againstMatch = inlineAgainstPrefix.find(line)
+            when {
+                pickMatch != null -> {
+                    val rest = line.substring(pickMatch.range.last + 1).trim().removeSurrounding("**")
+                    if (rest.isNotEmpty()) pickLines += rest
+                }
+                againstMatch != null -> {
+                    val rest = line.substring(againstMatch.range.last + 1).trim().removeSurrounding("**")
+                    if (rest.isNotEmpty()) againstLines += rest
+                }
+                else -> mainLines += line.replace(headingPrefix, "")
+            }
+        }
+
+        val explicitTitle =
+            call.title?.trim()?.takeIf { it.isNotEmpty() }
+                ?: call.headline?.trim()?.takeIf { it.isNotEmpty() }
+        val heading: String?
+        val body: String?
+        val extraLines: List<String>
+
+        if (explicitTitle != null) {
+            val first = mainLines.firstOrNull()
+            val sameAsTitle =
+                first != null &&
+                    stripCallMarkdown(first).equals(stripCallMarkdown(explicitTitle), ignoreCase = true)
+            heading = explicitTitle
+            if (sameAsTitle) {
+                body = mainLines.getOrNull(1)
+                extraLines = mainLines.drop(2)
+            } else {
+                body = first
+                extraLines = mainLines.drop(1)
+            }
+        } else {
+            val first = mainLines.firstOrNull()
+            val plainLen = first?.let { stripCallMarkdown(it).length } ?: 0
+            if (first != null && plainLen <= SHORT_HEADING_MAX_CHARS) {
+                heading = first
+                body = mainLines.getOrNull(1)
+                extraLines = mainLines.drop(2)
+            } else {
+                heading = null
+                body = first
+                extraLines = mainLines.drop(1)
+            }
+        }
+
+        return StoryDeckQuestion(
+            heading = heading,
+            body = body,
+            inlinePick = pickLines.joinToString("\n").takeIf { it.isNotBlank() },
+            inlineAgainst = againstLines.joinToString("\n").takeIf { it.isNotBlank() },
+            extraLines = extraLines,
+        )
+    }
+
+    fun whyPreview(
+        call: PersonCall,
+        parsed: StoryDeckQuestion = parseQuestion(call),
+    ): String? {
+        val candidate =
+            parsed.inlinePick
+                ?: call.context?.takeIf { it.isNotBlank() }
+                ?: call.brief?.shows?.takeIf { it.isNotBlank() }
+                ?: parsed.inlineAgainst
+                ?: call.against?.takeIf { it.isNotBlank() }
+                ?: parsed.extraLines.firstOrNull()
+        return candidate?.let(::stripCallMarkdown)?.takeIf { it.isNotBlank() }
+    }
+
+    fun hasWhyContent(
+        call: PersonCall,
+        parsed: StoryDeckQuestion = parseQuestion(call),
+    ): Boolean =
         !call.context.isNullOrBlank() ||
             !call.against.isNullOrBlank() ||
             !call.action.isNullOrBlank() ||
             call.brief != null ||
-            !call.evidence.isNullOrEmpty()
+            !call.evidence.isNullOrEmpty() ||
+            !parsed.inlinePick.isNullOrBlank() ||
+            !parsed.inlineAgainst.isNullOrBlank() ||
+            parsed.extraLines.isNotEmpty() ||
+            (parsed.body != null && stripCallMarkdown(parsed.body).length > TRUNCATED_BODY_HINT_CHARS) ||
+            call.options.any { !it.detail.isNullOrBlank() || it.label.length > LONG_OPTION_LABEL_CHARS }
+
+    private const val SHORT_HEADING_MAX_CHARS = 85
+    private const val TRUNCATED_BODY_HINT_CHARS = 120
+    private const val LONG_OPTION_LABEL_CHARS = 52
 }

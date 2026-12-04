@@ -12,7 +12,6 @@ import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -40,7 +39,6 @@ import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.IconActionButton
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxChip
-import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.Haptics
@@ -52,6 +50,7 @@ internal fun StoryDeckProgressBar(
     currentIndex: Int,
     hasPlaybook: Boolean,
     onOpenPlaybook: () -> Unit,
+    onBack: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val palette = SikemuxTheme.palette
@@ -59,8 +58,21 @@ internal fun StoryDeckProgressBar(
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().heightIn(min = 42.dp),
     ) {
+        if (onBack != null) {
+            IconActionButton(
+                onClick = {
+                    Haptics.tabSwitch()
+                    onBack()
+                },
+                contentDescription = CallWords.BACK,
+                tint = palette.ink,
+                modifier = Modifier.size(38.dp),
+            ) {
+                BrandMark(PhoneIcons.Back, size = 19.dp)
+            }
+        }
         Row(
             horizontalArrangement = Arrangement.spacedBy(4.dp),
             modifier = Modifier.weight(1f),
@@ -69,15 +81,15 @@ internal fun StoryDeckProgressBar(
             repeat(shownBars) { idx ->
                 val fill =
                     when {
-                        idx < currentIndex -> palette.accent.copy(alpha = 0.55f)
+                        idx < currentIndex -> palette.tertiary
                         idx == currentIndex -> palette.accent
-                        else -> palette.border
+                        else -> palette.borderStrong
                     }
                 Box(
                     modifier =
                         Modifier
                             .weight(1f)
-                            .height(3.dp)
+                            .height(2.5.dp)
                             .clip(RoundedCornerShape(percent = 50))
                             .background(fill),
                 )
@@ -85,7 +97,7 @@ internal fun StoryDeckProgressBar(
         }
         Text(
             text = "${(currentIndex + 1).coerceAtMost(total)} of $total",
-            style = typography.mono(11f),
+            style = typography.mono(11.5f),
             color = palette.tertiary,
         )
         if (hasPlaybook) {
@@ -96,7 +108,56 @@ internal fun StoryDeckProgressBar(
                 },
                 contentDescription = "Attention and Playbook",
                 tint = palette.secondary,
-                modifier = Modifier.size(32.dp),
+                modifier = Modifier.size(34.dp),
+            ) {
+                BrandMark(PhoneIcons.Settings, size = 16.dp)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun StoryDeckEmptyTopBar(
+    hasPlaybook: Boolean,
+    onOpenPlaybook: () -> Unit,
+    onBack: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    val palette = SikemuxTheme.palette
+    val typography = SikemuxTheme.typography
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1),
+        modifier = modifier.fillMaxWidth().heightIn(min = 42.dp),
+    ) {
+        if (onBack != null) {
+            IconActionButton(
+                onClick = {
+                    Haptics.tabSwitch()
+                    onBack()
+                },
+                contentDescription = CallWords.BACK,
+                tint = palette.ink,
+                modifier = Modifier.size(38.dp),
+            ) {
+                BrandMark(PhoneIcons.Back, size = 19.dp)
+            }
+        }
+        Text(
+            text = CallWords.TAB_TITLE,
+            style = typography.ui(16f, FontWeight.SemiBold),
+            color = palette.ink,
+            modifier = Modifier.weight(1f),
+        )
+        if (hasPlaybook) {
+            IconActionButton(
+                onClick = {
+                    Haptics.tabSwitch()
+                    onOpenPlaybook()
+                },
+                contentDescription = "Attention and Playbook",
+                tint = palette.secondary,
+                modifier = Modifier.size(34.dp),
             ) {
                 BrandMark(PhoneIcons.Settings, size = 16.dp)
             }
@@ -115,7 +176,6 @@ internal fun StoryDeckMetaRow(
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
-    val highStakes = StoryDeckRules.isHighStakes(call)
     val kindLabel = StoryDeckRules.kindLabel(call)
     val askerFace = crew.named.firstOrNull { it.id == call.asker.agentId }?.face
 
@@ -124,23 +184,28 @@ internal fun StoryDeckMetaRow(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.fillMaxWidth(),
     ) {
-        AgentInlinePill(
-            agentName = call.asker.name,
-            mark = { AskerMark(call.asker, size = 14.dp, face = askerFace) },
-        )
-        Text(text = "·", style = typography.meta, color = palette.tertiary)
-        Text(text = formatAgeShort(call.raisedAt, nowMs), style = typography.meta, color = palette.warn)
-        Text(
-            text = kindLabel,
-            style = typography.ui(11.5f, FontWeight.Medium),
-            color = if (highStakes) palette.warn else palette.secondary,
-            modifier =
-                Modifier
-                    .clip(RoundedCornerShape(SikemuxRadius.chip))
-                    .background(if (highStakes) palette.warn.copy(alpha = 0.14f) else palette.raised)
-                    .padding(horizontal = 7.dp, vertical = 2.dp),
-        )
-        Spacer(modifier = Modifier.weight(1f))
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h),
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.weight(1f),
+        ) {
+            AgentInlinePill(
+                agentName = call.asker.name,
+                mark = { AskerMark(call.asker, size = 14.dp, face = askerFace) },
+            )
+            Text(text = formatAgeShort(call.raisedAt, nowMs), style = typography.meta, color = palette.warn)
+            Text(
+                text = kindLabel,
+                style = typography.ui(11f, FontWeight.Medium),
+                color = palette.warn,
+                maxLines = 1,
+                modifier =
+                    Modifier
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(palette.warn.copy(alpha = 0.12f))
+                        .padding(horizontal = 6.dp, vertical = 1.dp),
+            )
+        }
         SikemuxChip(title = CallWords.OPEN_CHAT, onClick = onOpenChat)
         if (canSnooze) {
             IconActionButton(
@@ -150,9 +215,9 @@ internal fun StoryDeckMetaRow(
                 },
                 contentDescription = "Snooze ask",
                 tint = palette.secondary,
-                modifier = Modifier.size(34.dp),
+                modifier = Modifier.size(30.dp),
             ) {
-                BrandMark(PhoneIcons.Clock, size = 17.dp)
+                BrandMark(PhoneIcons.Clock, size = 16.dp)
             }
         }
     }
@@ -169,7 +234,7 @@ internal fun StoryPrimaryActionButton(
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
-    val shape = RoundedCornerShape(SikemuxRadius.control)
+    val shape = RoundedCornerShape(14.dp)
     val progress = remember { Animatable(0f) }
     val scope = rememberCoroutineScope()
 
@@ -179,7 +244,7 @@ internal fun StoryPrimaryActionButton(
             modifier =
                 modifier
                     .fillMaxWidth()
-                    .heightIn(min = 46.dp)
+                    .heightIn(min = 48.dp)
                     .alpha(if (enabled) 1f else 0.45f)
                     .clip(shape)
                     .background(palette.accent)
@@ -188,7 +253,7 @@ internal fun StoryPrimaryActionButton(
         ) {
             Text(
                 text = label,
-                style = typography.ui(15f, FontWeight.SemiBold),
+                style = typography.ui(15.5f, FontWeight.SemiBold),
                 color = palette.ground,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,

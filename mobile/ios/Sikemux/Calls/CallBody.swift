@@ -447,6 +447,7 @@ struct CallMarksText: View {
     var lineSpacing: CGFloat = 0
     let color: Color
     let crew: Crew?
+    var maxLines: Int? = nil
 
     var body: some View {
         FileGlyph.text(
@@ -457,6 +458,8 @@ struct CallMarksText: View {
         .tracking(tracking)
         .lineSpacing(lineSpacing)
         .foregroundStyle(color)
+        .lineLimit(maxLines)
+        .truncationMode(.tail)
         .pillRenderer(palette: palette)
         .fixedSize(horizontal: false, vertical: true)
     }
