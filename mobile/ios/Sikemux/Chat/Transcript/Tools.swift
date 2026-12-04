@@ -528,8 +528,11 @@ private struct Terminal: View {
                         }
                         .buttonStyle(.plain)
                     }
+                    if !shown.isEmpty {
+                        CopyButton(value: text, label: String(localized: "output"), size: 12)
+                    }
                 }
-                .frame(height: 26)
+                .frame(height: 28)
             }
             if let image = output?.image, let picture = DataPicture(base64: image.data) {
                 Button {
@@ -544,7 +547,7 @@ private struct Terminal: View {
                 .accessibilityLabel("Picture the call returned, open")
             }
             if !shown.isEmpty {
-                ZStack(alignment: .topTrailing) {
+                Group {
                     if whole {
                         ScrollView([.vertical, .horizontal], showsIndicators: false) {
                             printed(shown).textSelection(.enabled)
@@ -555,7 +558,6 @@ private struct Terminal: View {
                             printed(shown)
                         }
                     }
-                    CopyButton(value: text, label: String(localized: "output"), size: 12).padding(4)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(palette.sunken)
@@ -583,8 +585,7 @@ private struct Terminal: View {
             .lineSpacing(19.5 - 11.5 * 1.32)
             .foregroundStyle(palette.secondary)
             .fixedSize()
-            .padding(.leading, 12)
-            .padding(.trailing, 30)
+            .padding(.horizontal, 12)
             .padding(.vertical, 10)
     }
 
