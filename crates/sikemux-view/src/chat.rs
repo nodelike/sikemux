@@ -328,6 +328,8 @@ pub struct ChatHead {
     /// The triggers that send this chat a message when their time comes.
     #[serde(default)]
     pub triggers: Vec<ChatTrigger>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asked_by: Vec<crate::task_list::TeammateAsk>,
     /// The host no longer keeps the turns before the first row.
     pub earlier_lost: bool,
     /// Why the agent's session ended, once it has.
@@ -1549,6 +1551,55 @@ pub struct ToolRow {
     /// The model the agent a call started runs on, by its id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teammate_ask: Option<Box<TeammateAskRow>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeammateAskStatus {
+    #[default]
+    Answered,
+    PendingApproval,
+    Revoked,
+    Stopped,
+    Offline,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeammateAskRow {
+    pub person: crate::teammates::Teammate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_cli: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub question: String,
+    #[serde(default)]
+    pub status: TeammateAskStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeammateAskDetail {
+    pub person: crate::teammates::Teammate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_cli: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub question: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub status: TeammateAskStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
 }
 
 impl ToolRow {
@@ -1672,6 +1723,8 @@ pub struct ToolDetail {
     pub diff: Option<ToolDiff>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<ToolOutput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teammate_ask: Option<Box<TeammateAskDetail>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

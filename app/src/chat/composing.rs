@@ -972,6 +972,10 @@ pub(super) fn strip(
         }),
         worktree,
         pull: crate::worktrees::head::pull_badge(bench, &agent.id, cx),
+        asked_by: {
+            let asks = head.map_or(&[][..], |head| head.asked_by.as_slice());
+            super::asked_by::item(bench, agent, asks, cx)
+        },
         listening: {
             let own = head.map_or(&[][..], |head| head.triggers.as_slice());
             let local_project = project

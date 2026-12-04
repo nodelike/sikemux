@@ -312,6 +312,17 @@ pub struct TeammateAskingParams {
     pub stop: bool,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetTeammateAskTrustParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
+    pub member: String,
+    pub allow: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
 /// What the person changes of a card; what it leaves out stays as it is.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

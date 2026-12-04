@@ -377,6 +377,7 @@ crate::calls! {
     "board" Board (crate::board::BoardParams) -> crate::board::ProjectBoard;
     "projectTasks" ProjectTasks (crate::board::BoardParams) -> sikemux_view::task_list::ProjectTasks;
     "teammateAsking" TeammateAsking (crate::board::TeammateAskingParams) -> sikemux_view::task_list::ProjectTasks;
+    "setTeammateAskTrust" SetTeammateAskTrust (crate::board::SetTeammateAskTrustParams) -> sikemux_view::teammates::TeamSharing;
     "boardAdd" BoardAdd (crate::board::BoardAddParams) -> crate::board::ProjectBoard;
     "boardHandOff" BoardHandOff (crate::board::BoardHandOffParams) -> crate::board::HandedOff;
     "boardResumeOwner" BoardResumeOwner (crate::board::BoardCardParams) -> crate::board::ProjectBoard;

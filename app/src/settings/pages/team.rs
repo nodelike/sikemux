@@ -12,7 +12,8 @@ use gpui_kit::{
     ParentElement, SharedString, Styled, Window,
 };
 use sikemux_calls::board::{
-    BoardParams, DismissShareSuggestionParams, SetSharePausedParams, ShareProjectParams,
+    BoardParams, DismissShareSuggestionParams, SetSharePausedParams, SetTeammateAskTrustParams,
+    ShareProjectParams,
 };
 use sikemux_calls::call;
 use sikemux_calls::params::NoParams;
@@ -20,8 +21,8 @@ use sikemux_corekit::accounts;
 use sikemux_view::calls::AnswerCallParams;
 use sikemux_view::device::OrgRole;
 use sikemux_view::teammates::{
-    ApprovalEntryKind, PendingOrgApproval, ShareSuggestion, SharedChildRepo, SuggestionReason,
-    TeamOrg, TeamProject, TeamSharing,
+    ApprovalEntryKind, PendingOrgApproval, ProjectAskSummary, ShareSuggestion, SharedChildRepo,
+    SuggestionReason, TeamOrg, TeamProject, TeamSharing, TeammateTrust, TeammateTrustState,
 };
 
 use crate::core::Target;
@@ -42,8 +43,13 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
     ),
     section(
         Team,
+        "Teammates",
+        "team teammates trust allow revoke decline access asks",
+    ),
+    section(
+        Team,
         "Shared projects",
-        "team share project pause resume repositories polyrepo detected suggested join",
+        "team share connect project pause resume disconnect repositories polyrepo detected suggested join",
     ),
     section(
         Team,
@@ -360,6 +366,97 @@ fn answer_approval(
             });
         })
         .detach();
+    });
+}
+
+fn first_name(name: &str) -> &str {
+    name.split_whitespace()
+        .next()
+        .filter(|part| !part.is_empty())
+        .unwrap_or(name)
+}
+
+fn set_teammate_trust(
+    this: &Entity<Workbench>,
+    org: String,
+    member: String,
+    name: String,
+    allow: bool,
+    cx: &mut App,
+) {
+    let busy_key = format!("trust:{org}:{member}");
+    let first = first_name(&name).to_owned();
+    this.update(cx, |bench, cx| {
+        set_busy(bench, &busy_key, true, cx);
+        let target = Target::here(&bench.asks);
+        let asked = target.request_typed::<call::SetTeammateAskTrust>(SetTeammateAskTrustParams {
+            org: Some(org),
+            member,
+            allow,
+            name: Some(name),
+        });
+        let busy_done = busy_key.clone();
+        cx.spawn(async move |bench, cx| {
+            let outcome = asked.await;
+            let _ = bench.update(cx, |bench, cx| {
+                set_busy(bench, &busy_done, false, cx);
+                match outcome {
+                    Ok(data) => {
+                        super::change_pages(bench, cx, |pages, _| {
+                            let fields = pages.team.get_or_insert_default();
+                            fields.data = Some(data);
+                            fields.stale = false;
+                        });
+                        let message = if allow {
+                            t!("Allowed {name}", name = first)
+                        } else {
+                            t!("Revoked {name}", name = first)
+                        };
+                        bench.notify(toast::success(message), cx);
+                    }
+                    Err(error) => {
+                        bench.notify(
+                            toast::error(t!(
+                                "Could not update teammate access: {error}",
+                                error = error
+                            )),
+                            cx,
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
+    });
+}
+
+fn open_project_tasks(this: &Entity<Workbench>, folder: String, cx: &mut App) {
+    this.update(cx, |bench, cx| {
+        let project_id = bench
+            .projects()
+            .iter()
+            .find(|project| project.path.to_string_lossy() == folder)
+            .map(|project| project.id.clone());
+        let Some(project_id) = project_id else {
+            return;
+        };
+        let agent_id = bench.this_view().and_then(|view| {
+            view.workspace
+                .agents
+                .iter()
+                .find(|agent| agent.project == project_id && !bench.is_child_agent(&agent.id))
+                .or_else(|| {
+                    view.workspace
+                        .agents
+                        .iter()
+                        .find(|agent| agent.project == project_id)
+                })
+                .map(|agent| agent.id.clone())
+        });
+        if let Some(agent_id) = agent_id {
+            bench.open_agent(&agent_id, cx);
+            crate::task_list::show_section(bench, &agent_id, None, cx);
+        }
     });
 }
 
@@ -784,7 +881,302 @@ fn child_rows(
         .into_any_element()
 }
 
+fn teammates_section(
+    bench: &Workbench,
+    teammates: &[TeammateTrust],
+    multi_org: bool,
+    busy: &HashSet<String>,
+    lit: bool,
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> AnyElement {
+    let t = Tokens::get(cx);
+    let body: AnyElement = if teammates.is_empty() {
+        rows::note(
+            t!("When a teammate's agent asks yours for the first time, their request appears here."),
+            cx,
+        )
+    } else {
+        div()
+            .flex()
+            .flex_col()
+            .children(teammates.iter().map(|tm| {
+                let is_busy = busy.contains(&format!("trust:{}:{}", tm.org, tm.person.member));
+                let mark = crate::task_list::face(&tm.person, 24., &bench.asks, cx);
+                let org_suffix = if multi_org && !tm.org_name.is_empty() {
+                    format!(" · {}", tm.org_name)
+                } else {
+                    String::new()
+                };
+                let (status_line, status_color) = match tm.state {
+                    TeammateTrustState::Pending => (
+                        format!(
+                            "{}{org_suffix}",
+                            t!(
+                                "Requested access · {age}",
+                                age = ui::time::age(tm.updated_at)
+                            )
+                        ),
+                        t.warn,
+                    ),
+                    TeammateTrustState::Allowed => {
+                        let summary = if tm.ask_count > 0 {
+                            let count_label = match tm.ask_count {
+                                1 => t!("1 ask").to_owned(),
+                                n => t!("{count} asks", count = n),
+                            };
+                            match tm.last_asked_at {
+                                Some(at) => {
+                                    let age = ui::time::age(at);
+                                    if age == "now" {
+                                        t!("{count} · just now", count = count_label)
+                                    } else {
+                                        t!("{count} · {age} ago", count = count_label, age = age)
+                                    }
+                                }
+                                None => count_label,
+                            }
+                        } else {
+                            t!("Allowed across connected projects").to_owned()
+                        };
+                        (format!("{summary}{org_suffix}"), t.text_tertiary)
+                    }
+                    TeammateTrustState::Revoked => {
+                        (format!("{}{org_suffix}", t!("Revoked")), t.warn)
+                    }
+                };
+                let about = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(rows::about_line(status_line.into(), status_color))
+                    .children(
+                        (tm.state == TeammateTrustState::Pending)
+                            .then_some(tm.first_question.as_deref())
+                            .flatten()
+                            .filter(|q| !q.is_empty())
+                            .map(|q| rows::about_line(format!("“{q}”").into(), t.text_secondary)),
+                    )
+                    .into_any_element();
+                let controls: AnyElement = match tm.state {
+                    TeammateTrustState::Pending => {
+                        let decline_this = this.clone();
+                        let allow_this = this.clone();
+                        let decline_org = tm.org.clone();
+                        let allow_org = tm.org.clone();
+                        let decline_member = tm.person.member.clone();
+                        let allow_member = tm.person.member.clone();
+                        let decline_name = tm.person.name.clone();
+                        let allow_name = tm.person.name.clone();
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(SPACE_2)
+                            .child(
+                                ui::Button::new(
+                                    SharedString::from(format!(
+                                        "team-trust-decline-{}-{}",
+                                        tm.org, tm.person.member
+                                    )),
+                                    t!("Decline"),
+                                    ui::Variant::Ghost,
+                                )
+                                .disabled(is_busy)
+                                .on_click(move |_, _, cx| {
+                                    set_teammate_trust(
+                                        &decline_this,
+                                        decline_org.clone(),
+                                        decline_member.clone(),
+                                        decline_name.clone(),
+                                        false,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(
+                                ui::Button::new(
+                                    SharedString::from(format!(
+                                        "team-trust-allow-{}-{}",
+                                        tm.org, tm.person.member
+                                    )),
+                                    t!("Allow"),
+                                    ui::Variant::Primary,
+                                )
+                                .disabled(is_busy)
+                                .on_click(move |_, _, cx| {
+                                    set_teammate_trust(
+                                        &allow_this,
+                                        allow_org.clone(),
+                                        allow_member.clone(),
+                                        allow_name.clone(),
+                                        true,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .into_any_element()
+                    }
+                    TeammateTrustState::Allowed => {
+                        let revoke_this = this.clone();
+                        let revoke_org = tm.org.clone();
+                        let revoke_member = tm.person.member.clone();
+                        let revoke_name = tm.person.name.clone();
+                        ui::Button::new(
+                            SharedString::from(format!(
+                                "team-trust-revoke-{}-{}",
+                                tm.org, tm.person.member
+                            )),
+                            t!("Revoke"),
+                            ui::Variant::Outline,
+                        )
+                        .disabled(is_busy)
+                        .on_click(move |_, _, cx| {
+                            set_teammate_trust(
+                                &revoke_this,
+                                revoke_org.clone(),
+                                revoke_member.clone(),
+                                revoke_name.clone(),
+                                false,
+                                cx,
+                            );
+                        })
+                        .into_any_element()
+                    }
+                    TeammateTrustState::Revoked => {
+                        let allow_this = this.clone();
+                        let allow_org = tm.org.clone();
+                        let allow_member = tm.person.member.clone();
+                        let allow_name = tm.person.name.clone();
+                        ui::Button::new(
+                            SharedString::from(format!(
+                                "team-trust-reallow-{}-{}",
+                                tm.org, tm.person.member
+                            )),
+                            t!("Allow"),
+                            ui::Variant::Outline,
+                        )
+                        .disabled(is_busy)
+                        .on_click(move |_, _, cx| {
+                            set_teammate_trust(
+                                &allow_this,
+                                allow_org.clone(),
+                                allow_member.clone(),
+                                allow_name.clone(),
+                                true,
+                                cx,
+                            );
+                        })
+                        .into_any_element()
+                    }
+                };
+                rows::row_parts(
+                    Some(mark),
+                    tm.person.name.clone(),
+                    Some(about),
+                    controls,
+                    cx,
+                )
+            }))
+            .into_any_element()
+    };
+    let meta = (!teammates.is_empty()).then(|| teammates.len().to_string().into());
+    rows::section(n!("Teammates"), meta, None, lit, body, cx)
+}
+
+fn project_asks_line(
+    bench: &Workbench,
+    project: &TeamProject,
+    summary: &ProjectAskSummary,
+    paused: bool,
+    this: &Entity<Workbench>,
+    cx: &App,
+) -> AnyElement {
+    let t = Tokens::get(cx);
+    let text = if paused {
+        t!("Paused: teammates get nothing from this project").to_owned()
+    } else {
+        let count_label = match summary.today_count {
+            1 => t!("1 ask today").to_owned(),
+            n => t!("{count} asks today", count = n),
+        };
+        match (&summary.last_by, summary.last_at) {
+            (Some(person), Some(at)) => {
+                let who = first_name(&person.name);
+                let age = ui::time::age(at);
+                if age == "now" {
+                    t!(
+                        "{count} · last from {who}, just now",
+                        count = count_label,
+                        who = who
+                    )
+                } else {
+                    t!(
+                        "{count} · last from {who}, {age} ago",
+                        count = count_label,
+                        who = who,
+                        age = age
+                    )
+                }
+            }
+            _ => count_label,
+        }
+    };
+    let faces =
+        div()
+            .flex()
+            .items_center()
+            .children(
+                summary
+                    .people
+                    .iter()
+                    .take(3)
+                    .enumerate()
+                    .map(|(ix, person)| {
+                        div()
+                            .when(ix > 0, |face| face.ml(px(-4.)))
+                            .rounded_full()
+                            .border(theme::border())
+                            .border_color(t.surface)
+                            .child(crate::task_list::face(person, 14., &bench.asks, cx))
+                    }),
+            );
+    let view_this = this.clone();
+    let folder = project.project.clone();
+    div()
+        .flex()
+        .items_center()
+        .gap(px(7.))
+        .pl(px(56.))
+        .pr(SPACE_4)
+        .pt(px(2.))
+        .pb(SPACE_2)
+        .border_b(theme::border())
+        .border_color(t.line_soft)
+        .child(faces)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(theme::ui_text(TEXT_2XS_H))
+                .text_color(t.text_tertiary)
+                .child(text),
+        )
+        .child(
+            ui::Button::new(
+                SharedString::from(format!("team-view-tasks-{}", project.project)),
+                t!("View in Tasks"),
+                ui::Variant::Ghost,
+            )
+            .on_click(move |_, _, cx| {
+                open_project_tasks(&view_this, folder.clone(), cx);
+            }),
+        )
+        .into_any_element()
+}
+
 fn shared_project_row(
+    bench: &Workbench,
     project: &TeamProject,
     org: &TeamOrg,
     suggestions: &[&ShareSuggestion],
@@ -903,12 +1295,22 @@ fn shared_project_row(
         cx,
     );
 
-    if project.is_polyrepo && !project.children.is_empty() {
+    let asks_line = project
+        .asks
+        .as_ref()
+        .filter(|summary| summary.today_count > 0)
+        .map(|summary| project_asks_line(bench, project, summary, paused, this, cx));
+    let has_children = project.is_polyrepo && !project.children.is_empty();
+
+    if has_children || asks_line.is_some() {
         div()
             .flex()
             .flex_col()
             .child(main_row)
-            .child(child_rows(project, org, suggestions, busy, this, cx))
+            .children(asks_line)
+            .when(has_children, |col| {
+                col.child(child_rows(project, org, suggestions, busy, this, cx))
+            })
             .into_any_element()
     } else {
         main_row.into_any_element()
@@ -1043,6 +1445,7 @@ struct OrgSectionData<'a> {
 }
 
 fn org_section(
+    bench: &Workbench,
     section: OrgSectionData<'_>,
     lit: bool,
     this: &Entity<Workbench>,
@@ -1076,29 +1479,28 @@ fn org_section(
     )
     .into_any_element();
 
-    let body: AnyElement =
-        if shared_projects.is_empty() && top_suggestions.is_empty() {
-            rows::note(
-                t!(
-                    "No projects on this Mac are shared with {org} yet.",
-                    org = org.name
-                ),
-                cx,
+    let body: AnyElement = if shared_projects.is_empty() && top_suggestions.is_empty() {
+        rows::note(
+            t!(
+                "No projects on this Mac are shared with {org} yet.",
+                org = org.name
+            ),
+            cx,
+        )
+    } else {
+        div()
+            .flex()
+            .flex_col()
+            .children(shared_projects.iter().map(|project| {
+                shared_project_row(bench, project, org, child_suggestions, busy, this, cx)
+            }))
+            .children(
+                top_suggestions
+                    .iter()
+                    .map(|suggestion| suggestion_row(suggestion, busy, this, cx)),
             )
-        } else {
-            div()
-                .flex()
-                .flex_col()
-                .children(shared_projects.iter().map(|project| {
-                    shared_project_row(project, org, child_suggestions, busy, this, cx)
-                }))
-                .children(
-                    top_suggestions
-                        .iter()
-                        .map(|suggestion| suggestion_row(suggestion, busy, this, cx)),
-                )
-                .into_any_element()
-        };
+            .into_any_element()
+    };
 
     rows::section_with(
         org.name.clone(),
@@ -1413,6 +1815,18 @@ pub fn render(
         ));
     }
 
+    if !data.teammates.is_empty() || !data.orgs.is_empty() {
+        sections.push(teammates_section(
+            bench,
+            &data.teammates,
+            data.orgs.len() > 1,
+            &fields.busy,
+            lit("Teammates"),
+            this,
+            cx,
+        ));
+    }
+
     let child_suggestions: Vec<&ShareSuggestion> = data
         .suggestions
         .iter()
@@ -1438,6 +1852,7 @@ pub fn render(
             .filter(|s| s.org == org.org)
             .collect();
         sections.push(org_section(
+            bench,
             OrgSectionData {
                 org,
                 shared_projects: &shared_here,

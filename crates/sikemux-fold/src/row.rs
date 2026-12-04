@@ -5,7 +5,9 @@
 use std::collections::HashMap;
 
 use serde_json::{Map, Value};
-use sikemux_view::chat::{ToolAction, ToolCall, ToolFamily, ToolRow};
+use sikemux_view::chat::{
+    TeammateAskRow, TeammateAskStatus, ToolAction, ToolCall, ToolFamily, ToolRow,
+};
 
 use super::kinds;
 use super::own;
@@ -82,6 +84,30 @@ pub(super) fn name_agents(
         return;
     }
     let text = |key: &str| args.get(key).and_then(Value::as_str).map(str::trim);
+    if name == "agent_read" {
+        if let Some(ask_row) = output.and_then(|answer| teammate_ask_row(answer, &args)) {
+            let target = match (&ask_row.agent, &ask_row.target) {
+                (Some(agent), _) => format!("{} · @{agent}", ask_row.person.name),
+                (None, Some(target)) => format!("{} · {target}", ask_row.person.name),
+                (None, None) => ask_row.person.name.clone(),
+            };
+            let row = &mut tool.row;
+            row.action = ToolAction::Read;
+            row.verb = Some("asked".to_owned());
+            row.icon = Some("users".to_owned());
+            row.activity = Some(activity("asked", &target));
+            row.target = target.clone();
+            row.subject = Some(target);
+            row.detail = (!ask_row.question.is_empty()).then(|| ask_row.question.clone());
+            row.teammate_ask = Some(Box::new(ask_row));
+            return;
+        }
+        if let Some(question) = text("question").filter(|q| !q.is_empty()) {
+            if tool.row.detail.is_none() {
+                tool.row.detail = Some(super::first_words(question));
+            }
+        }
+    }
     let (output_items, output_model) = output
         .map(|answer| output_agents(&name, answer))
         .unwrap_or_default();
@@ -133,6 +159,47 @@ pub(super) fn name_agents(
         row.subject = Some(target.clone());
         row.target = target;
     }
+}
+
+fn teammate_ask_row(answer: &Value, args: &Map<String, Value>) -> Option<TeammateAskRow> {
+    let meta = answer.get("teammateAsk")?;
+    let person: sikemux_view::teammates::Teammate =
+        serde_json::from_value(meta.get("person")?.clone()).ok()?;
+    let agent = meta
+        .get("agent")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().trim_start_matches('@').to_owned())
+        .filter(|s| !s.is_empty());
+    let agent_cli = meta
+        .get("agentCli")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let target = meta
+        .get("target")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let status = meta
+        .get("status")
+        .and_then(|v| serde_json::from_value::<TeammateAskStatus>(v.clone()).ok())
+        .unwrap_or(TeammateAskStatus::Answered);
+    let question = args
+        .get("question")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(super::first_words)
+        .unwrap_or_default();
+    Some(TeammateAskRow {
+        person,
+        agent,
+        agent_cli,
+        target,
+        question,
+        status,
+    })
 }
 
 /// The argument holding target agent names or ids, accepting the same aliases `tools_mcp` does.

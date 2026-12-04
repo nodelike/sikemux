@@ -252,6 +252,8 @@ pub(super) fn ended_unused() -> CallOutcome {
 pub const ACCOUNT_REFUSED: &str = "account-refused:";
 /// The start of the key of a call Sikemux raises for an entry waiting on an org's list.
 pub const ORG_WAITING: &str = "org-waiting:";
+/// The start of the key of a call Sikemux raises for a teammate's first ask request.
+pub const TEAMMATE_TRUST: &str = "teammate-trust:";
 
 /// The open calls of `project` raised with a key starting `prefix`, by id, with their keys.
 pub fn open_keyed(core: &Core, project: &str, prefix: &str) -> Vec<(String, String)> {

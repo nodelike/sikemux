@@ -59,6 +59,8 @@ pub struct TeammateAsks {
     /// The people the person stopped one by one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stopped: Vec<Teammate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub teammates: Vec<crate::teammates::TeammateTrust>,
     /// Newest first.
     pub asks: Vec<TeammateAsk>,
 }
@@ -78,6 +80,8 @@ pub enum AskingOff {
 pub struct TeammateAsk {
     pub at: u64,
     pub by: Teammate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
     /// Their agent's name.
     pub agent: String,
     /// The program their agent runs on, which picks its mark.
@@ -94,6 +98,10 @@ pub struct TeammateAsk {
     /// task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_work_of: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub revoked: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

@@ -87,6 +87,7 @@ pub struct Inner {
     /// What viewers of the chat's share link wrote, oldest first.
     guests: Vec<GuestMessage>,
     triggers: Vec<ChatTrigger>,
+    asked_by: Vec<sikemux_view::task_list::TeammateAsk>,
     /// What the core's mailbox holds for the agent, as the agent will read it.
     mail: Vec<String>,
     goal: Option<ChatGoal>,
@@ -306,6 +307,7 @@ impl Feed {
                 queued: Vec::new(),
                 guests: Vec::new(),
                 triggers: Vec::new(),
+                asked_by: Vec::new(),
                 mail: Vec::new(),
                 goal: None,
                 handoff: None,
@@ -424,6 +426,7 @@ impl Feed {
                 queued: Vec::new(),
                 guests: Vec::new(),
                 triggers: Vec::new(),
+                asked_by: Vec::new(),
                 mail: Vec::new(),
                 goal: None,
                 handoff: None,
@@ -533,6 +536,7 @@ impl Feed {
                 fold.set_queued(queued_view(&inner.queued));
                 fold.set_guests(inner.guests.clone());
                 fold.set_triggers(inner.triggers.clone());
+                fold.set_asked_by(inner.asked_by.clone());
                 fold.set_mail(&inner.mail);
                 fold.set_goal(inner.goal.clone());
                 fold.set_handoff(inner.handoff.clone());
@@ -844,6 +848,18 @@ impl Feed {
         inner.triggers = triggers.clone();
         if let Some(fold) = inner.fold.as_mut() {
             fold.set_triggers(triggers);
+            self.flush_locked(&mut inner);
+        }
+    }
+
+    pub fn set_asked_by(&self, asked_by: Vec<sikemux_view::task_list::TeammateAsk>) {
+        let mut inner = self.inner.locked();
+        if inner.asked_by == asked_by {
+            return;
+        }
+        inner.asked_by = asked_by.clone();
+        if let Some(fold) = inner.fold.as_mut() {
+            fold.set_asked_by(asked_by);
             self.flush_locked(&mut inner);
         }
     }

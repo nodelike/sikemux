@@ -89,6 +89,8 @@ pub struct Strip {
     pub worktree: Option<AnyElement>,
     /// A worktree agent's pull request, beside the worktree.
     pub pull: Option<AnyElement>,
+    /// Recent teammate asks answered from this chat's work, right-aligned quiet footprint.
+    pub asked_by: Option<AnyElement>,
     /// Active triggers and project automations, right-aligned quiet telemetry.
     pub listening: Option<AnyElement>,
     pub account: Option<AnyElement>,
@@ -821,6 +823,7 @@ fn context_line(strip: Strip, cx: &App) -> impl IntoElement {
         .into_any_element(),
         None => host_name(false).into_any_element(),
     };
+    let has_asked_by = strip.asked_by.is_some();
     let has_listening = strip.listening.is_some();
     let has_account = strip.account.is_some();
     let line = div()
@@ -857,9 +860,24 @@ fn context_line(strip: Strip, cx: &App) -> impl IntoElement {
         }))
         .children(strip.worktree)
         .children(strip.pull)
-        .child(div().flex_1().when(has_listening || has_account, |spacer| {
-            spacer.min_w(SPACE_1H)
-        }))
+        .child(
+            div()
+                .flex_1()
+                .when(has_asked_by || has_listening || has_account, |spacer| {
+                    spacer.min_w(SPACE_1H)
+                }),
+        )
+        .children(strip.asked_by)
+        .when(has_asked_by && (has_listening || has_account), |line| {
+            line.child(
+                div()
+                    .flex_none()
+                    .w(px(1.))
+                    .h(px(11.))
+                    .mx(SPACE_0)
+                    .bg(t.border_strong.opacity(0.75)),
+            )
+        })
         .children(strip.listening)
         .when(has_listening && has_account, |line| {
             line.child(

@@ -1516,6 +1516,9 @@ pub(crate) async fn team_sharing(core: &Arc<Core>) -> TeamSharing {
             identities.as_ref(),
             current_org,
         ));
+        let asks = shared
+            .as_ref()
+            .and_then(|_| super::teammate_asks::project_ask_summary(core, &folder));
         projects.push(TeamProject {
             project: folder.clone(),
             name,
@@ -1523,16 +1526,19 @@ pub(crate) async fn team_sharing(core: &Arc<Core>) -> TeamSharing {
             is_polyrepo,
             shared: shared.map(|s| build_shared_with(core, registry.as_ref(), &folder, s)),
             children,
+            asks,
         });
     }
 
     let approvals = super::memory::pending_org_approvals(core);
+    let teammates = super::teammate_asks::all_teammates(core);
 
     TeamSharing {
         orgs: team_orgs,
         approvals,
         suggestions,
         projects,
+        teammates,
     }
 }
 

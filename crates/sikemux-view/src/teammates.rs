@@ -151,6 +151,44 @@ pub struct ShareSuggestion {
     pub parent_shared: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TeammateTrustState {
+    Pending,
+    Allowed,
+    Revoked,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeammateTrust {
+    pub org: String,
+    pub org_name: String,
+    pub person: Teammate,
+    pub state: TeammateTrustState,
+    pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_question: Option<String>,
+    #[serde(default)]
+    pub ask_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_asked_at: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectAskSummary {
+    pub today_count: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub people: Vec<Teammate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_by: Option<Teammate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_at: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TeamProject {
@@ -162,6 +200,8 @@ pub struct TeamProject {
     pub shared: Option<SharedWith>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<SharedChildRepo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asks: Option<ProjectAskSummary>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,4 +211,6 @@ pub struct TeamSharing {
     pub approvals: Vec<PendingOrgApproval>,
     pub suggestions: Vec<ShareSuggestion>,
     pub projects: Vec<TeamProject>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub teammates: Vec<TeammateTrust>,
 }

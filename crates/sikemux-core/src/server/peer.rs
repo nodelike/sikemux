@@ -1805,6 +1805,70 @@ pub(crate) fn held_by_teammate(core: &Core, folder: &str, agent: &str) -> Option
     None
 }
 
+fn attach_teammate_ask(
+    mut value: Value,
+    person: &Teammate,
+    fallback_agent: Option<&str>,
+    fallback_cli: Option<&str>,
+    fallback_target: Option<&str>,
+    fallback_paths: &[String],
+    default_status: &str,
+) -> Value {
+    let status = value
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or(default_status)
+        .to_owned();
+    let agent = value
+        .get("answeredBy")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| fallback_agent.map(str::to_owned));
+    let agent_cli = value
+        .get("answeredByCli")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| fallback_cli.map(str::to_owned));
+    let target = value
+        .get("repo")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| fallback_target.map(str::to_owned));
+    let paths: Vec<String> = value
+        .get("paths")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_else(|| fallback_paths.to_vec());
+    let mut meta = json!({
+        "person": person,
+        "status": status,
+    });
+    if let Some(obj) = meta.as_object_mut() {
+        if let Some(agent) = agent.filter(|a| !a.is_empty()) {
+            obj.insert("agent".into(), agent.into());
+        }
+        if let Some(cli) = agent_cli.filter(|c| !c.is_empty()) {
+            obj.insert("agentCli".into(), cli.into());
+        }
+        if let Some(target) = target.filter(|t| !t.is_empty()) {
+            obj.insert("target".into(), target.into());
+        }
+        if !paths.is_empty() {
+            obj.insert("paths".into(), json!(paths));
+        }
+    }
+    if let Some(fields) = value.as_object_mut() {
+        fields.insert("teammateAsk".into(), meta);
+    }
+    value
+}
+
 /// Puts `question` about the teammate's `task` to the host that keeps it, answering what that
 /// host said, or the task as last heard when it can't be reached.
 pub(crate) async fn ask(
@@ -1831,12 +1895,29 @@ pub(crate) async fn ask(
         })
         .flatten();
     let name = &task.person.name;
+    let holder_name = task.row.holder.as_ref().map(|h| h.name.as_str());
+    let holder_cli = task.row.holder.as_ref().and_then(|h| h.cli.as_deref());
+    let wrap = |value: Value, default_status: &str| {
+        attach_teammate_ask(
+            value,
+            &task.person,
+            holder_name,
+            holder_cli,
+            Some(task.row.title.as_str()),
+            &[],
+            default_status,
+        )
+    };
     let heard = |line: String| {
         let ago = epoch_ms().saturating_sub(task.heard) / 60_000;
-        json!({
-            "task": task.row,
-            "note": format!("{line} This is their task as last heard {ago} min ago."),
-        })
+        wrap(
+            json!({
+                "status": "offline",
+                "task": task.row,
+                "note": format!("{line} This is their task as last heard {ago} min ago."),
+            }),
+            "offline",
+        )
     };
     let Some(asks) = asks else {
         return Ok(heard(format!(
@@ -1858,7 +1939,8 @@ pub(crate) async fn ask(
         )));
     }
     match tokio::time::timeout(ANSWERING, answered).await {
-        Ok(Ok(said)) => said,
+        Ok(Ok(Ok(said))) => Ok(wrap(said, "answered")),
+        Ok(Ok(Err(error))) => Err(error),
         Ok(Err(_)) => Ok(heard(format!(
             "{name}'s host isn't reachable now, so nothing answered."
         ))),
@@ -1894,6 +1976,29 @@ pub(crate) async fn ask_board(
             .map(|(_, session)| session.asks.clone())
     };
     let name = &target.person.name;
+    let fallback_repo = target.shared_repos.first().map(String::as_str);
+    let fallback_paths: Vec<String> = target
+        .focus
+        .as_deref()
+        .and_then(|focus| {
+            target
+                .active
+                .iter()
+                .find(|item| item.agent.eq_ignore_ascii_case(focus))
+        })
+        .map(|item| item.paths.clone())
+        .unwrap_or_default();
+    let wrap = |value: Value, default_status: &str| {
+        attach_teammate_ask(
+            value,
+            &target.person,
+            target.focus.as_deref(),
+            None,
+            fallback_repo,
+            &fallback_paths,
+            default_status,
+        )
+    };
     let heard = |line: String| {
         let note = match target.heard {
             Some(at) => {
@@ -1914,7 +2019,7 @@ pub(crate) async fn ask_board(
                 fields.insert("sharedRepos".into(), json!(target.shared_repos));
             }
         }
-        out
+        wrap(out, "offline")
     };
     let Some(asks) = asks else {
         return Ok(heard(format!(
@@ -1936,7 +2041,8 @@ pub(crate) async fn ask_board(
         )));
     }
     match tokio::time::timeout(ANSWERING, answered).await {
-        Ok(Ok(said)) => said,
+        Ok(Ok(Ok(said))) => Ok(wrap(said, "answered")),
+        Ok(Ok(Err(error))) => Err(error),
         Ok(Err(_)) => Ok(heard(format!(
             "{name}'s host isn't reachable now, so nothing answered."
         ))),

@@ -1060,6 +1060,13 @@ impl Fold {
         }
     }
 
+    pub fn set_asked_by(&mut self, asked_by: Vec<sikemux_view::task_list::TeammateAsk>) {
+        if self.head.asked_by != asked_by {
+            self.head.asked_by = asked_by;
+            self.set_head("askedBy");
+        }
+    }
+
     pub fn set_draft(&mut self, draft: Option<ChatDraft>) {
         if self.head.draft != draft {
             self.head.draft = draft;
@@ -2368,7 +2375,7 @@ impl Fold {
         self.note_reached(&call, raw);
         let detail = tools::detail(&settled);
         let id = call.tool_call_id.clone();
-        if detail.diff.is_some() || detail.output.is_some() {
+        if detail.diff.is_some() || detail.output.is_some() || detail.teammate_ask.is_some() {
             self.details.insert(id.clone(), detail);
         }
         if let Some(place) = self.tools.get_mut(&(within.clone(), id)) {
