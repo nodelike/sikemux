@@ -34,7 +34,7 @@ use sikemux_wire::protocol::ErrorKind;
 
 use self::log::{CallLog, Entry};
 use super::access::Peer;
-use super::activity_log::ActivityLog;
+use super::activity_log::{ActivityLog, AskOutcome, AttentionMetric};
 use super::changed::What;
 use super::{Core, CoreError, CoreResult};
 
@@ -434,6 +434,46 @@ fn closing(book: &Book, entry: &Entry) -> Option<(CallKind, Option<CallClient>, 
     }
 }
 
+fn ask_outcome_of(book: &Book, entry: &Entry) -> Option<(CallKind, AskOutcome)> {
+    let call = &kept(book, entry.id())?.call;
+    if call.state != CallState::Open {
+        return None;
+    }
+    let outcome = match entry {
+        Entry::Answered { answer, .. } => {
+            let first_id = call
+                .pick
+                .as_deref()
+                .or_else(|| call.options.first().map(|option| option.id.as_str()));
+            if let Some(option) = answer.option.as_deref() {
+                if first_id == Some(option) {
+                    AskOutcome::PickedFirst
+                } else {
+                    AskOutcome::PickedOther
+                }
+            } else if !answer.options.is_empty() {
+                if answer.options.len() == 1
+                    && first_id == answer.options.first().map(String::as_str)
+                {
+                    AskOutcome::PickedFirst
+                } else {
+                    AskOutcome::PickedOther
+                }
+            } else if answer.none {
+                AskOutcome::PickedOther
+            } else {
+                AskOutcome::CustomReply
+            }
+        }
+        Entry::Came { outcome, .. } if outcome.result == CallResult::Withdrawn => {
+            AskOutcome::Withdrawn
+        }
+        Entry::Snoozed { until: Some(_), .. } => AskOutcome::Snoozed,
+        _ => return None,
+    };
+    Some((call.kind, outcome))
+}
+
 fn kind_name(kind: CallKind) -> &'static str {
     match kind {
         CallKind::Money => "money",
@@ -562,6 +602,17 @@ impl PersonCalls {
         }
     }
 
+    fn note_outcome(&self, outcome: Option<(CallKind, AskOutcome)>) {
+        if let Some((kind, outcome)) = outcome {
+            self.activity.ask_outcome(kind_name(kind), outcome);
+        }
+    }
+
+    pub(super) fn note_push_action_tapped(&self) {
+        self.activity
+            .attention_event(AttentionMetric::PushActionTapped);
+    }
+
     /// Writes `entry` down in its project's file via the serialized writer and applies it
     /// without doing disk I/O while holding `book`.
     pub(super) fn write(&self, book: &mut Book, entry: Entry) {
@@ -570,10 +621,12 @@ impl PersonCalls {
         };
         let open_entries = still_open(book, &project);
         let closes = closing(book, &entry);
+        let ask_outcome = ask_outcome_of(book, &entry);
         self.history_cache.locked().remove(&project);
         self.writer.enqueue(project, entry.clone(), open_entries);
         apply(book, entry);
         self.note_closed(closes);
+        self.note_outcome(ask_outcome);
     }
 
     /// Writes `entry` durably to disk via the serialized writer WITHOUT holding `self.book`.
@@ -591,8 +644,10 @@ impl PersonCalls {
 
     fn apply_recorded(&self, book: &mut Book, entry: Entry) {
         let closes = closing(book, &entry);
+        let ask_outcome = ask_outcome_of(book, &entry);
         apply(book, entry);
         self.note_closed(closes);
+        self.note_outcome(ask_outcome);
     }
 
     pub(super) fn changed(&self, core: &Core) {
@@ -743,10 +798,21 @@ impl PersonCalls {
             }
         }
         let moved = !entries.is_empty();
+        let mut newly_raised = Vec::new();
         for entry in entries {
+            if let Entry::Raised { call, .. } = &entry {
+                newly_raised.push((**call).clone());
+            }
             self.write(&mut book, entry);
         }
         drop(book);
+        if !newly_raised.is_empty() {
+            let now = epoch_ms();
+            let taste_today = taste_answered_today(core, now);
+            for call in &newly_raised {
+                core.attention().note_if_batched(call, taste_today, now);
+            }
+        }
         if moved {
             self.changed(core);
         }
@@ -849,7 +915,7 @@ fn settled_at(call: &PersonCall) -> u64 {
 /// same key. Answers the call's id, or why a production call could not be raised.
 pub fn raise(core: &Core, raise: Raise) -> Result<String, String> {
     let calls = core.person_calls();
-    let id = {
+    let (id, newly_raised) = {
         let mut book = calls.book.locked();
         let same = book.iter().find(|kept| {
             kept.call.state == CallState::Open
@@ -867,16 +933,25 @@ pub fn raise(core: &Core, raise: Raise) -> Result<String, String> {
                     at: epoch_ms(),
                 };
                 calls.write(&mut book, joined);
-                id
+                (id, None)
             }
             None => {
                 let id = uuid::Uuid::new_v4().simple().to_string();
                 let raised = raise.into_entry(id.clone());
+                let call = match &raised {
+                    Entry::Raised { call, .. } => Some((**call).clone()),
+                    _ => None,
+                };
                 calls.write(&mut book, raised);
-                id
+                (id, call)
             }
         }
     };
+    if let Some(call) = newly_raised {
+        let now = epoch_ms();
+        let taste_today = taste_answered_today(core, now);
+        core.attention().note_if_batched(&call, taste_today, now);
+    }
     calls.changed(core);
     Ok(id)
 }

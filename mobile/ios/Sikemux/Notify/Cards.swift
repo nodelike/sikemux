@@ -89,10 +89,15 @@ enum Cards {
 
     private static func answer(_ call: String, _ identifier: String, _ typed: String?) -> AnswerCallParams? {
         if identifier.hasPrefix(CallPush.option) {
-            return AnswerCallParams(id: call, option: String(identifier.dropFirst(CallPush.option.count)))
+            return AnswerCallParams(
+                id: call,
+                option: String(identifier.dropFirst(CallPush.option.count)),
+                fromPush: true
+            )
         }
         let words = typed?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return identifier == CallPush.words && !words.isEmpty ? AnswerCallParams(id: call, words: words) : nil
+        return identifier == CallPush.words && !words.isEmpty
+            ? AnswerCallParams(id: call, words: words, fromPush: true) : nil
     }
 
     /// Answers a call as `answer` does a permission. The button opened the app on the asker's chat; if the answer

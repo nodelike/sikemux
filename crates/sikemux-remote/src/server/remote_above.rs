@@ -92,4 +92,5 @@ pub struct RemoteAbove {
     pub attention_allows_push: fn(&Core, &PersonCall, u64) -> bool,
     pub attention_quiet_now: fn(&Core, u64) -> bool,
     pub attention_mute_completion_pushes: fn(&Core) -> bool,
+    pub attention_note_quiet_held: fn(&Core),
 }

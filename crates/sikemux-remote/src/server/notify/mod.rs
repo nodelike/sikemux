@@ -584,8 +584,10 @@ fn apply(core: &Core, signal: Signal, now: u64) {
             };
             let quiet = (core.remote_above().attention_quiet_now)(core, now);
             let muted = (core.remote_above().attention_mute_completion_pushes)(core);
-            if long && !cancelled && !asking && !waits && !said_nothing() && !quiet && !muted {
-                if let Some(draft) = finished(core, &agent_id, now) {
+            if long && !cancelled && !asking && !waits && !said_nothing() && !muted {
+                if quiet {
+                    (core.remote_above().attention_note_quiet_held)(core);
+                } else if let Some(draft) = finished(core, &agent_id, now) {
                     alert_all(core, &draft, now);
                 }
             }
@@ -600,7 +602,11 @@ fn apply(core: &Core, signal: Signal, now: u64) {
                 achieve(core, &agent_id, Feat::ChecksPassed, now);
                 let quiet = (core.remote_above().attention_quiet_now)(core, now);
                 let muted = (core.remote_above().attention_mute_completion_pushes)(core);
-                if quiet || muted {
+                if muted {
+                    return;
+                }
+                if quiet {
+                    (core.remote_above().attention_note_quiet_held)(core);
                     return;
                 }
             }

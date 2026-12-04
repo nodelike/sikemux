@@ -474,6 +474,8 @@ impl ServerCore for Core {
         let person_calls = person_calls::PersonCalls::new(data_dir, activity_log.clone(), |id| {
             harness.questions.is_open(id)
         });
+        let attention =
+            sikemux_repo::server::attention::AttentionKernel::new(data_dir, activity_log.clone());
         let core = Core::build(started, listening, |me| {
             vec![
                 Box::new(serving::ServeFields {
@@ -533,7 +535,7 @@ impl ServerCore for Core {
                     repo_above: base::repo_above(),
                     desktop_holds: desktop_holds::DesktopHolds::new(),
                     person_calls,
-                    attention: sikemux_repo::server::attention::AttentionKernel::new(data_dir),
+                    attention,
                     landing: landing::Histories::default(),
                     land_queue: Default::default(),
                     code_host_lists: Default::default(),

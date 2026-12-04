@@ -37,6 +37,26 @@ pub struct ReportedDay {
     pub waited_ms: i64,
     /// Chats' calls to the model, cold rewrites of their cache and compactions.
     pub model_use: ReportedModelUse,
+    pub ask_outcomes: BTreeMap<String, ReportedAskOutcomes>,
+    pub attention: ReportedAttention,
+}
+
+#[derive(Default, Debug, PartialEq)]
+pub struct ReportedAskOutcomes {
+    pub picked_first: i64,
+    pub picked_other: i64,
+    pub custom_reply: i64,
+    pub withdrawn: i64,
+    pub snoozed: i64,
+}
+
+#[derive(Default, Debug, PartialEq)]
+pub struct ReportedAttention {
+    pub auto_folded: i64,
+    pub batched: i64,
+    pub quiet_hours_held: i64,
+    pub budget_throttled: i64,
+    pub push_action_tapped: i64,
 }
 
 #[derive(Default, Debug, PartialEq)]
@@ -201,6 +221,43 @@ fn days_between(
 
     for (day, model_use) in context::reported(db, first, end)? {
         day_at(&mut days, day * DAY_MS).model_use = model_use;
+    }
+
+    let mut statement = db.prepare(
+        "SELECT day, kind, outcome, count FROM ask_outcomes WHERE day >= ?1 AND day < ?2",
+    )?;
+    let mut rows = statement.query(params![first, end])?;
+    while let Some(row) = rows.next()? {
+        let day = day_at(&mut days, row.get::<_, i64>(0)? * DAY_MS);
+        let kind: String = row.get(1)?;
+        let outcome: String = row.get(2)?;
+        let count: i64 = row.get(3)?;
+        let bucket = day.ask_outcomes.entry(kind).or_default();
+        match outcome.as_str() {
+            "picked_first" => bucket.picked_first += count,
+            "picked_other" => bucket.picked_other += count,
+            "custom_reply" => bucket.custom_reply += count,
+            "withdrawn" => bucket.withdrawn += count,
+            "snoozed" => bucket.snoozed += count,
+            _ => {}
+        }
+    }
+
+    let mut statement =
+        db.prepare("SELECT day, metric, count FROM attention_events WHERE day >= ?1 AND day < ?2")?;
+    let mut rows = statement.query(params![first, end])?;
+    while let Some(row) = rows.next()? {
+        let day = day_at(&mut days, row.get::<_, i64>(0)? * DAY_MS);
+        let metric: String = row.get(1)?;
+        let count: i64 = row.get(2)?;
+        match metric.as_str() {
+            "auto_folded" => day.attention.auto_folded += count,
+            "batched" => day.attention.batched += count,
+            "quiet_hours_held" => day.attention.quiet_hours_held += count,
+            "budget_throttled" => day.attention.budget_throttled += count,
+            "push_action_tapped" => day.attention.push_action_tapped += count,
+            _ => {}
+        }
     }
 
     let mut days: Vec<ReportedDay> = days.into_values().collect();

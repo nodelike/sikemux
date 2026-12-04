@@ -84,6 +84,9 @@ pub async fn answer(core: &Arc<Core>, peer: &Peer, params: AnswerCallParams) -> 
     if let Err(error) = core.person_calls().starting_on_yes(&call.id) {
         return Err(core.person_calls().unanswer(core, &call.id, error));
     }
+    if params.from_push {
+        core.person_calls().note_push_action_tapped();
+    }
     core.person_calls().changed(core);
     let core = core.clone();
     let mut delivering = tokio::spawn(async move {

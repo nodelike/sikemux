@@ -23,7 +23,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
-use super::activity_log::{ReportedAgent, ReportedAnswers, ReportedDay, ReportedTokens};
+use super::activity_log::{
+    ReportedAgent, ReportedAnswers, ReportedAskOutcomes, ReportedDay, ReportedTokens,
+};
 use super::Core;
 use sikemux_view::prefs::UpdateChannel;
 use sikemux_wire::protocol::BuildChannel;
@@ -501,6 +503,14 @@ fn activity_events(
             "features": features(&day.features),
             "answers": answers(&day.answers, |answers| answers.count),
             "answer_seconds": answers(&day.answers, |answers| answers.ms / 1000),
+            "ask_outcomes": ask_outcomes(&day.ask_outcomes),
+            "attention": {
+                "auto_folded": day.attention.auto_folded,
+                "batched": day.attention.batched,
+                "quiet_hours_held": day.attention.quiet_hours_held,
+                "budget_throttled": day.attention.budget_throttled,
+            },
+            "push_action_tapped": day.attention.push_action_tapped,
             "waited_on_person_seconds": day.waited_ms / 1000,
             "model_calls": day.model_use.calls,
             "cold_cache_rewrites": day.model_use.cold_rewrites,
@@ -570,6 +580,26 @@ fn answers(
                 via => format!("{}@{via}", answers.kind),
             };
             (name, json!(value(answers)))
+        })
+        .collect()
+}
+
+fn ask_outcomes(
+    outcomes: &BTreeMap<String, ReportedAskOutcomes>,
+) -> serde_json::Map<String, Value> {
+    outcomes
+        .iter()
+        .map(|(kind, counts)| {
+            (
+                kind.clone(),
+                json!({
+                    "picked_first": counts.picked_first,
+                    "picked_other": counts.picked_other,
+                    "custom_reply": counts.custom_reply,
+                    "withdrawn": counts.withdrawn,
+                    "snoozed": counts.snoozed,
+                }),
+            )
         })
         .collect()
 }

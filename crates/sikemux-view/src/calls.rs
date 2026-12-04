@@ -411,6 +411,8 @@ pub struct AnswerCallParams {
     /// The person has none of what a call for a secret asks for.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub none: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_push: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

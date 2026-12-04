@@ -1,7 +1,8 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
+use super::activity_log::{ActivityLog, AttentionMetric};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sikemux_process::clock::epoch_ms;
@@ -99,16 +100,18 @@ struct Stored {
 struct LiveCounters {
     outside_throttled: Vec<u64>,
     pings_suppressed: Vec<u64>,
+    quiet_held_calls: HashSet<String>,
 }
 
 pub struct AttentionKernel {
     path: Option<PathBuf>,
     state: Mutex<Stored>,
     counters: Mutex<LiveCounters>,
+    activity: Arc<ActivityLog>,
 }
 
 impl AttentionKernel {
-    pub fn new(data_dir: Option<&Path>) -> Self {
+    pub fn new(data_dir: Option<&Path>, activity: Arc<ActivityLog>) -> Self {
         let path = data_dir.map(|dir| dir.join(FILE));
         let mut stored: Stored = path
             .as_deref()
@@ -125,6 +128,7 @@ impl AttentionKernel {
             path,
             state: Mutex::new(stored),
             counters: Mutex::default(),
+            activity,
         }
     }
 
@@ -207,6 +211,33 @@ impl AttentionKernel {
         stored.folded_events.push(now_ms);
         Self::prune(&mut stored, now_ms);
         self.save(&stored);
+        self.activity.attention_event(AttentionMetric::AutoFolded);
+    }
+
+    pub fn note_if_batched(&self, call: &PersonCall, taste_today: u32, now_ms: u64) {
+        let (lane, release_at) = self.classify_call(call, taste_today, now_ms);
+        if lane == AttentionLane::DecisionDeck && release_at.is_some() {
+            self.activity.attention_event(AttentionMetric::Batched);
+        }
+    }
+
+    pub fn note_quiet_hours_held(&self, call_id: Option<&str>) {
+        if let Some(id) = call_id {
+            let mut counters = self.counters.locked();
+            if counters.quiet_held_calls.len() >= 1024 {
+                counters.quiet_held_calls.clear();
+            }
+            if !counters.quiet_held_calls.insert(id.to_owned()) {
+                return;
+            }
+        }
+        self.activity
+            .attention_event(AttentionMetric::QuietHoursHeld);
+    }
+
+    pub fn note_outbound_rejected(&self) {
+        self.activity
+            .attention_event(AttentionMetric::BudgetThrottled);
     }
 
     pub fn check_outbound(&self, candidate: &OutboundCandidate, now_ms: u64) -> OutboundDecision {
@@ -350,6 +381,8 @@ impl AttentionKernel {
         stored.held_events.push(now);
         Self::prune(&mut stored, now);
         self.save(&stored);
+        self.activity
+            .attention_event(AttentionMetric::BudgetThrottled);
     }
 
     pub fn clear_hold(&self, id: &str) {
@@ -370,6 +403,7 @@ impl AttentionKernel {
         let shown = bundle.shown.clone();
         stored.bundled.push(bundle);
         self.save(&stored);
+        self.activity.attention_event(AttentionMetric::Batched);
         shown
     }
 
@@ -423,6 +457,8 @@ impl AttentionKernel {
         counters.outside_throttled.push(now_ms);
         let cutoff = now_ms.saturating_sub(DAY_MS);
         counters.outside_throttled.retain(|&at| at >= cutoff);
+        self.activity
+            .attention_event(AttentionMetric::BudgetThrottled);
     }
 
     pub fn note_ping_suppressed(&self, now_ms: u64) {
@@ -471,6 +507,8 @@ impl AttentionKernel {
             return false;
         }
         if is_quiet(&stored.policy, now_ms) {
+            drop(stored);
+            self.note_quiet_hours_held(Some(&call.id));
             return false;
         }
         if call.kind == CallKind::Taste {

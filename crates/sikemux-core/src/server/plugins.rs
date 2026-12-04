@@ -432,6 +432,7 @@ pub(crate) async fn call_agent_tool(
                     reason,
                     retry_after_secs,
                 } => {
+                    core.attention().note_outbound_rejected();
                     return Err(format!(
                         "{reason}. Retry after {retry_after_secs}s or ask the person to adjust OutboundBudget."
                     ));

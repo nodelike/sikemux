@@ -442,6 +442,7 @@ pub(super) fn remote_above() -> RemoteAbove {
         attention_mute_completion_pushes: |core| {
             core.attention().policy().mute_non_urgent_completion_pushes
         },
+        attention_note_quiet_held: |core| core.attention().note_quiet_hours_held(None),
     }
 }
 
