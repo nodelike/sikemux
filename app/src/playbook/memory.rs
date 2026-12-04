@@ -1037,27 +1037,17 @@ pub(super) fn inspector(
             };
             let scope_seg = {
                 let (this, folder) = (this.clone(), folder.to_owned());
-                Segmented::words("home-mem-new-scope", scope_words, cur_idx)
-                    .on_select(move |at, _, cx| {
-                        let folder = folder.clone();
-                        let picked = scope_stores.get(*at).copied().unwrap_or(Store::Project);
-                        this.update(cx, |bench, cx| {
-                            if let Some(tab) = bench.settings_of(&folder) {
-                                tab.mem_draft.store = picked;
-                            }
-                            bench.parts.redraw_stage(cx);
-                        });
-                    })
-                    .on_select(move |at, _, cx| {
-                        let folder = folder.clone();
-                        let personal = *at == 1;
-                        this.update(cx, |bench, cx| {
-                            if let Some(tab) = bench.settings_of(&folder) {
-                                tab.mem_draft.personal = personal;
-                            }
-                            bench.parts.redraw_stage(cx);
-                        });
-                    })
+                let seg = Segmented::words("home-mem-new-scope", scope_words, cur_idx);
+                seg.on_select(move |at, _, cx| {
+                    let folder = folder.clone();
+                    let picked = scope_stores.get(*at).copied().unwrap_or(Store::Project);
+                    this.update(cx, |bench, cx| {
+                        if let Some(tab) = bench.settings_of(&folder) {
+                            tab.mem_draft.store = picked;
+                        }
+                        bench.parts.redraw_stage(cx);
+                    });
+                })
             };
 
             let pin_sw = {
