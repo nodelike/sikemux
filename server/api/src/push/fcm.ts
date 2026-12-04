@@ -183,12 +183,15 @@ export class FcmProvider implements PushProvider {
     message: PushMessage,
     token: string,
   ): Promise<Response | Error> {
+    const activity =
+      message.kind === "activity" || message.kind === "activity_end";
     const body = {
       message: {
         token: message.token,
         data: { b: message.blob, c: message.collapseId, t: message.kind },
         android: {
-          priority: message.kind === "alert" ? "high" : "normal",
+          priority: message.kind === "clear" ? "normal" : "high",
+          ...(activity ? { collapse_key: message.collapseId } : {}),
           ttl: `${Math.min(MAX_TTL_SECONDS, Math.max(0, Math.ceil(message.ttlSeconds)))}s`,
         },
       },

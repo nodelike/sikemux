@@ -2,8 +2,13 @@ package com.nodelike.sikemux.notify
 
 import android.content.Context
 import com.nodelike.sikemux.asks.waiting
+import com.nodelike.sikemux.core.ActivityParams
 import com.nodelike.sikemux.core.DeviceView
 import com.nodelike.sikemux.core.HubHooks
+import com.nodelike.sikemux.core.NotifyWhen
+import com.nodelike.sikemux.core.PairedDevice
+import com.nodelike.sikemux.core.PhoneCall
+import com.nodelike.sikemux.core.call
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -19,12 +24,13 @@ enum class KeyShare { SHARED, OFF, HOST_TOO_OLD, FAILED }
 
 /** Shares the notification key with each host as it connects, and takes down the cards a host's view shows are settled. */
 class NotifyHooks(
-    context: Context,
+    private val context: Context,
     private val prefs: NotifyPrefsStore,
     private val scope: CoroutineScope,
 ) : HubHooks {
     private val notifier = Notifier(context)
     private val keys = NotifyKeys(context)
+    private val liveAgents = LiveAgents(context)
     private val pendingSeen = mutableMapOf<String, Set<String>>()
     private val openCallsSeen = mutableMapOf<String, Set<String>>()
     private val sharedState = MutableStateFlow<Map<String, KeyShare>>(emptyMap())
@@ -43,6 +49,14 @@ class NotifyHooks(
         view: DeviceView,
         fresh: Boolean,
     ) {
+        view.inbox.glance?.let { glance ->
+            if (prefs.choice.value == NotifyChoice.ON &&
+                prefs.prefs.value.`when` != NotifyWhen.OFF &&
+                Notifier.allowed(context)
+            ) {
+                notifier.syncAgents(liveAgents.update(core, glance))
+            }
+        }
         val pending = view.attentions.map { it.id }.toSet()
         val openCalls = view.calls.orEmpty().filter { it.waiting }.map { it.id }.toSet()
         val unchanged =
@@ -54,10 +68,20 @@ class NotifyHooks(
         notifier.shown().filter { settled(it, core, pending, openCalls) }.forEach { notifier.cancel(it.tag) }
     }
 
+    override fun onDevicesReloaded(devices: List<PairedDevice>) {
+        liveAgents.rememberHosts(devices)
+    }
+
     override fun onHostForgotten(core: String) {
         keys.remove(core)
         dismissHost(core)
+        notifier.syncAgents(liveAgents.remove(core))
         sharedState.update { it - core }
+    }
+
+    fun clearLiveAgents() {
+        liveAgents.clear()
+        notifier.cancelAgents()
     }
 
     /** Takes down the cards about one agent once the person is looking at it. */
@@ -80,7 +104,14 @@ class NotifyHooks(
                 try {
                     withTimeoutOrNull(ANSWER_MS) {
                         connection.setNotifications(key.keyId.toUInt(), key.key, prefs.json())
-                    }?.let { KeyShare.SHARED } ?: KeyShare.HOST_TOO_OLD
+                    }?.let {
+                        withTimeoutOrNull(ANSWER_MS) {
+                            runCatching {
+                                connection.call(PhoneCall.LiveActivity, ActivityParams(enabled = true))
+                            }
+                        }
+                        KeyShare.SHARED
+                    } ?: KeyShare.HOST_TOO_OLD
                 } catch (_: MobileException) {
                     KeyShare.FAILED
                 }
@@ -95,6 +126,10 @@ class NotifyHooks(
         connection: ConnectionInterface,
     ) {
         keys.remove(core)
+        notifier.syncAgents(liveAgents.remove(core))
+        runCatching {
+            connection.call(PhoneCall.LiveActivity, ActivityParams(enabled = false))
+        }
         try {
             connection.clearNotifications()
         } catch (_: MobileException) {

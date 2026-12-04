@@ -201,14 +201,17 @@ export class Pusher {
     const target = await this.target(sender, push.to);
     if (!target) return finish("not_allowed");
     const activity = push.kind === "activity" || push.kind === "activity_end";
-    const platform = activity
-      ? target.phonePlatform === "ios"
-        ? "apns"
-        : null
-      : target.platform;
-    const token = activity ? push.activityToken : target.token;
+    const apnsActivity = activity && target.phonePlatform === "ios";
+    const platform = apnsActivity
+      ? "apns"
+      : activity
+        ? target.platform === "fcm"
+          ? "fcm"
+          : null
+        : target.platform;
+    const token = apnsActivity ? push.activityToken : target.token;
     if (!token || !platform)
-      return finish(activity ? "not_set_up" : "no_token");
+      return finish(apnsActivity ? "not_set_up" : "no_token");
 
     if (
       !this.limiter.allow(
@@ -255,7 +258,7 @@ export class Pusher {
       attempts: attempt + 1,
       ...(delivery.outcome === "sent" ? {} : { why: delivery.reason }),
     };
-    if (activity)
+    if (apnsActivity)
       return finish(
         delivery.outcome === "sent"
           ? "sent"

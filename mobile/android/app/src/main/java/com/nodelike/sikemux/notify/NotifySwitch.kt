@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.compose.runtime.Stable
 import com.nodelike.sikemux.auth.AccountProblem
 import com.nodelike.sikemux.core.Hub
+import com.nodelike.sikemux.core.NotifyWhen
 
 /** Turns notifications on and off across the system, every connected host and the account server. */
 @Stable
@@ -26,6 +27,7 @@ class NotifySwitch(
 
     suspend fun turnOff() {
         prefs.choose(NotifyChoice.OFF)
+        hooks.clearLiveAgents()
         hub.openConnections().forEach { (core, connection) -> hooks.withdraw(core, connection) }
         Notifier(context).cancelAll()
         try {
@@ -36,6 +38,9 @@ class NotifySwitch(
 
     /** Sends every connected host the prefs again, after the person changed them. */
     suspend fun shareAll() {
+        if (prefs.prefs.value.`when` == NotifyWhen.OFF) {
+            hooks.clearLiveAgents()
+        }
         hub.openConnections().forEach { (core, connection) -> hooks.share(core, connection) }
     }
 }

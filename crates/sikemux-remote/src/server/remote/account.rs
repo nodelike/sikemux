@@ -244,6 +244,14 @@ impl live::Account for HostAccount {
                 }
                 return;
             }
+            if matches!(
+                push.kind,
+                crate::accounts::protocol::PushKind::Activity
+                    | crate::accounts::protocol::PushKind::ActivityEnd
+            ) && result == PushResult::NotSetUp
+            {
+                return;
+            }
             if core.remote().note_pushed(&push, result) {
                 announce(&core);
             }
