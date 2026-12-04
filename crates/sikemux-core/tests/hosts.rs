@@ -37,7 +37,7 @@ const ORIGIN: &str = "https://example.com/acme/widget.git";
 
 /// The shared vector's throwaway signing key, which a debug core trusts as
 /// the local accounts server's.
-fn signing_key() -> ring::signature::Ed25519KeyPair {
+fn signing_key() -> aws_lc_rs::signature::Ed25519KeyPair {
     use base64::Engine;
     let vector: Value =
         serde_json::from_str(include_str!("../../../server/protocol/vectors/join.json"))
@@ -50,7 +50,7 @@ fn signing_key() -> ring::signature::Ed25519KeyPair {
     let der = base64::engine::general_purpose::STANDARD
         .decode(body)
         .expect("der");
-    ring::signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der).expect("key")
+    aws_lc_rs::signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der).expect("key")
 }
 
 fn init_env(home: &Path) {

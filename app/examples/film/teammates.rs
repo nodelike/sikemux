@@ -3,9 +3,9 @@
 //! link as a teammate's core does.
 
 use super::*;
+use aws_lc_rs::signature::Ed25519KeyPair;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, PublicKey, SecretKey};
-use ring::signature::Ed25519KeyPair;
 use sha2::Digest as _;
 use sikemux_client::join;
 use sikemux_corekit::accounts::protocol::PeerTicket;

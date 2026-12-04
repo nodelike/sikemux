@@ -47,7 +47,7 @@ pub fn check(
     }
     let key = keys.get(&ticket.key_id).ok_or(Refusal::UnknownKey)?;
     let signature = hex::decode(&ticket.signature).map_err(|_| Refusal::BadSignature)?;
-    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
+    aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ED25519, key)
         .verify(ticket_message(ticket).as_bytes(), &signature)
         .map_err(|_| Refusal::BadSignature)?;
     let life = ticket.expires_at - ticket.issued_at;

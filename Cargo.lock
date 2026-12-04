@@ -9834,6 +9834,7 @@ name = "sikemux-app"
 version = "0.6.2"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "base64 0.22.1",
  "block2 0.6.2",
  "core-foundation 0.10.1",
@@ -9853,7 +9854,6 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "objc2-web-kit",
- "ring",
  "serde_json",
  "sha2 0.11.0",
  "sikemux-agents",
@@ -10042,6 +10042,7 @@ dependencies = [
 name = "sikemux-core"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "futures-util",
  "globset",
@@ -10055,7 +10056,6 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "portable-pty",
  "reqwest",
- "ring",
  "rquickjs",
  "rusqlite",
  "rustix",
@@ -10106,6 +10106,7 @@ dependencies = [
 name = "sikemux-corekit"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "futures-util",
  "globset",
@@ -10117,7 +10118,6 @@ dependencies = [
  "quick-xml 0.42.0",
  "regex",
  "reqwest",
- "ring",
  "semver",
  "serde",
  "serde_json",
@@ -10324,6 +10324,7 @@ dependencies = [
  "windows-sys 0.61.2",
  "x11rb",
  "zbus",
+ "zstd",
 ]
 
 [[package]]
@@ -10617,10 +10618,10 @@ dependencies = [
 name = "sikemux-plugin-github"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "futures",
  "reqwest",
- "ring",
  "rustls",
  "serde",
  "serde_json",
@@ -10651,10 +10652,10 @@ dependencies = [
 name = "sikemux-plugin-googleplay"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "futures",
  "reqwest",
- "ring",
  "serde",
  "serde_json",
  "sikemux-plugin-api",
@@ -10815,7 +10816,6 @@ dependencies = [
  "iroh",
  "libc",
  "reqwest",
- "ring",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -14044,6 +14044,8 @@ version = "0.1.0"
 dependencies = [
  "aho-corasick",
  "async-lock",
+ "aws-lc-rs",
+ "aws-lc-sys",
  "bitflags 2.13.2",
  "block2 0.6.2",
  "crc32fast",

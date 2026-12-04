@@ -68,6 +68,10 @@ opt-level = "z"
 # Cargo drops the profile's strip from a package with an override, so the app's names it again.
 [profile.release.package.sikemux-gpui]
 codegen-units = 16
+opt-level = "z"
+strip = "symbols"
+[profile.release.package.sikemux-host]
+opt-level = "z"
 strip = "symbols"
 
 # Layout and drawing run every frame.
@@ -80,6 +84,8 @@ opt-level = 3
 [profile.release.package.taffy]
 opt-level = 3
 [profile.release.package.gpui-transcript]
+opt-level = 3
+[profile.release.package.gpui-terminal-grid]
 opt-level = 3
 
 # Accounts, pairing, sharing, sign-in keys, config files and web addresses are
@@ -208,8 +214,6 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.sikemux-wire]
 opt-level = 3
-[profile.release.package.sikemux-view]
-opt-level = 3
 [profile.release.package.vte]
 opt-level = 3
 [profile.release.package.unicode-width]
@@ -253,8 +257,6 @@ opt-level = 3
 [profile.release.package.bstr]
 opt-level = 3
 [profile.release.package.portable-pty]
-opt-level = 3
-[profile.release.package.ring]
 opt-level = 3
 [profile.release.package.base64]
 opt-level = 3
@@ -397,6 +399,80 @@ opt-level = "z"
 [profile.release.package.postgres-protocol]
 opt-level = "z"
 [profile.release.package.postgres-types]
+opt-level = "z"
+[profile.release.package.sikemux-base]
+opt-level = "z"
+[profile.release.package.sikemux-buildinfo]
+opt-level = "z"
+[profile.release.package.sikemux-client]
+opt-level = "z"
+[profile.release.package.sikemux-kernel]
+opt-level = "z"
+[profile.release.package.sikemux-process]
+opt-level = "z"
+[profile.release.package.sikemux-release]
+opt-level = "z"
+[profile.release.package.gpui-kit]
+opt-level = "z"
+[profile.release.package.gpui-kit-assets]
+opt-level = "z"
+[profile.release.package.gpui-native-view]
+opt-level = "z"
+[profile.release.package.naga]
+opt-level = "z"
+[profile.release.package.read-fonts]
+opt-level = "z"
+[profile.release.package.ttf-parser]
+opt-level = "z"
+[profile.release.package.lsp-types]
+opt-level = "z"
+[profile.release.package.moxcms]
+opt-level = "z"
+[profile.release.package.goblin]
+opt-level = "z"
+[profile.release.package.gimli]
+opt-level = "z"
+[profile.release.package.serde-saphyr]
+opt-level = "z"
+[profile.release.package.jpeg-decoder]
+opt-level = "z"
+[profile.release.package.xml5ever]
+opt-level = "z"
+[profile.release.package.roxmltree]
+opt-level = "z"
+[profile.release.package.simplecss]
+opt-level = "z"
+[profile.release.package.svgtypes]
+opt-level = "z"
+[profile.release.package.chrono]
+opt-level = "z"
+[profile.release.package.tokio-rustls]
+opt-level = "z"
+[profile.release.package.tokio-websockets]
+opt-level = "z"
+[profile.release.package.hyper-rustls]
+opt-level = "z"
+[profile.release.package.tower-http]
+opt-level = "z"
+[profile.release.package.rustls-platform-verifier]
+opt-level = "z"
+[profile.release.package.security-framework]
+opt-level = "z"
+[profile.release.package.iroh-metrics]
+opt-level = "z"
+[profile.release.package.crash-handler]
+opt-level = "z"
+[profile.release.package.crash-context]
+opt-level = "z"
+[profile.release.package.objc2-web-kit]
+opt-level = "z"
+[profile.release.package.objc2-user-notifications]
+opt-level = "z"
+[profile.release.package.objc2-quick-look-ui]
+opt-level = "z"
+[profile.release.package.objc2-av-foundation]
+opt-level = "z"
+[profile.release.package.objc2-core-video]
 opt-level = "z"
 
 # GPUI from our fork of sonorahq/gpui, published under the gpui-pre names GPUI Kit pins.

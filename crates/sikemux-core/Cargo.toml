@@ -54,7 +54,7 @@ portable-pty = "0.9"
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 reqwest = { version = "0.13", default-features = false, features = ["form", "gzip", "json", "query", "rustls-no-provider", "stream"] }
-ring = "0.17"
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc"] }
 rquickjs = { version = "0.14", default-features = false, features = ["std", "futures", "disable-assertions"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
 tempfile = "3"

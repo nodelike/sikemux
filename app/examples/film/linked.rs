@@ -2,10 +2,10 @@
 //! signs in to by code as a person would, and throwaway cores of their own on that account.
 
 use super::*;
+use aws_lc_rs::signature::Ed25519KeyPair;
 use base64::Engine as _;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, PublicKey, SecretKey};
-use ring::signature::Ed25519KeyPair;
 use sikemux_agents::sessions::claude::claude_project_dir;
 use sikemux_client::join::{self, JoinHello, JoinReply};
 use sikemux_corekit::join::ticket_message;

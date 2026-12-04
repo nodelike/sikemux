@@ -4,10 +4,10 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{RsaKeyPair, RSA_PKCS1_SHA256};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
-use ring::rand::SystemRandom;
-use ring::signature::{RsaKeyPair, RSA_PKCS1_SHA256};
 use serde::{Deserialize, Serialize};
 use sikemux_plugin_api::http::Read;
 use sikemux_plugin_api::store::{self, Held};
@@ -65,7 +65,7 @@ impl ServiceAccount {
             .collect();
         let der = STANDARD.decode(der.trim()).map_err(|_| not_a_key())?;
         let pair = RsaKeyPair::from_pkcs8(&der).map_err(|_| not_a_key())?;
-        let mut signature = vec![0; pair.public().modulus_len()];
+        let mut signature = vec![0; pair.public_modulus_len()];
         pair.sign(
             &RSA_PKCS1_SHA256,
             &SystemRandom::new(),

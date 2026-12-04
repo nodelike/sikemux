@@ -3,13 +3,12 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::sync::Arc;
 
-use flate2::read::GzDecoder;
 use gpui_kit::{px, AnyElement, App, Global, Image, ImageFormat, IntoElement, Styled};
 use serde::Deserialize;
 
 /// The app's file icons and the tables it tells a file's language by, written by
 /// scripts/generate-file-icons.mjs from the same source as the app's.
-static BUNDLE: &[u8] = include_bytes!("../assets/file-icons.json.gz");
+static BUNDLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/file-icons.json.zst"));
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -87,7 +86,10 @@ fn bundle(icons: &FileIcons) -> Option<&Bundle> {
         .bundle
         .get_or_init(|| {
             let mut json = String::new();
-            GzDecoder::new(BUNDLE).read_to_string(&mut json).ok()?;
+            zstd::stream::read::Decoder::new(BUNDLE)
+                .ok()?
+                .read_to_string(&mut json)
+                .ok()?;
             serde_json::from_str(&json).ok()
         })
         .as_ref()

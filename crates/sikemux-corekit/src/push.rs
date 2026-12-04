@@ -4,10 +4,10 @@
 //! `server/protocol/vectors/push.json` pins the format for the phone's
 //! decryptors.
 
+use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+use aws_lc_rs::hmac;
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use base64::Engine;
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
-use ring::hmac;
-use ring::rand::{SecureRandom, SystemRandom};
 
 pub const ENVELOPE_VERSION: u8 = 1;
 /// A sealed notification is padded to one of these sizes, so its length says

@@ -1,3 +1,4 @@
+use std::io::{Read, Write};
 use std::path::Path;
 
 /// Why the build stopped, printed as is so a shader's error keeps its lines.
@@ -28,6 +29,7 @@ fn out_dir() -> Result<std::path::PathBuf> {
 
 fn main() -> Result {
     faces()?;
+    file_icons()?;
     shaders()?;
     strings()
 }
@@ -45,9 +47,8 @@ const LANGUAGES: [(&str, &str); 8] = [
     ("pt-BR", "Português (Brasil)"),
 ];
 
-/// Turns the string catalog into one sorted list of the English strings, for `i18n::tr`'s
-/// binary search, and per language all it says run together with where each English string's
-/// part ends; an English string the language leaves out ends where the one before it does.
+/// Turns the string catalog into one NUL-separated byte table (English sorted, then each
+/// language in the same order) so the binary carries no per-string pointer relocations.
 fn strings() -> Result {
     let path = "../locales/Localizable.xcstrings";
     println!("cargo:rerun-if-changed={path}");
@@ -59,13 +60,16 @@ fn strings() -> Result {
         .ok_or_else(|| Failed("the catalog has no strings".to_owned()))?;
     let mut english: Vec<&str> = strings.keys().map(String::as_str).collect();
     english.sort();
-    let mut out = String::from("static ENGLISH: &[&str] = &[\n");
+    let mut packed = Vec::with_capacity(english.len() * 64);
     for key in &english {
-        out.push_str(&format!("    {key:?},\n"));
+        if key.contains('\0') {
+            return Err(Failed(format!("catalog key contains NUL: {key:?}")));
+        }
+        packed.extend_from_slice(key.as_bytes());
+        packed.push(0);
     }
-    out.push_str("];\n\npub static LANGUAGES: &[Language] = &[\n");
+    let mut langs = String::from("pub static LANGUAGES: &[Language] = &[\n");
     for (code, name) in LANGUAGES {
-        let (mut said, mut ends) = (String::new(), Vec::with_capacity(english.len()));
         for key in &english {
             if let Some(word) = strings[*key]
                 .get("localizations")
@@ -74,18 +78,27 @@ fn strings() -> Result {
                 .and_then(|unit| unit.get("value"))
                 .and_then(|value| value.as_str())
             {
-                said.push_str(word);
+                if word.contains('\0') {
+                    return Err(Failed(format!(
+                        "{code} translation contains NUL for {key:?}"
+                    )));
+                }
+                packed.extend_from_slice(word.as_bytes());
             }
-            ends.push(
-                u32::try_from(said.len()).map_err(|_| Failed(format!("{code} says too much")))?,
-            );
+            packed.push(0);
         }
-        out.push_str(&format!(
-            "    Language {{ code: {code:?}, name: {name:?}, said: {said:?}, ends: &{ends:?} }},\n"
+        langs.push_str(&format!(
+            "    Language {{ code: {code:?}, name: {name:?} }},\n"
         ));
     }
-    out.push_str("];\n");
-    std::fs::write(out_dir()?.join("strings.rs"), out).map_err(failed("write strings.rs"))
+    langs.push_str("];\n");
+    let out = out_dir()?;
+    std::fs::write(out.join("strings.bin"), packed).map_err(failed("write strings.bin"))?;
+    let rs = format!(
+        "const ENGLISH_COUNT: usize = {};\nstatic STRINGS: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/strings.bin\"));\n\n{langs}",
+        english.len()
+    );
+    std::fs::write(out.join("strings.rs"), rs).map_err(failed("write strings.rs"))
 }
 
 fn faces() -> Result {
@@ -102,18 +115,49 @@ fn faces() -> Result {
         }
     }
     shapes.sort();
-    let entries: String = shapes
-        .iter()
-        .map(|file| {
-            let shape = file.trim_end_matches(".json.gz");
-            format!("    ({shape:?}, include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../assets/faces/{file}\"))),\n")
-        })
-        .collect();
-    std::fs::write(
-        out_dir()?.join("faces.rs"),
-        format!("static DRAWINGS: &[(&str, &[u8])] = &[\n{entries}];\n"),
-    )
-    .map_err(failed("write faces.rs"))
+    let mut raw = Vec::new();
+    for file in &shapes {
+        let shape = file.trim_end_matches(".json.gz");
+        let path = format!("../assets/faces/{file}");
+        println!("cargo:rerun-if-changed={path}");
+        let compressed = std::fs::read(&path).map_err(failed(&path))?;
+        let mut json = Vec::new();
+        flate2::read::GzDecoder::new(compressed.as_slice())
+            .read_to_end(&mut json)
+            .map_err(failed(&path))?;
+        let name_len = u32::try_from(shape.len())
+            .map_err(|_| Failed(format!("face name too long: {shape}")))?;
+        let json_len = u32::try_from(json.len())
+            .map_err(|_| Failed(format!("face json too long: {shape}")))?;
+        raw.extend_from_slice(&name_len.to_le_bytes());
+        raw.extend_from_slice(shape.as_bytes());
+        raw.extend_from_slice(&json_len.to_le_bytes());
+        raw.extend_from_slice(&json);
+    }
+    let out = out_dir()?.join("faces.bin.zst");
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 19)
+        .map_err(failed("init faces zstd encoder"))?;
+    encoder.write_all(&raw).map_err(failed("compress faces"))?;
+    let compressed = encoder.finish().map_err(failed("finish faces zstd"))?;
+    std::fs::write(out, compressed).map_err(failed("write faces.bin.zst"))
+}
+
+fn file_icons() -> Result {
+    let path = "../assets/file-icons.json.gz";
+    println!("cargo:rerun-if-changed={path}");
+    let compressed = std::fs::read(path).map_err(failed(path))?;
+    let mut raw = Vec::new();
+    flate2::read::GzDecoder::new(compressed.as_slice())
+        .read_to_end(&mut raw)
+        .map_err(failed(path))?;
+    let out = out_dir()?.join("file-icons.json.zst");
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 19)
+        .map_err(failed("init file-icons zstd encoder"))?;
+    encoder
+        .write_all(&raw)
+        .map_err(failed("compress file-icons"))?;
+    let zstd_bytes = encoder.finish().map_err(failed("finish file-icons zstd"))?;
+    std::fs::write(out, zstd_bytes).map_err(failed("write file-icons.json.zst"))
 }
 
 /// Puts the shared code and the backdrop kinds, which the phones draw too, in front of each
