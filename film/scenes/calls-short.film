@@ -11,7 +11,7 @@ say "Add the returns policy to the checkout"
 settle 8
 front Wren
 settle 2
-click "Returns policy"
+click "Which returns policy should the checkout show?"
 settle 2
 snap calls-short
 move 740,250
