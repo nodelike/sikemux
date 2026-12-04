@@ -79,6 +79,7 @@ class KeptView(
 
     private data class PendingSwr(
         val payload: ByteArray,
+        val maxBytes: Long,
         val job: Job,
     )
 
@@ -140,7 +141,7 @@ class KeptView(
                 }
             for ((diskKey, entry) in swrBatch) {
                 entry.job.cancel()
-                writeSwrNow(diskKey, entry.payload)
+                writeSwrNow(diskKey, entry.payload, entry.maxBytes)
             }
         }
 
@@ -159,6 +160,19 @@ class KeptView(
         serializer: KSerializer<T>,
     ): T? =
         withContext(ioDispatcher) {
+            val pending = swrMutex.withLock { pendingSwr[diskKey]?.payload }
+            if (pending != null) {
+                return@withContext try {
+                    val envelope =
+                        WireJson.decodeFromString(
+                            SwrDiskEnvelope.serializer(serializer),
+                            pending.toString(Charsets.UTF_8),
+                        )
+                    if (envelope.v == 1) envelope.data else null
+                } catch (_: Exception) {
+                    null
+                }
+            }
             val file = swrFile(diskKey)
             if (!file.exists()) return@withContext null
             try {
@@ -194,9 +208,9 @@ class KeptView(
                     scope.launch(ioDispatcher) {
                         if (swrSaveDelayMs > 0) delay(swrSaveDelayMs)
                         val entry = swrMutex.withLock { pendingSwr.remove(diskKey) } ?: return@launch
-                        writeSwrNow(diskKey, entry.payload)
+                        writeSwrNow(diskKey, entry.payload, entry.maxBytes)
                     }
-                pendingSwr[diskKey] = PendingSwr(payload = payload, job = job)
+                pendingSwr[diskKey] = PendingSwr(payload = payload, maxBytes = maxBytes, job = job)
             }
         }
     }
@@ -255,8 +269,9 @@ class KeptView(
     private fun writeSwrNow(
         diskKey: String,
         bytes: ByteArray,
+        maxBytes: Long,
     ) {
-        if (bytes.size.toLong() > maxSwrEntryBytes) return
+        if (bytes.size.toLong() > maxBytes) return
         try {
             writeAtomicBytes(swrFile(diskKey), bytes)
             evictToCap()

@@ -74,7 +74,7 @@ class ComposerDraft(
             } else {
                 UnsavedDraft(
                     text = text,
-                    attachments = attachments.filter { it.upload == null },
+                    attachments = attachments.map { it.copy(upload = null, problem = null) },
                     chips = chips,
                     tokens = Mentions.kept(text, tokens),
                     tracked = liveTracked(),

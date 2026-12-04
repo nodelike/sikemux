@@ -239,10 +239,16 @@ final class ComposerDraft {
     /// Writes down what is not saved on the host yet, so it outlives the app quitting.
     func keep() {
         guard edits > 0 else { return }
+        let savedFiles = attachments.map { file -> Attachment in
+            var kept = file
+            kept.upload = nil
+            kept.problem = nil
+            return kept
+        }
         DraftStore.save(
             key,
             DraftStore.Unsaved(
-                text: text, attachments: attachments.filter { $0.upload == nil }, chips: chips,
+                text: text, attachments: savedFiles, chips: chips,
                 tokens: Mentions.kept(text, tokens), tracked: liveTracked, rev: rev
             ))
     }

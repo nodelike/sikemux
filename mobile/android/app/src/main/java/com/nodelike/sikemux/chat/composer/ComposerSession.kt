@@ -121,6 +121,10 @@ class ComposerSession(
         caret: Int? = null,
     ) {
         notice = draft.attach(picked, caret)
+        uploadPending()
+    }
+
+    fun uploadPending() {
         val waiting = draft.attachments.filter { it.path == null && it.upload == null }
         val open = connection() ?: return
         if (waiting.isEmpty()) return

@@ -215,21 +215,21 @@ private fun ChatSessionEffects(
     info: com.nodelike.sikemux.core.ChatInfo?,
     running: Boolean,
 ) {
-    DisposableEffect(hub, session.core, session.agentId) {
+    DisposableEffect(hub, session) {
         val watch = hub.watch(session.core)
         onDispose {
             watch.close()
             session.keep()
         }
     }
-    DisposableEffect(live, isHostOpen) {
+    DisposableEffect(session, live, isHostOpen, live.connection) {
         val hold = session.hold(live.connection)
         onDispose { hold.close() }
     }
-    LaunchedEffect(info) { session.hostSaw(info) }
+    LaunchedEffect(session, info) { session.hostSaw(info) }
     val active = LocalAnimationsActive.current
-    var wasRunning by remember { mutableStateOf(running) }
-    LaunchedEffect(running) {
+    var wasRunning by remember(session) { mutableStateOf(running) }
+    LaunchedEffect(session, running) {
         if (wasRunning && !running && active) Haptics.streamDone()
         wasRunning = running
     }

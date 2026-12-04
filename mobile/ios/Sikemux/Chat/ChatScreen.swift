@@ -178,6 +178,7 @@ private struct ChatPane: View {
         show()
         watch = Hub.shared.watch(core)
         session.hostSaw(info)
+        release?()
         release = session.hold(live.connection)
         context.subagentRows = session.rows.subagentRows
         let actions = context.actions
@@ -260,6 +261,7 @@ private struct ChatPane: View {
         release = nil
         watch?.cancel()
         watch = nil
+        session.draft.keep()
         session.keep()
     }
 

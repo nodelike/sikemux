@@ -229,4 +229,23 @@ class ComposerTypingWithImagesTest {
         assertEquals("check [Image #1] this fast", field.text.toString())
         assertEquals(listOf("a"), state.attachments.map { it.id })
     }
+
+    @Test
+    fun `keep preserves unsaved draft text and mid-upload image attachment across navigation`() {
+        val imageFile = File(folder, "shot.png").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+        val localImage = Attachment("img-1", AttachmentKind.Image, "shot.png", "image/png", imageFile.absolutePath, 4)
+
+        val first = draft()
+        first.attach(listOf(localImage))
+        first.patch("img-1") { it.copy(upload = Upload.Sending) }
+        first.write("${first.text}look at this before leaving")
+        first.keep()
+
+        val reopened = draft()
+        assertEquals("[Image #1] look at this before leaving", reopened.text)
+        assertEquals(listOf("img-1"), reopened.attachments.map { it.id })
+        assertEquals(null, reopened.attachments.single().upload)
+        assertEquals(1, reopened.tokens.size)
+        assertEquals(Mentions.IMAGE + "img-1", reopened.tokens.single().id)
+    }
 }

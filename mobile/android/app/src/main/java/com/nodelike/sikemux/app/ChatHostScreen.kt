@@ -70,11 +70,12 @@ internal fun ChatHostScreen(
     val chatState by chatSession.state.collectAsState()
 
     val draft =
-        remember(core, agentId) {
+        remember(core, agentId, chatSession) {
             ComposerDraft(core, agentId, scope, container.draftStore, { chatSession.state.value.rows.head.draft }) {
                 live.connection
             }
         }
+    DisposableEffect(draft) { onDispose { draft.keep() } }
     val outbox = rememberChatOutbox(core, agentId, scope, container, live, chatSession)
     val composerChatState =
         rememberUpdatedState<ComposerChatState?>(
@@ -100,9 +101,11 @@ internal fun ChatHostScreen(
     val awayToast = remember(scope) { AwayToastController(scope) }
 
     LaunchedEffect(core, agentId) { container.notifyHooks.dismissFor(core, agentId) }
-    LaunchedEffect(chatState.attached, hostSnap.isOpen) {
+    LaunchedEffect(chatSession, chatState.attached, hostSnap.isOpen, outbox, composerSession, draft) {
         if (chatState.attached == ChatAttached.Live && hostSnap.isOpen) {
             outbox.pushWaiting()
+            composerSession.uploadPending()
+            draft.saveNow()
             val pending = container.router.consumeFirstSend(core, agentId)
             if (pending != null) {
                 if (pending.text.isNotBlank() || pending.sent.isNotEmpty()) {
@@ -113,7 +116,7 @@ internal fun ChatHostScreen(
             }
         }
     }
-    LaunchedEffect(chatState.rows) {
+    LaunchedEffect(chatSession, chatState.rows, composerSession, outbox, draft) {
         val running = chatState.rows.running
         composerSession.syncRunning(running)
         outbox.settle(turnEnded = wasRunning && !running)
@@ -164,7 +167,7 @@ internal fun ChatHostScreen(
         }
     val outboxOverlay = rememberOutboxOverlay(outbox)
     val navigation =
-        remember(core, container, onBack, shownAgent != null) {
+        remember(core, agentId, container, onBack, shownAgent != null, draft) {
             ChatScreenNavigation(
                 onBack = onBack,
                 onOpenAgent = { nextId -> container.router.push(Route.Chat(core, nextId)) },
@@ -238,7 +241,7 @@ private fun rememberChatOutbox(
     live: HostLive,
     chatSession: ChatSession,
 ): Outbox =
-    remember(core, agentId) {
+    remember(core, agentId, chatSession) {
         Outbox(
             core = core,
             agentId = agentId,
