@@ -87,28 +87,6 @@ impl BlobPool {
         })
     }
 
-    pub(crate) fn put_file(&self, path: &Path) -> Result<BlobMeta, String> {
-        let meta = fs::metadata(path)
-            .map_err(|error| format!("could not read {}: {error}", path.display()))?;
-        if !meta.is_file() {
-            return Err(format!("{} is not a regular file", path.display()));
-        }
-        if meta.len() > MAX_BLOB_BYTES {
-            return Err(format!(
-                "{} is {} bytes (max {MAX_BLOB_BYTES} bytes)",
-                path.display(),
-                meta.len()
-            ));
-        }
-        let bytes = fs::read(path)
-            .map_err(|error| format!("could not read {}: {error}", path.display()))?;
-        let name = path
-            .file_name()
-            .and_then(|part| part.to_str())
-            .unwrap_or("artifact");
-        self.put_bytes(&bytes, name)
-    }
-
     pub(crate) fn get_bytes(
         &self,
         sha256: &str,

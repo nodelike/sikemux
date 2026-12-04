@@ -1048,8 +1048,6 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
             fields.insert("placedBecause".into(), placed_because.into());
         }
     }
-    let task_id = request.params.get("task").and_then(Value::as_u64);
-    super::rooms::follow_defaults(core, &request.project, &started.agent_id, task_id);
     let core = core.clone();
     tokio::spawn(async move { hand_task(&core, started, prompt).await });
     Ok(woken_by_answers(answer, reports))

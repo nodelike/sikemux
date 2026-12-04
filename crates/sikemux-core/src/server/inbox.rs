@@ -2066,7 +2066,6 @@ fn view_of(core: &Core, agents: &[Agent], sessions: &[SessionInfo], turns: &Turn
         working,
         away: core.notify().absence().2,
         agent_messages: core.harness().mailbox.log.latest(),
-        rooms: core.rooms().latest(),
         remote_agents: remote_agents(core),
         agents: Vec::new(),
         projects: BTreeMap::new(),

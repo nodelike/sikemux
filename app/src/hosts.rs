@@ -92,7 +92,6 @@ pub struct Feed {
     pub tasks: Option<TaskList>,
     pub task_list: Option<sikemux_view::task_list::ProjectTasks>,
     pub sharing: Option<sikemux_view::teammates::ProjectSharing>,
-    pub rooms: Vec<sikemux_view::rooms::RoomSummary>,
     pub runs: Vec<RunView>,
     pub ports: Vec<ProjectPort>,
     pub activity: Option<ActivitySummary>,
@@ -139,7 +138,6 @@ impl Feed {
     /// Lets go of what the project in front held, as this core stops being in front.
     pub fn leave(&mut self) {
         self.tasks = None;
-        self.rooms.clear();
         self.runs.clear();
         self.ports.clear();
         self.activity = None;

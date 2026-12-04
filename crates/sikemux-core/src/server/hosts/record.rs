@@ -59,8 +59,6 @@ pub(super) struct RecordCopy {
     memory: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     triggers: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    rooms: Option<Value>,
 }
 
 /// Which parts of a record a copy carries.
@@ -69,7 +67,6 @@ enum Carries {
     Board,
     Memory,
     Triggers,
-    Rooms,
     All,
 }
 
@@ -470,11 +467,6 @@ pub(crate) fn triggers_changed(core: &Arc<Core>, keys: Vec<String>) {
     send_kept(core, keys, Carries::Triggers);
 }
 
-/// The project's rooms changed, sent to linked hosts holding the repository.
-pub(crate) fn rooms_changed(core: &Arc<Core>, keys: Vec<String>) {
-    send_kept(core, keys, Carries::Rooms);
-}
-
 /// Full snapshot of a project's replicated state for live online home handoff.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -485,8 +477,6 @@ pub(super) struct HandoffRecords {
     pub memory: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub triggers: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rooms: Option<Value>,
 }
 
 pub(super) fn snapshot_all(core: &Core, identity: &str) -> HandoffRecords {
@@ -494,7 +484,6 @@ pub(super) fn snapshot_all(core: &Core, identity: &str) -> HandoffRecords {
         board: board_record::record(core, identity),
         memory: memory::record(core, identity),
         triggers: super::super::triggers::record(core, identity),
-        rooms: super::super::rooms::record(core, identity),
     }
 }
 
@@ -512,11 +501,6 @@ pub(super) fn apply_handoff(core: &Core, identity: &str, records: HandoffRecords
     if let Some(triggers) = records.triggers {
         if let Err(error) = super::super::triggers::mirror(core, identity, triggers) {
             eprintln!("sikemux core: handoff triggers mirror failed: {error}");
-        }
-    }
-    if let Some(rooms) = records.rooms {
-        if let Err(error) = super::super::rooms::mirror(core, identity, rooms) {
-            eprintln!("sikemux core: handoff rooms mirror failed: {error}");
         }
     }
 }
@@ -558,11 +542,10 @@ pub(super) fn heard_holds(core: &Arc<Core>, host: &str) {
 
 /// Sends the record this host keeps as the project's home, which it no longer counts as a copy.
 fn send(core: &Arc<Core>, identity: &str, only: Option<&str>, carries: Carries) {
-    let (board, memory, triggers, rooms) = (
+    let (board, memory, triggers) = (
         matches!(carries, Carries::Board | Carries::All),
         matches!(carries, Carries::Memory | Carries::All),
         matches!(carries, Carries::Triggers | Carries::All),
-        matches!(carries, Carries::Rooms | Carries::All),
     );
     if board {
         board_record::kept_here(core, identity);
@@ -584,10 +567,7 @@ fn send(core: &Arc<Core>, identity: &str, only: Option<&str>, carries: Carries) 
     let triggers = triggers
         .then(|| super::super::triggers::record(core, identity))
         .flatten();
-    let rooms = rooms
-        .then(|| super::super::rooms::record(core, identity))
-        .flatten();
-    if board.is_none() && memory.is_none() && triggers.is_none() && rooms.is_none() {
+    if board.is_none() && memory.is_none() && triggers.is_none() {
         return;
     }
     let params = params_of::<asks::RecordCopy>(&RecordCopy {
@@ -595,7 +575,6 @@ fn send(core: &Arc<Core>, identity: &str, only: Option<&str>, carries: Carries) 
         board,
         memory,
         triggers,
-        rooms,
     });
     for host in holders {
         let (core, params) = (core.clone(), params.clone());
@@ -650,11 +629,6 @@ pub(super) fn heard(core: &Core, host: &str, copy: RecordCopy) -> Answer {
     }
     if let Some(triggers) = copy.triggers {
         if let Err(error) = super::super::triggers::mirror(core, &copy.identity, triggers) {
-            failed.push(error);
-        }
-    }
-    if let Some(rooms) = copy.rooms {
-        if let Err(error) = super::super::rooms::mirror(core, &copy.identity, rooms) {
             failed.push(error);
         }
     }

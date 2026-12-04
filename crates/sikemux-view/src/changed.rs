@@ -72,8 +72,6 @@ pub enum Topic {
     Vault,
     /// The agents a client can pick from: the built-in catalog and the custom agents added to it.
     Catalog,
-    /// A project's rooms, posts, artifacts, pause state or verified scoreboard changed.
-    Rooms,
     /// A topic from a newer core, which a client skips.
     #[serde(other)]
     Unknown,

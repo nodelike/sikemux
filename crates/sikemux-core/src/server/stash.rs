@@ -214,8 +214,7 @@ pub(crate) async fn picture(core: &Core, params: StashItemParams) -> CoreResult<
 /// Puts a stash item in the draft of one of this host's chats, unsent, and marks it used; or
 /// with `draft` false only keeps its file where the chat's agent can read it.
 pub(crate) async fn attach(core: &Core, params: AttachStashParams) -> CoreResult<AttachedStash> {
-    let non_agent = params.agent_id == sikemux_view::chat::START_COMPOSER
-        || sikemux_view::chat::is_room_composer(&params.agent_id);
+    let non_agent = params.agent_id == sikemux_view::chat::START_COMPOSER;
     if !non_agent && core.workspaces().agent(&params.agent_id).is_none() {
         return Err(CoreError::from("that chat is no longer on this host"));
     }

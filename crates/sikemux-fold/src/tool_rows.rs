@@ -939,17 +939,6 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         },
     ),
     (
-        "room",
-        Spec {
-            verb: "room",
-            kind: "edit",
-            icon: "board",
-            target: &["{action} {topic}", "{action} {query}", "{action}"],
-            detail: &[],
-            plugin: None,
-        },
-    ),
-    (
         "space",
         Spec {
             verb: "space",

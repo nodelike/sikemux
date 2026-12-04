@@ -28,7 +28,6 @@ pub mod prefs;
 pub mod proof;
 pub mod push;
 pub mod questions;
-pub mod rooms;
 pub mod sent;
 pub mod share;
 pub mod shown;

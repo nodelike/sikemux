@@ -110,7 +110,7 @@ mod worktree;
 pub use attach::lasting;
 pub(crate) use attach::{drop_hint, takes_drops};
 pub use composing::{dictate, ComposeStage, ComposerView, Composing, Sent};
-pub(crate) use composing::{drafting, mounted, snapshot, with_stash};
+pub(crate) use composing::{drafting, mounted};
 pub(crate) use mention::{AGENT, FILE, TRACKED};
 pub(crate) use meta::clock;
 pub use questions::{question_keys, Answering, Question};
@@ -2349,9 +2349,6 @@ impl Workbench {
     pub fn chat_target(&self, agent: &str) -> Target {
         if let Some(chat) = self.chats.open.get(agent) {
             return chat.target.clone();
-        }
-        if let Some(key) = self.rooms.key_of(agent) {
-            return Target::new(&self.asks, key.place.clone());
         }
         let place = match About::of(agent) {
             Some(About::Page { agent, .. }) => return self.chat_target(agent),

@@ -314,9 +314,6 @@ fn browser_spec(title: &str) -> Option<&'static Spec> {
 }
 
 fn ours(spec: &Spec, args: &Map<String, Value>) -> ToolRow {
-    if spec.verb == "room" {
-        return room_row(args);
-    }
     let filled = fill(spec.target, args).unwrap_or_default();
     let file = is_path(&filled).then(|| filled.clone());
     let (target, lines) = match &file {
@@ -352,116 +349,6 @@ fn ours(spec: &Spec, args: &Map<String, Value>) -> ToolRow {
         verb: Some(spec.verb.to_owned()),
         icon: Some(spec.icon.to_owned()),
         ..ToolRow::default()
-    }
-}
-
-fn room_row(args: &Map<String, Value>) -> ToolRow {
-    let str_arg = |key: &str| {
-        args.get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-    };
-    let norm_topic = |raw: &str| {
-        let stripped = raw.trim().trim_start_matches('#');
-        if stripped.is_empty() {
-            "#general".to_owned()
-        } else {
-            format!("#{stripped}")
-        }
-    };
-    let clip_line = |raw: &str| -> Option<String> {
-        let line = raw.lines().find(|line| !line.trim().is_empty())?.trim();
-        let mut chars = line.chars();
-        let taken: String = chars.by_ref().take(72).collect();
-        if chars.next().is_some() {
-            Some(format!("{taken}…"))
-        } else {
-            Some(taken)
-        }
-    };
-    let topic = str_arg("topic").map(norm_topic);
-    let action_name = str_arg("action").unwrap_or("read");
-    match action_name {
-        "post" => {
-            let target = topic.unwrap_or_else(|| "#general".to_owned());
-            let files: Vec<&str> = args
-                .get("files")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(basename)
-                        .filter(|name| !name.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let preview = str_arg("text").and_then(clip_line);
-            if !files.is_empty() {
-                let files_label = match files.as_slice() {
-                    [only] => (*only).to_owned(),
-                    [first, rest @ ..] => format!("{first} +{} more", rest.len()),
-                    [] => String::new(),
-                };
-                let detail = match preview {
-                    Some(preview) => Some(format!("{files_label} · {preview}")),
-                    None => Some(files_label),
-                };
-                said(ToolAction::Edit, "shared", Some("file"), target, detail)
-            } else {
-                said(ToolAction::Edit, "posted", Some("message"), target, preview)
-            }
-        }
-        "read" => {
-            let target = topic.unwrap_or_else(|| "#general".to_owned());
-            let detail = args
-                .get("since")
-                .and_then(Value::as_u64)
-                .filter(|since| *since > 0)
-                .map(|since| format!("since #{since}"));
-            said(ToolAction::Read, "read", Some("message"), target, detail)
-        }
-        "subscribe" => {
-            let target = topic.unwrap_or_else(|| "#general".to_owned());
-            let detail = args.get("wake").and_then(Value::as_bool).map(|wake| {
-                if wake {
-                    "wakes on posts".to_owned()
-                } else {
-                    "muted".to_owned()
-                }
-            });
-            said(ToolAction::Other, "follow", Some("bell"), target, detail)
-        }
-        "artifact" => {
-            let target = str_arg("artifact_id")
-                .map(str::to_owned)
-                .or(topic)
-                .unwrap_or_default();
-            said(ToolAction::Read, "artifact", Some("file"), target, None)
-        }
-        "search" => {
-            let query = str_arg("query").map(str::to_owned);
-            let (target, detail) = match (topic, query) {
-                (Some(topic), query) => (topic, query),
-                (None, Some(query)) => (query, None),
-                (None, None) => (String::new(), None),
-            };
-            said(ToolAction::Search, "search", Some("search"), target, detail)
-        }
-        "list" => said(
-            ToolAction::Read,
-            "rooms",
-            Some("message"),
-            String::new(),
-            None,
-        ),
-        other => said(
-            ToolAction::Other,
-            "room",
-            Some("message"),
-            topic.unwrap_or_else(|| other.to_owned()),
-            None,
-        ),
     }
 }
 

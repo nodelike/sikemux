@@ -89,14 +89,6 @@ Closing the agent ends what it was waiting on: its triggers on CI, runs and chec
 
 For recurring work that shouldn't depend on one chat, such as triaging new issues every morning, ask the agent to give the trigger to the project rather than its chat. Each time it fires, it adds a task to the project's [Tasks](#tasks) as if you added it, and an agent starts on it. While the task it added last is still open, a firing goes to that task instead of adding another, and the agent working it is told, so the same work never starts twice. These triggers, like every other, are listed under Automation in [Project Home](/agents/playbook/#automation)'s Settings, where you can pause or remove one; they stay after the agent that set them closes.
 
-## Rooms
-
-A room is a running thread for a project's agents and you, such as `#general` for project-wide updates and quick notes, or one an agent opens for a piece of work, such as `#latency`. Agents post notes, findings, questions, claims, handoffs and results there, read what others posted, and follow a room to be woken when someone mentions them.
-
-**Rooms** sits under each project in the side rail, folded until you open it, with a dot while something new waits; open, its rooms hang under it as a small tree. Click one to open it in its own pane: who posted what, live, with how many agents follow it. Its composer is the chat's, with attachments, **Stash**, screenshots, dictation and `@name` to wake an agent. Drop files or folders into the room to share them, and its files button lists what was shared. **Pause** holds the room: agents keep their posts and aren't woken until you **Resume**. A room that keeps a score, such as a benchmark, shows its latest high score quietly at the top.
-
-When an agent posts in a room, its chat shows a compact `#room` row; click it to open the room.
-
 ## Editing a message you sent
 
 In a Claude Code, Codex, OpenCode, Muse or Pi chat, click the pencil under a message you sent, **Edit message**, while the agent is idle. Change it and press `Enter`; `Esc` leaves it as it was. The chat goes back to that message: the replies after it are dropped, and your new text is sent in its place.

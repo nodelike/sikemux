@@ -413,10 +413,4 @@ crate::calls! {
     "browserStreamNext" BrowserStreamNext (crate::browser_stream::BrowserStreamNextParams) -> crate::browser_stream::BrowserStreamFrame;
     "browserStreamInput" BrowserStreamInput (crate::browser_stream::BrowserStreamInputParams) -> crate::browser_stream::BrowserStreamInputResult;
     "browserStreamStop" BrowserStreamStop (crate::browser_stream::BrowserStreamStopParams) -> ();
-    "roomList" RoomList (crate::rooms::RoomListParams) -> Vec<sikemux_view::rooms::RoomSummary>;
-    "roomFeed" RoomFeed (crate::rooms::RoomFeedParams) -> sikemux_view::rooms::RoomFeed;
-    "roomPost" RoomPost (crate::rooms::RoomPostParams) -> sikemux_view::rooms::RoomPost;
-    "roomPause" RoomPause (crate::rooms::RoomPauseParams) -> sikemux_view::rooms::RoomSummary;
-    "roomArtifact" RoomArtifact (crate::rooms::RoomArtifactParams) -> sikemux_view::rooms::RoomArtifactData;
-    "roomScoreRecord" RoomScoreRecord (crate::rooms::RoomScoreRecordParams) -> sikemux_view::rooms::RoomPost;
 }

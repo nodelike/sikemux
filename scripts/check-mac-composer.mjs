@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Fails when a file in app/src creates a duplicate composer or an unallowlisted Textarea.
-// Chat, rooms, and calls share app/src/chat/composer.rs (Composer / ComposerView).
+// Chat and calls share app/src/chat/composer.rs (Composer / ComposerView).
 
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
@@ -66,7 +66,7 @@ for (const path of rustFiles(join(root, "app/src"))) {
 if (failures.length) {
   for (const msg of failures) console.error(msg);
   console.error(
-    "Mac GPUI surfaces (chat, rooms, calls) must share app/src/chat/composer.rs.",
+    "Mac GPUI surfaces (chat, calls) must share app/src/chat/composer.rs.",
   );
   process.exit(1);
 }

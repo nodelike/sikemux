@@ -607,12 +607,6 @@ calls! { core, client, method, params;
     "agentMessageRows" = AgentMessageRows: Watch, any_program => {
         messages::agent_message_rows(&core, params).await?
     },
-    "roomList" = RoomList: Watch, any_program => super::rooms::call_list(&core, params).await?,
-    "roomFeed" = RoomFeed: Watch, any_program => super::rooms::call_feed(&core, params).await?,
-    "roomPost" = RoomPost: Full, counted => super::rooms::call_post(&core, params).await?,
-    "roomPause" = RoomPause: Full, counted => super::rooms::call_pause(&core, params).await?,
-    "roomArtifact" = RoomArtifact: Watch, any_program => super::rooms::call_artifact(&core, params).await?,
-    "roomScoreRecord" = RoomScoreRecord: Full, any_program => super::rooms::call_score_record(&core, params).await?,
     "boards" = Boards: Watch, any_program => board::boards(&core),
     "board" = Board: Watch, any_program => board::board(&core, params).await?,
     "projectTasks" = ProjectTasks: Watch => super::task_list::read(&core, params).await?,

@@ -108,7 +108,6 @@ impl RemoteMcpManager {
             "mod",
             "theme",
             "space",
-            "room",
             "guide",
             "call",
             "ask",

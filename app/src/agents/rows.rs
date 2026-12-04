@@ -181,19 +181,7 @@ impl Workbench {
     /// Every agent the rail lists on any host this window holds, with its project's name, those
     /// of `agent`'s own project first: who `agent` can name with an @.
     pub fn nameable_by(&self, agent: &str) -> Vec<(String, AgentRow)> {
-        let own = self
-            .agent_by_id(agent)
-            .map(|row| (row.place, row.project))
-            .or_else(|| {
-                let key = self.rooms.key_of(agent)?;
-                let project = self
-                    .view_at(&key.place)?
-                    .workspace
-                    .projects
-                    .iter()
-                    .find(|project| project.path.to_string_lossy() == key.project)?;
-                Some((key.place.clone(), project.id.clone()))
-            });
+        let own = self.agent_by_id(agent).map(|row| (row.place, row.project));
         let holds_own = |folded: &Folded| {
             (folded.copies.iter())
                 .any(|copy| own.as_ref() == Some(&(copy.place.clone(), copy.project.clone())))

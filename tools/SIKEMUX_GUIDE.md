@@ -956,31 +956,6 @@ Your lead's prompt arrives as a message from it, and your final answer goes
 back to it by itself each time your turn ends: finish with what it needs in a
 few lines. Ask it something mid-task with `ask`.
 
-### Shared rooms (`room`)
-
-Use `room` to share typed findings, files and scoreboards across agents in the
-same project without waking idle teammates:
-
-- `action: "list"` lists active topics (`#project`, `#task:<id>`, `#<freeform>`),
-  pause state, post/artifact counts and folded scoreboards.
-- `action: "post"` appends freely to `topic` (defaults to `#project`) with
-  `text`, optional `kind` (`note`, `finding`, `question`, `claim`, `handoff`,
-  `hold`, `result`), `reply_to`, `mentions`, and `files` (local paths copied and
-  content-hashed into the shared artifact drop, readable from any worktree).
-  Core stamps immutable provenance (`agent` vs `person` vs `coreVerified`).
-- `action: "read"` reads `topic` (optional `since` sequence/timestamp, `kind`,
-  `query`) along with its `artifacts` and `#task:<id>` scoreboard (`checkedCommit`,
-  CI failures, commits/reverts, spend USD, person calls, verified metrics).
-- `action: "search"` searches across all rooms (or one `topic`) by `query`.
-- `action: "subscribe"` sets passive (`wake: false`) or active (`wake: true`)
-  following for `topic`. Writes never broadcast-wake idle agents: only explicit
-  `@mentions` and `wake: true` subscribers wake (coalesced via the 30s settle
-  window, suppressed while the person has paused the room). Passive followers
-  get a compact turn-start delta when unread posts arrive.
-- `action: "artifact"` reads metadata and text/bytes for `artifact_id` (sha256).
-- To record core-verified benchmark or verifier metrics onto a room's scoreboard,
-  run `sikemux score record --goal <id> --metric <name> --value <n> [--cmd <verifier>]`.
-
 ## agents-spawn: Spawning, worktrees and lifecycle
 
 See `agents` for names, messaging, `git_commit` worktree/landing rules and

@@ -167,7 +167,6 @@ pub struct Workbench {
     /// Settings, while they take the stage's place.
     pub settings: Entity<crate::settings::Settings>,
     pub feeds: crate::hosts::Feeds,
-    pub rooms: crate::rooms::Rooms,
     pub(crate) view_rev: u64,
     /// The stage's tabs while they move between one another.
     pub(crate) track: crate::track::Slide<String>,
@@ -433,7 +432,6 @@ impl Workbench {
             skeleton: crate::skeleton::Skeleton::default(),
             space: None,
             feeds: Default::default(),
-            rooms: crate::rooms::Rooms::default(),
             view_rev: 0,
             track: crate::track::Slide::default(),
             trust: Trust::default(),

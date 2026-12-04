@@ -804,16 +804,6 @@ fn target(
                     }
                 });
                 Some((range, open))
-            } else if let Some(range) = room_link(row, text) {
-                let topic = text.get(range.clone()).unwrap_or_default().to_owned();
-                let open: Opens = std::rc::Rc::new(move |press, _, cx| {
-                    if !matches!(press, FilePress::Menu(_)) {
-                        let _ = bench.update(cx, |bench, cx| {
-                            bench.open_room_for_agent(&agent, &topic, cx)
-                        });
-                    }
-                });
-                Some((range, open))
             } else {
                 None
             }
@@ -877,23 +867,6 @@ fn target(
 }
 
 type Opens = std::rc::Rc<dyn Fn(FilePress, &mut gpui_kit::Window, &mut App)>;
-
-/// Where a `#room` topic sits in a room tool row's target, so clicking opens the room pane.
-fn room_link(row: &ToolRow, text: &str) -> Option<std::ops::Range<usize>> {
-    let is_room_verb = matches!(
-        row.verb.as_deref(),
-        Some("posted" | "shared" | "read" | "follow" | "room" | "search")
-    );
-    if !is_room_verb {
-        return None;
-    }
-    let start = text.find('#')?;
-    let rest = text.get(start + 1..)?;
-    let len = rest
-        .find(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '-' | '_' | ':' | '.'))
-        .unwrap_or(rest.len());
-    (len > 0).then_some(start..start + 1 + len)
-}
 
 /// Where a web address starts and ends in a row's target, its closing punctuation left out.
 fn web_link(text: &str) -> Option<std::ops::Range<usize>> {

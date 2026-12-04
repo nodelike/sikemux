@@ -90,7 +90,7 @@ struct HandOffSnapshot {
 }
 
 /// Another linked host is taking over this project's chief while this host is online: return the
-/// freshest standing brief, board, memory, durable triggers, and rooms snapshot so the move is
+/// freshest standing brief, board, memory, and durable triggers snapshot so the move is
 /// lossless. Once the new home raises `chief_count`, `copies::stand_down` cleanly closes our chief.
 pub(super) fn hand_off_here(core: &Arc<Core>, params: HandOffParams) -> Answer {
     let holds = core
@@ -246,7 +246,7 @@ async fn taken_up(
         0 => format!("Nothing of where you stood reached this host from {home_name}, so ask the person what they need."),
         at => format!("What follows is where you stood when {home_name} last sent it, {} minutes ago.", epoch_ms().saturating_sub(at) / 60_000),
     };
-    let moved = format!("{home_name}, where you ran as this project's chief, {gone}, so you run on this host now under the same name, in a fresh session. Your chat before the move stayed on {home_name}. The board, memory, durable triggers, and rooms are here as {home_name} last sent them, and this host keeps them now. Your workers on other hosts report here from now on, and their reports that waited for {home_name} come here too. {stood}");
+    let moved = format!("{home_name}, where you ran as this project's chief, {gone}, so you run on this host now under the same name, in a fresh session. Your chat before the move stayed on {home_name}. The board, memory, and durable triggers are here as {home_name} last sent them, and this host keeps them now. Your workers on other hosts report here from now on, and their reports that waited for {home_name} come here too. {stood}");
     standing.insert(
         0,
         crate::sessions::for_agent::sikemux_context(

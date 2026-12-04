@@ -205,7 +205,7 @@ export function LedgerHome() {
             href="/agents/agent-kernel"
             icon="cube"
             title="The Agent Kernel"
-            description="One local Rust core owning transcripts, edits, leases, rooms, and verified receipts."
+            description="One local Rust core owning transcripts, edits, leases, and verified receipts."
           />
           <QuickCell
             href="/browser/desk-tabs"

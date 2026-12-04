@@ -134,7 +134,6 @@ mod requests;
 pub(crate) mod role_routing;
 #[cfg(target_os = "macos")]
 mod rollback;
-pub(crate) mod rooms;
 mod roster;
 pub(crate) use sikemux_remote::server::runtime_file;
 pub mod saved;
@@ -589,7 +588,6 @@ impl ServerCore for Core {
                     finishing: finished::Finishing::default(),
                     peer: peer::Peer::new(data_dir),
                     agent_vault: agent_vault::AgentVault::new(data_dir),
-                    rooms: rooms::Rooms::new(data_dir),
                     space: space::SharedSpace::new(data_dir),
                 }) as sikemux_kernel::Parts,
             ]

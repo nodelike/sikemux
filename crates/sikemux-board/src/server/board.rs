@@ -88,9 +88,8 @@ pub use mutations::{
 };
 pub use views::{
     agent_card, asked_for_name, attach_recording, card_line, cards_done_since, goal_of,
-    goals_to_name, scoreboard_facts, ticket_of_agent, titles, told_to_teammate, unnamed_goals,
-    wants_name, Adding, AddingExt, BoardTicketParamsExt, CardScoreboard, Changes, Dropping,
-    GoalRef, Summary,
+    goals_to_name, ticket_of_agent, titles, told_to_teammate, unnamed_goals, wants_name, Adding,
+    AddingExt, BoardTicketParamsExt, Changes, Dropping, GoalRef, Summary,
 };
 
 use mutations::*;

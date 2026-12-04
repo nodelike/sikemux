@@ -48,7 +48,7 @@ Prompt injection becomes dangerous when three capabilities intersect in a single
 | Taint flag | What sets it | What does **not** set it |
 | --- | --- | --- |
 | **`read_private`** | Reading `space:personal/*` or other sensitive personal records | `vault_list`, `vault_fill`, `vault_request`, and `memory_list` are **exempt** because no secret plaintext enters context |
-| **`read_untrusted`** | `browser_state`, `browser_find`, `browser_evaluate`, `browser_network`, `browser_console`, `browser_screenshot`, `browser_drive`, `plugins.call`, and remote room reads (`room:remote/<topic>`) | Local repository files and core-signed local state |
+| **`read_untrusted`** | `browser_state`, `browser_find`, `browser_evaluate`, `browser_network`, `browser_console`, `browser_screenshot`, `browser_drive`, and `plugins.call` | Local repository files and core-signed local state |
 
 ### Runtime enforcement when both flags hold
 

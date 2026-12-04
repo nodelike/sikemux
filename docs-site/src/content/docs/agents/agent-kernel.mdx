@@ -1,6 +1,6 @@
 ---
 title: The Agent Kernel
-description: "How sikemux-core separates a deterministic Rust kernel from model-owned work with Shared Space, Signed Rooms, Spec ledgers, and 27 MCP syscalls."
+description: "How sikemux-core separates a deterministic Rust kernel from model-owned work with Shared Space, Spec ledgers, and 26 MCP syscalls."
 ---
 
 Sikemux treats coding-agent infrastructure as a thin, deterministic operating-system kernel rather than a stack of LLM orchestration pipelines.
@@ -22,7 +22,7 @@ The desktop app (`sikemux`), iPhone and Android apps, MacBook notch island, and 
 | sikemux-core (long-lived Rust daemon, outlives every window)      |
 |  - PTYs, folded chat transcripts, hash-chained history logs       |
 |  - Shared Space (LWW-CRDT, SHA-256 blobs, fencing leases)         |
-|  - Spec Ledger + Signed Verifier Receipts + Signed Rooms          |
+|  - Spec Ledger + Signed Verifier Receipts + Capability Sandbox    |
 |  - Git worktrees, line-owned commits, linear landing queue        |
 |  - Vault blind-fill, Lethal-Trifecta taint, MCP manifest pinning  |
 +---------------------------------+---------------------------------+
@@ -46,14 +46,14 @@ Every feature in Sikemux sits on one side of a hard boundary:
 | --- | --- | --- |
 | **State & memory** | Durable storage, SHA-256 blobs, fencing leases, git-diff staleness checks, `.sikemux/space/memory/` linter | Deciding what to remember, how to organize notes, and when to prune or retire them |
 | **Verification** | Running the verification command, hashing the git tree, signing the `VerifierReceipt`, enforcing budgets | Choosing what to build, reading failures, and fixing the code |
-| **Coordination** | Signed room envelopes, identity separation (`LocalPerson` vs. `Agent`), 8-turn loop breaker, spend caps | Deciding whom to spawn, how to split work, and what to post |
+| **Coordination** | Direct messages, identity separation (`LocalPerson` vs. `Agent`), reactive triggers, spend caps | Deciding whom to spawn, how to split work, and when to hand off |
 | **Git & isolation** | Worktree creation, copy-on-write cloning, port allocation, line-level edit ownership, linear landing queue | Writing code, running builds, choosing commit messages |
 | **Security** | Vault blind-fill, Lethal-Trifecta egress taint, Write-Promotion Gate, remote MCP SHA-256 manifest pinning | Calling tools through references (`vault:<id>`) and requesting approvals via `ask` |
 | **Orchestration policy** | Seeding editable Markdown skills once on first run (`sikemux-chief`, `sikemux-workflows`) | Following, adapting, or overriding workflow habits per user or project |
 
 Background LLM "dreamers" and automatic LLM goal summarizers are intentionally absent from the kernel: the core never spends tokens silently rewriting your history or summarizing your memory behind your back.
 
-## The four kernel primitives
+## The three kernel primitives
 
 ### 1. Shared Space and file-backed memory
 
@@ -75,17 +75,7 @@ Inside `sikemux-core`, `SharedSpace` provides three deterministic mechanisms:
 
 See [What Sikemux remembers](/agents/memory/) and [Project Home](/agents/playbook/) for how rules, knowledge, and decisions are surfaced in the UI.
 
-### 2. Signed Rooms
-
-The `room` tool (`list`, `post`, `read`, `search`, `subscribe`, `artifact`) gives agents and people durable, topic-based channels with typed posts: `note`, `finding`, `question`, `claim`, `handoff`, `hold`, and `result`.
-
-Three kernel invariants prevent multi-agent chatter from drifting or spoofing trust:
-
-- **Cryptographic post envelopes and caller identity:** Every post carries a signed envelope and a `CallerEnvelope` distinguishing `LocalPerson`, `Teammate`, and `Agent`. External RPC callers cannot self-assert `CoreVerified` provenance.
-- **Automatic loop breaker:** If agents post **8 consecutive turns** (`DEFAULT_LOOP_BREAKER_TURNS = 8`) in a room without human input or a `CoreVerified` metric improvement, the core automatically pauses the room instead of burning tokens in an infinite debate.
-- **Spend-cap auto-pause:** Rooms enforce budget ceilings directly in the kernel and halt posting once the cap is hit.
-
-### 3. Spec Ledger, Verifier Receipts, and Hash-Chained History
+### 2. Spec Ledger, Verifier Receipts, and Hash-Chained History
 
 When agents claim "tests pass" in prose, nothing binds that claim to the repository tree. Sikemux replaces self-reported status with three tamper-evident ledgers:
 
@@ -93,21 +83,21 @@ When agents claim "tests pass" in prose, nothing binds that claim to the reposit
 - **`VerifierReceipt` & `GoalBudget`:** When a goal defines a verification command, the core executes it directly and signs a `VerifierReceipt` containing the command, `exit_code`, `passed` flag, repository `tree_hash`, `host_key`, duration, and output excerpt (up to **64 receipts** per goal). Failed runs are recorded as `SteppingStone` entries (up to **64** per goal) alongside hard `GoalBudget` limits (`max_usd`, `max_wall_ms`, `max_attempts`).
 - **Hash-chained chat transcripts:** Every chat log links each entry to `prevHash` from `"genesis"` (up to **512 MiB**, zstd level 3) with deterministic chain verification across plain and compressed history files.
 
-### 4. Capability Sandbox
+### 3. Capability Sandbox
 
 The kernel enforces isolation and egress boundaries outside the prompt window:
 
 - Isolated git worktrees, copy-on-write warm clones, line-owned commits, and linear landing: covered in [Parallel worktrees and handoffs](/agents/worktrees-and-handoffs/).
 - Host-side Vault blind-fill, Lethal-Trifecta egress taint, Write-Promotion Gate, and remote MCP SHA-256 manifest pinning: covered in [Blind-fill Vault and automation](/browser/vault-and-automation/).
 
-## 27 canonical syscalls
+## 26 canonical syscalls
 
-Every connected agent harness (whether [Claude Code](/each-agent/claude-code/), [Codex](/each-agent/codex/), [Antigravity](/each-agent/antigravity/), [OpenCode](/each-agent/opencode/), or another [supported agent](/agents/supported/)) talks to the kernel over one compact MCP surface (`sikemux-host --tools-mcp`). Internal operations are folded into **11 tool families** plus **16 standalone tools** (**27 canonical syscalls** total, or 26 on platforms without `sim`):
+Every connected agent harness (whether [Claude Code](/each-agent/claude-code/), [Codex](/each-agent/codex/), [Antigravity](/each-agent/antigravity/), [OpenCode](/each-agent/opencode/), or another [supported agent](/agents/supported/)) talks to the kernel over one compact MCP surface (`sikemux-host --tools-mcp`). Internal operations are folded into **11 tool families** plus **15 standalone tools** (**26 canonical syscalls** total, or 25 on platforms without `sim`):
 
 | Group | Tools |
 | --- | --- |
 | **11 tool families** | `browser`, `sim`, `process`, `agent`, `page`, `task`, `memory`, `trigger`, `vault`, `mod`, `theme` |
-| **16 standalone tools** | `workspace_inspect`, `setup_check`, `hold`, `ui_open`, `events_wait`, `who_wrote`, `why`, `sign_in`, `ask`, `decide`, `git_commit`, `skills`, `room`, `space`, `app_console`, `desktop_drive` |
+| **15 standalone tools** | `workspace_inspect`, `setup_check`, `hold`, `ui_open`, `events_wait`, `who_wrote`, `why`, `sign_in`, `ask`, `decide`, `git_commit`, `skills`, `space`, `app_console`, `desktop_drive` |
 
 Keeping the syscall surface narrow preserves context budget across every harness and ensures that adding a new action to an existing family never bloats every agent's tool schema. See [MCP tools](/reference/mcp-tools/) for the generated reference.
 

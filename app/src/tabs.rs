@@ -615,10 +615,6 @@ fn strip_tab(
                 .and_then(|name| crate::file_icons::icon(&name.to_string_lossy(), cx));
             base.mark(match file_icon {
                 Some(icon) => gpui_kit::img(icon).size(px(14.)).into_any_element(),
-                None if kind == PaneKind::Room => ui::text("#", 13., FontWeight::MEDIUM)
-                    .font_family(crate::theme::mono_font())
-                    .text_color(t.text_tertiary)
-                    .into_any_element(),
                 None => ui::picture(
                     crate::pane_kind::of(kind).icon,
                     13.,
@@ -987,14 +983,6 @@ pub fn view_label(bench: &Workbench, pane: &Pane) -> SharedString {
             || t!("Files").into(),
             |name| SharedString::from(name.to_string_lossy().into_owned()),
         ),
-        Some((PaneKind::Room, target)) => {
-            let trimmed = target.trim_start_matches('#');
-            if trimmed.is_empty() {
-                t!("Room").into()
-            } else {
-                SharedString::from(trimmed.to_owned())
-            }
-        }
         Some((kind, _)) => crate::pane_kind::of(kind).label.into(),
         None => "".into(),
     }

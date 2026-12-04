@@ -108,8 +108,6 @@ pub enum PaneKind {
     /// Every host on the account, how busy each is, and one host's detail; `target` is the
     /// host chosen, by its key as the app names it.
     Hosts,
-    /// A project room feed; `target` is the room topic (such as `#general`).
-    Room,
     /// A kind a newer core shows, which this build does not know and leaves out.
     #[serde(other)]
     Unknown,

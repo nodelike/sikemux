@@ -2858,56 +2858,6 @@
       "required": ["action"]
     },
     {
-      "name": "room",
-      "row": {"verb": "room", "kind": "edit", "icon": "board", "target": ["{action} {topic}", "{action} {query}", "{action}"]},
-      "method": "room.call",
-      "description": "Project rooms.",
-      "properties": {
-        "action": {
-          "type": "string",
-          "enum": ["list", "post", "read", "search", "subscribe", "artifact"]
-        },
-        "topic": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 96
-        },
-        "text": {
-          "type": "string",
-          "maxLength": 65536
-        },
-        "kind": {
-          "type": "string",
-          "enum": ["note", "finding", "question", "claim", "handoff", "hold", "result"]
-        },
-        "mentions": {
-          "type": "array",
-          "items": { "type": "string" }
-        },
-        "files": {
-          "type": "array",
-          "items": { "type": "string" }
-        },
-        "reply_to": {
-          "type": "string"
-        },
-        "since": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "query": {
-          "type": "string"
-        },
-        "wake": {
-          "type": "boolean"
-        },
-        "artifact_id": {
-          "type": "string"
-        }
-      },
-      "required": ["action"]
-    },
-    {
       "name": "space",
       "row": {"verb": "space", "kind": "edit", "icon": "board", "target": ["{action} {collection}", "{action} {resource}", "{action}"]},
       "method": "space.call",

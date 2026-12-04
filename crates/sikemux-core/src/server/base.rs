@@ -329,13 +329,11 @@ pub(super) fn chat_above() -> ChatAbove {
             Box::pin(async move {
                 let mut context = chief::digest(core, agent).await;
                 context.extend(messages::calm_reports(core, agent));
-                context.extend(super::rooms::turn_delta(core, agent));
                 context
             })
         },
         turn_digest_result: |core, agent, ok| {
             chief::digest_delivered(core, agent, ok);
-            super::rooms::delta_delivered(core, agent, ok);
         },
         agent_accounts_note_live: agent_accounts::note_live,
         board_standing_since: memory::spec::standing_since,
