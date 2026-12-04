@@ -474,6 +474,126 @@ opt-level = "z"
 opt-level = "z"
 [profile.release.package.objc2-core-video]
 opt-level = "z"
+[profile.release.package.objc2-security]
+opt-level = "z"
+[profile.release.package.objc2-system-configuration]
+opt-level = "z"
+[profile.release.package.objc2-core-media]
+opt-level = "z"
+[profile.release.package.objc2-cloud-kit]
+opt-level = "z"
+[profile.release.package.objc2-core-data]
+opt-level = "z"
+[profile.release.package.objc2-core-image]
+opt-level = "z"
+[profile.release.package.aws-lc-sys]
+opt-level = "z"
+[profile.release.package.aws-lc-rs]
+opt-level = "z"
+[profile.release.package.rustls-pki-types]
+opt-level = "z"
+[profile.release.package.webpki-roots]
+opt-level = "z"
+[profile.release.package.ed25519-dalek]
+opt-level = "z"
+[profile.release.package.curve25519-dalek]
+opt-level = "z"
+[profile.release.package.pkcs8]
+opt-level = "z"
+[profile.release.package.der]
+opt-level = "z"
+[profile.release.package.spki]
+opt-level = "z"
+[profile.release.package.pem-rfc7468]
+opt-level = "z"
+[profile.release.package.aes]
+opt-level = "z"
+[profile.release.package.aes-gcm]
+opt-level = "z"
+[profile.release.package.chacha20]
+opt-level = "z"
+[profile.release.package.sha1]
+opt-level = "z"
+[profile.release.package.sha2]
+opt-level = "z"
+[profile.release.package.hmac]
+opt-level = "z"
+[profile.release.package.md-5]
+opt-level = "z"
+[profile.release.package.num-bigint]
+opt-level = "z"
+[profile.release.package.markup5ever]
+opt-level = "z"
+[profile.release.package.markdown]
+opt-level = "z"
+[profile.release.package.pulldown-cmark]
+opt-level = "z"
+[profile.release.package.sikemux-markdown]
+opt-level = "z"
+[profile.release.package.sikemux-fold]
+opt-level = "z"
+[profile.release.package.regex-syntax]
+opt-level = "z"
+[profile.release.package.accesskit]
+opt-level = "z"
+[profile.release.package.accesskit_consumer]
+opt-level = "z"
+[profile.release.package.accesskit_macos]
+opt-level = "z"
+[profile.release.package.flate2]
+opt-level = "z"
+[profile.release.package.miniz_oxide]
+opt-level = "z"
+[profile.release.package.fdeflate]
+opt-level = "z"
+[profile.release.package.async-compression]
+opt-level = "z"
+[profile.release.package.compression-codecs]
+opt-level = "z"
+[profile.release.package.notify]
+opt-level = "z"
+[profile.release.package.fsevent-sys]
+opt-level = "z"
+[profile.release.package.trash]
+opt-level = "z"
+[profile.release.package.tracing]
+opt-level = "z"
+[profile.release.package.tracing-core]
+opt-level = "z"
+[profile.release.package.backtrace]
+opt-level = "z"
+[profile.release.package.addr2line]
+opt-level = "z"
+[profile.release.package.findshlibs]
+opt-level = "z"
+[profile.release.package.encoding_rs]
+opt-level = "z"
+[profile.release.package.unicode-normalization]
+opt-level = "z"
+[profile.release.package.unicode-bidi]
+opt-level = "z"
+[profile.release.package.stringprep]
+opt-level = "z"
+[profile.release.package.lyon_tessellation]
+opt-level = "z"
+[profile.release.package.lyon_path]
+opt-level = "z"
+[profile.release.package.lyon_geom]
+opt-level = "z"
+[profile.release.package.lyon_algorithms]
+opt-level = "z"
+[profile.release.package.kurbo]
+opt-level = "z"
+[profile.release.package.pxfm]
+opt-level = "z"
+[profile.release.package.granit-parser]
+opt-level = "z"
+[profile.release.package.codespan-reporting]
+opt-level = "z"
+[profile.release.package.annotate-snippets]
+opt-level = "z"
+[profile.release.package.zed-font-kit]
+opt-level = "z"
 
 # GPUI from our fork of sonorahq/gpui, published under the gpui-pre names GPUI Kit pins.
 [patch.crates-io]

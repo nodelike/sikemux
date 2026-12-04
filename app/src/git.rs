@@ -17,8 +17,9 @@ use gpui_kit::{
     InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
     StatefulInteractiveElement, Styled, StyledText, Task, Window,
 };
-use sikemux_agents::git::diff::{changes, DiffRow, ROW_ADDED, ROW_DELETED, ROW_HIDDEN};
+use sikemux_agents::git::diff::{DiffRow, ROW_ADDED, ROW_DELETED, ROW_HIDDEN};
 use sikemux_agents::git::status::{DiscoveredRepo, GitStatus};
+use similar::{DiffOp, TextDiff};
 
 use crate::editor::OpenAt;
 use crate::keyboard::TakesKeys;
@@ -114,11 +115,30 @@ pub struct Hunk {
 /// What changed from `base` to `live`, worked out off the main thread.
 pub fn hunks(base: SharedString, live: String, cx: &App) -> Task<Vec<Hunk>> {
     cx.background_executor().spawn(async move {
-        changes(&base, &live)
-            .into_iter()
-            .map(|change| Hunk {
-                kind: change.kind(),
-                lines: change.new_start as u32..(change.new_start + change.new_len) as u32,
+        if base.as_ref() == live.as_str() {
+            return Vec::new();
+        }
+        TextDiff::from_lines(base.as_ref(), &live)
+            .ops()
+            .iter()
+            .filter_map(|op| match *op {
+                DiffOp::Equal { .. } => None,
+                DiffOp::Insert {
+                    new_index, new_len, ..
+                } => Some(Hunk {
+                    kind: DiffKind::Add,
+                    lines: new_index as u32..(new_index + new_len) as u32,
+                }),
+                DiffOp::Delete { new_index, .. } => Some(Hunk {
+                    kind: DiffKind::Del,
+                    lines: new_index as u32..new_index as u32,
+                }),
+                DiffOp::Replace {
+                    new_index, new_len, ..
+                } => Some(Hunk {
+                    kind: DiffKind::Mod,
+                    lines: new_index as u32..(new_index + new_len) as u32,
+                }),
             })
             .collect()
     })

@@ -4,7 +4,6 @@
 // checked against /system/info and /user/info instead.
 
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::{Client, Method, Response};
@@ -74,9 +73,20 @@ fn fresh_session_client(transport: &config::ValidatedTransport) -> RundeckResult
             Redirects::Refuse,
             Deadline::WholeAnswer,
         ))
-        .cookie_provider(Arc::new(reqwest::cookie::Jar::default()))
         .timeout(LOGIN_DEADLINE)
         .build()?)
+}
+
+fn cookie_header(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let pairs: Vec<&str> = headers
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .filter_map(|raw| raw.split(';').next())
+        .map(str::trim)
+        .filter(|pair| !pair.is_empty() && pair.contains('='))
+        .collect();
+    (!pairs.is_empty()).then(|| pairs.join("; "))
 }
 
 fn login_was_rejected(location: &str) -> bool {
@@ -121,13 +131,16 @@ async fn perform_login(req: &LoginRequest) -> RundeckResult<MintedToken> {
         )));
     }
 
+    let cookies = cookie_header(resp.headers());
+
     let roles: String = (async {
-        let resp = client
+        let mut get = client
             .get(format!("{url}/api/{API_VERSION}/user/roles"))
-            .header("Accept", "application/json")
-            .send()
-            .await
-            .ok()?;
+            .header("Accept", "application/json");
+        if let Some(ref cookies) = cookies {
+            get = get.header(reqwest::header::COOKIE, cookies);
+        }
+        let resp = get.send().await.ok()?;
         if !resp.status().is_success() {
             return None;
         }
@@ -151,13 +164,17 @@ async fn perform_login(req: &LoginRequest) -> RundeckResult<MintedToken> {
         "name": format!("sikemux-{}", short_hostname()),
     });
 
-    let token_resp = client
+    let mut post = client
         .post(format!(
             "{url}/api/{API_VERSION}/tokens/{}",
             seg(&req.user)?
         ))
         .header("Accept", "application/json")
-        .json(&payload)
+        .json(&payload);
+    if let Some(ref cookies) = cookies {
+        post = post.header(reqwest::header::COOKIE, cookies);
+    }
+    let token_resp = post
         .send()
         .await
         .map_err(|e| RundeckError::Auth(format!("token request: {e}")))?;

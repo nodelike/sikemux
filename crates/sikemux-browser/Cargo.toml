@@ -16,7 +16,7 @@ sikemux-process = { path = "../sikemux-process" }
 tokio = { version = "1", features = ["rt", "sync", "time", "io-util", "net"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
-reqwest = { version = "0.13", default-features = false, features = ["json", "form", "query", "rustls-no-provider", "gzip", "stream", "cookies", "multipart"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "gzip", "stream"] }
 
 [dev-dependencies]
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum"] }

@@ -31,8 +31,14 @@ macro_rules! program {
     ($name:literal) => {
         RawShaderProgram {
             name: $name,
+            #[cfg(target_os = "macos")]
+            wgsl: "",
+            #[cfg(not(target_os = "macos"))]
             wgsl: include_str!(concat!(env!("OUT_DIR"), "/shaders/", $name, ".wgsl")),
+            #[cfg(target_os = "macos")]
             msl: include_str!(concat!(env!("OUT_DIR"), "/shaders/", $name, ".metal")),
+            #[cfg(not(target_os = "macos"))]
+            msl: "",
         }
     };
 }
