@@ -14,6 +14,7 @@ import { appendEvents } from "../events/log.ts";
 import { conflict, forbidden, notFound, readBody } from "../http.ts";
 import { signPeerTicket } from "../join/signer.ts";
 import { perUser } from "../limits.ts";
+import { repoRuleBody } from "./repos.ts";
 
 const MEMBER_SHARE_LIMIT = 200;
 const NOT_IN_ACTIVE_ORG =
@@ -164,6 +165,16 @@ export function shareRoutes({
               .where("org_users.org_id", "in", orgIds)
               .orderBy("org_shares.created_at")
               .execute();
+      const repoRules =
+        orgIds.length === 0
+          ? []
+          : await db
+              .selectFrom("org_repo_rules")
+              .selectAll()
+              .where("org_id", "in", orgIds)
+              .orderBy("created_at")
+              .orderBy("id")
+              .execute();
       const nameOf = await names(c, members);
       const mine = new Set(memberships.map(({ member }) => member));
       const body: ShareRegistry = {
@@ -175,6 +186,9 @@ export function shareRoutes({
               member: share.member_id,
               host: share.host,
             }));
+          const allowedRepos = repoRules
+            .filter((rule) => rule.org_id === org)
+            .map(repoRuleBody);
           return {
             org,
             members: members
@@ -186,6 +200,7 @@ export function shareRoutes({
               })),
             shares: here.filter((share) => !mine.has(share.member)),
             mine: here.filter((share) => mine.has(share.member)),
+            allowedRepos,
           };
         }),
       };

@@ -38,18 +38,18 @@ fn people(count: usize) -> String {
 /// What the button can say, longest first; with no room for the last it shows its icon alone.
 fn labels(sharing: &ProjectSharing) -> Vec<SharedString> {
     match &sharing.shared {
-        None => vec![t!("Share").into()],
+        None => vec![t!("Connect to team").into(), t!("Connect").into()],
         Some(shared) if shared.paused || !shared.on => {
-            vec![t!("{org} sharing paused", org = shared.name).into()]
+            vec![t!("{org} paused", org = shared.name).into()]
         }
         Some(shared) => vec![
             t!(
-                "Shared with {org} · {people}",
+                "Connected to {org} · {people}",
                 org = shared.name,
                 people = people(shared.people.len())
             )
             .into(),
-            t!("Shared with {org}", org = shared.name).into(),
+            t!("Connected to {org}", org = shared.name).into(),
             shared.name.clone().into(),
         ],
     }
@@ -58,9 +58,9 @@ fn labels(sharing: &ProjectSharing) -> Vec<SharedString> {
 fn teammate_hint(names: &[String]) -> String {
     match names {
         [] => String::new(),
-        [one] => t!("{who} shares it", who = one),
-        [first, second] => t!("{a} and {b} share it", a = first, b = second),
-        [first, rest @ ..] => t!("{a} and {n} others share it", a = first, n = rest.len()),
+        [one] => t!("{who} connected it", who = one),
+        [first, second] => t!("{a} and {b} connected it", a = first, b = second),
+        [first, rest @ ..] => t!("{a} and {n} others connected it", a = first, n = rest.len()),
     }
 }
 
@@ -111,15 +111,15 @@ pub(crate) fn button(
             };
             if !sharing.shareable && sharing.shared.is_none() {
                 popup = popup
-                    .label(t!("Share this board with"))
+                    .label(t!("Connect this board to"))
                     .item(PopupMenuItem::element(|_, cx| unshareable_note(cx)).disabled(true));
                 return popup;
             }
             match &sharing.shared {
                 Some(shared) => {
                     popup = popup.label(match shared.on {
-                        true => t!("Shared with {org}", org = shared.name),
-                        false => t!("{org} sharing paused", org = shared.name),
+                        true => t!("Connected to {org}", org = shared.name),
+                        false => t!("{org} paused", org = shared.name),
                     });
                     for person in &shared.people {
                         let (person, asks) = (person.clone(), asks.clone());
@@ -135,11 +135,11 @@ pub(crate) fn button(
                             .filter(|child| child.checked)
                             .map(|child| child.rel_path.clone())
                             .collect();
-                        popup = popup.separator().label(t!("Shared repositories"));
+                        popup = popup.separator().label(t!("Connected repositories"));
                         for child in &sharing.children {
                             let mut row = ui::MenuRow::new(child.name.clone());
                             if let Some(conflict) = &child.conflict_org {
-                                row = row.hint(t!("Shared with {org}", org = conflict));
+                                row = row.hint(t!("Connected to {org}", org = conflict));
                             } else if !child.checked && !child.shared_by.is_empty() {
                                 row = row.hint(teammate_hint(&child.shared_by));
                             }
@@ -167,9 +167,9 @@ pub(crate) fn button(
                     if shared.on || shared.paused {
                         popup = popup.item(
                             ui::MenuRow::new(if shared.paused {
-                                t!("Resume sharing")
+                                t!("Resume")
                             } else {
-                                t!("Pause sharing")
+                                t!("Pause")
                             })
                             .icon(if shared.paused {
                                 Icon::Resume
@@ -181,7 +181,7 @@ pub(crate) fn button(
                         );
                     }
                     popup = popup.item(
-                        ui::MenuRow::new(t!("Stop sharing"))
+                        ui::MenuRow::new(t!("Disconnect"))
                             .icon(Icon::Close)
                             .item(cx)
                             .on_click(choose(None, None)),
@@ -205,36 +205,45 @@ pub(crate) fn button(
                     let can_share_children = default_children
                         .as_ref()
                         .is_none_or(|list| !list.is_empty());
-                    let teammate_suggestions: Vec<_> = sharing
+                    let detected_suggestions: Vec<_> = sharing
                         .suggestions
                         .iter()
-                        .filter(|s| matches!(s.reason, SuggestionReason::TeammateShared { .. }))
+                        .filter(|s| {
+                            matches!(
+                                s.reason,
+                                SuggestionReason::TeammateShared { .. }
+                                    | SuggestionReason::AdminApproved { .. }
+                            )
+                        })
                         .collect();
-                    if !teammate_suggestions.is_empty() {
+                    if !detected_suggestions.is_empty() {
                         popup = popup.label(t!("Detected in your org"));
-                        for suggestion in teammate_suggestions {
-                            if let SuggestionReason::TeammateShared { teammates } =
-                                &suggestion.reason
-                            {
-                                let join_children =
-                                    suggestion.child_rel.clone().map(|rel| vec![rel]);
-                                let row = ui::MenuRow::new(t!(
-                                    "Join {name} in {org}",
-                                    name = suggestion.name,
-                                    org = suggestion.org_name
-                                ))
-                                .hint(teammate_hint(teammates))
-                                .icon(Icon::Users);
-                                popup =
-                                    popup.item(row.item(cx).on_click(choose(
-                                        Some(suggestion.org.clone()),
-                                        join_children,
-                                    )));
-                            }
+                        for suggestion in detected_suggestions {
+                            let hint = match &suggestion.reason {
+                                SuggestionReason::TeammateShared { teammates } => {
+                                    teammate_hint(teammates)
+                                }
+                                SuggestionReason::AdminApproved { .. } => {
+                                    t!("Allowed by {org}", org = suggestion.org_name)
+                                }
+                                SuggestionReason::SameGitOrg { .. } => continue,
+                            };
+                            let join_children = suggestion.child_rel.clone().map(|rel| vec![rel]);
+                            let row = ui::MenuRow::new(t!(
+                                "Connect {name} to {org}",
+                                name = suggestion.name,
+                                org = suggestion.org_name
+                            ))
+                            .hint(hint)
+                            .icon(Icon::Users);
+                            popup = popup.item(
+                                row.item(cx)
+                                    .on_click(choose(Some(suggestion.org.clone()), join_children)),
+                            );
                         }
                         popup = popup.separator();
                     }
-                    popup = popup.label(t!("Share this board with")).item(
+                    popup = popup.label(t!("Connect this board to")).item(
                         ui::MenuRow::new(t!("Only you"))
                             .item(cx)
                             .checked(true)
@@ -257,7 +266,7 @@ pub(crate) fn button(
                         for child in &sharing.children {
                             let mut row = ui::MenuRow::new(child.name.clone());
                             if let Some(conflict) = &child.conflict_org {
-                                row = row.hint(t!("Shared with {org}", org = conflict));
+                                row = row.hint(t!("Connected to {org}", org = conflict));
                             }
                             let is_checked = child.checked
                                 && child.conflict_org.is_none()
@@ -350,7 +359,7 @@ fn unshareable_note(cx: &App) -> AnyElement {
         .text_size(theme::ui_text(theme::TEXT_2XS_H))
         .text_color(t.text_tertiary)
         .child(t!(
-            "Open a git repository or a folder of git repositories to share this board."
+            "Open a git repository or a folder of git repositories to connect this board."
         ))
         .into_any_element()
 }
@@ -364,7 +373,7 @@ fn footnote(cx: &App) -> AnyElement {
         .text_size(theme::ui_text(theme::TEXT_2XS_H))
         .text_color(t.text_tertiary)
         .child(t!(
-            "Teammates read the tasks; their agents can ask yours about one. Nobody else's project is shared by this."
+            "Teammates read the tasks; their agents can ask yours about one. Nobody else's project is connected by this."
         ))
         .into_any_element()
 }
@@ -395,11 +404,11 @@ fn share(
     };
     bench.report(
         asked,
-        t!("The board's sharing did not change"),
+        t!("The board's connection did not change"),
         move |bench, sharing, cx| {
             let place = bench.place();
             let words = match (shared, &sharing.shared) {
-                (true, Some(with)) => t!("Shared with {org}", org = with.name),
+                (true, Some(with)) => t!("Connected to {org}", org = with.name),
                 _ => t!("Only you see this board").to_owned(),
             };
             bench.feeds.at_mut(&place).sharing = Some(sharing);
@@ -421,11 +430,11 @@ fn set_paused(bench: &mut Workbench, paused: bool, org_name: String, cx: &mut Co
         .request_typed::<call::SetProjectSharePaused>(SetSharePausedParams { project, paused });
     bench.report(
         asked,
-        t!("The board's sharing did not change"),
+        t!("The board's connection did not change"),
         move |bench, sharing, cx| {
             let place = bench.place();
             let words = if paused {
-                t!("{org} sharing paused", org = org_name)
+                t!("{org} paused", org = org_name)
             } else {
                 t!("{org} reads this board again", org = org_name)
             };

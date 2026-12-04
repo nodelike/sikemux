@@ -661,6 +661,15 @@ calls! { core, client, method, params;
     "dismissShareSuggestion" = DismissShareSuggestion: Full => {
         super::shares::dismiss_suggestion(&core, params).await
     },
+    "connectOrgRepos" = ConnectOrgRepos: Full => {
+        super::shares::connect_org_repos(&core, params).await?
+    },
+    "dismissOrgOnboarding" = DismissOrgOnboarding: Full => {
+        super::shares::dismiss_org_onboarding(&core, params).await
+    },
+    "setAutoConnectPrefix" = SetAutoConnectPrefix: Full => {
+        super::shares::set_auto_connect_prefix(&core, params).await?
+    },
     "projectSharing" = ProjectSharing: Watch => super::shares::sharing(&core, &params.project).await,
     "teamSharing" = TeamSharing: Watch => super::shares::team_sharing(&core).await,
     "triage" = Triage: Full => {

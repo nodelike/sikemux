@@ -3,6 +3,7 @@ import { useUser } from "@clerk/react";
 import type { Org, OrgRole, TeamAccess } from "@sikemux/protocol";
 import {
   IconCreditCard,
+  IconGit,
   IconGlobe,
   IconMore,
   IconPlus,
@@ -36,6 +37,7 @@ const ORG_ICONS: Record<OrgPage, ReactNode> = {
   people: <IconUsers size={15} />,
   groups: <IconTag size={15} />,
   domains: <IconGlobe size={15} />,
+  repos: <IconGit size={15} />,
   policy: <IconShieldCheck size={15} />,
   billing: <IconCreditCard size={15} />,
   "audit-log": <IconScrollText size={15} />,

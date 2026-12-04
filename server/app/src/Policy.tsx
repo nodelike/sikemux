@@ -248,7 +248,7 @@ export function PolicyPage({ org, team }: { org: Org; team: TeamAccess }) {
 
           <Setting
             name="Questions a day, per person"
-            detail={`How many one person's agents may ask, across all of ${org.name}'s shared projects.`}
+            detail={`How many one person's agents may ask, across all of ${org.name}'s connected projects.`}
           >
             {editable ? (
               <span className={shown.asking ? "set-step" : "set-step set-dim"}>

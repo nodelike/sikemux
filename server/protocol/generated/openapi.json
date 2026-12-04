@@ -3768,6 +3768,171 @@
         }
       }
     },
+    "/v1/orgs/{orgId}/repos": {
+      "get": {
+        "operationId": "listOrgRepoRules",
+        "summary": "An org's allowed Git orgs and repositories, as any member",
+        "security": [{ "session": [] }],
+        "description": "Only the phone's and the web app's sign-ins.",
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The org's allowed Git org prefixes and single repositories, oldest first.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OrgRepoRuleList" }
+              }
+            }
+          },
+          "404": {
+            "description": "You are not in an org with that id, or your account is not one plans are open to yet.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "addOrgRepoRule",
+        "summary": "Add an allowed Git org prefix or repository, as an owner or an admin",
+        "security": [{ "session": [] }],
+        "description": "Only the phone's and the web app's sign-ins.",
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/OrgRepoRuleAdd" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The normalized allowlist rule.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OrgRepoRule" }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not a valid OrgRepoRuleAdd, or the target is not a Git org prefix or repository address.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "403": {
+            "description": "Only the org's owners and admins may do this.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "404": {
+            "description": "You are not in an org with that id, or your account is not one plans are open to yet.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "409": {
+            "description": "The org allows that target already, reached the rule limit, or its Team plan lapsed.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/orgs/{orgId}/repos/{ruleId}": {
+      "delete": {
+        "operationId": "removeOrgRepoRule",
+        "summary": "Remove an allowed Git org prefix or repository, as an owner or an admin",
+        "security": [{ "session": [] }],
+        "description": "Only the phone's and the web app's sign-ins.",
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "ruleId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The rule is removed. Repositories already connected by members stay connected."
+          },
+          "403": {
+            "description": "Only the org's owners and admins may do this.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "404": {
+            "description": "You are not in an org with that id, or your account is not one plans are open to yet. Or the org has no repository rule with that id.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/orgs/{orgId}/audit": {
       "get": {
         "operationId": "listOrgAudit",
@@ -10062,6 +10227,8 @@
           "domain_joining_changed",
           "domain_ours_changed",
           "domain_removed",
+          "repo_rule_added",
+          "repo_rule_removed",
           "policy_changed",
           "seat_moved",
           "vault_created",
@@ -10115,6 +10282,11 @@
             "$ref": "#/components/schemas/OrgTeamName"
           },
           "domain": { "$ref": "#/components/schemas/OrgDomainName" },
+          "repoRule": {
+            "description": "The normalized Git org prefix or repository slug added to or removed from the org's allowlist.",
+            "type": "string",
+            "maxLength": 512
+          },
           "joining": { "$ref": "#/components/schemas/OrgDomainJoining" },
           "ours": {
             "description": "Whether a domain's addresses are the org's own, as an owner set it.",
@@ -10202,6 +10374,11 @@
         "properties": {
           "id": { "$ref": "#/components/schemas/OrgDomainId" },
           "domain": { "$ref": "#/components/schemas/OrgDomainName" },
+          "repoRule": {
+            "description": "The normalized Git org prefix or repository slug added to or removed from the org's allowlist.",
+            "type": "string",
+            "maxLength": 512
+          },
           "joining": { "$ref": "#/components/schemas/OrgDomainJoining" },
           "record": { "$ref": "#/components/schemas/OrgDomainRecord" },
           "verifiedAt": {
@@ -10231,6 +10408,11 @@
         "type": "object",
         "properties": {
           "domain": { "$ref": "#/components/schemas/OrgDomainName" },
+          "repoRule": {
+            "description": "The normalized Git org prefix or repository slug added to or removed from the org's allowlist.",
+            "type": "string",
+            "maxLength": 512
+          },
           "joining": { "$ref": "#/components/schemas/OrgDomainJoining" }
         },
         "required": ["domain", "joining"],
@@ -10552,6 +10734,11 @@
           "orgId": { "$ref": "#/components/schemas/OrgId" },
           "name": { "$ref": "#/components/schemas/OrgName" },
           "domain": { "$ref": "#/components/schemas/OrgDomainName" },
+          "repoRule": {
+            "description": "The normalized Git org prefix or repository slug added to or removed from the org's allowlist.",
+            "type": "string",
+            "maxLength": 512
+          },
           "joining": { "$ref": "#/components/schemas/OrgDomainJoining" },
           "seatFree": {
             "description": "Whether a seat is free for you now; joining is refused while none is.",
@@ -10598,6 +10785,61 @@
         "required": ["name"],
         "additionalProperties": false
       },
+      "OrgRepoRule": {
+        "description": "An admin-approved Git org prefix or single repository for member auto-discovery.",
+        "type": "object",
+        "properties": {
+          "id": { "$ref": "#/components/schemas/OrgRepoRuleId" },
+          "kind": { "$ref": "#/components/schemas/OrgRepoRuleKind" },
+          "host": { "type": "string", "minLength": 1, "maxLength": 253 },
+          "owner": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "repo": {
+            "type": ["string", "null"],
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "createdAt": { "type": "string", "format": "date-time" }
+        },
+        "required": ["id", "kind", "host", "owner", "repo", "createdAt"],
+        "additionalProperties": false
+      },
+      "OrgRepoRuleAdd": {
+        "description": "A Git org prefix or repository address to allowlist for member discovery.",
+        "type": "object",
+        "properties": {
+          "target": { "$ref": "#/components/schemas/OrgRepoRuleTarget" }
+        },
+        "required": ["target"],
+        "additionalProperties": false
+      },
+      "OrgRepoRuleId": {
+        "description": "An allowed repository rule's id.",
+        "type": "string",
+        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+      },
+      "OrgRepoRuleKind": {
+        "description": "Whether an allowlist rule covers an entire Git org prefix or a single repository.",
+        "type": "string",
+        "enum": ["git_org", "repo"]
+      },
+      "OrgRepoRuleList": {
+        "description": "The org's allowed Git orgs and repositories, oldest first.",
+        "type": "object",
+        "properties": {
+          "rules": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/OrgRepoRule" }
+          }
+        },
+        "required": ["rules"],
+        "additionalProperties": false
+      },
+      "OrgRepoRuleTarget": {
+        "description": "A Git org prefix (such as github.com/swishx) or single repository URL or slug entered by an admin.",
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 512
+      },
       "OrgRole": {
         "description": "What a member may do. owner: everything, and alone billing, ownership and deleting the org. admin: rename the org, invite people and manage admins and users. user: see the org and its members. An org always keeps at least one owner.",
         "type": "string",
@@ -10642,6 +10884,11 @@
             "description": "The account's own registrations with the org.",
             "type": "array",
             "items": { "$ref": "#/components/schemas/SharedProject" }
+          },
+          "allowedRepos": {
+            "description": "Admin-approved Git org prefixes and single repositories for local discovery on this host.",
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/OrgRepoRule" }
           }
         },
         "required": ["org", "members", "shares", "mine"],

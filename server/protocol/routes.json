@@ -1639,6 +1639,73 @@
     },
     {
       "method": "get",
+      "path": "/v1/orgs/{orgId}/repos",
+      "operationId": "listOrgRepoRules",
+      "summary": "An org's allowed Git orgs and repositories, as any member",
+      "auth": "session",
+      "responses": {
+        "200": {
+          "description": "The org's allowed Git org prefixes and single repositories, oldest first.",
+          "body": "OrgRepoRuleList"
+        },
+        "404": {
+          "description": "You are not in an org with that id, or your account is not one plans are open to yet.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/orgs/{orgId}/repos",
+      "operationId": "addOrgRepoRule",
+      "summary": "Add an allowed Git org prefix or repository, as an owner or an admin",
+      "auth": "session",
+      "request": "OrgRepoRuleAdd",
+      "responses": {
+        "201": {
+          "description": "The normalized allowlist rule.",
+          "body": "OrgRepoRule"
+        },
+        "400": {
+          "description": "The body is not a valid OrgRepoRuleAdd, or the target is not a Git org prefix or repository address.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Only the org's owners and admins may do this.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "You are not in an org with that id, or your account is not one plans are open to yet.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "The org allows that target already, reached the rule limit, or its Team plan lapsed.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "delete",
+      "path": "/v1/orgs/{orgId}/repos/{ruleId}",
+      "operationId": "removeOrgRepoRule",
+      "summary": "Remove an allowed Git org prefix or repository, as an owner or an admin",
+      "auth": "session",
+      "responses": {
+        "204": {
+          "description": "The rule is removed. Repositories already connected by members stay connected."
+        },
+        "403": {
+          "description": "Only the org's owners and admins may do this.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "You are not in an org with that id, or your account is not one plans are open to yet. Or the org has no repository rule with that id.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
       "path": "/v1/orgs/{orgId}/audit",
       "operationId": "listOrgAudit",
       "summary": "What happened in an org, as an owner or an admin",

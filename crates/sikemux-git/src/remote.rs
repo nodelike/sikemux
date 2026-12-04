@@ -59,15 +59,24 @@ pub fn normalized_remote(url: &str) -> String {
 /// from `"github.com/swishx/infra"` or `"github.com/swishx/mono//pkg"`. Returns `None` for
 /// root-commit identities or identities without both a host and an owner.
 pub fn identity_git_org(identity: &str) -> Option<(String, String)> {
+    let (host, owner, _) = identity_git_repo(identity)?;
+    Some((host, owner))
+}
+
+/// The `(host, owner, repo)` of a normalized repository identity, such as
+/// `("github.com", "swishx", "infra")` from `"github.com/swishx/infra"` or
+/// `"github.com/swishx/mono//pkg"`. Returns `None` for root-commit identities or
+/// identities missing host, owner, or repository name.
+pub fn identity_git_repo(identity: &str) -> Option<(String, String, String)> {
     let repo = identity.split("//").next().unwrap_or(identity);
-    let mut parts = repo.split('/');
+    let mut parts = repo.splitn(3, '/');
     let host = parts.next()?.trim();
     let owner = parts.next()?.trim();
-    let repo_name = parts.next()?.trim();
+    let repo_name = parts.next()?.trim().trim_end_matches('/');
     if host.is_empty() || owner.is_empty() || repo_name.is_empty() || !host.contains('.') {
         return None;
     }
-    Some((host.to_owned(), owner.to_owned()))
+    Some((host.to_owned(), owner.to_owned(), repo_name.to_owned()))
 }
 
 /// The code host behind one of its own SSH names, such as GitHub's `ssh.github.com` on port 443.

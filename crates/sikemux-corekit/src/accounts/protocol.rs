@@ -1168,6 +1168,10 @@ pub enum OrgAuditAction {
     DomainOursChanged,
     #[serde(rename = "domain_removed")]
     DomainRemoved,
+    #[serde(rename = "repo_rule_added")]
+    RepoRuleAdded,
+    #[serde(rename = "repo_rule_removed")]
+    RepoRuleRemoved,
     #[serde(rename = "policy_changed")]
     PolicyChanged,
     #[serde(rename = "seat_moved")]
@@ -1223,6 +1227,9 @@ pub struct OrgAuditEntry {
     pub previous_name: Option<OrgTeamName>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub domain: Option<OrgDomainName>,
+    /// The normalized Git org prefix or repository slug added to or removed from the org's allowlist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_rule: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub joining: Option<OrgDomainJoining>,
     /// Whether a domain's addresses are the org's own, as an owner set it.
@@ -1282,6 +1289,9 @@ pub type OrgDailyQuestions = i64;
 pub struct OrgDomain {
     pub id: OrgDomainId,
     pub domain: OrgDomainName,
+    /// The normalized Git org prefix or repository slug added to or removed from the org's allowlist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_rule: Option<String>,
     pub joining: OrgDomainJoining,
     pub record: OrgDomainRecord,
     /// When the record was found; null until then, and nobody joins by the domain before it.
@@ -1295,6 +1305,9 @@ pub struct OrgDomain {
 #[serde(rename_all = "camelCase")]
 pub struct OrgDomainAdd {
     pub domain: OrgDomainName,
+    /// The normalized Git org prefix or repository slug added to or removed from the org's allowlist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_rule: Option<String>,
     pub joining: OrgDomainJoining,
 }
 
@@ -1511,6 +1524,9 @@ pub struct OrgOffer {
     pub org_id: OrgId,
     pub name: OrgName,
     pub domain: OrgDomainName,
+    /// The normalized Git org prefix or repository slug added to or removed from the org's allowlist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_rule: Option<String>,
     pub joining: OrgDomainJoining,
     /// Whether a seat is free for you now; joining is refused while none is.
     pub seat_free: bool,
@@ -1550,6 +1566,50 @@ pub struct OrgPolicy {
 pub struct OrgRename {
     pub name: OrgName,
 }
+
+/// An admin-approved Git org prefix or single repository for member auto-discovery.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgRepoRule {
+    pub id: OrgRepoRuleId,
+    pub kind: OrgRepoRuleKind,
+    pub host: String,
+    pub owner: String,
+    pub repo: Option<String>,
+    pub created_at: String,
+}
+
+/// A Git org prefix or repository address to allowlist for member discovery.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgRepoRuleAdd {
+    pub target: OrgRepoRuleTarget,
+}
+
+/// An allowed repository rule's id.
+pub type OrgRepoRuleId = String;
+
+/// Whether an allowlist rule covers an entire Git org prefix or a single repository.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OrgRepoRuleKind {
+    #[serde(rename = "git_org")]
+    GitOrg,
+    #[serde(rename = "repo")]
+    Repo,
+    /// A value added after this build, which it cannot act on.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The org's allowed Git orgs and repositories, oldest first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgRepoRuleList {
+    pub rules: Vec<OrgRepoRule>,
+}
+
+/// A Git org prefix (such as github.com/swishx) or single repository URL or slug entered by an admin.
+pub type OrgRepoRuleTarget = String;
 
 /// What a member may do. owner: everything, and alone billing, ownership and deleting the org. admin: rename the org, invite people and manage admins and users. user: see the org and its members. An org always keeps at least one owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1601,6 +1661,9 @@ pub struct OrgShareList {
     pub shares: Vec<SharedProject>,
     /// The account's own registrations with the org.
     pub mine: Vec<SharedProject>,
+    /// Admin-approved Git org prefixes and single repositories for local discovery on this host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_repos: Option<Vec<OrgRepoRule>>,
 }
 
 /// A named list of an org's members. It owns nothing: it stands in wherever a list of people goes.
@@ -2549,6 +2612,12 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "OrgPlan" => through::<OrgPlan>(json),
         "OrgPolicy" => through::<OrgPolicy>(json),
         "OrgRename" => through::<OrgRename>(json),
+        "OrgRepoRule" => through::<OrgRepoRule>(json),
+        "OrgRepoRuleAdd" => through::<OrgRepoRuleAdd>(json),
+        "OrgRepoRuleId" => through::<OrgRepoRuleId>(json),
+        "OrgRepoRuleKind" => through::<OrgRepoRuleKind>(json),
+        "OrgRepoRuleList" => through::<OrgRepoRuleList>(json),
+        "OrgRepoRuleTarget" => through::<OrgRepoRuleTarget>(json),
         "OrgRole" => through::<OrgRole>(json),
         "OrgRoleChange" => through::<OrgRoleChange>(json),
         "OrgRuleAdding" => through::<OrgRuleAdding>(json),

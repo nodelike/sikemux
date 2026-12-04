@@ -47,6 +47,7 @@ import { domainRoutes } from "./domains.ts";
 import { auditRoutes } from "./log.ts";
 import { normalizeInviteEmail } from "./mail.ts";
 import { policyRoutes } from "./policy.ts";
+import { repoRoutes } from "./repos.ts";
 import { manages } from "./roles.ts";
 import {
   admit,
@@ -896,6 +897,7 @@ export function orgRoutes({
     )
     .route("/", teamRoutes(db, limiter))
     .route("/", domainRoutes(db, limiter, clerk, txtRecords, callProvider))
+    .route("/", repoRoutes(db, limiter))
     .route("/", auditRoutes(db, people))
     .route("/", policyRoutes(db, limiter));
 }

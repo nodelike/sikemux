@@ -76,6 +76,9 @@ import type {
   OrgOfferList,
   OrgPolicy,
   OrgRename,
+  OrgRepoRule,
+  OrgRepoRuleAdd,
+  OrgRepoRuleList,
   OrgRoleChange,
   OrgTeam,
   OrgTeamCreate,
@@ -462,6 +465,25 @@ export function apiClient(send: Send) {
       send<void>(
         "DELETE",
         `/v1/orgs/${encodeURIComponent(orgId)}/domains/${encodeURIComponent(domainId)}`,
+      ),
+    /** An org's allowed Git orgs and repositories, as any member. */
+    listOrgRepoRules: (orgId: string) =>
+      send<OrgRepoRuleList>(
+        "GET",
+        `/v1/orgs/${encodeURIComponent(orgId)}/repos`,
+      ),
+    /** Add an allowed Git org prefix or repository, as an owner or an admin. */
+    addOrgRepoRule: (orgId: string, body: OrgRepoRuleAdd) =>
+      send<OrgRepoRule>(
+        "POST",
+        `/v1/orgs/${encodeURIComponent(orgId)}/repos`,
+        body,
+      ),
+    /** Remove an allowed Git org prefix or repository, as an owner or an admin. */
+    removeOrgRepoRule: (orgId: string, ruleId: string) =>
+      send<void>(
+        "DELETE",
+        `/v1/orgs/${encodeURIComponent(orgId)}/repos/${encodeURIComponent(ruleId)}`,
       ),
     /** What happened in an org, as an owner or an admin. */
     listOrgAudit: (orgId: string, query: { cursor?: OrgAuditCursor } = {}) =>

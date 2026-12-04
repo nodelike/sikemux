@@ -2067,6 +2067,8 @@ export const schema = {
         "domain_joining_changed",
         "domain_ours_changed",
         "domain_removed",
+        "repo_rule_added",
+        "repo_rule_removed",
         "policy_changed",
         "seat_moved",
         "vault_created",
@@ -2124,6 +2126,12 @@ export const schema = {
           $ref: "#/$defs/OrgTeamName",
         },
         domain: { $ref: "#/$defs/OrgDomainName" },
+        repoRule: {
+          description:
+            "The normalized Git org prefix or repository slug added to or removed from the org's allowlist.",
+          type: "string",
+          maxLength: 512,
+        },
         joining: { $ref: "#/$defs/OrgDomainJoining" },
         ours: {
           description:
@@ -2212,6 +2220,12 @@ export const schema = {
       properties: {
         id: { $ref: "#/$defs/OrgDomainId" },
         domain: { $ref: "#/$defs/OrgDomainName" },
+        repoRule: {
+          description:
+            "The normalized Git org prefix or repository slug added to or removed from the org's allowlist.",
+          type: "string",
+          maxLength: 512,
+        },
         joining: { $ref: "#/$defs/OrgDomainJoining" },
         record: { $ref: "#/$defs/OrgDomainRecord" },
         verifiedAt: {
@@ -2243,6 +2257,12 @@ export const schema = {
       type: "object",
       properties: {
         domain: { $ref: "#/$defs/OrgDomainName" },
+        repoRule: {
+          description:
+            "The normalized Git org prefix or repository slug added to or removed from the org's allowlist.",
+          type: "string",
+          maxLength: 512,
+        },
         joining: { $ref: "#/$defs/OrgDomainJoining" },
       },
       required: ["domain", "joining"],
@@ -2557,6 +2577,12 @@ export const schema = {
         orgId: { $ref: "#/$defs/OrgId" },
         name: { $ref: "#/$defs/OrgName" },
         domain: { $ref: "#/$defs/OrgDomainName" },
+        repoRule: {
+          description:
+            "The normalized Git org prefix or repository slug added to or removed from the org's allowlist.",
+          type: "string",
+          maxLength: 512,
+        },
         joining: { $ref: "#/$defs/OrgDomainJoining" },
         seatFree: {
           description:
@@ -2604,6 +2630,56 @@ export const schema = {
       required: ["name"],
       additionalProperties: false,
     },
+    OrgRepoRule: {
+      description:
+        "An admin-approved Git org prefix or single repository for member auto-discovery.",
+      type: "object",
+      properties: {
+        id: { $ref: "#/$defs/OrgRepoRuleId" },
+        kind: { $ref: "#/$defs/OrgRepoRuleKind" },
+        host: { type: "string", minLength: 1, maxLength: 253 },
+        owner: { type: "string", minLength: 1, maxLength: 256 },
+        repo: { type: ["string", "null"], minLength: 1, maxLength: 256 },
+        createdAt: { type: "string", format: "date-time" },
+      },
+      required: ["id", "kind", "host", "owner", "repo", "createdAt"],
+      additionalProperties: false,
+    },
+    OrgRepoRuleAdd: {
+      description:
+        "A Git org prefix or repository address to allowlist for member discovery.",
+      type: "object",
+      properties: { target: { $ref: "#/$defs/OrgRepoRuleTarget" } },
+      required: ["target"],
+      additionalProperties: false,
+    },
+    OrgRepoRuleId: {
+      description: "An allowed repository rule's id.",
+      type: "string",
+      pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    },
+    OrgRepoRuleKind: {
+      description:
+        "Whether an allowlist rule covers an entire Git org prefix or a single repository.",
+      type: "string",
+      enum: ["git_org", "repo"],
+    },
+    OrgRepoRuleList: {
+      description: "The org's allowed Git orgs and repositories, oldest first.",
+      type: "object",
+      properties: {
+        rules: { type: "array", items: { $ref: "#/$defs/OrgRepoRule" } },
+      },
+      required: ["rules"],
+      additionalProperties: false,
+    },
+    OrgRepoRuleTarget: {
+      description:
+        "A Git org prefix (such as github.com/swishx) or single repository URL or slug entered by an admin.",
+      type: "string",
+      minLength: 1,
+      maxLength: 512,
+    },
     OrgRole: {
       description:
         "What a member may do. owner: everything, and alone billing, ownership and deleting the org. admin: rename the org, invite people and manage admins and users. user: see the org and its members. An org always keeps at least one owner.",
@@ -2649,6 +2725,12 @@ export const schema = {
           description: "The account's own registrations with the org.",
           type: "array",
           items: { $ref: "#/$defs/SharedProject" },
+        },
+        allowedRepos: {
+          description:
+            "Admin-approved Git org prefixes and single repositories for local discovery on this host.",
+          type: "array",
+          items: { $ref: "#/$defs/OrgRepoRule" },
         },
       },
       required: ["org", "members", "shares", "mine"],

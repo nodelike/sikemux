@@ -32,6 +32,7 @@ export const ORG_PAGES = {
   people: "Members",
   groups: "Groups",
   domains: "Domains",
+  repos: "Repositories",
   policy: "Rules",
   billing: "Billing",
   "audit-log": "Audit log",

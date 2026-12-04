@@ -1,0 +1,20 @@
+{
+  "rules": [
+    {
+      "id": "6f1a2b3c-4d5e-4f60-8a7b-9c0d1e2f3a4b",
+      "kind": "git_org",
+      "host": "github.com",
+      "owner": "swishx",
+      "repo": null,
+      "createdAt": "2026-12-04T12:00:00Z"
+    },
+    {
+      "id": "8a9b0c1d-2e3f-4a5b-9c6d-7e8f9a0b1c2d",
+      "kind": "repo",
+      "host": "bitbucket.org",
+      "owner": "swishx",
+      "repo": "marketingiq-web",
+      "createdAt": "2026-12-04T12:05:00Z"
+    }
+  ]
+}

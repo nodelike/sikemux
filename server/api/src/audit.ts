@@ -77,6 +77,8 @@ export type AuditAction =
   | "org.domain_joining_changed"
   | "org.domain_ours_changed"
   | "org.domain_removed"
+  | "org.repo_rule_added"
+  | "org.repo_rule_removed"
   | "org.policy_changed"
   | "org.seat_moved"
   | "share.added"

@@ -496,6 +496,29 @@ pub struct DismissShareSuggestionParams {
     pub project_key: String,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectOrgReposParams {
+    pub org: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_connect_prefixes: Vec<sikemux_view::teammates::AutoConnectPrefix>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DismissOrgOnboardingParams {
+    pub org: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetAutoConnectPrefixParams {
+    pub org: String,
+    pub git_host: String,
+    pub git_owner: String,
+    pub enabled: bool,
+}
+
 /// What the person changes of how a project's board runs on its own; what it leaves out
 /// stays as it is, and a null clears it.
 #[derive(Default, Serialize, Deserialize)]

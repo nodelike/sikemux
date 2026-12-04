@@ -102,7 +102,7 @@ impl Page {
             ),
             Team => (
                 n!("Team"),
-                n!("What this Mac shares with your orgs."),
+                n!("Projects this host connects to your orgs."),
                 Icon::Users,
             ),
             Vault => (

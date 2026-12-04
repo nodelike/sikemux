@@ -1613,6 +1613,7 @@
         }
       }
     },
+    "1 matching repo is already connected to another org and will be skipped.": {},
     "1 message": {
       "localizations": {
         "fr": {
@@ -12741,6 +12742,9 @@
         }
       }
     },
+    "Allowed by {org}": {},
+    "Allowed by {org} ({slug})": {},
+    "Allowed repos": {},
     "Already sent": {
       "localizations": {
         "fr": {
@@ -17525,6 +17529,10 @@
         }
       }
     },
+    "Auto-connect future repos under these Git orgs": {},
+    "Auto-connect future repos under this Git org": {},
+    "Auto-connect turned off for {slug}": {},
+    "Auto-connects new local repos under this Git org": {},
     "Automatic": {
       "localizations": {
         "fr": {
@@ -28861,6 +28869,7 @@
         }
       }
     },
+    "Connect all": {},
     "Connect app": {
       "localizations": {
         "fr": {
@@ -28913,6 +28922,8 @@
         }
       }
     },
+    "Connect this board to": {},
+    "Connect to": {},
     "Connect to SSH host": {
       "localizations": {
         "fr": {
@@ -28965,6 +28976,8 @@
         }
       }
     },
+    "Connect to team": {},
+    "Connect {name} to {org}": {},
     "Connected": {
       "localizations": {
         "fr": {
@@ -29017,6 +29030,8 @@
         }
       }
     },
+    "Connected 1 repository to {org}": {},
+    "Connected by {who} in {org}": {},
     "Connected for everyone in {org}.": {
       "localizations": {
         "fr": {
@@ -29069,6 +29084,14 @@
         }
       }
     },
+    "Connected projects": {},
+    "Connected repositories": {},
+    "Connected to {org}": {},
+    "Connected to {org} · {people}": {},
+    "Connected {count} repositories to {org}": {},
+    "Connected {count} repositories to {org} ({skipped} skipped, already connected elsewhere)": {},
+    "Connected {count} repositories to {org} and enabled auto-connect": {},
+    "Connected {repo} to {org}": {},
     "Connected. Agents started from now on can use it.": {
       "localizations": {
         "fr": {
@@ -33125,6 +33148,7 @@
         }
       }
     },
+    "Could not connect repositories: {error}": {},
     "Could not create a worktree: {error}": {
       "localizations": {
         "fr": {
@@ -33177,6 +33201,7 @@
         }
       }
     },
+    "Could not disconnect: {error}": {},
     "Could not dismiss graduation offer": {
       "localizations": {
         "fr": {
@@ -33281,6 +33306,7 @@
         }
       }
     },
+    "Could not dismiss suggestions: {error}": {},
     "Could not graduate rule": {
       "localizations": {
         "fr": {
@@ -34217,58 +34243,8 @@
         }
       }
     },
-    "Could not update sharing: {error}": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Impossible de mettre à jour le partage : {error}"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No se pudo actualizar cómo se comparte: {error}"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Freigabe konnte nicht aktualisiert werden: {error}"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法更新分享设置：{error}"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "共有を更新できませんでした：{error}"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "공유를 업데이트할 수 없음: {error}"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Не удалось обновить общий доступ: {error}"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Não foi possível atualizar o compartilhamento: {error}"
-          }
-        }
-      }
-    },
+    "Could not update auto-connect: {error}": {},
+    "Could not update connection: {error}": {},
     "Could not update: {error}": {
       "localizations": {
         "fr": {
@@ -39365,6 +39341,7 @@
         }
       }
     },
+    "Disconnected {name}": {},
     "Discord": {
       "localizations": {
         "fr": {
@@ -64169,58 +64146,7 @@
         }
       }
     },
-    "Keep one repository shared, or stop sharing the folder": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Gardez un dépôt partagé, ou arrêtez de partager le dossier"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Mantén un repositorio compartido o deja de compartir la carpeta"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Lass ein Repository geteilt oder beende das Teilen des Ordners"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "请至少保留一个仓库共享，或停止共享该文件夹"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "リポジトリを 1 件は共有したままにするか、フォルダの共有を停止してください"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "저장소 하나는 공유된 채로 두거나 폴더 공유를 중지하세요"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Оставьте один репозиторий в общем доступе или прекратите делиться папкой"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Mantenha um repositório compartilhado ou pare de compartilhar a pasta"
-          }
-        }
-      }
-    },
+    "Keep one repository connected, or disconnect the folder": {},
     "Keep the side rail open": {
       "localizations": {
         "fr": {
@@ -68537,58 +68463,7 @@
         }
       }
     },
-    "Loading team sharing…": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Chargement du partage d'équipe…"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Cargando cómo se comparte con el equipo…"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Team-Freigaben werden geladen …"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在加载团队分享…"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "チームの共有を読み込み中…"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "팀 공유 불러오는 중…"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Загрузка общего доступа команды…"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Carregando o compartilhamento da equipe…"
-          }
-        }
-      }
-    },
+    "Loading team connections…": {},
     "Loading the notes for v{version}…": {
       "localizations": {
         "fr": {
@@ -79301,6 +79176,7 @@
         }
       }
     },
+    "No new repositories to connect to {org}": {},
     "No newer version on the {channel} channel yet.": {
       "localizations": {
         "fr": {
@@ -80289,58 +80165,7 @@
         }
       }
     },
-    "No projects on this Mac are shared with {org} yet.": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Aucun projet de ce Mac n'est encore partagé avec {org}."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ningún proyecto de este Mac se comparte aún con {org}."
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Noch keine Projekte auf diesem Mac sind mit {org} geteilt."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "此 Mac 上还没有与 {org} 共享的项目。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "この Mac には {org} と共有しているプロジェクトがまだありません。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "이 Mac에는 아직 {org}와(과) 공유된 프로젝트가 없습니다."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "На этом Mac пока нет проектов с общим доступом для {org}."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Nenhum projeto deste Mac está compartilhado com {org} ainda."
-          }
-        }
-      }
-    },
+    "No projects on this host are connected to {org} yet.": {},
     "No provider matches.": {
       "localizations": {
         "fr": {
@@ -81901,58 +81726,7 @@
         }
       }
     },
-    "Not a git repository. Open a git repo or a folder of git repos to share.": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Pas un dépôt git. Ouvrez un dépôt git ou un dossier de dépôts git pour le partager."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No es un repositorio git. Abre un repositorio git o una carpeta de repositorios git para compartir."
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Kein Git-Repository. Öffne ein Git-Repo oder einen Ordner mit Git-Repos zum Teilen."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "不是 git 仓库。请打开一个 git 仓库或包含 git 仓库的文件夹来共享。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "git リポジトリではありません。共有するには git リポジトリか、git リポジトリを含むフォルダを開いてください。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Git 저장소가 아닙니다. 공유하려면 Git 저장소나 Git 저장소가 있는 폴더를 여세요."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Это не репозиторий git. Откройте репозиторий git или папку с репозиториями git, чтобы поделиться."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Não é um repositório git. Abra um repositório git ou uma pasta de repositórios git para compartilhar."
-          }
-        }
-      }
-    },
+    "Not a git repository. Open a git repo or a folder of git repos to connect.": {},
     "Not a repository": {
       "localizations": {
         "fr": {
@@ -82109,6 +81883,7 @@
         }
       }
     },
+    "Not connected": {},
     "Not found. Sikemux can set up its own, with no Android Studio or Java.": {
       "localizations": {
         "fr": {
@@ -88401,58 +88176,7 @@
         }
       }
     },
-    "Open a git repository or a folder of git repositories to share this board.": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ouvrez un dépôt git ou un dossier de dépôts git pour partager ce tableau."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Abre un repositorio git o una carpeta de repositorios git para compartir este tablero."
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Öffne ein Git-Repository oder einen Ordner mit Git-Repositorys, um dieses Board zu teilen."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "打开一个 git 仓库或包含 git 仓库的文件夹来分享此看板。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "このボードを共有するには、git リポジトリか git リポジトリを含むフォルダを開いてください。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "이 보드를 공유하려면 Git 저장소나 Git 저장소가 있는 폴더를 여세요."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Откройте репозиторий git или папку с репозиториями git, чтобы поделиться этой доской."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Abra um repositório git ou uma pasta de repositórios git para compartilhar este quadro."
-          }
-        }
-      }
-    },
+    "Open a git repository or a folder of git repositories to connect this board.": {},
     "Open a page on the desk of the agent in front, or the one that worked last": {
       "localizations": {
         "fr": {
@@ -99789,6 +99513,7 @@
         }
       }
     },
+    "Projects this host connects to your orgs.": {},
     "Proposed by agents": {
       "localizations": {
         "fr": {
@@ -113257,58 +112982,7 @@
         }
       }
     },
-    "Same Git org ({owner}) as {repo}. Nobody shares it yet.": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Même organisation Git ({owner}) que {repo}. Personne ne le partage encore."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Misma organización de Git ({owner}) que {repo}. Nadie lo comparte todavía."
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Gleiche Git-Organisation ({owner}) wie {repo}. Noch teilt es niemand."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "与 {repo} 属于同一 Git 组织（{owner}）。尚无人共享。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{repo} と同じ Git 組織（{owner}）です。まだ誰も共有していません。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{repo}와(과) 같은 Git 조직({owner})입니다. 아직 아무도 공유하지 않습니다."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Та же Git-организация ({owner}), что и у {repo}. Пока никто не делится им."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Mesma organização Git ({owner}) que {repo}. Ninguém compartilha ainda."
-          }
-        }
-      }
-    },
+    "Same Git org ({owner}) as {repo}. Nobody connected it yet.": {},
     "Same Git org as {repo}": {
       "localizations": {
         "fr": {
@@ -122357,58 +122031,7 @@
         }
       }
     },
-    "Sign in on Account to join an org and share projects.": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Connectez-vous dans Compte pour rejoindre une organisation et partager des projets."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Inicia sesión en Cuenta para unirte a una organización y compartir proyectos."
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Melde dich unter Account an, um einer Organisation beizutreten und Projekte zu teilen."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "在“账户”中登录，即可加入组织并共享项目。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "アカウントでサインインすると、組織に参加してプロジェクトを共有できます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "계정에서 로그인하면 조직에 참여하고 프로젝트를 공유할 수 있습니다."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Войдите в разделе «Учётная запись», чтобы присоединиться к организации и делиться проектами."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Entre em Conta para entrar em uma organização e compartilhar projetos."
-          }
-        }
-      }
-    },
+    "Sign in on Account to join an org and connect projects.": {},
     "Sign in on {host}": {
       "localizations": {
         "fr": {
@@ -126049,6 +125672,7 @@
         }
       }
     },
+    "Skipped {org} suggestions for now": {},
     "Slack": {
       "localizations": {
         "fr": {
@@ -135097,58 +134721,7 @@
         }
       }
     },
-    "Teammates read the tasks; their agents can ask yours about one. Nobody else's project is shared by this.": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Les coéquipiers lisent les tâches ; leurs agents peuvent interroger les vôtres à leur sujet. Ceci ne partage le projet de personne d'autre."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Los compañeros leen las tareas; sus agentes pueden preguntar a los tuyos por una. Esto no comparte el proyecto de nadie más."
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Teammates lesen die Aufgaben; ihre Agents können deine dazu fragen. Kein anderes Projekt wird dadurch geteilt."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "队友可阅读任务；他们的智能体可就某项任务询问你的智能体。这不会共享其他任何人的项目。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "チームメイトはタスクを読めます。そのエージェントは、あなたのエージェントにタスクについて問い合わせできます。これで他のプロジェクトが共有されることはありません。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "팀원은 작업을 읽을 수 있으며, 팀원의 에이전트가 내 에이전트에게 작업에 대해 물어볼 수 있습니다. 이로 인해 다른 사람의 프로젝트가 공유되지는 않습니다."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Коллеги читают задачи; их агенты могут спрашивать ваших о задаче. Это не открывает ничьи другие проекты."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Colegas de equipe leem as tarefas; os agentes deles podem perguntar aos seus sobre uma. Nenhum outro projeto de ninguém é compartilhado por isso."
-          }
-        }
-      }
-    },
+    "Teammates read the tasks; their agents can ask yours about one. Nobody else's project is connected by this.": {},
     "Tell @Chief what you want": {
       "localizations": {
         "fr": {
@@ -136189,58 +135762,7 @@
         }
       }
     },
-    "The board's sharing did not change": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Le partage du tableau n'a pas changé"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No cambió cómo se comparte el tablero"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Die Freigabe des Boards hat sich nicht geändert"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "看板的分享设置未更改"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ボードの共有は変更されませんでした"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "보드 공유가 변경되지 않았습니다"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Общий доступ к доске не изменился"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "O compartilhamento do quadro não mudou"
-          }
-        }
-      }
-    },
+    "The board's connection did not change": {},
     "The chat did not open: {error}": {
       "localizations": {
         "fr": {
@@ -180597,58 +180119,7 @@
         }
       }
     },
-    "{a} and {b} share it": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{a} et {b} le partagent"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{a} y {b} lo comparten"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{a} und {b} teilen es"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{a} 和 {b} 共享了它"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{a} と {b} が共有しています"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{a} 및 {b}님이 공유함"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{a} и {b} делятся им"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{a} e {b} compartilham"
-          }
-        }
-      }
-    },
+    "{a} and {b} connected it": {},
     "{a} and {n} others": {
       "localizations": {
         "fr": {
@@ -180701,58 +180172,7 @@
         }
       }
     },
-    "{a} and {n} others share it": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{a} et {n} autres le partagent"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{a} y {n} más lo comparten"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{a} und {n} weitere teilen es"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{a} 和其他 {n} 人共享了它"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{a} ほか {n} 人が共有しています"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{a} 외 {n}명이 공유함"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{a} и ещё {n} делятся им"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{a} e mais {n} compartilham"
-          }
-        }
-      }
-    },
+    "{a} and {n} others connected it": {},
     "{a} to push to {remote} · fetched {fetched}": {
       "localizations": {
         "fr": {
@@ -183093,6 +182513,7 @@
         }
       }
     },
+    "{count} matching repos are already connected to another org and will be skipped.": {},
     "{count} min": {
       "localizations": {
         "fr": {
@@ -189385,6 +188806,7 @@
         }
       }
     },
+    "{names} and {extra} more": {},
     "{names} and {last}": {
       "localizations": {
         "fr": {
@@ -190945,6 +190367,7 @@
         }
       }
     },
+    "{name} is connected to {org}": {},
     "{name} is in Sikemux now, for every agent's next session.": {
       "localizations": {
         "fr": {
@@ -193961,6 +193384,10 @@
         }
       }
     },
+    "{org} matches 1 repo on this host": {},
+    "{org} matches {count} repos on this host": {},
+    "{org} paused": {},
+    "{org} paused for {name}": {},
     "{org} reads this board again": {
       "localizations": {
         "fr": {
@@ -197497,6 +196924,8 @@
         }
       }
     },
+    "{who} connected it": {},
+    "{who} connected it to {org}": {},
     "{who} gets only a vault reference, never the file or raw values": {
       "localizations": {
         "fr": {

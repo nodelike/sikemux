@@ -1130,6 +1130,8 @@ export type OrgAuditAction =
   | "domain_joining_changed"
   | "domain_ours_changed"
   | "domain_removed"
+  | "repo_rule_added"
+  | "repo_rule_removed"
   | "policy_changed"
   | "seat_moved"
   | "vault_created"
@@ -1162,6 +1164,8 @@ export const orgAuditActionValues: readonly OrgAuditAction[] = [
   "domain_joining_changed",
   "domain_ours_changed",
   "domain_removed",
+  "repo_rule_added",
+  "repo_rule_removed",
   "policy_changed",
   "seat_moved",
   "vault_created",
@@ -1196,6 +1200,8 @@ export interface OrgAuditEntry {
   /** A renamed org or team's old name. */
   previousName?: OrgTeamName;
   domain?: OrgDomainName;
+  /** The normalized Git org prefix or repository slug added to or removed from the org's allowlist. */
+  repoRule?: string;
   joining?: OrgDomainJoining;
   /** Whether a domain's addresses are the org's own, as an owner set it. */
   ours?: boolean;
@@ -1238,6 +1244,8 @@ export type OrgDailyQuestions = number;
 export interface OrgDomain {
   id: OrgDomainId;
   domain: OrgDomainName;
+  /** The normalized Git org prefix or repository slug added to or removed from the org's allowlist. */
+  repoRule?: string;
   joining: OrgDomainJoining;
   record: OrgDomainRecord;
   /** When the record was found; null until then, and nobody joins by the domain before it. */
@@ -1249,6 +1257,8 @@ export interface OrgDomain {
 
 export interface OrgDomainAdd {
   domain: OrgDomainName;
+  /** The normalized Git org prefix or repository slug added to or removed from the org's allowlist. */
+  repoRule?: string;
   joining: OrgDomainJoining;
 }
 
@@ -1410,6 +1420,8 @@ export interface OrgOffer {
   orgId: OrgId;
   name: OrgName;
   domain: OrgDomainName;
+  /** The normalized Git org prefix or repository slug added to or removed from the org's allowlist. */
+  repoRule?: string;
   joining: OrgDomainJoining;
   /** Whether a seat is free for you now; joining is refused while none is. */
   seatFree: boolean;
@@ -1435,6 +1447,39 @@ export interface OrgPolicy {
 export interface OrgRename {
   name: OrgName;
 }
+
+/** An admin-approved Git org prefix or single repository for member auto-discovery. */
+export interface OrgRepoRule {
+  id: OrgRepoRuleId;
+  kind: OrgRepoRuleKind;
+  host: string;
+  owner: string;
+  repo: string | null;
+  createdAt: string;
+}
+
+/** A Git org prefix or repository address to allowlist for member discovery. */
+export interface OrgRepoRuleAdd {
+  target: OrgRepoRuleTarget;
+}
+
+/** An allowed repository rule's id. */
+export type OrgRepoRuleId = string;
+
+/** Whether an allowlist rule covers an entire Git org prefix or a single repository. */
+export type OrgRepoRuleKind = "git_org" | "repo";
+export const orgRepoRuleKindValues: readonly OrgRepoRuleKind[] = [
+  "git_org",
+  "repo",
+];
+
+/** The org's allowed Git orgs and repositories, oldest first. */
+export interface OrgRepoRuleList {
+  rules: OrgRepoRule[];
+}
+
+/** A Git org prefix (such as github.com/swishx) or single repository URL or slug entered by an admin. */
+export type OrgRepoRuleTarget = string;
 
 /** What a member may do. owner: everything, and alone billing, ownership and deleting the org. admin: rename the org, invite people and manage admins and users. user: see the org and its members. An org always keeps at least one owner. */
 export type OrgRole = "owner" | "admin" | "user";
@@ -1465,6 +1510,8 @@ export interface OrgShareList {
   shares: SharedProject[];
   /** The account's own registrations with the org. */
   mine: SharedProject[];
+  /** Admin-approved Git org prefixes and single repositories for local discovery on this host. */
+  allowedRepos?: OrgRepoRule[];
 }
 
 /** A named list of an org's members. It owns nothing: it stands in wherever a list of people goes. */
@@ -2859,6 +2906,12 @@ export interface Definitions {
   OrgPlan: OrgPlan;
   OrgPolicy: OrgPolicy;
   OrgRename: OrgRename;
+  OrgRepoRule: OrgRepoRule;
+  OrgRepoRuleAdd: OrgRepoRuleAdd;
+  OrgRepoRuleId: OrgRepoRuleId;
+  OrgRepoRuleKind: OrgRepoRuleKind;
+  OrgRepoRuleList: OrgRepoRuleList;
+  OrgRepoRuleTarget: OrgRepoRuleTarget;
   OrgRole: OrgRole;
   OrgRoleChange: OrgRoleChange;
   OrgRuleAdding: OrgRuleAdding;

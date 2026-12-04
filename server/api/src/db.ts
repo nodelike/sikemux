@@ -20,6 +20,7 @@ import type {
   HookHeader,
   HookMethod,
   OrgDomainJoining,
+  OrgRepoRuleKind,
   OrgRuleAdding,
   OrgRole,
   Platform,
@@ -616,6 +617,16 @@ export interface Tables {
     created_at: CreatedAt;
     verified_at: Date | null;
     ours_since: Date | null;
+  };
+  org_repo_rules: {
+    id: Generated<string>;
+    org_id: string;
+    kind: OrgRepoRuleKind;
+    host: string;
+    owner: string;
+    repo: string | null;
+    added_by: string;
+    created_at: CreatedAt;
   };
   billing_customers: {
     id: Generated<string>;
