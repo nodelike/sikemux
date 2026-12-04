@@ -755,6 +755,10 @@ calls! { core, client, method, params;
     "lsp.symbols" = LspSymbols: Full => lsp::symbols(params).await?,
     "lsp.diagnostics" = LspDiagnostics: Full => lsp::diagnostics_of(params),
     "git.pullRequestUrl" = GitPullRequestUrl: Watch, any_program => super::git::pull_request_url(&core, &client.peer, params).await?,
+    "browserStreamStart" = BrowserStreamStart: Owner => super::browser_stream::start(&core, params).await?,
+    "browserStreamNext" = BrowserStreamNext: Owner => super::browser_stream::next(&core, params).await?,
+    "browserStreamInput" = BrowserStreamInput: Owner => super::browser_stream::input(&core, params).await?,
+    "browserStreamStop" = BrowserStreamStop: Owner => super::browser_stream::stop(&core, params).await?,
 }
 
 pub(super) fn parse<T: for<'de> Deserialize<'de>>(params: Value) -> CoreResult<T> {

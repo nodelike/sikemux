@@ -36,6 +36,21 @@ pub fn mouse(page: &Page, kind: Mouse, x: f64, y: f64, clicks: isize) -> Result<
     Ok(())
 }
 
+pub fn scroll(page: &Page, x: f64, y: f64, delta_x: f64, delta_y: f64) -> Result<(), String> {
+    send(
+        page,
+        "Input.dispatchMouseEvent",
+        json!({
+            "type": "mouseWheel",
+            "x": x,
+            "y": y,
+            "deltaX": delta_x,
+            "deltaY": delta_y,
+        }),
+    );
+    Ok(())
+}
+
 /// The agents name chords the Mac's way, with Meta for the command key; Windows' command key
 /// is Control.
 pub fn key(page: &Page, name: &str) -> Result<(), String> {

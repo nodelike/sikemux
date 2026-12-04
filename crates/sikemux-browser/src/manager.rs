@@ -128,6 +128,7 @@ impl AgentBrowser {
                     && self.bounds.is_some()
                     && self.strip.active.as_deref() == Some(id.as_str()))
                     || self.strip.acting.contains_key(id.as_str())
+                    || self.strip.streaming.contains_key(id.as_str())
             })
             .cloned()
             .collect()
@@ -243,6 +244,7 @@ pub struct BrowserManager {
     pub(crate) tabs: Mutex<HashMap<String, TabFacts>>,
     pub(crate) local_files: local_files::LocalFiles,
     pub(crate) recordings: Mutex<HashMap<String, recording::Session>>,
+    pub(crate) streams: crate::stream::StreamRegistry,
     /// The addresses of each agent's closed tabs, latest last.
     pub(crate) closed: Mutex<HashMap<String, Vec<String>>>,
     /// Why each recently closed tab went, latest last, for an agent that names one again.
@@ -281,6 +283,7 @@ impl BrowserManager {
             tabs: Mutex::default(),
             local_files: local_files::LocalFiles::default(),
             recordings: Mutex::default(),
+            streams: crate::stream::StreamRegistry::default(),
             closed: Mutex::default(),
             gone: Mutex::default(),
             relieving: AtomicBool::default(),
@@ -931,6 +934,7 @@ impl BrowserManager {
 
     pub fn unpin_takeover(&self, tab_id: &str) {
         self.takeover_pins.locked().remove(tab_id);
+        self.streams.drop_tab(tab_id);
     }
 
     pub fn is_takeover_pinned(&self, tab_id: &str) -> bool {
@@ -1621,6 +1625,7 @@ impl BrowserManager {
             (former, next)
         };
         self.takeover_pins.locked().remove(tab_id);
+        self.streams.drop_tab(tab_id);
         let (view, removed_facts) = {
             let mut agents = self.agents.locked();
             let agent = agents
@@ -1720,6 +1725,7 @@ impl BrowserManager {
             let mut pins = self.takeover_pins.locked();
             for tab_id in &tab_ids {
                 pins.remove(tab_id);
+                self.streams.drop_tab(tab_id);
                 if let Some(desk) = map.remove(tab_id) {
                     affected_desks.insert(desk);
                 }
@@ -2965,14 +2971,46 @@ impl BrowserManager {
         });
     }
 
+    pub(crate) fn retain_stream_tab(&self, agent_id: &str, tab_id: &str) -> Option<bool> {
+        let woke = {
+            let mut agents = self.agents.locked();
+            let strip = &mut agents.get_mut(agent_id)?.strip;
+            let was_awake = strip.awake(tab_id);
+            if !strip.retain_stream(tab_id) {
+                return None;
+            }
+            !was_awake
+        };
+        self.sync_activity_assertion();
+        let layout_desk = self
+            .display_desk(tab_id)
+            .unwrap_or_else(|| agent_id.to_owned());
+        self.relayout(&layout_desk);
+        Some(woke)
+    }
+
+    pub(crate) fn release_stream_tab(&self, agent_id: &str, tab_id: &str) {
+        let released = self
+            .agents
+            .locked()
+            .get_mut(agent_id)
+            .is_some_and(|agent| agent.strip.release_stream(tab_id));
+        if released {
+            self.sync_activity_assertion();
+            let layout_desk = self
+                .display_desk(tab_id)
+                .unwrap_or_else(|| agent_id.to_owned());
+            self.relayout(&layout_desk);
+        }
+    }
+
     fn sync_activity_assertion(&self) {
         #[cfg(target_os = "macos")]
         {
-            let active = self
-                .agents
-                .locked()
-                .values()
-                .any(|agent| !agent.strip.acting.is_empty());
+            let active =
+                self.agents.locked().values().any(|agent| {
+                    !agent.strip.acting.is_empty() || !agent.strip.streaming.is_empty()
+                });
             macos::set_background_activity(active);
         }
     }

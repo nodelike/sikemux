@@ -29,6 +29,7 @@ pub mod pins;
 mod preview;
 mod recording;
 pub mod snip;
+pub mod stream;
 mod strip;
 mod tab;
 mod tab_events;

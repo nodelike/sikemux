@@ -453,6 +453,10 @@ impl Workbench {
             "theme.set" => return self.theme_set(request, answer, cx),
             "browser.takeover.pin" => return self.takeover_pin(request, answer, cx),
             "browser.takeover.release" => return self.takeover_release(request, answer, cx),
+            "browser.stream.start"
+            | "browser.stream.next"
+            | "browser.stream.input"
+            | "browser.stream.stop" => return self.browser_stream(request, answer, cx),
             _ => {}
         }
         let is_sim = is_sim_method(&request.method);
@@ -951,6 +955,22 @@ impl Workbench {
             .as_ref()
             .and_then(|engine| engine.release_takeover(tab_id));
         answer(Ok(json!({ "currentUrl": current_url })));
+    }
+
+    fn browser_stream(
+        &self,
+        request: HarnessRequest,
+        answer: impl FnOnce(Result<Value, String>) + Send + 'static,
+        cx: &App,
+    ) {
+        let Some(engine) = self.desks.read(cx).engine.clone() else {
+            return answer(Err("no browser engine is open in this window".into()));
+        };
+        let method = request.method;
+        let params = request.params;
+        crate::desk::spawn(async move {
+            answer(sikemux_browser::stream::execute(&engine, &method, params).await);
+        });
     }
 }
 

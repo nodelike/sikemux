@@ -29,6 +29,7 @@ pub mod attachments;
 pub mod attention;
 pub mod board;
 pub mod browser_profiles;
+pub mod browser_stream;
 pub mod call;
 pub mod chat;
 pub mod chat_find;

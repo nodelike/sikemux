@@ -12,6 +12,10 @@ pub fn mouse(page: &Page, _kind: Mouse, _x: f64, _y: f64, _clicks: isize) -> Res
     match *page {}
 }
 
+pub fn scroll(page: &Page, _x: f64, _y: f64, _delta_x: f64, _delta_y: f64) -> Result<(), String> {
+    match *page {}
+}
+
 pub fn key(page: &Page, _name: &str) -> Result<(), String> {
     match *page {}
 }

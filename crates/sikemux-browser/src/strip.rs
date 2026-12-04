@@ -54,6 +54,8 @@ pub struct TabStrip {
     pub driven: HashSet<String>,
     /// Tabs opened in the background, so a shut desk stays shut for them.
     pub background: HashSet<String>,
+    /// Tabs currently streamed to a remote client, refcounted per tab so parked views stay unhidden offscreen.
+    pub streaming: HashMap<String, usize>,
 }
 
 impl TabStrip {
@@ -88,6 +90,7 @@ impl TabStrip {
         self.kept.remove(id);
         self.driven.remove(id);
         self.background.remove(id);
+        self.streaming.remove(id);
         if self.active.as_deref() == Some(id) {
             self.active = self
                 .order
@@ -193,11 +196,35 @@ impl TabStrip {
             || (!self.is_preview(id) && crate::person::has_touched(id))
     }
 
+    pub fn retain_stream(&mut self, id: &str) -> bool {
+        if !self.pages.contains_key(id) {
+            return false;
+        }
+        let count = self.streaming.entry(id.to_owned()).or_insert(0);
+        *count += 1;
+        true
+    }
+
+    pub fn release_stream(&mut self, id: &str) -> bool {
+        let Some(count) = self.streaming.get_mut(id) else {
+            return false;
+        };
+        if *count <= 1 {
+            self.streaming.remove(id);
+        } else {
+            *count -= 1;
+        }
+        true
+    }
+
     /// The tabs tidying up may close: the agent's own, other than the one in front or any
     /// actively running a tool call.
     pub(crate) fn agents_spare(&self) -> impl Iterator<Item = &String> {
         self.order.iter().filter(|id| {
-            !self.yours(id) && self.active.as_ref() != Some(*id) && !self.acting.contains_key(*id)
+            !self.yours(id)
+                && self.active.as_ref() != Some(*id)
+                && !self.acting.contains_key(*id)
+                && !self.streaming.contains_key(*id)
         })
     }
 
@@ -238,6 +265,7 @@ impl TabStrip {
         self.pages.get(id).is_some_and(|page| page.loading)
             || self.acting.contains_key(id)
             || self.settling.contains_key(id)
+            || self.streaming.contains_key(id)
     }
 
     pub fn snapshot(&self) -> BrowserSnapshot {
