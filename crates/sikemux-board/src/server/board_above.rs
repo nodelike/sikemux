@@ -25,6 +25,8 @@ type Reached<'a> = Doing<'a, Option<String>>;
 type Decision<'a> = (u64, &'a str);
 type Undone =
     for<'a> fn(&'a Arc<Core>, &'a str, Option<u64>, Decision<'a>, Overrule) -> Doing<'a, ()>;
+type ResolveAutoWorker =
+    for<'a> fn(&'a Arc<Core>, &'a str, &'a Path, &'a str) -> Doing<'a, Option<AutoWorker>>;
 
 /// An answer the person gave, for the agent it goes to.
 pub struct Overruled {
@@ -34,6 +36,15 @@ pub struct Overruled {
     pub cli: String,
     pub text: String,
     pub note: String,
+}
+
+/// The launcher and model a role route picked for an automatic board trigger card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutoWorker {
+    pub launcher: String,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
 }
 
 pub struct BoardAbove {
@@ -99,4 +110,7 @@ pub struct BoardAbove {
     /// Sends the home of the project at this folder a change to its record, to make once it is
     /// in reach, when another host keeps it; answers whether it went.
     pub records_post: fn(&Core, &str, &str, Value) -> bool,
+    /// Resolves the launcher, model and effort for an automatic board trigger card from the
+    /// project's role routing, or none to fall back to the default usable launcher.
+    pub resolve_auto_worker: ResolveAutoWorker,
 }

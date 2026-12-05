@@ -1,14 +1,16 @@
 //! Core-driven semantic role routing and cross-lab quota failover for `agent_spawn`.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use serde_json::{json, Value};
 use sikemux_view::playbook::{RoleCandidate, RoleRoute};
 
 use crate::agent_accounts::status::AgentStatus;
-use crate::agent_accounts::usage;
+use crate::agent_accounts::{by_hand, usage, BUILT_IN};
 use crate::server::agent_accounts::Placing;
-use crate::server::workspace::Launcher;
+use crate::server::board_above::AutoWorker;
+use crate::server::workspace::{still_there, Launcher, LauncherId};
 use crate::server::workspace_state::WorkspaceParts;
 
 use super::Core;
@@ -446,4 +448,162 @@ pub(crate) fn summary_json(core: &Core, project: &str) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+fn launcher_for_profile<'a>(
+    startable: &[&'a Launcher],
+    cli: &str,
+    profile_id: &str,
+) -> Option<&'a Launcher> {
+    let full = LauncherId::on(cli, profile_id).to_string();
+    startable
+        .iter()
+        .copied()
+        .find(|launcher| launcher.id == full)
+        .or_else(|| {
+            let built_in = format!("{BUILT_IN}{cli}");
+            (profile_id == built_in)
+                .then(|| {
+                    startable
+                        .iter()
+                        .copied()
+                        .find(|launcher| launcher.id == cli)
+                })
+                .flatten()
+        })
+}
+
+fn pick_launcher_for_role(core: &Core, cwd: &Path, resolved: &ResolvedRole) -> Option<String> {
+    let cli = resolved.cli.as_str();
+    let launchers = core.workspaces().chat_launchers();
+    let startable: Vec<&Launcher> = launchers
+        .iter()
+        .filter(|launcher| {
+            launcher.agent.provider == cli
+                && launcher.refusal().is_none()
+                && still_there(launcher).is_ok()
+        })
+        .collect();
+    if startable.is_empty() {
+        return None;
+    }
+    let book = core.workspaces().accounts().unwrap_or_default();
+    let chosen = book.chosen(cli);
+    if resolved.provider.is_some() {
+        return launcher_for_profile(&startable, cli, &chosen)
+            .or_else(|| {
+                startable
+                    .iter()
+                    .copied()
+                    .find(|launcher| launcher.id == cli)
+            })
+            .or_else(|| startable.first().copied())
+            .map(|launcher| launcher.id.clone());
+    }
+    if by_hand(cli) && !book.smart {
+        return launcher_for_profile(&startable, cli, &chosen)
+            .or_else(|| {
+                startable
+                    .iter()
+                    .copied()
+                    .find(|launcher| launcher.id == cli)
+            })
+            .map(|launcher| launcher.id.clone());
+    }
+    let placing = Placing {
+        model: resolved.model.clone(),
+        person: false,
+        cwd: Some(cwd.to_path_buf()),
+    };
+    if book.smart_for(cli) {
+        if let Some(placed) = super::agent_accounts::placement(&book, cli, &placing, |profile| {
+            launcher_for_profile(&startable, cli, &profile.id).is_some()
+        }) {
+            if let Some(launcher) = launcher_for_profile(&startable, cli, &placed.id) {
+                return Some(launcher.id.clone());
+            }
+        }
+    }
+    if let Some(placed) = super::agent_accounts::with_quota(&book, cli, &placing) {
+        if let Some(launcher) = launcher_for_profile(&startable, cli, &placed.id) {
+            return Some(launcher.id.clone());
+        }
+    }
+    let chosen_allowed = book.allowed_in(cwd, &chosen);
+    chosen_allowed
+        .then(|| launcher_for_profile(&startable, cli, &chosen))
+        .flatten()
+        .or_else(|| {
+            startable
+                .iter()
+                .copied()
+                .find(|launcher| launcher.id == cli)
+        })
+        .or_else(|| {
+            startable.iter().copied().find(|launcher| {
+                let account = LauncherId::parse(&launcher.id)
+                    .account
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("{BUILT_IN}{cli}"));
+                book.allowed_in(cwd, &account)
+            })
+        })
+        .map(|launcher| launcher.id.clone())
+}
+
+fn resolve_board_worker_sync(
+    core: &Core,
+    project: &str,
+    cwd: &Path,
+    role: &str,
+) -> Option<AutoWorker> {
+    let resolved = resolve(
+        core,
+        RoleRequest {
+            project,
+            cwd,
+            role,
+            lead_cli: None,
+            explicit_cli: None,
+            explicit_model: None,
+            explicit_effort: None,
+            explicit_provider: None,
+        },
+    )
+    .ok()?;
+    let launcher = pick_launcher_for_role(core, cwd, &resolved)?;
+    let effort = resolved
+        .effort
+        .as_deref()
+        .and_then(|effort| crate::agent_accounts::defaults::clean_effort(&resolved.cli, effort));
+    Some(AutoWorker {
+        launcher,
+        provider: resolved.provider,
+        model: resolved.model,
+        effort,
+    })
+}
+
+pub(crate) async fn resolve_board_worker(
+    core: &Arc<Core>,
+    project: &str,
+    cwd: &Path,
+    role: &str,
+) -> Option<AutoWorker> {
+    let book = core.workspaces().accounts().unwrap_or_default();
+    let clis = chain_clis_for(core, project, role, None);
+    let freshens: Vec<_> = clis
+        .into_iter()
+        .filter(|cli| book.smart_for(cli))
+        .map(|cli| super::agent_accounts::freshen(core.clone(), book.clone(), cli))
+        .collect();
+    futures_util::future::join_all(freshens).await;
+    let core = core.clone();
+    let project = project.to_owned();
+    let cwd = cwd.to_path_buf();
+    let role = role.to_owned();
+    super::connection::blocking(move || Ok(resolve_board_worker_sync(&core, &project, &cwd, &role)))
+        .await
+        .ok()
+        .flatten()
 }

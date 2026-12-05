@@ -2,6 +2,7 @@
 //! alone, in a checkout of its own and out of sight, tracked as a card on the
 //! board.
 
+use crate::server::board_above::AutoWorker;
 use crate::server::board_state::BoardParts;
 use crate::server::changed::ChangedCore;
 use crate::server::changed::What;
@@ -167,16 +168,60 @@ pub async fn carry(core: Arc<Core>, project: String, went: TriggerCard) {
     take_up(core, project, card, task).await
 }
 
+pub fn auto_trigger_role(title: &str) -> &'static str {
+    let lower = title.trim().to_ascii_lowercase();
+    let triage = [
+        "pr-fan",
+        "ci-fan",
+        "sentry",
+        "triage",
+        "alert",
+        "webhook",
+        "pull request event",
+        "red ci",
+        "ci fail",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    if triage {
+        "triage"
+    } else {
+        "engineering"
+    }
+}
+
+pub async fn resolve_auto_worker(
+    core: &Arc<Core>,
+    project: &str,
+    task: &str,
+) -> Option<AutoWorker> {
+    let title = task.lines().next().unwrap_or("");
+    let role = auto_trigger_role(title);
+    let canonical = project_at(core, project).unwrap_or_else(|_| project.to_owned());
+    (core.board_above().resolve_auto_worker)(core, &canonical, Path::new(&canonical), role).await
+}
+
 /// Starts an agent in a checkout of its own on card `card` of `project`, which a trigger added
 /// and nobody holds, and sends it the card's title and details as its task.
 async fn take_up(core: Arc<Core>, project: String, card: u64, task: String) {
-    let worker = Worker {
-        project: project.clone(),
-        launcher: None,
-        provider: None,
-        model: None,
-        permission_mode: None,
-        effort: None,
+    workspace::launchers_known(&core).await;
+    let worker = match resolve_auto_worker(&core, &project, &task).await {
+        Some(picked) => Worker {
+            project: project.clone(),
+            launcher: Some(picked.launcher),
+            provider: picked.provider,
+            model: picked.model,
+            permission_mode: None,
+            effort: picked.effort,
+        },
+        None => Worker {
+            project: project.clone(),
+            launcher: None,
+            provider: None,
+            model: None,
+            permission_mode: None,
+            effort: None,
+        },
     };
     let started = start_worker(&core, worker, task.clone(), move |core, project, agent| {
         claim_card(core, project, agent, card).map(|_| card)

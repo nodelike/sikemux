@@ -646,6 +646,11 @@ pub(super) fn board_above() -> BoardAbove {
         records_elsewhere: hosts::record::elsewhere,
         records_act: hosts::record::act_waiting,
         records_post: hosts::record::post_home,
+        resolve_auto_worker: |core, project, cwd, role| {
+            Box::pin(super::role_routing::resolve_board_worker(
+                core, project, cwd, role,
+            ))
+        },
     }
 }
 
