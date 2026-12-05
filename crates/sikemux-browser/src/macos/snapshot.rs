@@ -342,13 +342,16 @@ pub fn snapshot_png(
     };
 }
 
-/// Exports the full document as a native vector PDF via WebKit.
+/// Exports the document as a paged vector PDF, or as one tall page when it cannot be printed.
 pub fn export_pdf(
     webview: &WKWebView,
     height: f64,
     most: f64,
     done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>,
 ) {
+    let Some(done) = super::print::print_pdf(webview, done) else {
+        return;
+    };
     let webview = webview.retain();
     let Some(mtm) = MainThreadMarker::new() else {
         done(Err("the tab is gone".into()));
