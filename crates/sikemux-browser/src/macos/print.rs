@@ -1,21 +1,44 @@
 //! Native macOS printing for visible desk browser tabs via `NSPrintOperation`.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use objc2_app_kit::{
     NSPrintInfo, NSPrintJobSavingURL, NSPrintOperation, NSPrintSaveJob, NSPrintingPaginationMode,
     NSWindow,
 };
 use objc2_foundation::NSCopying;
+use objc2_web_kit::WKPreferences;
 
 use super::*;
 
-type PdfDone = Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>;
+pub(super) type PdfDone = Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>;
+
+struct PdfExport {
+    path: PathBuf,
+    done: PdfDone,
+    fallback: Box<dyn FnOnce(PdfDone)>,
+    preferences: Retained<WKPreferences>,
+    printed_backgrounds: bool,
+    started: Instant,
+}
+
+impl PdfExport {
+    fn restore_backgrounds(&self) {
+        // SAFETY: main thread, and the preferences object is retained.
+        unsafe {
+            self.preferences
+                .setShouldPrintBackgrounds(self.printed_backgrounds)
+        };
+    }
+}
+
+const STUCK_EXPORT: Duration = Duration::from_secs(60);
 
 thread_local! {
     static PRINTING: Cell<bool> = const { Cell::new(false) };
     static PRINT_DELEGATE: RefCell<Option<Retained<PrintDelegate>>> = const { RefCell::new(None) };
-    static PDF_EXPORT: RefCell<Option<(PathBuf, PdfDone)>> = const { RefCell::new(None) };
+    static PDF_EXPORT: RefCell<Option<PdfExport>> = const { RefCell::new(None) };
 }
 
 define_class!(
@@ -37,16 +60,8 @@ define_class!(
             _context_info: *mut c_void,
         ) {
             PRINTING.with(|active| active.set(false));
-            if let Some((path, done)) = PDF_EXPORT.with(|slot| slot.borrow_mut().take()) {
-                let success = success.as_bool();
-                std::thread::spawn(move || {
-                    let read = std::fs::read(&path);
-                    let _ = std::fs::remove_file(&path);
-                    done(match read {
-                        Ok(bytes) if success && !bytes.is_empty() => Ok(bytes),
-                        _ => Err("could not export PDF".into()),
-                    });
-                });
+            if let Some(export) = PDF_EXPORT.with(|slot| slot.borrow_mut().take()) {
+                finish_export(export, success.as_bool());
             }
         }
     }
@@ -142,17 +157,61 @@ fn size_print_view(operation: &NSPrintOperation, webview: &WKWebView) {
     }
 }
 
+fn finish_export(export: PdfExport, success: bool) {
+    export.restore_backgrounds();
+    let PdfExport {
+        path,
+        done,
+        fallback,
+        ..
+    } = export;
+    let written = std::fs::metadata(&path).is_ok_and(|file| file.len() > 0);
+    if !success || !written {
+        let _ = std::fs::remove_file(&path);
+        fallback(done);
+        return;
+    }
+    std::thread::spawn(move || {
+        let read = std::fs::read(&path);
+        let _ = std::fs::remove_file(&path);
+        done(read.map_err(|error| format!("could not export PDF: {error}")));
+    });
+}
+
+fn drop_stuck_export() {
+    let stuck = PDF_EXPORT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot
+            .as_ref()
+            .is_some_and(|export| export.started.elapsed() > STUCK_EXPORT)
+        {
+            slot.take()
+        } else {
+            None
+        }
+    });
+    if let Some(export) = stuck {
+        export.restore_backgrounds();
+        let _ = std::fs::remove_file(&export.path);
+        PRINTING.with(|active| active.set(false));
+    }
+}
+
 /// Saves the page as a paged PDF on the default paper size, the way printing lays it out.
-/// Hands `done` back when the tab has no window to print in or another print is running.
-pub(super) fn print_pdf(webview: &WKWebView, done: PdfDone) -> Option<PdfDone> {
+/// Runs `fallback` instead when the tab has no window to print in or the print fails.
+pub(super) fn print_pdf(webview: &WKWebView, done: PdfDone, fallback: Box<dyn FnOnce(PdfDone)>) {
     let Some(mtm) = MainThreadMarker::new() else {
-        return Some(done);
+        done(Err("the tab is gone".into()));
+        return;
     };
+    drop_stuck_export();
     if PRINTING.with(Cell::get) || NSPrintOperation::currentOperation(mtm).is_some() {
-        return Some(done);
+        done(Err("another print or PDF export is still running".into()));
+        return;
     }
     let Some(window) = webview.window() else {
-        return Some(done);
+        fallback(done);
+        return;
     };
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -167,6 +226,7 @@ pub(super) fn print_pdf(webview: &WKWebView, done: PdfDone) -> Option<PdfDone> {
         print_info.setJobDisposition(NSPrintSaveJob);
         print_info.dictionary().insert(NSPrintJobSavingURL, &url);
     }
+    // A page's own CSS @page margins take the place of these.
     print_info.setTopMargin(36.0);
     print_info.setBottomMargin(36.0);
     print_info.setLeftMargin(36.0);
@@ -175,6 +235,12 @@ pub(super) fn print_pdf(webview: &WKWebView, done: PdfDone) -> Option<PdfDone> {
     print_info.setVerticalPagination(NSPrintingPaginationMode::Automatic);
     print_info.setHorizontallyCentered(false);
     print_info.setVerticallyCentered(false);
+    // SAFETY: main thread, and `webview` is live.
+    let preferences = unsafe { webview.configuration().preferences() };
+    // SAFETY: main thread, and `preferences` is retained.
+    let printed_backgrounds = unsafe { preferences.shouldPrintBackgrounds() };
+    // SAFETY: main thread, and `preferences` is retained.
+    unsafe { preferences.setShouldPrintBackgrounds(true) };
     // SAFETY: main thread, and both `webview` and `print_info` are live.
     let operation = unsafe { webview.printOperationWithPrintInfo(&print_info) };
     operation.setShowsPrintPanel(false);
@@ -182,7 +248,16 @@ pub(super) fn print_pdf(webview: &WKWebView, done: PdfDone) -> Option<PdfDone> {
     size_print_view(&operation, webview);
     let delegate = PrintDelegate::shared(mtm);
     PRINTING.with(|active| active.set(true));
-    PDF_EXPORT.with(|slot| *slot.borrow_mut() = Some((path, done)));
+    PDF_EXPORT.with(|slot| {
+        *slot.borrow_mut() = Some(PdfExport {
+            path,
+            done,
+            fallback,
+            preferences,
+            printed_backgrounds,
+            started: Instant::now(),
+        })
+    });
     // SAFETY: main thread; `window` and the singleton `delegate` stay alive while it runs,
     // and `printOperationDidRun:success:contextInfo:` matches AppKit's expected signature.
     unsafe {
@@ -193,5 +268,4 @@ pub(super) fn print_pdf(webview: &WKWebView, done: PdfDone) -> Option<PdfDone> {
             std::ptr::null_mut(),
         );
     }
-    None
 }
