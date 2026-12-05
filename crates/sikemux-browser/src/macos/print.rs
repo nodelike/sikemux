@@ -19,22 +19,21 @@ struct PdfExport {
     done: PdfDone,
     fallback: Box<dyn FnOnce(PdfDone)>,
     preferences: Retained<WKPreferences>,
-    printed_backgrounds: bool,
+    printed_backgrounds: Option<bool>,
     started: Instant,
     token: usize,
 }
 
 impl PdfExport {
     fn restore_backgrounds(&self) {
-        // SAFETY: main thread, and the preferences object is retained.
-        unsafe {
-            self.preferences
-                .setShouldPrintBackgrounds(self.printed_backgrounds)
-        };
+        if let Some(printed) = self.printed_backgrounds {
+            // SAFETY: main thread, `preferences` is retained, and the selector check passed on entry.
+            unsafe { self.preferences.setShouldPrintBackgrounds(printed) };
+        }
     }
 }
 
-const STUCK_EXPORT: Duration = Duration::from_secs(60);
+const STUCK_EXPORT: Duration = crate::tools::FULL_PAGE_SHOT_TIMEOUT;
 
 thread_local! {
     static PRINTING: Cell<bool> = const { Cell::new(false) };
@@ -57,7 +56,7 @@ define_class!(
         #[unsafe(method(printOperationDidRun:success:contextInfo:))]
         fn did_run(
             &self,
-            _operation: Option<&NSPrintOperation>,
+            operation: Option<&NSPrintOperation>,
             success: Bool,
             context_info: *mut c_void,
         ) {
@@ -74,6 +73,8 @@ define_class!(
                 finish_export(export, success.as_bool());
             } else if token == 0 {
                 PRINTING.with(|active| active.set(false));
+            } else if let Some(operation) = operation {
+                remove_saved_file(operation);
             }
         }
     }
@@ -171,6 +172,23 @@ fn size_print_view(operation: &NSPrintOperation, webview: &WKWebView) {
     }
 }
 
+fn remove_saved_file(operation: &NSPrintOperation) {
+    // SAFETY: main thread, `operation` is live, and `NSPrintJobSavingURL` is an AppKit constant.
+    let saved = unsafe {
+        operation
+            .printInfo()
+            .dictionary()
+            .objectForKey(NSPrintJobSavingURL)
+    };
+    if let Some(path) = saved
+        .as_deref()
+        .and_then(|value| value.downcast_ref::<NSURL>())
+        .and_then(|url| url.path())
+    {
+        let _ = std::fs::remove_file(path.to_string());
+    }
+}
+
 fn finish_export(export: PdfExport, success: bool) {
     export.restore_backgrounds();
     let PdfExport {
@@ -251,10 +269,16 @@ pub(super) fn print_pdf(webview: &WKWebView, done: PdfDone, fallback: Box<dyn Fn
     print_info.setVerticallyCentered(false);
     // SAFETY: main thread, and `webview` is live.
     let preferences = unsafe { webview.configuration().preferences() };
-    // SAFETY: main thread, and `preferences` is retained.
-    let printed_backgrounds = unsafe { preferences.shouldPrintBackgrounds() };
-    // SAFETY: main thread, and `preferences` is retained.
-    unsafe { preferences.setShouldPrintBackgrounds(true) };
+    let printed_backgrounds = (preferences.respondsToSelector(sel!(shouldPrintBackgrounds))
+        && preferences.respondsToSelector(sel!(setShouldPrintBackgrounds:)))
+    .then(|| {
+        // SAFETY: main thread, `preferences` is retained, and both selectors exist.
+        unsafe {
+            let previous = preferences.shouldPrintBackgrounds();
+            preferences.setShouldPrintBackgrounds(true);
+            previous
+        }
+    });
     // SAFETY: main thread, and both `webview` and `print_info` are live.
     let operation = unsafe { webview.printOperationWithPrintInfo(&print_info) };
     operation.setShowsPrintPanel(false);

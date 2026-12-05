@@ -40,7 +40,7 @@ const MAX_BLOCKING_MS: u64 = (PAGE_REPLY_TIMEOUT.as_secs() - 5) * 1000;
 /// The longest one call waits on a condition, leaving time to read the page for its answer.
 const MAX_CONDITION_WAIT_MS: u64 = MAX_BLOCKING_MS - EVAL_TIMEOUT.as_millis() as u64;
 /// A whole page is drawn to a PDF first, which takes a long page far longer than the visible part.
-const FULL_PAGE_SHOT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const FULL_PAGE_SHOT_TIMEOUT: Duration = Duration::from_secs(30);
 /// What a read of part of the text returns when it does not say how much.
 const AROUND_CHARS: u64 = 2_000;
 const MAX_READ_CHARS: u64 = 40_000;
