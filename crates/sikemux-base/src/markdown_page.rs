@@ -663,6 +663,8 @@ const EDITORIAL_CSS: &str = concat!(
     "pre{white-space:pre-wrap;overflow-wrap:anywhere}",
     "h1,h2,h3,h4,h5,h6,thead{break-after:avoid}",
     "thead{display:table-header-group}",
+    "thead th{white-space:normal}",
+    "th,td{overflow-wrap:anywhere}",
     "tr,pre,figure,img,svg,.md-code,.md-mermaid,.md-callout{break-inside:avoid}",
     "tbody tr:hover{background:none}",
     "}",
