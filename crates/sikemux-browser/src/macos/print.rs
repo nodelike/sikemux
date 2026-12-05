@@ -21,6 +21,7 @@ struct PdfExport {
     preferences: Retained<WKPreferences>,
     printed_backgrounds: bool,
     started: Instant,
+    token: usize,
 }
 
 impl PdfExport {
@@ -39,6 +40,7 @@ thread_local! {
     static PRINTING: Cell<bool> = const { Cell::new(false) };
     static PRINT_DELEGATE: RefCell<Option<Retained<PrintDelegate>>> = const { RefCell::new(None) };
     static PDF_EXPORT: RefCell<Option<PdfExport>> = const { RefCell::new(None) };
+    static LAST_EXPORT_TOKEN: Cell<usize> = const { Cell::new(0) };
 }
 
 define_class!(
@@ -57,11 +59,21 @@ define_class!(
             &self,
             _operation: Option<&NSPrintOperation>,
             success: Bool,
-            _context_info: *mut c_void,
+            context_info: *mut c_void,
         ) {
-            PRINTING.with(|active| active.set(false));
-            if let Some(export) = PDF_EXPORT.with(|slot| slot.borrow_mut().take()) {
+            let token = context_info.addr();
+            let export = PDF_EXPORT.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                match slot.as_ref() {
+                    Some(export) if export.token == token => slot.take(),
+                    _ => None,
+                }
+            });
+            if let Some(export) = export {
+                PRINTING.with(|active| active.set(false));
                 finish_export(export, success.as_bool());
+            } else if token == 0 {
+                PRINTING.with(|active| active.set(false));
             }
         }
     }
@@ -102,6 +114,7 @@ pub(super) fn can_print(webview: &WKWebView, from_page: bool) -> bool {
     if from_page && crate::input::agent_input_is_latest() {
         return false;
     }
+    drop_stuck_export();
     if PRINTING.with(Cell::get) || NSPrintOperation::currentOperation(mtm).is_some() {
         return false;
     }
@@ -112,6 +125,7 @@ pub(super) fn print_webview(webview: &WKWebView) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
+    drop_stuck_export();
     if PRINTING.with(Cell::get) || NSPrintOperation::currentOperation(mtm).is_some() {
         return;
     }
@@ -247,6 +261,10 @@ pub(super) fn print_pdf(webview: &WKWebView, done: PdfDone, fallback: Box<dyn Fn
     operation.setShowsProgressPanel(false);
     size_print_view(&operation, webview);
     let delegate = PrintDelegate::shared(mtm);
+    let token = LAST_EXPORT_TOKEN.with(|last| {
+        last.set(last.get().wrapping_add(1).max(1));
+        last.get()
+    });
     PRINTING.with(|active| active.set(true));
     PDF_EXPORT.with(|slot| {
         *slot.borrow_mut() = Some(PdfExport {
@@ -256,6 +274,7 @@ pub(super) fn print_pdf(webview: &WKWebView, done: PdfDone, fallback: Box<dyn Fn
             preferences,
             printed_backgrounds,
             started: Instant::now(),
+            token,
         })
     });
     // SAFETY: main thread; `window` and the singleton `delegate` stay alive while it runs,
@@ -265,7 +284,7 @@ pub(super) fn print_pdf(webview: &WKWebView, done: PdfDone, fallback: Box<dyn Fn
             &window,
             Some(delegate.as_ref()),
             Some(sel!(printOperationDidRun:success:contextInfo:)),
-            std::ptr::null_mut(),
+            std::ptr::without_provenance_mut(token),
         );
     }
 }
