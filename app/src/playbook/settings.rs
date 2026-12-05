@@ -149,7 +149,7 @@ pub(super) fn filter_count(
         "new checkouts setup verify fresh checkout sikemux.json".to_owned(),
         "ports heavy commands one at a time".to_owned(),
         "attention decision decks quiet hours always rings seen for me daily cap".to_owned(),
-        "outbound email slack discord github comments stable releases digest limit".to_owned(),
+        "outbound email slack discord stable releases digest limit".to_owned(),
         "trust graduate decide without asking".to_owned(),
         "remove from sikemux".to_owned(),
     ];
@@ -2261,7 +2261,7 @@ struct OutboundChannelSpec {
     presets: &'static [(u32, u64)],
 }
 
-const OUTBOUND_CHANNELS: [OutboundChannelSpec; 5] = [
+const OUTBOUND_CHANNELS: [OutboundChannelSpec; 4] = [
     OutboundChannelSpec {
         id: "channel:email",
         fallback_id: "default:recipient",
@@ -2291,16 +2291,6 @@ const OUTBOUND_CHANNELS: [OutboundChannelSpec; 5] = [
         name: n!("Discord"),
         hint: n!("in one channel"),
         presets: &[(3, 3600), (1, 3600), (5, 3600)],
-    },
-    OutboundChannelSpec {
-        id: "channel:github",
-        fallback_id: "default:channel",
-        scope: OutboundScope::Channel,
-        target_pattern: "github:*",
-        icon: Icon::Github,
-        name: n!("GitHub comments"),
-        hint: n!("on one thread"),
-        presets: &[(4, 86_400), (2, 86_400), (8, 86_400)],
     },
     OutboundChannelSpec {
         id: "default:release",

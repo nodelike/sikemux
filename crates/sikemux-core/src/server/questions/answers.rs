@@ -223,6 +223,20 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
     let mut remaining = taken.into_iter();
     while let Some((question, given, text)) = remaining.next() {
         core.space().taint().clear(&question.agent_id);
+        for candidate in [
+            question.link.as_ref().map(|link| link.url.as_str()),
+            question.tab.as_ref().map(|tab| tab.url.as_str()),
+            Some(question.text.as_str()),
+            Some(question.asked.as_str()),
+            Some(text.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            core.space()
+                .taint()
+                .allow_origins_in_text(&question.agent_id, candidate);
+        }
         let reopen_all =
             |letters: Vec<Letter>,
              question: Question,

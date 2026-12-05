@@ -240,6 +240,16 @@ impl AttentionKernel {
             .attention_event(AttentionMetric::BudgetThrottled);
     }
 
+    pub fn has_explicit_rule(&self, candidate: &OutboundCandidate) -> bool {
+        let stored = self.state.locked();
+        stored.policy.outbound_rules.iter().any(|rule| {
+            rule.scope == candidate.scope
+                && rule.target_pattern.trim() != "*"
+                && pattern_match_score(&rule.target_pattern, &candidate.plugin, &candidate.target)
+                    .is_some()
+        })
+    }
+
     pub fn check_outbound(&self, candidate: &OutboundCandidate, now_ms: u64) -> OutboundDecision {
         let stored = self.state.locked();
         let Some(rule) = matching_rule(&stored.policy.outbound_rules, candidate) else {
@@ -713,13 +723,137 @@ fn local_day_offset(epoch_ms: u64) -> (u16, u64) {
     ((sec_of_day / 60) as u16, sec_of_day)
 }
 
+pub fn plugin_slug(plugin: &str) -> &str {
+    let trimmed = plugin.trim();
+    trimmed
+        .strip_prefix("sikemux.")
+        .or_else(|| trimmed.strip_prefix("mcp."))
+        .unwrap_or(trimmed)
+}
+
+pub fn is_dev_or_ops_plugin(plugin: &str) -> bool {
+    matches!(
+        plugin_slug(plugin).to_ascii_lowercase().as_str(),
+        "bitbucket"
+            | "github"
+            | "gitlab"
+            | "forgejo"
+            | "git"
+            | "jira"
+            | "linear"
+            | "atlassian"
+            | "notion"
+            | "asana"
+            | "todoist"
+            | "figma"
+            | "canva"
+            | "google_drive"
+            | "webflow"
+            | "context7"
+            | "rundeck"
+            | "aws"
+            | "cloudflare"
+            | "vercel"
+            | "db"
+            | "database"
+            | "supabase"
+            | "prisma"
+            | "neon"
+            | "netlify"
+            | "railway"
+            | "workos"
+            | "docker"
+            | "kubernetes"
+            | "k8s"
+            | "terraform"
+            | "pulumi"
+            | "sentry"
+            | "posthog"
+            | "datadog"
+            | "signoz"
+            | "huggingface"
+            | "grafana"
+            | "prometheus"
+    )
+}
+
+pub fn is_default_outbound_plugin(plugin: &str) -> bool {
+    matches!(
+        plugin_slug(plugin).to_ascii_lowercase().as_str(),
+        "gmail"
+            | "email"
+            | "mail"
+            | "outlook"
+            | "resend"
+            | "sendgrid"
+            | "mailgun"
+            | "postmark"
+            | "slack"
+            | "discord"
+            | "telegram"
+            | "whatsapp"
+            | "teams"
+            | "sms"
+            | "twilio"
+            | "intercom"
+            | "hubspot"
+            | "zendesk"
+            | "freshdesk"
+            | "salesforce"
+            | "front"
+            | "helpscout"
+            | "crisp"
+            | "google_calendar"
+            | "calendar"
+            | "cal"
+            | "calendly"
+            | "stripe"
+            | "paypal"
+            | "paddle"
+            | "lemonsqueezy"
+            | "braintree"
+            | "square"
+            | "twitter"
+            | "x"
+            | "linkedin"
+            | "reddit"
+            | "mastodon"
+            | "bluesky"
+            | "hackernews"
+            | "medium"
+            | "substack"
+            | "ghost"
+            | "wordpress"
+            | "mailchimp"
+            | "convertkit"
+            | "beehiiv"
+            | "instagram"
+            | "facebook"
+            | "youtube"
+            | "tiktok"
+            | "googleplay"
+            | "appstore"
+    )
+}
+
+fn is_email_slug(slug: &str) -> bool {
+    matches!(
+        slug,
+        "gmail" | "email" | "mail" | "outlook" | "resend" | "sendgrid" | "mailgun" | "postmark"
+    )
+}
+
 fn matching_rule<'a>(
     rules: &'a [OutboundBudgetRule],
     candidate: &OutboundCandidate,
 ) -> Option<&'a OutboundBudgetRule> {
+    let allow_wildcard = !is_dev_or_ops_plugin(&candidate.plugin);
     let scoped = rules.iter().filter(|rule| rule.scope == candidate.scope);
     let mut best: Option<(&OutboundBudgetRule, usize)> = None;
     for rule in scoped {
+        if rule.target_pattern.trim() == "*" && !allow_wildcard {
+            continue;
+        }
         let score = pattern_match_score(&rule.target_pattern, &candidate.plugin, &candidate.target);
         if let Some(score) = score {
             if best.is_none_or(|(_, cur)| score > cur) {
@@ -741,9 +875,15 @@ fn pattern_match_score(pattern: &str, plugin: &str, target: &str) -> Option<usiz
     }
     if let Some(prefix) = pattern.strip_suffix('*') {
         let prefix_lower = prefix.to_ascii_lowercase();
+        let slug_lower = plugin_slug(plugin).to_ascii_lowercase();
+        let slug_full = format!("{slug_lower}:{target}");
+        let email_alias = prefix_lower == "email:" && is_email_slug(&slug_lower);
         if target.to_ascii_lowercase().starts_with(&prefix_lower)
             || full.to_ascii_lowercase().starts_with(&prefix_lower)
             || plugin.to_ascii_lowercase().starts_with(&prefix_lower)
+            || slug_full.to_ascii_lowercase().starts_with(&prefix_lower)
+            || slug_lower.starts_with(&prefix_lower)
+            || email_alias
         {
             return Some(10 + prefix.len());
         }

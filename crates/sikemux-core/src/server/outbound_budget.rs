@@ -1,6 +1,9 @@
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sikemux_repo::server::attention::{OutboundCandidate, OutboundSendRecord};
+use sikemux_repo::server::attention::{
+    is_default_outbound_plugin, is_dev_or_ops_plugin, plugin_slug, OutboundCandidate,
+    OutboundSendRecord,
+};
 use sikemux_repo::server::repo_state::RepoParts;
 use sikemux_view::attention::OutboundScope;
 
@@ -64,23 +67,14 @@ const READ_PREFIXES: &[&str] = &[
 ];
 
 const RELEASE_VERBS: &[&str] = &[
-    "deploy",
-    "redeploy",
     "publish",
     "release",
     "promote",
     "rollout",
     "broadcast",
-    "merge",
-    "push",
     "launch",
     "ship",
-    "trigger_deploy",
     "create_release",
-    "dns_upsert",
-    "dns_delete",
-    "dns_batch",
-    "purge_cache",
 ];
 
 const RECIPIENT_VERBS: &[&str] = &[
@@ -171,7 +165,7 @@ pub(crate) fn classify_tool_call(
     let (target, display_target) = extract_target(&plugin, scope, arguments, project);
     let summary = summarize_call(&plugin, &action, &display_target, arguments);
 
-    Some(OutboundCandidate {
+    let candidate = OutboundCandidate {
         plugin,
         tool: tool_name.to_owned(),
         scope,
@@ -180,7 +174,28 @@ pub(crate) fn classify_tool_call(
         summary,
         agent_id: agent_id.to_owned(),
         project: project.to_owned(),
-    })
+    };
+    if !is_default_outbound_surface(&candidate.plugin, &action_lower)
+        && !core.attention().has_explicit_rule(&candidate)
+    {
+        return None;
+    }
+
+    Some(candidate)
+}
+
+fn is_default_outbound_surface(plugin: &str, action: &str) -> bool {
+    if is_dev_or_ops_plugin(plugin) {
+        return false;
+    }
+    if is_default_outbound_plugin(plugin) {
+        return true;
+    }
+    RECIPIENT_VERBS.iter().any(|verb| action.contains(verb))
+        || matches!(
+            action,
+            "broadcast" | "tweet" | "publish_post" | "publish_newsletter"
+        )
 }
 
 pub(crate) fn record_completed(core: &Core, candidate: &OutboundCandidate) {
@@ -300,18 +315,31 @@ fn classify_scope(plugin: &str, action: &str, args: &Value) -> OutboundScope {
         ],
     )
     .is_some();
+    let slug = plugin_slug(plugin).to_ascii_lowercase();
     if RECIPIENT_VERBS.iter().any(|verb| action.contains(verb))
         || matches!(
-            plugin,
-            "mcp.gmail"
-                | "mcp.intercom"
-                | "mcp.hubspot"
-                | "mcp.stripe"
-                | "mcp.paypal"
-                | "mcp.google_calendar"
-                | "mcp.workos"
+            slug.as_str(),
+            "gmail"
+                | "email"
+                | "mail"
+                | "outlook"
+                | "resend"
+                | "sendgrid"
+                | "mailgun"
+                | "postmark"
+                | "intercom"
+                | "hubspot"
+                | "zendesk"
+                | "freshdesk"
+                | "salesforce"
+                | "stripe"
+                | "paypal"
+                | "paddle"
+                | "google_calendar"
+                | "calendar"
+                | "calendly"
         )
-        || (plugin.contains("slack")
+        || (slug == "slack"
             && has_recipient_arg
             && first_string(args, &["channel", "channel_id", "channelId"]).is_none())
     {
@@ -532,5 +560,241 @@ fn clip_label(text: &str, max_chars: usize) -> String {
         let mut out: String = one_line.chars().take(max_chars.saturating_sub(1)).collect();
         out.push('…');
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::ServerCore;
+    use serde_json::json;
+    use sikemux_repo::server::attention::OutboundDecision;
+    use sikemux_view::attention::{OutboundBudgetRule, OverflowMode};
+
+    #[test]
+    fn bitbucket_and_dev_tools_are_not_rate_capped_by_default() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let now = 1_700_000_000_000u64;
+        let pr_args = json!({
+            "owner": "benplat",
+            "repo": "ai-service",
+            "title": "Fix pipeline",
+            "body": "Updated tests"
+        });
+
+        for tool in [
+            "bitbucket_create_pull",
+            "bitbucket_edit_pull",
+            "bitbucket_comment",
+            "bitbucket_review",
+            "bitbucket_merge",
+        ] {
+            assert!(
+                classify_tool_call(&core, tool, &pr_args, "agent-dev", "/repo/content-iq")
+                    .is_none(),
+                "{tool} must not be classified for OutboundBudget by default"
+            );
+        }
+
+        // Direct AttentionKernel check with sikemux.bitbucket candidate after 4+ sends in 24h.
+        let bb_candidate = OutboundCandidate {
+            plugin: "sikemux.bitbucket".into(),
+            tool: "bitbucket_comment".into(),
+            scope: OutboundScope::Channel,
+            target: "channel:sikemux.bitbucket:benplat/ai-service".into(),
+            display_target: "sikemux.bitbucket (benplat/ai-service)".into(),
+            summary: "sikemux.bitbucket.comment -> sikemux.bitbucket (benplat/ai-service)".into(),
+            agent_id: "agent-dev".into(),
+            project: "/repo/content-iq".into(),
+        };
+        for offset in 0..5 {
+            core.attention().record_send(OutboundSendRecord {
+                at: now + offset * 1000,
+                plugin: bb_candidate.plugin.clone(),
+                tool: bb_candidate.tool.clone(),
+                scope: bb_candidate.scope,
+                target: bb_candidate.target.clone(),
+                agent_id: bb_candidate.agent_id.clone(),
+                project: bb_candidate.project.clone(),
+            });
+            assert!(
+                matches!(
+                    core.attention()
+                        .check_outbound(&bb_candidate, now + (offset + 1) * 1000),
+                    OutboundDecision::Allow
+                ),
+                "sikemux.bitbucket must not hit default wildcard channel cap"
+            );
+        }
+
+        assert_ne!(
+            classify_scope("sikemux.bitbucket", "merge", &pr_args),
+            OutboundScope::Release,
+            "merge must never trigger Release scope cooldown"
+        );
+        assert_ne!(
+            classify_scope("sikemux.github", "push", &pr_args),
+            OutboundScope::Release,
+            "push must never trigger Release scope cooldown"
+        );
+
+        for dev_tool in [
+            "github_create_pull",
+            "github_comment",
+            "jira_create",
+            "linear_update",
+            "notion_create_page",
+            "asana_create_task",
+            "todoist_add_task",
+            "figma_comment",
+            "rundeck_run",
+            "aws_ec2",
+            "cloudflare_dns_upsert",
+            "vercel_redeploy",
+            "db_write",
+            "supabase_update",
+            "prisma_update",
+            "neon_create_branch",
+            "netlify_deploy",
+            "railway_redeploy",
+            "sentry_update",
+            "posthog_create",
+            "datadog_create",
+            "signoz_update",
+            "workos_create_user",
+            "webflow_publish_site",
+            "canva_create",
+            "huggingface_create",
+            "context7_update",
+        ] {
+            assert!(
+                classify_tool_call(&core, dev_tool, &pr_args, "agent-dev", "/repo/content-iq")
+                    .is_none(),
+                "{dev_tool} must not be classified for OutboundBudget by default"
+            );
+        }
+    }
+
+    #[test]
+    fn gmail_and_slack_caps_and_explicit_rules_still_apply() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let now = 1_700_000_000_000u64;
+
+        let gmail_args = json!({
+            "to": "alice@example.com",
+            "subject": "Follow-up",
+            "body": "Hello"
+        });
+        let gmail_cand = classify_tool_call(
+            &core,
+            "gmail_send_email",
+            &gmail_args,
+            "agent-comms",
+            "/repo/app",
+        )
+        .expect("gmail_send_email must be classified");
+        assert_eq!(gmail_cand.scope, OutboundScope::Recipient);
+        assert!(matches!(
+            core.attention().check_outbound(&gmail_cand, now),
+            OutboundDecision::Allow
+        ));
+        core.attention().record_send(OutboundSendRecord {
+            at: now,
+            plugin: gmail_cand.plugin.clone(),
+            tool: gmail_cand.tool.clone(),
+            scope: gmail_cand.scope,
+            target: gmail_cand.target.clone(),
+            agent_id: gmail_cand.agent_id.clone(),
+            project: gmail_cand.project.clone(),
+        });
+        assert!(matches!(
+            core.attention().check_outbound(&gmail_cand, now + 60_000),
+            OutboundDecision::Hold { limit: 1, .. }
+        ));
+
+        let slack_args = json!({
+            "channel": "#general",
+            "text": "Release update"
+        });
+        let slack_cand = classify_tool_call(
+            &core,
+            "slack_post_message",
+            &slack_args,
+            "agent-comms",
+            "/repo/app",
+        )
+        .expect("slack_post_message must be classified");
+        assert_eq!(slack_cand.scope, OutboundScope::Channel);
+        for i in 0..3 {
+            assert!(matches!(
+                core.attention().check_outbound(&slack_cand, now + i * 1000),
+                OutboundDecision::Allow
+            ));
+            core.attention().record_send(OutboundSendRecord {
+                at: now + i * 1000,
+                plugin: slack_cand.plugin.clone(),
+                tool: slack_cand.tool.clone(),
+                scope: slack_cand.scope,
+                target: slack_cand.target.clone(),
+                agent_id: slack_cand.agent_id.clone(),
+                project: slack_cand.project.clone(),
+            });
+        }
+        assert!(matches!(
+            core.attention().check_outbound(&slack_cand, now + 10_000),
+            OutboundDecision::Hold { limit: 3, .. }
+        ));
+
+        // Explicit non-wildcard user rules are respected for both outbound and custom plugins.
+        let mut policy = core.attention().policy();
+        policy.outbound_rules.push(OutboundBudgetRule {
+            id: "channel:slack".into(),
+            scope: OutboundScope::Channel,
+            target_pattern: "slack:*".into(),
+            max_sends: 5,
+            window_secs: 3600,
+            bundle_window_secs: Some(30 * 60),
+            release_cooldown_secs: None,
+            overflow: OverflowMode::HoldForPersonCall,
+        });
+        policy.outbound_rules.push(OutboundBudgetRule {
+            id: "channel:email".into(),
+            scope: OutboundScope::Recipient,
+            target_pattern: "email:*".into(),
+            max_sends: 2,
+            window_secs: 86_400,
+            bundle_window_secs: None,
+            release_cooldown_secs: None,
+            overflow: OverflowMode::HoldForPersonCall,
+        });
+        policy.outbound_rules.push(OutboundBudgetRule {
+            id: "custom:bitbucket".into(),
+            scope: OutboundScope::Channel,
+            target_pattern: "bitbucket:*".into(),
+            max_sends: 2,
+            window_secs: 3600,
+            bundle_window_secs: None,
+            release_cooldown_secs: None,
+            overflow: OverflowMode::HoldForPersonCall,
+        });
+        core.attention().set_policy(policy);
+        assert!(matches!(
+            core.attention().check_outbound(&slack_cand, now + 10_000),
+            OutboundDecision::Allow
+        ));
+        assert!(matches!(
+            core.attention().check_outbound(&gmail_cand, now + 60_000),
+            OutboundDecision::Allow
+        ));
+        let bb_args = json!({ "owner": "benplat", "repo": "ai-service", "body": "LGTM" });
+        let explicit_bb = classify_tool_call(
+            &core,
+            "bitbucket_comment",
+            &bb_args,
+            "agent-dev",
+            "/repo/content-iq",
+        )
+        .expect("explicit non-wildcard bitbucket:* rule must be respected");
+        assert_eq!(explicit_bb.scope, OutboundScope::Channel);
     }
 }

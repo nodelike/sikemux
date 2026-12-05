@@ -2690,8 +2690,8 @@ fn matches_query(query: Option<&str>, fields: &[&str]) -> bool {
         .any(|field| field.to_ascii_lowercase().contains(query))
 }
 
-fn trim_with_limit(
-    items: &mut Vec<Value>,
+fn trim_with_limit<T>(
+    items: &mut Vec<T>,
     limit: Option<usize>,
     keep_newest: bool,
 ) -> Option<usize> {
@@ -2792,7 +2792,32 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
     let mut totals = serde_json::Map::new();
 
     if want_rules || want_knowledge {
-        type RankedEntry = (usize, bool, u64, Value);
+        enum ListTaint {
+            None,
+            PersonalSensitive,
+            Org(String),
+            Space {
+                space_id: String,
+                org_id: Option<String>,
+            },
+        }
+        let apply_taint = |taint: ListTaint| match taint {
+            ListTaint::None => {}
+            ListTaint::PersonalSensitive => {
+                core.space()
+                    .taint()
+                    .mark_private(&agent, "memory:personal/sensitive");
+            }
+            ListTaint::Org(org) => {
+                core.space().taint().mark_org(&agent, &org);
+            }
+            ListTaint::Space { space_id, org_id } => {
+                core.space()
+                    .taint()
+                    .mark_space(&agent, &space_id, org_id.as_deref());
+            }
+        };
+        type RankedEntry = (usize, bool, u64, Value, ListTaint);
         let state = core.memory().state.locked();
         let (mut rules, mut knowledge): (Vec<RankedEntry>, Vec<RankedEntry>) =
             (Vec::new(), Vec::new());
@@ -2806,32 +2831,36 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
                 Store::Personal => "personal",
                 Store::Org => "org",
             };
-            if held.store == Store::Org && (!held.rules.is_empty() || !held.knowledge.is_empty()) {
-                if let Some(shared) = state.org_shared_for_key(&project, &held.key) {
-                    core.space().taint().mark_org(&agent, &shared.org);
+            let org_id_for_store = (held.store == Store::Org)
+                .then(|| {
+                    state
+                        .org_shared_for_key(&project, &held.key)
+                        .map(|shared| shared.org.clone())
+                })
+                .flatten();
+            let space_for_store = (held.store == Store::Space)
+                .then(|| {
+                    held.key.strip_prefix(SPACE_PREFIX).map(|space_id| {
+                        let org_id = state.space_orgs.get(space_id).and_then(|o| o.clone());
+                        (space_id.to_owned(), org_id)
+                    })
+                })
+                .flatten();
+            let entry_taint = |sensitive: bool| match held.store {
+                Store::Personal if sensitive => ListTaint::PersonalSensitive,
+                Store::Org => org_id_for_store
+                    .clone()
+                    .map_or(ListTaint::None, ListTaint::Org),
+                Store::Space => {
+                    space_for_store
+                        .clone()
+                        .map_or(ListTaint::None, |(space_id, org_id)| ListTaint::Space {
+                            space_id,
+                            org_id,
+                        })
                 }
-            }
-            if held.store == Store::Space && (!held.rules.is_empty() || !held.knowledge.is_empty())
-            {
-                if let Some(space_id) = held.key.strip_prefix(SPACE_PREFIX) {
-                    let org_id = state.space_orgs.get(space_id).and_then(|o| o.as_deref());
-                    core.space().taint().mark_space(&agent, space_id, org_id);
-                }
-            }
-            if held.store == Store::Personal {
-                let has_vault_ref = held.rules.iter().any(|r| {
-                    r.superseded_by.is_none() && (r.sensitive || r.text.contains("vault:vlt_"))
-                }) || held.knowledge.iter().any(|k| {
-                    k.superseded_by.is_none()
-                        && k.stale.is_none()
-                        && (k.sensitive || k.text.contains("vault:vlt_"))
-                });
-                if has_vault_ref {
-                    core.space()
-                        .taint()
-                        .mark_personal_vault(&agent, "memory:personal/vault");
-                }
-            }
+                _ => ListTaint::None,
+            };
             if want_rules {
                 for rule in &held.rules {
                     if !include_superseded && rule.superseded_by.is_some() {
@@ -2873,6 +2902,7 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
                         rule.pinned,
                         rule.learned.at,
                         Value::Object(entry),
+                        entry_taint(rule.sensitive),
                     ));
                 }
             }
@@ -2949,6 +2979,7 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
                         known.pinned,
                         known.learned.at,
                         Value::Object(entry),
+                        entry_taint(known.sensitive),
                     ));
                 }
             }
@@ -2961,12 +2992,17 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
             } else {
                 rules.sort_by_key(|a| std::cmp::Reverse(a.1));
             }
-            let mut rules: Vec<Value> = rules.into_iter().map(|(_, _, _, v)| v).collect();
             let rules_limit = explicit_limit.unwrap_or(DEFAULT_RULES_LIMIT);
             if let Some(total) = trim_with_limit(&mut rules, Some(rules_limit), false) {
                 totals.insert("rules".into(), json!(total));
             }
-            listed.insert("rules".into(), Value::Array(rules));
+            let mut returned_rules = Vec::with_capacity(rules.len());
+            for (_, _, _, v, taint) in rules {
+                apply_taint(taint);
+                returned_rules.push(v);
+            }
+            listed.insert("rules".into(), Value::Array(returned_rules));
+            let mut returned_sensitive_set_aside = false;
             let set_aside: Vec<Value> = (now_check::set_aside(core, &project).into_iter())
                 .filter(|apart| matches_query(query_ref, &[&apart.rule.text]))
                 .map(|apart| {
@@ -2974,6 +3010,7 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     entry.insert("id".into(), json!(apart.rule.id));
                     entry.insert("text".into(), json!(apart.rule.text));
                     if apart.rule.sensitive {
+                        returned_sensitive_set_aside = true;
                         entry.insert("sensitive".into(), json!(true));
                     }
                     entry.insert(
@@ -2985,6 +3022,11 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     Value::Object(entry)
                 })
                 .collect();
+            if returned_sensitive_set_aside {
+                core.space()
+                    .taint()
+                    .mark_private(&agent, "memory:personal/sensitive");
+            }
             if !set_aside.is_empty() {
                 listed.insert("setAside".into(), Value::Array(set_aside));
                 listed.insert("setAsideNote".into(), json!(BRING_BACK));
@@ -2996,12 +3038,16 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
             } else {
                 knowledge.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
             }
-            let mut knowledge: Vec<Value> = knowledge.into_iter().map(|(_, _, _, v)| v).collect();
             let knowledge_limit = explicit_limit.unwrap_or(DEFAULT_KNOWLEDGE_LIMIT);
             if let Some(total) = trim_with_limit(&mut knowledge, Some(knowledge_limit), false) {
                 totals.insert("knowledge".into(), json!(total));
             }
-            listed.insert("knowledge".into(), Value::Array(knowledge));
+            let mut returned_knowledge = Vec::with_capacity(knowledge.len());
+            for (_, _, _, v, taint) in knowledge {
+                apply_taint(taint);
+                returned_knowledge.push(v);
+            }
+            listed.insert("knowledge".into(), Value::Array(returned_knowledge));
         }
     }
 

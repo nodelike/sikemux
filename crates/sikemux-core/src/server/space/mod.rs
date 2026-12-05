@@ -361,12 +361,6 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                         .into(),
                 );
             }
-            mark_scope_read(
-                core,
-                caller_id.as_deref(),
-                &scope,
-                &format!("space:{}/{collection}/{id}", scope.label()),
-            );
             let worker = core.clone();
             let collection_key = collection.clone();
             let id_key = id.clone();
@@ -380,6 +374,14 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             })
             .await
             .map_err(|error| error.to_string())?;
+            if found.is_some() {
+                mark_scope_read(
+                    core,
+                    caller_id.as_deref(),
+                    &scope,
+                    &format!("space:{}/{collection}/{id}", scope.label()),
+                );
+            }
             Ok(match found {
                 Some(entry) => json!({
                     "scope": scope.label(),

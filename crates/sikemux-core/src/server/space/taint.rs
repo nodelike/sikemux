@@ -70,18 +70,6 @@ impl TaintRegistry {
         entry.updated_at = epoch_ms();
     }
 
-    pub(crate) fn mark_personal_vault(&self, agent_id: &str, source: &str) {
-        if agent_id.is_empty() {
-            return;
-        }
-        let mut sessions = self.sessions.locked();
-        let entry = sessions.entry(agent_id.to_owned()).or_default();
-        entry.read_private = true;
-        entry.read_personal_vault = true;
-        push_unique(&mut entry.private_sources, source);
-        entry.updated_at = epoch_ms();
-    }
-
     pub(crate) fn mark_space(&self, agent_id: &str, space_id: &str, org_id: Option<&str>) {
         if agent_id.is_empty() || space_id.trim().is_empty() {
             return;
@@ -253,6 +241,49 @@ impl TaintRegistry {
         }
         push_unique(&mut entry.allowed_origins, &origin);
         entry.updated_at = epoch_ms();
+    }
+
+    pub(crate) fn allow_origin(&self, agent_id: &str, url: &str) {
+        if agent_id.is_empty() {
+            return;
+        }
+        let Some(origin) = external_origin(url) else {
+            return;
+        };
+        let mut sessions = self.sessions.locked();
+        let entry = sessions.entry(agent_id.to_owned()).or_default();
+        push_unique(&mut entry.allowed_origins, &origin);
+        entry.updated_at = epoch_ms();
+    }
+
+    pub(crate) fn allow_origins_in_text(&self, agent_id: &str, text: &str) {
+        if agent_id.is_empty() || text.is_empty() {
+            return;
+        }
+        for token in text.split_whitespace() {
+            let trimmed = token.trim_matches(|ch: char| {
+                matches!(
+                    ch,
+                    '<' | '>'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '"'
+                        | '\''
+                        | '`'
+                        | ','
+                        | '.'
+                        | ';'
+                        | ':'
+                        | '!'
+                        | '?'
+                )
+            });
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                self.allow_origin(agent_id, trimmed);
+            }
+        }
     }
 
     pub(crate) fn check_navigate(&self, agent_id: &str, url: &str) -> Result<(), String> {
@@ -451,7 +482,8 @@ mod tests {
             .is_err());
 
         // Session tainted by personal vault cannot write into work org space or org scope.
-        taint.mark_personal_vault("home-agent", "vault:passport");
+        taint.mark_private("home-agent", "vault:passport");
+        assert!(taint.state("home-agent").read_personal_vault);
         assert!(taint
             .check_space_boundary_write(
                 Some("home-agent"),

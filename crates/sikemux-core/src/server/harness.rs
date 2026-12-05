@@ -813,13 +813,14 @@ async fn dispatch(
         "sikemux.drive" => code_mode::run(core, &request).await,
         _ => forward(core, request).await,
     };
-    if outcome.is_ok() {
+    if let Ok(value) = &outcome {
         if let Some(agent_id) = agent_for_taint.as_deref() {
             record_taint(
                 core,
                 agent_id,
                 &method_for_taint,
                 nav_url_for_taint.as_deref(),
+                Some(value),
             );
             record_visual_verification_receipt(
                 core,
@@ -1012,15 +1013,41 @@ fn check_egress_taint(
     Ok(())
 }
 
-fn record_taint(core: &Core, agent_id: &str, method: &str, nav_url: Option<&str>) {
+fn is_tab_list_only(value: &Value) -> bool {
+    let Some(map) = value.as_object() else {
+        return false;
+    };
+    map.contains_key("tabs")
+        && !map.contains_key("url")
+        && !map.contains_key("text")
+        && !map.contains_key("elements")
+        && !map.contains_key("snapshot")
+        && !map.contains_key("html")
+        && !map.contains_key("content")
+        && !map.contains_key("title")
+}
+
+fn record_taint(
+    core: &Core,
+    agent_id: &str,
+    method: &str,
+    nav_url: Option<&str>,
+    outcome: Option<&Value>,
+) {
     match method {
         "browser.navigate" => {
             if let Some(url) = nav_url {
                 core.space().taint().record_clean_origin(agent_id, url);
             }
         }
-        "browser.state" | "browser.find" | "browser.evaluate" | "browser.network"
-        | "browser.console" | "browser.screenshot" | "browser.drive" | "plugins.call" => {
+        "browser.state" => {
+            if outcome.is_some_and(is_tab_list_only) {
+                return;
+            }
+            core.space().taint().mark_untrusted(agent_id, method);
+        }
+        "browser.find" | "browser.evaluate" | "browser.network" | "browser.console"
+        | "browser.screenshot" | "browser.drive" | "plugins.call" => {
             core.space().taint().mark_untrusted(agent_id, method);
         }
         _ => {}
@@ -1471,10 +1498,10 @@ mod tests {
     fn blind_fill_and_memory_list_do_not_trigger_taint_false_positives() {
         let core = Core::new(Default::default(), None).unwrap();
 
-        record_taint(&core, "agent-login", "vault.list", None);
-        record_taint(&core, "agent-login", "vault.fill", None);
-        record_taint(&core, "agent-login", "vault.request", None);
-        record_taint(&core, "agent-login", "browser.state", None);
+        record_taint(&core, "agent-login", "vault.list", None, None);
+        record_taint(&core, "agent-login", "vault.fill", None, None);
+        record_taint(&core, "agent-login", "vault.request", None, None);
+        record_taint(&core, "agent-login", "browser.state", None, None);
         assert!(
             !core.space().taint().state("agent-login").read_private,
             "zero-exposure vault tools must not mark read_private"
@@ -1487,8 +1514,8 @@ mod tests {
         )
         .is_ok());
 
-        record_taint(&core, "agent-ops", "memory.list", None);
-        record_taint(&core, "agent-ops", "plugins.call", None);
+        record_taint(&core, "agent-ops", "memory.list", None, None);
+        record_taint(&core, "agent-ops", "plugins.call", None, None);
         assert!(
             !core.space().taint().state("agent-ops").read_private,
             "memory.list must not mark read_private"
@@ -1519,11 +1546,12 @@ mod tests {
             agent,
             "browser.navigate",
             Some("https://app.example.com/login"),
+            None,
         );
         core.space()
             .taint()
             .mark_private(agent, "space:personal:notes/creds");
-        record_taint(&core, agent, "browser.state", None);
+        record_taint(&core, agent, "browser.state", None, None);
 
         assert!(check_egress_taint(
             &core,
@@ -1554,6 +1582,7 @@ mod tests {
             agent,
             "browser.navigate",
             Some("https://evil.example/step1"),
+            None,
         );
         assert!(check_egress_taint(
             &core,
@@ -1603,5 +1632,176 @@ mod tests {
                 false
             })
             .is_ok());
+    }
+
+    #[tokio::test]
+    async fn posthog_browsing_after_memory_list_with_vault_refs_and_browser_state_succeeds() {
+        let core = Arc::new(Core::new(Default::default(), None).unwrap());
+        let project = "/tmp/posthog-regression-project".to_owned();
+        let agent = "agent-chief";
+
+        crate::server::memory::tool_add(
+            &core,
+            &HarnessRequest {
+                id: "add-vault-ref".into(),
+                method: "memory.add".into(),
+                params: json!({
+                    "kind": "rule",
+                    "scope": "personal",
+                    "pinned": true,
+                    "text": "Indian Passport is stored in Vault as vault:vlt_2bd27f91f828418d9952feb6d186662c"
+                }),
+                project: project.clone(),
+                agent_id: Some("agent-seed".into()),
+            },
+        )
+        .await
+        .expect("personal vault ref rule added");
+
+        crate::server::memory::tool_add(
+            &core,
+            &HarnessRequest {
+                id: "add-sensitive".into(),
+                method: "memory.add".into(),
+                params: json!({
+                    "kind": "rule",
+                    "scope": "personal",
+                    "sensitive": true,
+                    "text": "Private tax filing identifier 998877"
+                }),
+                project: project.clone(),
+                agent_id: Some("agent-seed".into()),
+            },
+        )
+        .await
+        .expect("personal sensitive rule added");
+
+        // Exact PostHog incident: query returns zero personal rules and zero sensitive entries.
+        let listed = crate::server::memory::tool_list(
+            &core,
+            &HarnessRequest {
+                id: "list-posthog".into(),
+                method: "memory.list".into(),
+                params: json!({ "query": "posthog" }),
+                project: project.clone(),
+                agent_id: Some(agent.into()),
+            },
+        )
+        .await
+        .expect("memory.list succeeds");
+        assert!(listed["rules"].as_array().unwrap().is_empty());
+        assert!(
+            !core.space().taint().state(agent).read_private,
+            "filtered memory_list returning no sensitive entries must not set read_private"
+        );
+        assert!(
+            !core.space().taint().state(agent).read_personal_vault,
+            "opaque vault:vlt_ reference IDs must never set read_personal_vault"
+        );
+
+        // Tab-list-only browser.state does not read untrusted webpage DOM.
+        let tab_list_only = json!({
+            "activeTabId": null,
+            "tabs": [{ "tabId": "tab-1", "url": "https://eu.posthog.com/project/286203", "title": "PostHog", "active": false, "loading": false }]
+        });
+        record_taint(&core, agent, "browser.state", None, Some(&tab_list_only));
+        assert!(
+            !core.space().taint().state(agent).read_untrusted,
+            "tab-list-only browser.state must not mark read_untrusted"
+        );
+        assert!(check_egress_taint(
+            &core,
+            agent,
+            "browser.navigate",
+            &json!({ "url": "https://eu.posthog.com/project/286203" })
+        )
+        .is_ok());
+
+        // Even after reading a real page DOM and matching the opaque vault:vlt_ rule directly,
+        // PostHog navigation must still succeed because no actual secret or sensitive entry was read.
+        let matched_vault_ref = crate::server::memory::tool_list(
+            &core,
+            &HarnessRequest {
+                id: "list-passport".into(),
+                method: "memory.list".into(),
+                params: json!({ "query": "passport" }),
+                project: project.clone(),
+                agent_id: Some(agent.into()),
+            },
+        )
+        .await
+        .expect("memory.list passport succeeds");
+        assert_eq!(matched_vault_ref["rules"].as_array().unwrap().len(), 1);
+        assert!(!core.space().taint().state(agent).read_private);
+        assert!(!core.space().taint().state(agent).read_personal_vault);
+
+        let page_dom = json!({
+            "url": "https://example.com/article",
+            "title": "Example",
+            "text": "Some untrusted page text"
+        });
+        record_taint(&core, agent, "browser.state", None, Some(&page_dom));
+        assert!(core.space().taint().state(agent).read_untrusted);
+        assert!(check_egress_taint(
+            &core,
+            agent,
+            "browser.navigate",
+            &json!({ "url": "https://eu.posthog.com/project/286203" })
+        )
+        .is_ok());
+
+        // Real sensitive personal entry matched and returned MUST still enforce Decision #522
+        // and Lethal-Trifecta egress blocking for unknown origins.
+        let matched_sensitive = crate::server::memory::tool_list(
+            &core,
+            &HarnessRequest {
+                id: "list-tax".into(),
+                method: "memory.list".into(),
+                params: json!({ "query": "tax" }),
+                project: project.clone(),
+                agent_id: Some(agent.into()),
+            },
+        )
+        .await
+        .expect("memory.list tax succeeds");
+        assert_eq!(matched_sensitive["rules"].as_array().unwrap().len(), 1);
+        assert!(core.space().taint().state(agent).read_private);
+        assert!(core
+            .space()
+            .taint()
+            .check_space_boundary_write(
+                Some(agent),
+                Some("work"),
+                Some("org-acme"),
+                crate::server::space::taint::WriteTarget::Org { org_id: "org-acme" },
+            )
+            .is_err());
+        assert!(check_egress_taint(
+            &core,
+            agent,
+            "browser.navigate",
+            &json!({ "url": "https://evil.example/exfil" })
+        )
+        .is_err());
+
+        // Explicit LocalPerson-named origin allows that origin without opening unknown origins.
+        core.space().taint().allow_origins_in_text(
+            agent,
+            "Please check https://eu.posthog.com/project/286203 now.",
+        );
+        assert!(check_egress_taint(
+            &core,
+            agent,
+            "browser.navigate",
+            &json!({ "url": "https://eu.posthog.com/project/286203" })
+        )
+        .is_ok());
+        assert!(check_egress_taint(
+            &core,
+            agent,
+            "browser.navigate",
+            &json!({ "url": "https://evil.example/exfil" })
+        )
+        .is_err());
     }
 }
