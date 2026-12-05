@@ -349,9 +349,15 @@ pub fn export_pdf(
     most: f64,
     done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>,
 ) {
-    let Some(done) = super::print::print_pdf(webview, done) else {
-        return;
-    };
+    let tall_page = webview.retain();
+    super::print::print_pdf(
+        webview,
+        done,
+        Box::new(move |done| export_tall_pdf(&tall_page, height, most, done)),
+    );
+}
+
+fn export_tall_pdf(webview: &WKWebView, height: f64, most: f64, done: super::print::PdfDone) {
     let webview = webview.retain();
     let Some(mtm) = MainThreadMarker::new() else {
         done(Err("the tab is gone".into()));
