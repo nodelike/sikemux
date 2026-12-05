@@ -74,7 +74,7 @@ internal fun StoryDeckProgressBar(
             }
         }
         Row(
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
             modifier = Modifier.weight(1f),
         ) {
             val shownBars = total.coerceIn(1, 10)
@@ -89,8 +89,7 @@ internal fun StoryDeckProgressBar(
                     modifier =
                         Modifier
                             .weight(1f)
-                            .height(2.5.dp)
-                            .clip(RoundedCornerShape(percent = 50))
+                            .height(2.dp)
                             .background(fill),
                 )
             }

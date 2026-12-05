@@ -209,8 +209,10 @@ enum StoryDeckRules {
 
     static func whyPreview(_ call: PersonCall, parsed: StoryDeckQuestion? = nil) -> String? {
         let info = parsed ?? parseQuestion(call)
+        let pickDetail = pickOption(call)?.detail?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmptyOrNil
         let candidate =
-            info.inlinePick
+            pickDetail
+            ?? info.inlinePick
             ?? call.context?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmptyOrNil
             ?? call.brief?.shows.trimmingCharacters(in: .whitespacesAndNewlines).nonEmptyOrNil
             ?? info.inlineAgainst
@@ -228,10 +230,15 @@ enum StoryDeckRules {
         if !(call.evidence ?? []).isEmpty { return true }
         if info.inlinePick != nil || info.inlineAgainst != nil || !info.extraLines.isEmpty { return true }
         if let body = info.body, plainText(body).count > truncatedBodyHintChars { return true }
+        if info.heading != nil, info.body != nil, call.kind != .look, !call.options.isEmpty { return true }
         return call.options.contains { option in
             !(option.detail?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
                 || option.label.count > longOptionLabelChars
         }
+    }
+
+    static func optionLetter(_ index: Int) -> String {
+        String(UnicodeScalar(UInt8(65 + index % 26)))
     }
 
     static func plainText(_ raw: String) -> String {

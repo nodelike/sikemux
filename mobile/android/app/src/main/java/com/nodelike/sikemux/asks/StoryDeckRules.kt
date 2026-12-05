@@ -236,7 +236,8 @@ object StoryDeckRules {
         parsed: StoryDeckQuestion = parseQuestion(call),
     ): String? {
         val candidate =
-            parsed.inlinePick
+            pickOption(call)?.detail?.takeIf { it.isNotBlank() }
+                ?: parsed.inlinePick
                 ?: call.context?.takeIf { it.isNotBlank() }
                 ?: call.brief?.shows?.takeIf { it.isNotBlank() }
                 ?: parsed.inlineAgainst
@@ -244,6 +245,8 @@ object StoryDeckRules {
                 ?: parsed.extraLines.firstOrNull()
         return candidate?.let(::stripCallMarkdown)?.takeIf { it.isNotBlank() }
     }
+
+    fun optionLetter(index: Int): Char = 'A' + index % 26
 
     fun hasWhyContent(
         call: PersonCall,
@@ -258,6 +261,7 @@ object StoryDeckRules {
             !parsed.inlineAgainst.isNullOrBlank() ||
             parsed.extraLines.isNotEmpty() ||
             (parsed.body != null && stripCallMarkdown(parsed.body).length > TRUNCATED_BODY_HINT_CHARS) ||
+            (parsed.heading != null && parsed.body != null && call.kind != CallKind.LOOK && call.options.isNotEmpty()) ||
             call.options.any { !it.detail.isNullOrBlank() || it.label.length > LONG_OPTION_LABEL_CHARS }
 
     private const val SHORT_HEADING_MAX_CHARS = 85

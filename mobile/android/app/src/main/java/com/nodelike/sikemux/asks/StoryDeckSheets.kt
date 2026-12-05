@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -30,6 +31,7 @@ import com.nodelike.sikemux.core.PersonCall
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SectionLabel
+import com.nodelike.sikemux.design.Hairline
 import com.nodelike.sikemux.design.SikemuxChip
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSheet
@@ -187,9 +189,10 @@ private fun StoryWhyOptionsList(
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
     Column(verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h)) {
-        call.options.forEach { option ->
+        call.options.forEachIndexed { index, option ->
             val detail = option.detail?.takeIf { it.isNotBlank() }
-            val line = if (detail != null) "**${option.label}**: $detail" else "**${option.label}**"
+            val name = "${StoryDeckRules.optionLetter(index)} · ${option.label}"
+            val line = if (detail != null) "**$name**: $detail" else "**$name**"
             CallMarkdownText(
                 raw = line,
                 strong = palette.ink,
@@ -238,8 +241,10 @@ internal fun StoryAllClearView(
             }
         Text(text = subtitle, style = typography.body, color = palette.secondary)
         if (recent.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s2), modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.fillMaxWidth()) {
                 SectionLabel(text = "Just handled")
+                Spacer(modifier = Modifier.height(SikemuxSpace.s1h))
+                Hairline(color = palette.border)
                 recent.forEach { record ->
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -247,31 +252,39 @@ internal fun StoryAllClearView(
                         modifier =
                             Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(SikemuxRadius.row))
-                                .background(palette.overlay)
-                                .border(1.dp, palette.border, RoundedCornerShape(SikemuxRadius.row))
-                                .padding(horizontal = SikemuxSpace.s3, vertical = SikemuxSpace.s2h),
+                                .heightIn(min = 44.dp)
+                                .padding(horizontal = 2.dp),
                     ) {
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                text = CallWords.title(record.call),
-                                style = typography.ui(14f, FontWeight.Medium),
-                                color = palette.ink,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = record.summary,
-                                style = typography.meta,
-                                color = palette.tertiary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
+                        Text(
+                            text = CallWords.title(record.call),
+                            style = typography.ui(14f),
+                            color = palette.ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = record.summary,
+                            style = typography.ui(13.5f),
+                            color = palette.tertiary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
                         if (record.undoable) {
-                            SikemuxChip(title = "Undo", onClick = { onUndoDecision(record) })
+                            Text(
+                                text = "Undo",
+                                style = typography.ui(13.5f),
+                                color = palette.tertiary,
+                                modifier =
+                                    Modifier
+                                        .clip(RoundedCornerShape(SikemuxRadius.chip))
+                                        .clickable(role = Role.Button) { onUndoDecision(record) }
+                                        .padding(horizontal = 4.dp, vertical = 6.dp),
+                            )
                         }
                     }
+                    Hairline(color = palette.border.copy(alpha = 0.6f))
                 }
             }
         }

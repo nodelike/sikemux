@@ -285,8 +285,9 @@ struct StoryDeckView: View {
                             draft.chooseExplicit(optionId, in: call)
                         }
                     )
-                    questionSection(parsed: parsed, callCrew: callCrew)
-                    if call.kind != .look && !call.options.isEmpty {
+                    let hasTiles = call.kind != .look && !call.options.isEmpty
+                    questionSection(parsed: parsed, callCrew: callCrew, headlineOnly: hasTiles)
+                    if hasTiles {
                         optionsGroup(call: call, draft: draft, canAnswer: canAnswer)
                     }
                     if StoryDeckRules.hasWhyContent(call, parsed: parsed) {
@@ -327,7 +328,7 @@ struct StoryDeckView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func questionSection(parsed: StoryDeckQuestion, callCrew: Crew?) -> some View {
+    private func questionSection(parsed: StoryDeckQuestion, callCrew: Crew?, headlineOnly: Bool) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             if let heading = parsed.heading {
                 CallMarksText(
@@ -343,7 +344,7 @@ struct StoryDeckView: View {
                 )
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            if let body = parsed.body {
+            if let body = parsed.body, !(headlineOnly && parsed.heading != nil) {
                 let hasHeading = parsed.heading != nil
                 CallMarksText(
                     line: body,
@@ -369,7 +370,7 @@ struct StoryDeckView: View {
                 if index > 0 {
                     Rectangle().fill(palette.border).frame(height: 1)
                 }
-                optionRow(option: option, call: call, draft: draft, canAnswer: canAnswer)
+                optionRow(index: index, option: option, call: call, draft: draft, canAnswer: canAnswer)
             }
         }
         .frame(maxWidth: .infinity)
@@ -379,6 +380,7 @@ struct StoryDeckView: View {
     }
 
     private func optionRow(
+        index: Int,
         option: CallOption,
         call: PersonCall,
         draft: CallDraft,
@@ -391,21 +393,13 @@ struct StoryDeckView: View {
         } label: {
             HStack(spacing: 11) {
                 CallChoiceMark(on: on)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(option.label)
-                        .font(Theme.ui(14.5, .medium))
-                        .foregroundStyle(palette.ink)
-                        .lineLimit(2)
-                        .truncationMode(.tail)
-                        .multilineTextAlignment(.leading)
-                    if let detail = option.detail, !detail.isEmpty {
-                        Text(StoryDeckRules.plainText(detail))
-                            .font(Theme.ui(12.5))
-                            .foregroundStyle(palette.tertiary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-                }
+                Text(
+                    "\(StoryDeckRules.optionLetter(index)) · \(option.label.trimmingCharacters(in: .whitespacesAndNewlines))"
+                )
+                .font(Theme.ui(14.5))
+                .foregroundStyle(palette.ink)
+                .lineLimit(1)
+                .truncationMode(.tail)
                 .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 if call.pick == option.id {
                     HStack(spacing: 4) {
@@ -442,7 +436,7 @@ struct StoryDeckView: View {
             HStack(spacing: 8) {
                 Text(isPick ? "PICK" : "WHY")
                     .font(Theme.ui(11.5, .semibold))
-                    .foregroundStyle(isPick ? palette.live : palette.secondary)
+                    .foregroundStyle(palette.live)
                     .fixedSize()
                 Text(preview ?? fallback)
                     .font(Theme.ui(13))

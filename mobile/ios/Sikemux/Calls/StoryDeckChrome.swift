@@ -25,7 +25,7 @@ struct StoryDeckProgressBar: View {
                 .buttonStyle(PressFade())
                 .accessibilityLabel("Back")
             }
-            HStack(spacing: 4) {
+            HStack(spacing: 2) {
                 ForEach(0..<bars, id: \.self) { idx in
                     let fill: Color =
                         if idx < currentIndex {
@@ -35,7 +35,7 @@ struct StoryDeckProgressBar: View {
                         } else {
                             palette.borderStrong
                         }
-                    Capsule().fill(fill).frame(height: 2.5)
+                    Rectangle().fill(fill).frame(height: 2)
                 }
             }
             Text("\(min(currentIndex + 1, total)) of \(total)")
@@ -356,11 +356,10 @@ struct StoryWhySheet: View {
             if call.options.count > 1 {
                 SectionLabel("Options").padding(.horizontal, -8)
                 VStack(alignment: .leading, spacing: 6) {
-                    ForEach(call.options, id: \.id) { option in
+                    ForEach(Array(call.options.enumerated()), id: \.element.id) { index, option in
                         let detail = option.detail?.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let line =
-                            (detail?.isEmpty == false)
-                            ? "**\(option.label)**: \(detail!)" : "**\(option.label)**"
+                        let name = "\(StoryDeckRules.optionLetter(index)) · \(option.label)"
+                        let line = (detail?.isEmpty == false) ? "**\(name)**: \(detail!)" : "**\(name)**"
                         CallMarksText(
                             line: line, strong: palette.ink, size: 13.5, color: palette.secondary, crew: callCrew
                         )
@@ -411,37 +410,36 @@ struct StoryAllClearView: View {
                 .foregroundStyle(palette.secondary)
                 .multilineTextAlignment(.center)
             if !recent.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    SectionLabel("Just handled").padding(.horizontal, -8)
+                VStack(alignment: .leading, spacing: 0) {
+                    SectionLabel("Just handled").padding(.horizontal, -8).padding(.bottom, 6)
+                    Rectangle().fill(palette.border).frame(height: 1)
                     ForEach(recent) { record in
                         HStack(spacing: 10) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(CallWords.title(record.call))
-                                    .font(Theme.ui(14, .medium))
-                                    .foregroundStyle(palette.ink)
-                                    .lineLimit(1)
-                                Text(record.summary)
-                                    .font(Theme.meta)
-                                    .foregroundStyle(palette.tertiary)
-                                    .lineLimit(1)
-                            }
-                            Spacer(minLength: 8)
+                            Text(CallWords.title(record.call))
+                                .font(Theme.ui(14))
+                                .foregroundStyle(palette.ink)
+                                .lineLimit(1)
+                                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                            Text(record.summary)
+                                .font(Theme.ui(13.5))
+                                .foregroundStyle(palette.tertiary)
+                                .lineLimit(1)
+                                .layoutPriority(-1)
                             if record.undoable {
                                 Button("Undo") { onUndoDecision(record) }
-                                    .font(Theme.ui(13, .medium))
-                                    .foregroundStyle(palette.accent)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(Capsule().fill(palette.raised))
+                                    .font(Theme.ui(13.5))
+                                    .foregroundStyle(palette.tertiary)
+                                    .frame(minHeight: 32)
+                                    .padding(.horizontal, 4)
+                                    .contentShape(Rectangle())
                                     .buttonStyle(PressFade())
                             }
                         }
-                        .padding(12)
-                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(palette.overlay))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(palette.border, lineWidth: 1)
-                        )
+                        .padding(.horizontal, 2)
+                        .frame(minHeight: 44)
+                        .overlay(alignment: .bottom) {
+                            Rectangle().fill(palette.border.opacity(0.6)).frame(height: 1)
+                        }
                     }
                 }
                 .padding(.top, 6)

@@ -102,13 +102,15 @@ internal fun StoryDeckCardBody(
                 onOpenLink = onOpenLink,
                 onSelectOption = onSelectOption,
             )
+            val hasTiles = call.kind != CallKind.LOOK && call.options.isNotEmpty()
             StoryDeckQuestionSection(
                 parsed = parsed,
+                headlineOnly = hasTiles,
                 crew = crew,
                 onOpenLink = onOpenLink,
                 onOpenAgent = onOpenAgent,
             )
-            if (call.kind != CallKind.LOOK && call.options.isNotEmpty()) {
+            if (hasTiles) {
                 StoryDeckOptionsGroup(
                     call = call,
                     draft = draft,
@@ -130,6 +132,7 @@ internal fun StoryDeckCardBody(
 @Composable
 private fun StoryDeckQuestionSection(
     parsed: StoryDeckQuestion,
+    headlineOnly: Boolean,
     crew: AskCrew,
     onOpenLink: (String) -> Unit,
     onOpenAgent: (String) -> Unit,
@@ -150,7 +153,7 @@ private fun StoryDeckQuestionSection(
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        parsed.body?.let { body ->
+        parsed.body?.takeUnless { headlineOnly && parsed.heading != null }?.let { body ->
             val hasHeading = parsed.heading != null
             CallMarkdownText(
                 raw = body,
@@ -194,6 +197,7 @@ private fun StoryDeckOptionsGroup(
         call.options.forEachIndexed { index, option ->
             if (index > 0) Hairline(color = palette.border)
             StoryDeckOptionRow(
+                letter = StoryDeckRules.optionLetter(index),
                 option = option,
                 chosen = option.id in draft.explicitChosen,
                 picked = option.id == call.pick,
@@ -207,6 +211,7 @@ private fun StoryDeckOptionsGroup(
 
 @Composable
 private fun StoryDeckOptionRow(
+    letter: Char,
     option: CallOption,
     chosen: Boolean,
     picked: Boolean,
@@ -228,24 +233,14 @@ private fun StoryDeckOptionRow(
                 .padding(horizontal = 12.dp, vertical = 9.dp),
     ) {
         CallChoiceMark(chosen = chosen, multi = multi)
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(
-                text = option.label,
-                style = typography.ui(14.5f, FontWeight.Medium).copy(lineHeight = 19.sp),
-                color = palette.ink,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            option.detail?.takeIf { it.isNotBlank() }?.let { detail ->
-                Text(
-                    text = stripCallMarkdown(detail),
-                    style = typography.ui(12.5f).copy(lineHeight = 16.sp),
-                    color = palette.tertiary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
+        Text(
+            text = "$letter · ${option.label.trim()}",
+            style = typography.ui(14.5f).copy(lineHeight = 19.sp),
+            color = palette.ink,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
         if (picked) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -273,7 +268,7 @@ private fun StoryDeckWhyRow(
     val typography = SikemuxTheme.typography
     val preview = remember(call, parsed) { StoryDeckRules.whyPreview(call, parsed) }
     val tag = if (parsed.inlinePick != null || call.pick != null) "PICK" else "WHY"
-    val tagColor = if (tag == "PICK") palette.live else palette.secondary
+    val tagColor = palette.live
     Row(
         horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
         verticalAlignment = Alignment.CenterVertically,
