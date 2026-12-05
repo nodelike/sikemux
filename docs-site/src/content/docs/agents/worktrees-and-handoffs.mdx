@@ -127,6 +127,19 @@ The handoff payload scales automatically to the target model's effective context
 - **Switching back:** Before the new harness runs, Sikemux keeps the previous harness's `resume_id` (`RanOn`). Picking the previous agent again resumes its original vendor session without re-sending a handoff.
 - **Forking (`/fork`):** Typing `/fork` creates a new parallel chat with the exact same deterministic handoff on the same agent and account, leaving the original thread intact.
 
+## Batons: pick up a chat somewhere else
+
+A baton is a snapshot of an agent's work you can resume elsewhere: its checkout, with staged, unstaged and untracked edits, plus the task, its handoff and the proof behind it, with secrets taken out. Making one leaves your branches untouched. In a folder that is not a Git repository, the baton carries the task alone.
+
+**Hand off baton**, in the chat's header and in the agent's menu on the rail, offers:
+
+- **Save baton snapshot**, to keep it for later.
+- **Pick up on** another account, model or [linked host](/agents/linked-hosts/), which saves the baton and resumes it there in one click.
+
+When an agent hits its usage limit, the banner under its chat carries the same **Hand off baton** button.
+
+Saved batons gather under **Batons** on the agents rail, with who made them, how long ago and how many files they hold. **Pick up baton** on a row offers **Pick up in fresh worktree**, a new checkout of its own here, **Pick up on** another account or host, and **Remove baton**.
+
 ### Multi-account failover and warm cache compaction
 
 Cross-harness mobility pairs with two host-side continuity features:
