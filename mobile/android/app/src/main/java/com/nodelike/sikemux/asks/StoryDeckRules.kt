@@ -248,7 +248,7 @@ object StoryDeckRules {
 
     fun optionLetter(index: Int): Char = 'A' + index % 26
 
-    fun hasOptionTiles(call: Call): Boolean = call.kind != CallKind.LOOK && call.options.isNotEmpty()
+    fun hasOptionTiles(call: PersonCall): Boolean = call.kind != CallKind.LOOK && call.options.isNotEmpty()
 
     fun hasWhyContent(
         call: PersonCall,
