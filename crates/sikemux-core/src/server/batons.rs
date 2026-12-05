@@ -248,24 +248,25 @@ fn resolve_project(core: &Core, query: &str) -> Option<ProjectInfo> {
         .cloned()
 }
 
-fn build_transcript_tail(exchanges: &[(String, String)]) -> Option<String> {
+fn build_transcript_tail(exchanges: &[handoff::Exchange]) -> Option<String> {
     if exchanges.is_empty() {
         return None;
     }
     let mut parts = Vec::new();
     let mut used = 0usize;
-    for (asked, answered) in exchanges.iter().rev().take(4) {
-        let asked = scrub_text(asked, 400).unwrap_or_default();
-        let answered = scrub_text(answered, 700).unwrap_or_default();
+    for exchange in exchanges.iter().rev().take(4) {
+        let asked = scrub_text(&exchange.asked, 400).unwrap_or_default();
+        let answered = scrub_text(&exchange.answered, 700).unwrap_or_default();
         if asked.is_empty() && answered.is_empty() {
             continue;
         }
+        let speaker = if exchange.person { "User" } else { "Prompt" };
         let block = if answered.is_empty() {
-            format!("User: {asked}")
+            format!("{speaker}: {asked}")
         } else if asked.is_empty() {
             format!("Agent: {answered}")
         } else {
-            format!("User: {asked}\nAgent: {answered}")
+            format!("{speaker}: {asked}\nAgent: {answered}")
         };
         let len = block.chars().count();
         if used + len > MAX_TAIL_CHARS && !parts.is_empty() {
@@ -294,13 +295,13 @@ fn auto_summary(
     {
         return note;
     }
-    if let Some((_, last_answer)) = extracted.exchanges.last() {
-        if let Some(clean) = scrub_text(last_answer, 600) {
+    if let Some(last) = extracted.exchanges.last() {
+        if let Some(clean) = scrub_text(&last.answered, 600) {
             return clean;
         }
     }
-    if let Some((first_ask, _)) = extracted.exchanges.first() {
-        if let Some(clean) = scrub_text(first_ask, 400) {
+    if let Some(first) = extracted.exchanges.first() {
+        if let Some(clean) = scrub_text(&first.asked, 400) {
             return format!("In progress: {clean}");
         }
     }
@@ -380,7 +381,7 @@ pub(crate) async fn create_baton(
             extracted
                 .exchanges
                 .first()
-                .and_then(|(ask, _)| scrub_one_line(ask, MAX_TITLE_CHARS))
+                .and_then(|exchange| scrub_one_line(&exchange.asked, MAX_TITLE_CHARS))
         })
         .or_else(|| scrub_one_line(&agent.title, MAX_TITLE_CHARS))
         .unwrap_or_else(|| "Task baton".to_owned());
@@ -414,7 +415,7 @@ pub(crate) async fn create_baton(
     let goal = extracted
         .exchanges
         .first()
-        .and_then(|(ask, _)| scrub_text(ask, MAX_GOAL_CHARS));
+        .and_then(|exchange| scrub_text(&exchange.asked, MAX_GOAL_CHARS));
 
     let summary = params
         .summary
@@ -513,14 +514,14 @@ pub(crate) fn snapshot_chat_for_teammate(
             extracted
                 .exchanges
                 .first()
-                .and_then(|(ask, _)| scrub_one_line(ask, MAX_TITLE_CHARS))
+                .and_then(|exchange| scrub_one_line(&exchange.asked, MAX_TITLE_CHARS))
         })
         .unwrap_or_else(|| "Shared chat".to_owned());
     let touched_files = scrub_list(extracted.modified_files.clone(), MAX_TOUCHED_FILES, 220);
     let goal = extracted
         .exchanges
         .first()
-        .and_then(|(ask, _)| scrub_text(ask, MAX_GOAL_CHARS));
+        .and_then(|exchange| scrub_text(&exchange.asked, MAX_GOAL_CHARS));
     let summary = auto_summary(&agent, &extracted, &touched_files, None);
     let next_steps = scrub_list(extracted.open_work.clone(), MAX_NEXT_STEPS, 260);
     let decisions = scrub_list(extracted.decisions.clone(), MAX_DECISIONS, 260);
@@ -539,9 +540,9 @@ pub(crate) fn snapshot_chat_for_teammate(
     let scrubbed_exchanges: Vec<(String, String)> = extracted
         .exchanges
         .iter()
-        .filter_map(|(asked, answered)| {
-            let asked = scrub_text(asked, 2_400).unwrap_or_default();
-            let answered = scrub_text(answered, 4_800).unwrap_or_default();
+        .filter_map(|exchange| {
+            let asked = scrub_text(&exchange.asked, 2_400).unwrap_or_default();
+            let answered = scrub_text(&exchange.answered, 4_800).unwrap_or_default();
             if asked.is_empty() && answered.is_empty() {
                 None
             } else {

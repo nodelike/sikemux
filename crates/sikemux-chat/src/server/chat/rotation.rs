@@ -607,22 +607,43 @@ pub fn brief(core: &Core, chat: &Chat) -> Brief {
         }
     }
 
+    let raw_exchanges = if chief {
+        let person = chat.feed.exchanges(EXCHANGES, budget.longest_said);
+        if person.is_empty() {
+            chat.feed.all_exchanges(EXCHANGES, budget.longest_said)
+        } else {
+            person
+                .into_iter()
+                .map(|(asked, answered)| super::feed::Exchange {
+                    asked,
+                    answered,
+                    person: true,
+                })
+                .collect()
+        }
+    } else {
+        chat.feed.all_exchanges(EXCHANGES, budget.longest_said)
+    };
     let mut exchanges: Vec<String> = Vec::new();
     let mut room = budget.exchanges_chars;
-    for (asked, answered) in chat
-        .feed
-        .exchanges(EXCHANGES, budget.longest_said)
-        .iter()
-        .rev()
-    {
-        let exchange = format!("The person: {asked}\n\nYou: {answered}");
-        let Some(left) = room.checked_sub(exchange.chars().count() + 7) else {
+    for exchange in raw_exchanges.iter().rev() {
+        let speaker = if exchange.person {
+            "The person"
+        } else {
+            "Prompt"
+        };
+        let formatted = format!(
+            "{speaker}: {}\n\nYou: {}",
+            exchange.asked, exchange.answered
+        );
+        let Some(left) = room.checked_sub(formatted.chars().count() + 7) else {
             break;
         };
         room = left;
-        exchanges.push(exchange);
+        exchanges.push(formatted);
     }
     exchanges.reverse();
+    let any_person = raw_exchanges.iter().any(|exchange| exchange.person);
     if !exchanges.is_empty() {
         sections.push(section(
             BriefSectionKind::Exchanges,
@@ -636,7 +657,13 @@ pub fn brief(core: &Core, chat: &Chat) -> Brief {
 
     let headed: Vec<String> = (sections.iter())
         .filter(|section| section.kind != BriefSectionKind::Seat)
-        .map(|section| format!("## {}\n\n{}", heading(section.kind), section.text))
+        .map(|section| {
+            format!(
+                "## {}\n\n{}",
+                heading(section.kind, any_person),
+                section.text
+            )
+        })
         .collect();
     let message = format!(
         "Sikemux carries this chat on in a fresh session. The person sees one conversation; what \
@@ -659,12 +686,15 @@ pub fn brief(core: &Core, chat: &Chat) -> Brief {
     }
 }
 
-fn heading(kind: BriefSectionKind) -> &'static str {
+fn heading(kind: BriefSectionKind, any_person: bool) -> &'static str {
     match kind {
         BriefSectionKind::Decisions => "Decided in the last two weeks",
         BriefSectionKind::Work => "Work in hand",
         BriefSectionKind::Handoff => "Your previous session's handoff note",
-        BriefSectionKind::Exchanges => "Your latest exchanges with the person, word for word",
+        BriefSectionKind::Exchanges if any_person => {
+            "Your latest exchanges with the person, word for word"
+        }
+        BriefSectionKind::Exchanges => "Your latest exchanges, word for word",
         BriefSectionKind::Seat | BriefSectionKind::Unknown => "",
     }
 }

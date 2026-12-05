@@ -16,6 +16,7 @@ use sikemux_process::sync::Locked;
 use sikemux_view::chat::{Handoff, HandoffSide};
 use sikemux_wire::protocol::ChatContext;
 
+pub use super::feed::Exchange;
 use super::feed::{Feed, HandedOver};
 use crate::agent_accounts::by_hand;
 use crate::agent_catalog::AgentKind;
@@ -355,14 +356,18 @@ fn said(core: &Core, agent: &WorkspaceAgent) -> Option<HandedOver> {
             _ => None,
         })
     });
-    let mut exchanges: Vec<(String, String)> = Vec::new();
+    let mut exchanges: Vec<Exchange> = Vec::new();
     let mut commands: Vec<(String, String, Option<bool>)> = Vec::new();
     for (_, _, said) in latest.said {
         match said {
-            Said::Asked(text) => exchanges.push((text.trim().to_owned(), String::new())),
+            Said::Asked(text) => exchanges.push(Exchange {
+                asked: text.trim().to_owned(),
+                answered: String::new(),
+                person: false,
+            }),
             Said::Message(text) => {
-                if let Some((_, answer)) = exchanges.last_mut() {
-                    answer.push_str(&text);
+                if let Some(exchange) = exchanges.last_mut() {
+                    exchange.answered.push_str(&text);
                 }
             }
             Said::Tool { id, title, failed } => match title {
@@ -386,12 +391,19 @@ fn said(core: &Core, agent: &WorkspaceAgent) -> Option<HandedOver> {
     if let Some(first_ask) = first_ask.map(|text| text.trim().to_owned()) {
         if exchanges
             .first()
-            .is_none_or(|(asked, _)| *asked != first_ask)
+            .is_none_or(|exchange| exchange.asked != first_ask)
         {
-            exchanges.insert(0, (first_ask, String::new()));
+            exchanges.insert(
+                0,
+                Exchange {
+                    asked: first_ask,
+                    answered: String::new(),
+                    person: false,
+                },
+            );
         }
     }
-    exchanges.retain(|(asked, answered)| !asked.is_empty() || !answered.trim().is_empty());
+    exchanges.retain(|exchange| !exchange.asked.is_empty() || !exchange.answered.trim().is_empty());
     let commands = commands
         .into_iter()
         .map(|(_, cmd, failed)| (cmd, failed))
@@ -447,7 +459,7 @@ fn build(
         .as_deref()
         .map(|note| cut_start(note, budget.note_chars))
         .unwrap_or_default();
-    let request = cut_start(&first.0, budget.request_chars);
+    let request = cut_start(&first.asked, budget.request_chars);
     room = room.saturating_sub(
         ran.chars().count()
             + files.chars().count()
@@ -459,20 +471,27 @@ fn build(
     );
 
     let mut picked: Vec<String> = Vec::new();
-    for (asked, answered) in exchanges.iter().rev() {
-        let exchange = format!(
-            "The person: {}\n\nThe agent: {}",
-            cut_start(asked, budget.longest_said),
-            cut_end(answered, budget.longest_said)
-        );
-        let Some(left) = room.checked_sub(exchange.chars().count() + 7) else {
+    for exchange in exchanges.iter().rev() {
+        let speaker = if exchange.person {
+            "The person"
+        } else {
+            "Prompt"
+        };
+        let asked = cut_start(&exchange.asked, budget.longest_said);
+        let answered = cut_end(&exchange.answered, budget.longest_said);
+        let formatted = if answered.is_empty() {
+            format!("{speaker}: {asked}\n\nThe agent: (no reply yet)")
+        } else {
+            format!("{speaker}: {asked}\n\nThe agent: {answered}")
+        };
+        let Some(left) = room.checked_sub(formatted.chars().count() + 7) else {
             if picked.is_empty() {
-                picked.push(exchange);
+                picked.push(formatted);
             }
             break;
         };
         room = left;
-        picked.push(exchange);
+        picked.push(formatted);
     }
     picked.reverse();
     let left_out = exchanges.len() - picked.len();
@@ -485,7 +504,12 @@ fn build(
         ));
     }
     if left_out > 0 {
-        sections.push(format!("## The person's first request\n\n{request}"));
+        let heading = if first.person {
+            "## The person's first request"
+        } else {
+            "## First prompt"
+        };
+        sections.push(format!("{heading}\n\n{request}"));
     }
     sections.push(format!(
         "## The latest exchanges, word for word\n\n{}",
@@ -505,9 +529,14 @@ fn build(
     }
 
     let label = crate::agent_catalog::agent(from).map_or(from, |agent| agent.label);
-    let opening = match forked {
-        true => format!("This chat is a fork of one the person had with {label}."),
-        false => format!("The person had this chat with {label} until now, and you take it over."),
+    let any_person = exchanges.iter().any(|exchange| exchange.person);
+    let opening = match (forked, any_person) {
+        (true, true) => format!("This chat is a fork of one the person had with {label}."),
+        (false, true) => {
+            format!("The person had this chat with {label} until now, and you take it over.")
+        }
+        (true, false) => format!("This chat is a fork of one {label} ran."),
+        (false, false) => format!("This chat ran with {label} until now, and you take it over."),
     };
     let omitted = match left_out {
         0 => String::new(),
@@ -562,7 +591,7 @@ pub fn side(feed: Option<&Feed>, provider: &str, model: Option<&str>) -> Handoff
 
 /// Extracted chat and workspace state used to assemble a resumable baton packet.
 pub struct BatonSourceData {
-    pub exchanges: Vec<(String, String)>,
+    pub exchanges: Vec<Exchange>,
     pub commands: Vec<(String, Option<bool>)>,
     pub modified_files: Vec<String>,
     pub open_work: Vec<String>,
@@ -824,7 +853,11 @@ mod tests {
             handoff_note: Some("Finishing Wave 1 verification before landing Commit 1.".into()),
         };
         let said = (
-            vec![("switch to antigravity".into(), "switched cleanly".into())],
+            vec![Exchange {
+                asked: "switch to antigravity".into(),
+                answered: "switched cleanly".into(),
+                person: true,
+            }],
             Vec::new(),
         );
         let pending = build(
@@ -845,5 +878,183 @@ mod tests {
         assert!(text.contains("## Recent decisions"));
         // More than the old 1,500-char (~15 short lines / ~5 normal lines) cap must fit
         assert!(text.contains("#25 Standing architecture decision"));
+    }
+
+    #[tokio::test]
+    async fn trigger_chat_handoff_preserves_completed_and_stopped_turns_and_commands() {
+        use serde_json::json;
+        use sikemux_fold::ChatEventKind;
+        use sikemux_wire::protocol::PermissionMode;
+
+        let feed = Feed::new("agent-kyojuro".into(), PermissionMode::Auto, None);
+        feed.prompted(None, "", &[], &[], super::super::Whose::NOT_PERSON, None);
+        feed.emit(
+            ChatEventKind::SessionUpdate,
+            json!({
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "ignored system greeting" },
+                },
+            }),
+        );
+
+        feed.prompted(
+            None,
+            "PR #238 opened on nodelike/sikemux: fix mobile reconnect",
+            &[],
+            &[],
+            super::super::Whose::NOT_PERSON,
+            None,
+        );
+        feed.emit(ChatEventKind::TurnStarted, json!({}));
+        feed.emit(
+            ChatEventKind::SessionUpdate,
+            json!({
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "cmd-1",
+                    "kind": "execute",
+                    "title": "git fetch origin pull/238/head",
+                },
+            }),
+        );
+        feed.emit(
+            ChatEventKind::SessionUpdate,
+            json!({
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "cmd-1",
+                    "status": "completed",
+                },
+            }),
+        );
+        feed.emit(
+            ChatEventKind::SessionUpdate,
+            json!({
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Checked out PR #238. Reviewing the reconnect state machine." },
+                },
+            }),
+        );
+        feed.emit(
+            ChatEventKind::TurnCompleted,
+            json!({ "stopReason": "end_turn" }),
+        );
+
+        feed.prompted(
+            None,
+            "New push to PR #238: commit abc1234",
+            &[],
+            &[],
+            super::super::Whose::NOT_PERSON,
+            None,
+        );
+        feed.emit(ChatEventKind::TurnStarted, json!({}));
+        feed.emit(
+            ChatEventKind::SessionUpdate,
+            json!({
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "cmd-2",
+                    "kind": "execute",
+                    "title": "cargo test -p sikemux-client",
+                },
+            }),
+        );
+        feed.emit(
+            ChatEventKind::SessionUpdate,
+            json!({
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Running client tests before posting review..." },
+                },
+            }),
+        );
+        feed.emit(
+            ChatEventKind::TurnCompleted,
+            json!({ "stopReason": "cancelled" }),
+        );
+
+        let all = feed.all_exchanges(20, 6_000);
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().all(|exchange| !exchange.person));
+
+        let said = feed.handed_over();
+        assert_eq!(said.0.len(), 2);
+        assert_eq!(
+            said.1,
+            vec![
+                ("git fetch origin pull/238/head".to_owned(), Some(false)),
+                ("cargo test -p sikemux-client".to_owned(), None),
+            ]
+        );
+
+        let pending = build(
+            said,
+            &WorkspaceSnapshot::default(),
+            "claude",
+            "agent-kyojuro",
+            false,
+            "antigravity",
+            Some("gemini-4-neon"),
+        )
+        .expect("trigger chat handoff built");
+
+        let shown = pending.shown.as_ref().expect("handoff metadata shown");
+        assert_eq!(shown.exchanges, 2);
+        assert_eq!(shown.commands, 2);
+
+        let text = &pending.context.text;
+        assert!(text.contains("This chat ran with Claude until now, and you take it over."));
+        assert!(!text.contains("ignored system greeting"));
+        assert!(!text.contains("The person:"));
+        assert!(text.contains("Prompt: PR #238 opened on nodelike/sikemux: fix mobile reconnect"));
+        assert!(
+            text.contains("The agent: Checked out PR #238. Reviewing the reconnect state machine.")
+        );
+        assert!(text.contains("Prompt: New push to PR #238: commit abc1234"));
+        assert!(text.contains("The agent: Running client tests before posting review..."));
+        assert!(text.contains("- `git fetch origin pull/238/head` succeeded"));
+        assert!(text.contains("- `cargo test -p sikemux-client` did not finish"));
+    }
+
+    #[test]
+    fn large_webhook_trigger_prompt_respects_handoff_budget() {
+        let webhook_body = format!("PR webhook payload: {}", "x".repeat(30_000));
+        let mut exchanges = vec![Exchange {
+            asked: webhook_body,
+            answered: "Initial review summary.".into(),
+            person: false,
+        }];
+        for i in 1..=12 {
+            exchanges.push(Exchange {
+                asked: format!("Follow-up webhook #{i}: {}", "y".repeat(4_000)),
+                answered: format!("Reply #{i}: {}", "z".repeat(4_000)),
+                person: false,
+            });
+        }
+        let budget = HandoffBudget::for_target("codex", None);
+        let pending = build(
+            (exchanges, Vec::new()),
+            &WorkspaceSnapshot::default(),
+            "claude",
+            "agent-kyojuro",
+            false,
+            "codex",
+            None,
+        )
+        .expect("handoff built");
+        let text = &pending.context.text;
+        assert!(text.contains("## First prompt"));
+        assert!(!text.contains("## The person's first request"));
+        assert!(text.contains(" [cut]"));
+        assert!(text.chars().count() <= budget.total_chars + 2_000);
     }
 }

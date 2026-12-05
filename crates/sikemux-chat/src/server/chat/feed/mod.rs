@@ -227,8 +227,15 @@ fn line_of(path: &std::path::Path, text: &str) -> Option<u64> {
     Some(before.matches('\n').count() as u64 + 1)
 }
 
-/// Every exchange with the person, and each shell command the agent ran with whether it failed.
-pub type HandedOver = (Vec<(String, String)>, Vec<(String, Option<bool>)>);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exchange {
+    pub asked: String,
+    pub answered: String,
+    pub person: bool,
+}
+
+/// Every exchange the chat holds, and each shell command the agent ran with whether it failed.
+pub type HandedOver = (Vec<Exchange>, Vec<(String, Option<bool>)>);
 
 impl Feed {
     /// Whether the feed holds no rows folded from its events, as after it let them go.
@@ -1303,6 +1310,15 @@ impl Feed {
         inner.replay.exchanges(count, longest)
     }
 
+    /// The newest exchanges with anyone (the person, triggers, board cards, or other agents),
+    /// as [`Replay::all_exchanges`] picks them.
+    pub fn all_exchanges(&self, count: usize, longest: usize) -> Vec<Exchange> {
+        let mut inner = self.inner.locked();
+        inner.replay.reload();
+        self.account(&inner);
+        inner.replay.all_exchanges(count, longest)
+    }
+
     /// What the agent wrote back to its newest messages, as [`Replay::answers`] picks it.
     pub fn answers(&self, count: usize, longest: usize) -> Vec<String> {
         let mut inner = self.inner.locked();
@@ -1311,8 +1327,8 @@ impl Feed {
         inner.replay.answers(count, longest)
     }
 
-    /// Every exchange with the person, whole, and the commands the agent ran with their
-    /// outcomes, for another agent taking the chat over.
+    /// Every exchange (from the person, triggers, board cards, or other agents), whole, and the
+    /// commands the agent ran with their outcomes, for another agent taking the chat over.
     pub fn handed_over(&self) -> HandedOver {
         let mut inner = self.inner.locked();
         inner.replay.reload();
