@@ -669,7 +669,17 @@ async fn dispatch(
                 .map(str::to_owned)
         })
         .flatten();
-    let outcome = match request.method.as_str() {
+    let plugin_tool_for_taint = (request.method == "plugins.call")
+        .then(|| {
+            request
+                .params
+                .get("tool")
+                .or_else(|| request.params.get("name"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .flatten();
+    let mut outcome = match request.method.as_str() {
         "process.read" => process_read(core, &request).await,
         "process.stop" => {
             let execution_id = core
@@ -692,7 +702,28 @@ async fn dispatch(
         "agent.ask" => questions::ask(core, &request).await,
         "agent.read" => follow::read(core, &request).await,
         "agent.wait" => follow::wait(core, &request).await,
-        "agent.close" => super::roster::close(core, &request).await,
+        "agent.close" => {
+            let before_agents: HashSet<String> = super::roster::listed(core)
+                .into_iter()
+                .map(|agent| agent.agent_id)
+                .collect();
+            let result = super::roster::close(core, &request).await;
+            if let Ok(ref value) = result {
+                let after_agents: HashSet<String> = super::roster::listed(core)
+                    .into_iter()
+                    .map(|agent| agent.agent_id)
+                    .collect();
+                for closed_id in before_agents.difference(&after_agents) {
+                    core.space().taint().clear(closed_id);
+                }
+                if let Some(closed) = value.get("closed").and_then(Value::as_array) {
+                    for name in closed.iter().filter_map(Value::as_str) {
+                        core.space().taint().clear(name.trim_start_matches('@'));
+                    }
+                }
+            }
+            result
+        }
         "agent.stop" => super::agent_stop::stop(core, &request).await,
         "agent.account" => super::roster::move_account(core, &request).await,
         "agent.hire" => super::hire::tool(core, &request).await,
@@ -732,6 +763,19 @@ async fn dispatch(
             };
             if let Value::Object(params) = &mut request.params {
                 params.insert("uploadFrom".to_owned(), upload_from);
+                if let Some(agent_id) = request.agent_id.as_deref() {
+                    let taint = core.space().taint().state(agent_id);
+                    params.insert(
+                        "_taint".to_owned(),
+                        json!({
+                            "readPrivate": taint.read_private,
+                            "privateSources": taint.private_sources,
+                            "readUntrusted": taint.read_untrusted,
+                            "untrustedSources": taint.untrusted_sources,
+                            "allowedOrigins": taint.allowed_origins,
+                        }),
+                    );
+                }
             }
             forward(core, request).await
         }
@@ -813,13 +857,14 @@ async fn dispatch(
         "sikemux.drive" => code_mode::run(core, &request).await,
         _ => forward(core, request).await,
     };
-    if let Ok(value) = &outcome {
+    if let Ok(value) = &mut outcome {
         if let Some(agent_id) = agent_for_taint.as_deref() {
-            record_taint(
+            record_taint_with_tool(
                 core,
                 agent_id,
                 &method_for_taint,
                 nav_url_for_taint.as_deref(),
+                plugin_tool_for_taint.as_deref(),
                 Some(value),
             );
             record_visual_verification_receipt(
@@ -829,6 +874,11 @@ async fn dispatch(
                 &method_for_taint,
                 started_at.elapsed().as_millis() as u64,
             );
+        }
+        if method_for_taint == "browser.drive" {
+            if let Some(map) = value.as_object_mut() {
+                map.remove("_driveTaint");
+            }
         }
     }
     outcome
@@ -1027,11 +1077,63 @@ fn is_tab_list_only(value: &Value) -> bool {
         && !map.contains_key("title")
 }
 
+fn is_first_party_ops_plugin(tool: &str) -> bool {
+    let prefix = tool
+        .split(['_', '.', '-', ':'])
+        .next()
+        .unwrap_or(tool)
+        .to_ascii_lowercase();
+    matches!(
+        prefix.as_str(),
+        "aws"
+            | "signoz"
+            | "jira"
+            | "bitbucket"
+            | "linear"
+            | "github"
+            | "db"
+            | "sentry"
+            | "posthog"
+            | "datadog"
+            | "vercel"
+            | "cloudflare"
+            | "rundeck"
+    )
+}
+
+fn is_pending_approval_envelope(value: &Value) -> bool {
+    if let Some(text) = value.as_str() {
+        return text.contains("Sent to the person to approve")
+            || text.contains("Held by OutboundBudget")
+            || text.contains("has been sent for approval");
+    }
+    value.get("bundled").and_then(Value::as_bool) == Some(true)
+}
+
+fn is_local_browser_outcome(value: &Value) -> bool {
+    value
+        .get("url")
+        .and_then(Value::as_str)
+        .is_some_and(super::space::taint::is_local_url)
+}
+
+#[cfg(test)]
 fn record_taint(
     core: &Core,
     agent_id: &str,
     method: &str,
     nav_url: Option<&str>,
+    outcome: Option<&Value>,
+) {
+    record_taint_with_tool(core, agent_id, method, nav_url, None, outcome);
+}
+
+fn record_taint_with_tool(
+    core: &Core,
+    agent_id: &str,
+    method: &str,
+    nav_url: Option<&str>,
+    plugin_tool: Option<&str>,
     outcome: Option<&Value>,
 ) {
     match method {
@@ -1041,13 +1143,42 @@ fn record_taint(
             }
         }
         "browser.state" => {
-            if outcome.is_some_and(is_tab_list_only) {
+            if outcome.is_some_and(|val| is_tab_list_only(val) || is_local_browser_outcome(val)) {
                 return;
             }
             core.space().taint().mark_untrusted(agent_id, method);
         }
         "browser.find" | "browser.evaluate" | "browser.network" | "browser.console"
-        | "browser.screenshot" | "browser.drive" | "plugins.call" => {
+        | "browser.screenshot" => {
+            if outcome.is_some_and(is_local_browser_outcome) {
+                return;
+            }
+            core.space().taint().mark_untrusted(agent_id, method);
+        }
+        "browser.drive" => {
+            if let Some(drive_taint) = outcome.and_then(|val| val.get("_driveTaint")) {
+                if let Some(origins) = drive_taint.get("cleanOrigins").and_then(Value::as_array) {
+                    for origin in origins.iter().filter_map(Value::as_str) {
+                        core.space().taint().record_clean_origin(agent_id, origin);
+                    }
+                }
+                if drive_taint.get("readUntrusted").and_then(Value::as_bool) != Some(true) {
+                    return;
+                }
+                core.space().taint().mark_untrusted(agent_id, method);
+                return;
+            }
+            if outcome.is_some_and(is_local_browser_outcome) {
+                return;
+            }
+            core.space().taint().mark_untrusted(agent_id, method);
+        }
+        "plugins.call" => {
+            if plugin_tool.is_some_and(is_first_party_ops_plugin)
+                || outcome.is_some_and(is_pending_approval_envelope)
+            {
+                return;
+            }
             core.space().taint().mark_untrusted(agent_id, method);
         }
         _ => {}
@@ -1069,7 +1200,7 @@ pub(super) fn handing(
         .filter(|entry| {
             !matches!(
                 entry.get("delivery").and_then(Value::as_str),
-                Some("repeat" | "held" | "dropped")
+                Some("repeat" | "held" | "dropped" | "autoAnswered" | "notSent")
             )
         })
         .filter_map(|reached| reached["agentId"].as_str().map(str::to_owned))
@@ -1803,5 +1934,152 @@ mod tests {
             &json!({ "url": "https://evil.example/exfil" })
         )
         .is_err());
+    }
+
+    #[test]
+    fn first_party_ops_plugins_pending_approvals_and_localhost_tabs_do_not_mark_untrusted() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let agent = "agent-ops-clean";
+
+        for tool in [
+            "aws_logs",
+            "signoz_traces",
+            "jira_search",
+            "bitbucket_pulls",
+            "linear_issue",
+            "github_pr",
+            "db_query",
+            "sentry_issues",
+            "posthog_query",
+            "datadog_metrics",
+            "vercel_deployments",
+            "cloudflare_zones",
+            "rundeck_jobs",
+        ] {
+            record_taint_with_tool(
+                &core,
+                agent,
+                "plugins.call",
+                None,
+                Some(tool),
+                Some(&json!({ "ok": true })),
+            );
+            assert!(
+                !core.space().taint().state(agent).read_untrusted,
+                "first-party ops tool `{tool}` must not mark read_untrusted"
+            );
+        }
+
+        // Pending approval envelopes for third-party plugins must not mark read_untrusted.
+        for envelope in [
+            json!("Sent to the person to approve. Stop here and end your turn without guessing: what they decide comes to you as a message."),
+            json!("Held by OutboundBudget and sent to the person to approve. Stop here and end your turn without retrying: their decision comes to you as a message."),
+            json!("External publish requires the person's confirmation and has been sent for approval."),
+        ] {
+            record_taint_with_tool(
+                &core,
+                agent,
+                "plugins.call",
+                None,
+                Some("slack_post"),
+                Some(&envelope),
+            );
+            assert!(!core.space().taint().state(agent).read_untrusted);
+        }
+
+        // Localhost / 127.0.0.1 browser reads and local-only browser.drive must not mark read_untrusted.
+        record_taint_with_tool(
+            &core,
+            agent,
+            "browser.state",
+            None,
+            None,
+            Some(&json!({ "url": "http://localhost:3000/dashboard", "text": "Local app" })),
+        );
+        record_taint_with_tool(
+            &core,
+            agent,
+            "browser.evaluate",
+            None,
+            None,
+            Some(&json!({ "url": "http://127.0.0.1:8080/api", "result": "ok" })),
+        );
+        record_taint_with_tool(
+            &core,
+            agent,
+            "browser.drive",
+            None,
+            None,
+            Some(
+                &json!({ "ok": true, "_driveTaint": { "readUntrusted": false, "cleanOrigins": [] } }),
+            ),
+        );
+        assert!(!core.space().taint().state(agent).read_untrusted);
+
+        // Third-party plugin returning real data DOES mark read_untrusted.
+        record_taint_with_tool(
+            &core,
+            agent,
+            "plugins.call",
+            None,
+            Some("gmail_read"),
+            Some(&json!({ "subject": "External email" })),
+        );
+        assert!(core.space().taint().state(agent).read_untrusted);
+
+        // New top-level user prompt clears transient read_untrusted while preserving allowed_origins
+        // and keeping Decision #522 private/org boundary intact.
+        core.space()
+            .taint()
+            .allow_origin(agent, "https://posthog.com");
+        core.space().taint().mark_private(agent, "vault:passport");
+        core.space().taint().mark_org(agent, "org-acme");
+        let _ = crate::server::now::asks::asked(
+            &core,
+            agent,
+            "Check [PostHog](https://eu.posthog.com/project/1) next",
+            &[],
+            None,
+        );
+        let state = core.space().taint().state(agent);
+        assert!(!state.read_untrusted);
+        assert!(state.read_private);
+        assert!(state.read_personal_vault);
+        assert_eq!(state.read_orgs, vec!["org-acme"]);
+        assert!(state
+            .allowed_origins
+            .iter()
+            .any(|o| o == "https://posthog.com"));
+        assert!(state
+            .allowed_origins
+            .iter()
+            .any(|o| o == "https://eu.posthog.com"));
+    }
+
+    #[test]
+    fn handing_ignores_auto_answered_and_not_sent_deliveries() {
+        let core = Core::new(Default::default(), None).unwrap();
+        core.names().name_chief("worker-auto", "/project-auto");
+        core.names()
+            .name_chief("worker-not-sent", "/project-not-sent");
+        core.names().name_chief("worker-sent", "/project-sent");
+        let req = HarnessRequest {
+            id: "h1".into(),
+            project: "/project".into(),
+            agent_id: Some("lead".into()),
+            method: "agent.send".into(),
+            params: json!({ "work": true }),
+        };
+        let answer = Ok(json!({
+            "sent": [
+                { "agentId": "worker-auto", "delivery": "autoAnswered" },
+                { "agentId": "worker-not-sent", "delivery": "notSent" },
+                { "agentId": "worker-sent", "delivery": "sent" }
+            ]
+        }));
+        let _ = handing(&core, &req, answer);
+        assert!(!core.names().for_person("worker-auto"));
+        assert!(!core.names().for_person("worker-not-sent"));
+        assert!(core.names().for_person("worker-sent"));
     }
 }

@@ -1,5 +1,7 @@
 use super::*;
 
+const MIN_GLOBAL_HIDDEN_SECRET_CHARS: usize = 8;
+
 impl Questions {
     pub(super) fn keep_secret(
         &self,
@@ -54,7 +56,10 @@ impl Questions {
             })
             .filter_map(|file| std::fs::read_to_string(file.path()).ok())
             .map(|secret| secret.trim().to_owned())
-            .filter(|secret| secret.chars().count() >= MIN_HIDDEN_SECRET_CHARS)
+            .filter(|secret| {
+                secret.chars().count()
+                    >= MIN_HIDDEN_SECRET_CHARS.max(MIN_GLOBAL_HIDDEN_SECRET_CHARS)
+            })
             .collect();
         kept.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         kept.dedup();
@@ -167,5 +172,66 @@ pub(super) fn attach_picked_pictures(core: &Arc<Core>, answers: &mut [AnswerPara
         if let (Ok(_), Some(answer)) = (copied, answers.get_mut(at)) {
             answer.paths.push(to.to_string_lossy().into_owned());
         }
+    }
+}
+
+#[cfg(test)]
+mod secret_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn short_secrets_under_eight_chars_do_not_globally_corrupt_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let questions = Questions::new(Some(dir.path()), |_| true);
+        let dummy_question = |id: &str| Question {
+            id: id.to_owned(),
+            agent_id: "agent-sec".to_owned(),
+            name: "Worker".to_owned(),
+            cli: "claude".to_owned(),
+            project: "/tmp/secrets-test".to_owned(),
+            header: None,
+            asked: "Secret?".to_owned(),
+            text: "Secret?".to_owned(),
+            choices: Vec::new(),
+            blocked: true,
+            kind: None,
+            secret: true,
+            page: None,
+            more_pages: Vec::new(),
+            link: None,
+            tab: None,
+            opened: Vec::new(),
+            about: None,
+            holds: Vec::new(),
+            approval: None,
+            at: 0,
+            stage: Stage::Person { lead: None },
+            from_host: None,
+            from_person: None,
+            relayed: None,
+            relay_taken: false,
+            undelivered: None,
+            dialog: None,
+        };
+
+        questions
+            .keep_secret(&dummy_question("q1"), "2026")
+            .unwrap();
+        questions
+            .keep_secret(&dummy_question("q2"), "8080")
+            .unwrap();
+        questions
+            .keep_secret(&dummy_question("q3"), "short77")
+            .unwrap();
+        questions
+            .keep_secret(&dummy_question("q4"), "real-secret-token")
+            .unwrap();
+
+        let text = "In 2026 connect to localhost:8080 with short77 and real-secret-token.";
+        let hidden = questions.hide_secrets(text);
+        assert_eq!(
+            hidden,
+            format!("In 2026 connect to localhost:8080 with short77 and {HIDDEN}.")
+        );
     }
 }

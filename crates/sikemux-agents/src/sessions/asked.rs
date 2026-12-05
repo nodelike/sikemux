@@ -232,27 +232,180 @@ fn has_street_address(text: &str) -> bool {
 
 /// Whether `text` hands over a secret in a way that leaves no word of it safe to keep.
 fn gives_secret(text: &str) -> bool {
-    if text.contains("-----BEGIN") || text.contains("://") && text.contains('@') {
+    if text.contains("-----BEGIN") || has_url_credentials(text) {
         return true;
     }
     if text.lines().any(sets_variable) {
         return true;
     }
-    let lower = text.to_lowercase();
-    let gives_value = |name: &str| {
-        lower.match_indices(name).any(|(at, _)| {
-            let after = lower
-                .get(at + name.len()..)
-                .unwrap_or_default()
-                .trim_start_matches([' ', '"', '\'']);
-            after.starts_with(['=', ':'])
-        })
+    SECRET_NAMES
+        .iter()
+        .any(|name| gives_secret_value(text, name))
+}
+
+fn has_url_credentials(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for (idx, _) in text.match_indices("://") {
+        let mut scheme_start = idx;
+        while let Some(&prev) = scheme_start.checked_sub(1).and_then(|p| bytes.get(p)) {
+            if prev.is_ascii_alphanumeric() || matches!(prev, b'+' | b'-' | b'.') {
+                scheme_start -= 1;
+            } else {
+                break;
+            }
+        }
+        if scheme_start == idx || !bytes.get(scheme_start).is_some_and(u8::is_ascii_alphabetic) {
+            continue;
+        }
+        let Some(after) = text.get(idx + 3..) else {
+            continue;
+        };
+        let auth_end = after
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '/' | '?' | '#' | '"' | '\'' | '`' | ')' | '>' | ']' | '}' | ',' | ';'
+                    )
+            })
+            .unwrap_or(after.len());
+        let Some(authority) = after.get(..auth_end) else {
+            continue;
+        };
+        if let Some((userinfo, host)) = authority.rsplit_once('@') {
+            if !userinfo.is_empty() && !host.is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn gives_secret_value(text: &str, name: &str) -> bool {
+    let bytes = text.as_bytes();
+    let name_bytes = name.as_bytes();
+    if bytes.len() < name_bytes.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i + name_bytes.len() <= bytes.len() {
+        if bytes
+            .get(i..i + name_bytes.len())
+            .is_some_and(|slice| slice.eq_ignore_ascii_case(name_bytes))
+        {
+            let left_ok = i
+                .checked_sub(1)
+                .and_then(|prev| bytes.get(prev))
+                .is_none_or(|b| !b.is_ascii_alphanumeric());
+            if left_ok {
+                if let Some(after_name) = text.get(i + name_bytes.len()..) {
+                    let after_sep = after_name.trim_start_matches([' ', '"', '\'']);
+                    if let Some(rest) = after_sep
+                        .strip_prefix('=')
+                        .or_else(|| after_sep.strip_prefix(':'))
+                    {
+                        if is_secret_shaped_after(rest) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_secret_shaped_after(rest: &str) -> bool {
+    let line = rest.split(['\n', '\r']).next().unwrap_or_default();
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let val = if let Some(quoted) = trimmed.strip_prefix('"') {
+        quoted.split('"').next().unwrap_or_default()
+    } else if let Some(quoted) = trimmed.strip_prefix('\'') {
+        quoted.split('\'').next().unwrap_or_default()
+    } else {
+        trimmed
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches([',', ';', '}', ']', ')', '.'])
     };
-    SECRET_NAMES.iter().any(|name| gives_value(name))
+    is_secret_shaped_value(val)
+}
+
+fn is_secret_shaped_value(val: &str) -> bool {
+    if val.len() < 6 {
+        return false;
+    }
+    if val.starts_with("vault:vlt_") || is_vault_ref(val) || val.starts_with('$') {
+        return false;
+    }
+    if val.starts_with('<') && val.ends_with('>') {
+        return false;
+    }
+    if val
+        .chars()
+        .all(|c| matches!(c, '*' | '•' | '.' | 'x' | 'X' | '-' | '_'))
+    {
+        return false;
+    }
+    if known_key(val) {
+        return true;
+    }
+    let lower = val.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "expired"
+            | "invalid"
+            | "missing"
+            | "required"
+            | "redacted"
+            | "hidden"
+            | "revoked"
+            | "rotated"
+            | "refreshed"
+            | "pending"
+            | "active"
+            | "disabled"
+            | "enabled"
+            | "unknown"
+            | "configured"
+            | "present"
+            | "absent"
+            | "changed"
+            | "updated"
+            | "deleted"
+            | "cleared"
+            | "verified"
+            | "failed"
+    ) {
+        return false;
+    }
+    let has_lower = val.bytes().any(|b| b.is_ascii_lowercase());
+    let has_upper = val.bytes().any(|b| b.is_ascii_uppercase());
+    let has_interior_upper = val.bytes().skip(1).any(|b| b.is_ascii_uppercase());
+    let has_digit = val.bytes().any(|b| b.is_ascii_digit());
+    let has_strong_symbol = val
+        .bytes()
+        .any(|b| !b.is_ascii_alphanumeric() && b != b'-' && !b.is_ascii_whitespace());
+
+    if (has_lower || has_upper) && has_digit && val.len() >= 7 {
+        return true;
+    }
+    if has_lower && has_interior_upper && val.len() >= 8 {
+        return true;
+    }
+    if (has_lower || has_upper) && has_strong_symbol && val.len() >= 8 {
+        return true;
+    }
+    false
 }
 
 fn is_token_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || "_-+/=".contains(c)
+    c.is_ascii_alphanumeric() || "_-+=".contains(c)
 }
 
 fn tokens(text: &str) -> impl Iterator<Item = &str> {
@@ -263,8 +416,37 @@ fn known_key(token: &str) -> bool {
     token.len() >= 16 && SECRET_STARTS.iter().any(|start| token.starts_with(start))
 }
 
+fn is_uuid(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(i, &b)| match i {
+        8 | 13 | 18 | 23 => b == b'-',
+        _ => b.is_ascii_hexdigit(),
+    })
+}
+
+fn is_git_sha_or_sha256(token: &str) -> bool {
+    matches!(token.len(), 40 | 64) && token.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_vault_ref(token: &str) -> bool {
+    let Some(rest) = token.strip_prefix("vlt_") else {
+        return false;
+    };
+    let rest = rest.strip_prefix("once_").unwrap_or(rest);
+    !rest.is_empty()
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
 fn long_key(token: &str) -> bool {
     token.len() >= MIN_KEY_CHARS
+        && !is_uuid(token)
+        && !is_git_sha_or_sha256(token)
+        && !is_vault_ref(token)
         && token.chars().any(|c| c.is_ascii_digit())
         && token.chars().any(|c| c.is_ascii_alphabetic())
 }
@@ -391,4 +573,62 @@ pub fn asked(providers: &[RecentProvider], scope: &Scope, budget: Duration) -> V
         }
     }
     sessions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_credentials_only_flag_at_inside_authority() {
+        assert!(!may_hold_secret(
+            "@Chief please review https://github.com/nodelike/sikemux/pull/42"
+        ));
+        assert!(!may_hold_secret(
+            "See https://medium.com/@author/post-about-rust for details"
+        ));
+        assert!(may_hold_secret(
+            "Connect using https://admin:s3cr3t@db.example.com/app"
+        ));
+        assert!(may_hold_secret(
+            "Clone from https://ghp_token123@github.com/org/repo.git"
+        ));
+        assert!(may_hold_secret("postgres://user:pass@10.0.0.5:5432/prod"));
+    }
+
+    #[test]
+    fn file_paths_and_identifiers_are_not_flagged_as_long_keys() {
+        assert!(!may_hold_secret(
+            "Read docs/adr/0010-core-owns-data.md and crates/sikemux-core/src/server/space/taint.rs"
+        ));
+        assert!(!may_hold_secret(
+            "Task 550e8400-e29b-41d4-a716-446655440000 landed in commit 4819b46d8a2c3e4f5a6b7c8d9e0f1a2b3c4d5e6f"
+        ));
+        assert!(!may_hold_secret(
+            "Use vault:vlt_2bd27f91f828418d9952feb6d186662c.work_email for the form"
+        ));
+        assert!(!may_hold_secret(
+            "Blob sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        ));
+        assert!(may_hold_secret(
+            "Unknown 32-char hex token 9f4c12ab83de7650123456789abcdef0"
+        ));
+        assert!(may_hold_secret("Leaked key sk-live-1234567890abcdef123456"));
+    }
+
+    #[test]
+    fn gives_secret_requires_word_boundaries_and_secret_shaped_values() {
+        assert!(!may_hold_secret(r#"{"fencingToken": 42}"#));
+        assert!(!may_hold_secret("OAuth token: expired"));
+        assert!(!may_hold_secret("API key: required before deploying"));
+        assert!(!may_hold_secret(
+            "password: vault:vlt_2bd27f91f828418d9952feb6d186662c"
+        ));
+        assert!(!may_hold_secret(r#"{"token": null, "secret": false}"#));
+
+        assert!(may_hold_secret("password=hunter2"));
+        assert!(may_hold_secret(r#"{"api_key": "prod_live_k8x9m2p4"}"#));
+        assert!(may_hold_secret("token: aBcDeFgHiJkLm"));
+        assert!(may_hold_secret("secret: s3cr3t!val"));
+    }
 }

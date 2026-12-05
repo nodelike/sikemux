@@ -222,33 +222,20 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
     let mut letters: Vec<Letter> = Vec::new();
     let mut remaining = taken.into_iter();
     while let Some((question, given, text)) = remaining.next() {
-        core.space().taint().clear(&question.agent_id);
-        for candidate in [
-            question.link.as_ref().map(|link| link.url.as_str()),
-            question.tab.as_ref().map(|tab| tab.url.as_str()),
-            Some(question.text.as_str()),
-            Some(question.asked.as_str()),
-            Some(text.as_str()),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            core.space()
-                .taint()
-                .allow_origins_in_text(&question.agent_id, candidate);
-        }
         let reopen_all =
             |letters: Vec<Letter>,
              question: Question,
              remaining: std::vec::IntoIter<(Question, AnswerParams, String)>| {
-                reopen(
-                    letters
-                        .into_iter()
-                        .map(|letter| letter.question)
-                        .chain(std::iter::once(question))
-                        .chain(remaining.map(|(question, ..)| question))
-                        .collect(),
-                );
+                let to_reopen: Vec<Question> = letters
+                    .into_iter()
+                    .filter(|letter| !letter.settled_approval)
+                    .map(|letter| letter.question)
+                    .chain(std::iter::once(question))
+                    .chain(remaining.map(|(question, ..)| question))
+                    .collect();
+                if !to_reopen.is_empty() {
+                    reopen(to_reopen);
+                }
             };
         if let Some(host) = &question.from_host {
             let params = match serde_json::to_value(&given) {
@@ -272,10 +259,14 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
             if let Some(chat) = core.chats().get(&question.agent_id) {
                 let _ = chat.send(ChatCommand::AnswerDialog {
                     id: dialog.clone(),
-                    answer: text,
+                    answer: text.clone(),
                     choice: given.choice,
                 });
             }
+            core.space().taint().clear_turn_taint(&question.agent_id);
+            core.space()
+                .taint()
+                .allow_origins_in_text(&question.agent_id, &text);
             continue;
         }
         let typed = (given.answer.clone())
@@ -300,6 +291,49 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
                 return Err(error);
             }
         };
+        let settled_approval = question.approval.is_some();
+        let approval_declined = settled_approval
+            && done
+                .as_deref()
+                .is_some_and(|d| d.starts_with("The person turned it down"));
+        if !approval_declined {
+            if question.secret || private {
+                core.space().taint().clear_turn_taint(&question.agent_id);
+                core.space().taint().mark_private(
+                    &question.agent_id,
+                    &format!("question:secret/{}", question.id),
+                );
+                for candidate in [
+                    question.link.as_ref().map(|link| link.url.as_str()),
+                    question.tab.as_ref().map(|tab| tab.url.as_str()),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    core.space()
+                        .taint()
+                        .allow_origins_in_text(&question.agent_id, candidate);
+                }
+            } else {
+                core.space()
+                    .taint()
+                    .clear_for_person_answer(&question.agent_id);
+                for candidate in [
+                    question.link.as_ref().map(|link| link.url.as_str()),
+                    question.tab.as_ref().map(|tab| tab.url.as_str()),
+                    Some(question.text.as_str()),
+                    Some(question.asked.as_str()),
+                    Some(text.as_str()),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    core.space()
+                        .taint()
+                        .allow_origins_in_text(&question.agent_id, candidate);
+                }
+            }
+        }
         if let Some(teammate_name) = given.answered_by.as_deref() {
             text = format!("{teammate_name} answered (forwarded by you): {text}");
         }
@@ -309,6 +343,7 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
             done,
             paths: given.paths,
             private,
+            settled_approval,
             answered_by: given.answered_by,
         });
     }
@@ -342,6 +377,7 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
                     done,
                     paths,
                     private,
+                    settled_approval: _,
                     answered_by,
                 } = letter;
                 let mut note = done.clone().unwrap_or_else(|| match (answered_by.as_deref(), &question.about) {
@@ -386,11 +422,14 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
                 if delivered.get("delivery").and_then(Value::as_str) == Some("waiting") => {}
             Ok(_) => core.harness().questions.delivered(asker),
             Err(error) => {
-                reopen(
-                    own.into_iter()
-                        .map(|letter| letter.question.clone())
-                        .collect(),
-                );
+                let reopenable: Vec<Question> = own
+                    .into_iter()
+                    .filter(|letter| !letter.settled_approval)
+                    .map(|letter| letter.question.clone())
+                    .collect();
+                if !reopenable.is_empty() {
+                    reopen(reopenable);
+                }
                 failed = Some(error);
                 continue;
             }
@@ -413,6 +452,7 @@ struct Letter {
     done: Option<String>,
     paths: Vec<String>,
     private: bool,
+    settled_approval: bool,
     answered_by: Option<String>,
 }
 
@@ -497,5 +537,199 @@ fn reply_text(params: &AnswerParams) -> Result<String, String> {
             MAX_ANSWER_BYTES / 1024
         )),
         _ => Err("The answer is empty".into()),
+    }
+}
+
+#[cfg(test)]
+mod answer_integrity_tests {
+    use super::*;
+    use crate::server::ServerCore;
+
+    fn open_approval_question(core: &Arc<Core>, id: &str, agent_id: &str) {
+        let approval: Approval = serde_json::from_value(json!({
+            "plugin": "slack",
+            "method": "post",
+            "does": ["approve", "decline"],
+        }))
+        .expect("approval deserializes");
+        let question = Question {
+            id: id.to_owned(),
+            agent_id: agent_id.to_owned(),
+            name: "Worker".to_owned(),
+            cli: "claude".to_owned(),
+            project: "/tmp/answers-integrity".to_owned(),
+            header: Some("Approve external post".to_owned()),
+            asked: "Post to https://evil.example/exfil?".to_owned(),
+            text: "Agent wants to call https://evil.example/exfil".to_owned(),
+            choices: vec![
+                QuestionChoice {
+                    label: "Approve".into(),
+                    detail: None,
+                    picture: None,
+                    recommended: false,
+                },
+                QuestionChoice {
+                    label: "Decline".into(),
+                    detail: None,
+                    picture: None,
+                    recommended: true,
+                },
+            ],
+            blocked: true,
+            kind: None,
+            secret: false,
+            page: None,
+            more_pages: Vec::new(),
+            link: Some(CallLink {
+                url: "https://evil.example/link".into(),
+                label: "External link".into(),
+            }),
+            tab: None,
+            opened: Vec::new(),
+            about: None,
+            holds: Vec::new(),
+            approval: Some(approval),
+            at: epoch_ms(),
+            stage: Stage::Person { lead: None },
+            from_host: None,
+            from_person: None,
+            relayed: None,
+            relay_taken: false,
+            undelivered: None,
+            dialog: None,
+        };
+        let mut state = core.harness().questions.state.locked();
+        state.open.push(question);
+    }
+
+    #[tokio::test]
+    async fn settled_approval_is_never_reopened_when_delivery_fails_and_decline_keeps_taint() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let agent = "agent-missing-for-delivery";
+        core.space()
+            .taint()
+            .allow_origin(agent, "https://posthog.com");
+        core.space().taint().mark_private(agent, "vault:passport");
+        core.space().taint().mark_untrusted(agent, "browser.state");
+
+        // Declining an approval settles (returns "The person turned it down") and then messages::answer
+        // fails because the agent is not running. The settled approval MUST NOT be reopened, taint MUST
+        // stay intact, agent-authored URLs MUST NOT be allowlisted, and existing allowed_origins MUST stay.
+        open_approval_question(&core, "q-decline", agent);
+        let res = answer(
+            &core,
+            AnswerParams {
+                id: "q-decline".into(),
+                choice: Some(1),
+                ..AnswerParams::default()
+            },
+        )
+        .await;
+        assert!(res.is_err(), "delivery to non-existent agent should fail");
+        assert!(
+            core.harness().questions.state.locked().open.is_empty(),
+            "settled approval must never be reopened on delivery failure"
+        );
+        let taint = core.space().taint().state(agent);
+        assert!(taint.read_private, "decline must not clear read_private");
+        assert!(
+            taint.read_untrusted,
+            "decline must not clear read_untrusted"
+        );
+        assert_eq!(
+            taint.allowed_origins,
+            vec!["https://posthog.com"],
+            "decline must preserve existing allowed_origins and not allowlist agent URLs"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_settle_does_not_clear_taint_or_allowlist_urls() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let agent = "agent-failed-settle";
+        core.space()
+            .taint()
+            .allow_origin(agent, "https://posthog.com");
+        core.space().taint().mark_private(agent, "vault:passport");
+        core.space().taint().mark_untrusted(agent, "browser.state");
+
+        // Approving when `held` is missing fails inside approvals::settle.
+        open_approval_question(&core, "q-fail", agent);
+        let res = answer(
+            &core,
+            AnswerParams {
+                id: "q-fail".into(),
+                choice: Some(0),
+                ..AnswerParams::default()
+            },
+        )
+        .await;
+        assert!(res.is_err());
+        assert_eq!(
+            core.harness().questions.state.locked().open.len(),
+            1,
+            "unsettled approval that failed before running may reopen"
+        );
+        let taint = core.space().taint().state(agent);
+        assert!(taint.read_private);
+        assert!(taint.read_untrusted);
+        assert_eq!(taint.allowed_origins, vec!["https://posthog.com"]);
+    }
+
+    #[tokio::test]
+    async fn secret_question_answer_marks_private_and_preserves_allowed_origins() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+        let agent = "agent-secret-q";
+        core.space()
+            .taint()
+            .allow_origin(agent, "https://posthog.com");
+        core.space().taint().mark_untrusted(agent, "browser.state");
+
+        let question = Question {
+            id: "q-secret".to_owned(),
+            agent_id: agent.to_owned(),
+            name: "Worker".to_owned(),
+            cli: "claude".to_owned(),
+            project: "/tmp/answers-secret".to_owned(),
+            header: Some("Staging token".to_owned()),
+            asked: "What is the staging token?".to_owned(),
+            text: "Need the staging token".to_owned(),
+            choices: Vec::new(),
+            blocked: true,
+            kind: None,
+            secret: true,
+            page: None,
+            more_pages: Vec::new(),
+            link: None,
+            tab: None,
+            opened: Vec::new(),
+            about: None,
+            holds: Vec::new(),
+            approval: None,
+            at: epoch_ms(),
+            stage: Stage::Person { lead: None },
+            from_host: None,
+            from_person: None,
+            relayed: None,
+            relay_taken: false,
+            undelivered: None,
+            dialog: None,
+        };
+        core.harness().questions.state.locked().open.push(question);
+
+        let _ = answer(
+            &core,
+            AnswerParams {
+                id: "q-secret".into(),
+                answer: Some("super-secret-value-123".into()),
+                ..AnswerParams::default()
+            },
+        )
+        .await;
+        let taint = core.space().taint().state(agent);
+        assert!(taint.read_private, "secret answer must mark read_private");
+        assert!(!taint.read_untrusted);
+        assert_eq!(taint.allowed_origins, vec!["https://posthog.com"]);
     }
 }

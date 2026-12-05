@@ -62,7 +62,7 @@ impl Scope {
     }
 
     pub(crate) fn is_shared(&self) -> bool {
-        !matches!(self, Self::Personal)
+        matches!(self, Self::Org { .. })
     }
 
     pub(crate) fn uses_personal_sync(&self) -> bool {
@@ -144,6 +144,19 @@ fn caller_space_and_org(core: &Core, request: &HarnessRequest) -> (Option<String
         .and_then(|s| s.org_id.clone())
         .or_else(|| shares::effective_shared_org(core, &project).map(|shared| shared.org));
     (space_id, org_id)
+}
+
+fn is_org_shared(core: &Core, request: &HarnessRequest, scope: &Scope) -> bool {
+    match scope {
+        Scope::Personal => false,
+        Scope::Org { .. } => true,
+        Scope::Space { space_id } => core
+            .workspaces()
+            .space_info(space_id)
+            .and_then(|space| space.org_id)
+            .is_some(),
+        Scope::Project { .. } => caller_space_and_org(core, request).1.is_some(),
+    }
 }
 
 fn check_boundary_for_scope(
@@ -502,7 +515,8 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             }
 
             let host = data::host_key(core).map_err(|error| error.to_string())?;
-            let scope_shared = scope.is_shared();
+            let check_payload = !matches!(scope, Scope::Personal);
+            let target_org_shared = scope.is_shared() || is_org_shared(core, request, &scope);
             let scope_label = scope.label();
             let caller_clone = caller_id.clone();
             let worker = core.clone();
@@ -511,14 +525,15 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             let collection_for_write = collection.clone();
             let id_for_write = id.clone();
             let result = blocking(move || {
-                if scope_shared {
+                if check_payload {
                     let serialized = serde_json::to_string(&fields).unwrap_or_default();
                     let redacted = worker.harness().questions.hide_secrets(&serialized);
+                    let taint_agent = caller_clone.as_deref().filter(|_| target_org_shared);
                     worker
                         .space()
                         .taint()
                         .check_shared_promotion(
-                            caller_clone.as_deref(),
+                            taint_agent,
                             &serialized,
                             &redacted,
                             scope_label,
@@ -607,7 +622,8 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             let base_dir = Path::new(&request.project).to_path_buf();
             let worker = core.clone();
             let caller_clone = caller_id.clone();
-            let scope_shared = scope.is_shared();
+            let check_payload = !matches!(scope, Scope::Personal);
+            let target_org_shared = scope.is_shared() || is_org_shared(core, request, &scope);
             let scope_label = scope.label();
             let meta = blocking(move || {
                 let (bytes, final_name) = match (path_param, content_param) {
@@ -638,14 +654,15 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                         ))
                     }
                 };
-                if scope_shared {
+                if check_payload {
                     if let Ok(text) = std::str::from_utf8(&bytes) {
                         let redacted = worker.harness().questions.hide_secrets(text);
+                        let taint_agent = caller_clone.as_deref().filter(|_| target_org_shared);
                         worker
                             .space()
                             .taint()
                             .check_shared_promotion(
-                                caller_clone.as_deref(),
+                                taint_agent,
                                 text,
                                 &redacted,
                                 scope_label,
@@ -758,4 +775,102 @@ fn known_local_page(core: &Core, id: &str) -> bool {
         .data_dir
         .as_deref()
         .is_some_and(|dir| crate::pages::page_file(&dir.join(crate::pages::FOLDER), id).is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::ServerCore;
+
+    #[test]
+    fn scope_is_shared_is_only_true_for_org_targets() {
+        assert!(!Scope::Personal.is_shared());
+        assert!(!Scope::Space {
+            space_id: "personal".into()
+        }
+        .is_shared());
+        assert!(!Scope::Project {
+            repo_key: "repo".into()
+        }
+        .is_shared());
+        assert!(Scope::Org {
+            org_id: "org-acme".into(),
+            repo_key: None
+        }
+        .is_shared());
+    }
+
+    #[tokio::test]
+    async fn personal_read_does_not_block_local_non_org_project_space_write_but_blocks_org() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("local-repo");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.to_string_lossy().into_owned();
+        let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+        let agent = "agent-local-writer";
+        core.space()
+            .taint()
+            .mark_private(agent, "space:personal/notes/1");
+
+        // Writing a non-secret blob to a local non-org project succeeds even after reading personal notes.
+        let local_write = tool(
+            &core,
+            &HarnessRequest {
+                id: "w-local".into(),
+                project: proj_str.clone(),
+                agent_id: Some(agent.into()),
+                method: "space.call".into(),
+                params: json!({
+                    "action": "blob_put",
+                    "scope": "project",
+                    "name": "note.txt",
+                    "content": "Local architecture note"
+                }),
+            },
+        )
+        .await;
+        assert!(
+            local_write.is_ok(),
+            "local project blob_put failed: {local_write:?}"
+        );
+
+        // Writing a raw secret payload to a local project is still blocked.
+        let secret_write = tool(
+            &core,
+            &HarnessRequest {
+                id: "w-secret".into(),
+                project: proj_str.clone(),
+                agent_id: Some(agent.into()),
+                method: "space.call".into(),
+                params: json!({
+                    "action": "blob_put",
+                    "scope": "project",
+                    "name": "leak.txt",
+                    "content": "api_key=sk-live-1234567890abcdef123456"
+                }),
+            },
+        )
+        .await;
+        assert!(secret_write.is_err());
+
+        // Writing to an org-shared target while tainted with personal data remains blocked.
+        let org_write = tool(
+            &core,
+            &HarnessRequest {
+                id: "w-org".into(),
+                project: proj_str,
+                agent_id: Some(agent.into()),
+                method: "space.call".into(),
+                params: json!({
+                    "action": "blob_put",
+                    "scope": "org",
+                    "orgId": "org-acme",
+                    "name": "leak.txt",
+                    "content": "Should not leak to org"
+                }),
+            },
+        )
+        .await;
+        assert!(org_write.is_err());
+    }
 }

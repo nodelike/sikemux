@@ -1117,6 +1117,40 @@ fn holding<'a>(state: &'a mut State, key: &str, store: Store) -> Result<&'a mut 
 }
 
 /// What the store under `key` keeps, or the person's own store once no other can be kept.
+fn check_add_org_boundaries(
+    taint: &crate::server::space::taint::TaintRegistry,
+    agent_id: &str,
+    caller_space: Option<&str>,
+    space_org: Option<&str>,
+    project_orgs: &[String],
+    store: Store,
+) -> Result<(), String> {
+    let check_for = |caller_org: Option<&str>| -> Result<(), String> {
+        let target = match store {
+            Store::Personal => crate::server::space::taint::WriteTarget::Personal,
+            Store::Space => crate::server::space::taint::WriteTarget::Space {
+                space_id: caller_space.unwrap_or(""),
+                org_id: space_org,
+            },
+            Store::Project => {
+                crate::server::space::taint::WriteTarget::Project { org_id: caller_org }
+            }
+            Store::Org => crate::server::space::taint::WriteTarget::Org {
+                org_id: caller_org.unwrap_or(""),
+            },
+        };
+        taint.check_space_boundary_write(Some(agent_id), caller_space, caller_org, target)
+    };
+    if project_orgs.is_empty() {
+        check_for(None)
+    } else {
+        for org in project_orgs {
+            check_for(Some(org.as_str()))?;
+        }
+        Ok(())
+    }
+}
+
 fn holding_or_personal<'a>(state: &'a mut State, key: &str, store: Store) -> &'a mut Held {
     let (key, store) = match key != PERSONAL && holding(state, key, store).is_ok() {
         true => (key, store),
@@ -1149,32 +1183,25 @@ fn add(core: &Core, project: &str, new: NewMemory, learned: Learned) -> Result<u
     };
     if let Some(agent_id) = learned.agent.as_deref() {
         let caller_space = state.space_id_of(project).map(str::to_owned);
-        let caller_org = caller_space
+        let space_org = caller_space
             .as_deref()
-            .and_then(|sid| state.space_orgs.get(sid).cloned().flatten())
-            .or_else(|| state.org_shared(project).first().map(|s| s.org.clone()));
-        let target = match store {
-            Store::Personal => crate::server::space::taint::WriteTarget::Personal,
-            Store::Space => {
-                let sid = caller_space.as_deref().unwrap_or("");
-                let org = state.space_orgs.get(sid).and_then(|o| o.as_deref());
-                crate::server::space::taint::WriteTarget::Space {
-                    space_id: sid,
-                    org_id: org,
-                }
+            .and_then(|sid| state.space_orgs.get(sid).cloned().flatten());
+        let mut project_orgs: Vec<String> = Vec::new();
+        if let Some(org) = space_org.as_deref().filter(|o| !o.is_empty()) {
+            project_orgs.push(org.to_owned());
+        }
+        for shared in state.org_shared(project) {
+            if !shared.org.is_empty() && !project_orgs.contains(&shared.org) {
+                project_orgs.push(shared.org.clone());
             }
-            Store::Project => crate::server::space::taint::WriteTarget::Project {
-                org_id: caller_org.as_deref(),
-            },
-            Store::Org => crate::server::space::taint::WriteTarget::Org {
-                org_id: caller_org.as_deref().unwrap_or(""),
-            },
-        };
-        core.space().taint().check_space_boundary_write(
-            Some(agent_id),
+        }
+        check_add_org_boundaries(
+            core.space().taint(),
+            agent_id,
             caller_space.as_deref(),
-            caller_org.as_deref(),
-            target,
+            space_org.as_deref(),
+            &project_orgs,
+            store,
         )?;
     }
     let key = state.key_for(project, store);
@@ -2818,9 +2845,23 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
             }
         };
         type RankedEntry = (usize, bool, u64, Value, ListTaint);
+        let roots = core.preferences().get().project_roots;
+        let workspace_in_org = core
+            .workspaces()
+            .space_of_path(Path::new(&project), &roots)
+            .is_some_and(|space| space.org_id.is_some())
+            || crate::server::shares::effective_shared_org(core, &project).is_some();
         let state = core.memory().state.locked();
+        let in_org_context = workspace_in_org
+            || state
+                .space_id_of(&project)
+                .and_then(|sid| state.space_orgs.get(sid))
+                .is_some_and(Option::is_some)
+            || !state.org_shared(&project).is_empty();
+        let hide_personal_sensitive = scope != "personal" && in_org_context;
         let (mut rules, mut knowledge): (Vec<RankedEntry>, Vec<RankedEntry>) =
             (Vec::new(), Vec::new());
+        let mut set_aside_raw: Vec<(now_check::SetAside, ListTaint)> = Vec::new();
         for held in state.applying(&project) {
             if !matches_scope(held.store) {
                 continue;
@@ -2863,6 +2904,9 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
             };
             if want_rules {
                 for rule in &held.rules {
+                    if held.store == Store::Personal && hide_personal_sensitive && rule.sensitive {
+                        continue;
+                    }
                     if !include_superseded && rule.superseded_by.is_some() {
                         continue;
                     }
@@ -2905,9 +2949,24 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
                         entry_taint(rule.sensitive),
                     ));
                 }
+                for apart in &held.set_aside {
+                    if held.store == Store::Personal
+                        && hide_personal_sensitive
+                        && apart.rule.sensitive
+                    {
+                        continue;
+                    }
+                    if !matches_query(query_ref, &[&apart.rule.text]) {
+                        continue;
+                    }
+                    set_aside_raw.push((apart.clone(), entry_taint(apart.rule.sensitive)));
+                }
             }
             if want_knowledge {
                 for known in &held.knowledge {
+                    if held.store == Store::Personal && hide_personal_sensitive && known.sensitive {
+                        continue;
+                    }
                     if !include_superseded && known.superseded_by.is_some() {
                         continue;
                     }
@@ -3002,15 +3061,14 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
                 returned_rules.push(v);
             }
             listed.insert("rules".into(), Value::Array(returned_rules));
-            let mut returned_sensitive_set_aside = false;
-            let set_aside: Vec<Value> = (now_check::set_aside(core, &project).into_iter())
-                .filter(|apart| matches_query(query_ref, &[&apart.rule.text]))
-                .map(|apart| {
+            let set_aside: Vec<Value> = set_aside_raw
+                .into_iter()
+                .map(|(apart, taint)| {
+                    apply_taint(taint);
                     let mut entry = serde_json::Map::new();
                     entry.insert("id".into(), json!(apart.rule.id));
                     entry.insert("text".into(), json!(apart.rule.text));
                     if apart.rule.sensitive {
-                        returned_sensitive_set_aside = true;
                         entry.insert("sensitive".into(), json!(true));
                     }
                     entry.insert(
@@ -3022,11 +3080,6 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     Value::Object(entry)
                 })
                 .collect();
-            if returned_sensitive_set_aside {
-                core.space()
-                    .taint()
-                    .mark_private(&agent, "memory:personal/sensitive");
-            }
             if !set_aside.is_empty() {
                 listed.insert("setAside".into(), Value::Array(set_aside));
                 listed.insert("setAsideNote".into(), json!(BRING_BACK));
@@ -3405,6 +3458,155 @@ mod tests {
                 "Rule #1 [pinned]: Use Gemini 4 Neon for consults.",
                 "Rule #3: Personal cross-project rule."
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn org_project_memory_list_excludes_sensitive_personal_by_default_and_filters_set_aside()
+    {
+        use crate::server::ServerCore;
+
+        let core = Core::new(Default::default(), None).unwrap();
+        let project = "/tmp/org-memory-list-regression".to_owned();
+        let agent = "agent-org-worker";
+        let mk_learned = || Learned {
+            agent: None,
+            name: None,
+            feed: None,
+            turn: None,
+            at: 1,
+            with: None,
+            person: None,
+        };
+        let mk_rule = |id: u64, text: &str, sensitive: bool| MemoryRule {
+            id,
+            text: text.to_owned(),
+            learned: mk_learned(),
+            was: None,
+            moved: None,
+            pinned: false,
+            sensitive,
+            supersedes: None,
+            superseded_by: None,
+            sync_id: None,
+            updated_at: None,
+            anchored_paths: Vec::new(),
+            anchored_sha: None,
+            stale: None,
+        };
+
+        {
+            let mut state = core.memory().state.locked();
+            state.keys.insert(project.clone(), project.clone());
+            state
+                .spaces
+                .insert(project.clone(), "work-space".to_owned());
+            state
+                .space_orgs
+                .insert("work-space".to_owned(), Some("org-acme".to_owned()));
+            let personal = holding(&mut state, PERSONAL, Store::Personal).unwrap();
+            personal
+                .rules
+                .push(mk_rule(10, "Personal sensitive passport note", true));
+            personal.rules.push(mk_rule(
+                11,
+                "Personal non-sensitive style preference",
+                false,
+            ));
+            personal.set_aside.push(now_check::SetAside {
+                rule: mk_rule(12, "Set aside sensitive personal rule", true),
+                commit: None,
+                at: 1,
+                by: "agent-other".to_owned(),
+            });
+        }
+
+        // Default scope="all" in an org-bound space must omit sensitive personal entries and not taint read_private.
+        let default_list = tool_list(
+            &core,
+            &HarnessRequest {
+                id: "list-default".into(),
+                method: "memory.list".into(),
+                params: json!({}),
+                project: project.clone(),
+                agent_id: Some(agent.into()),
+            },
+        )
+        .await
+        .expect("default list succeeds");
+        let rules = default_list["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules.first().unwrap()["id"], 11);
+        assert!(default_list.get("setAside").is_none());
+        assert!(!core.space().taint().state(agent).read_private);
+
+        // scope="project" must never include personal set_aside or mark memory:personal/sensitive.
+        let project_list = tool_list(
+            &core,
+            &HarnessRequest {
+                id: "list-project".into(),
+                method: "memory.list".into(),
+                params: json!({ "scope": "project" }),
+                project: project.clone(),
+                agent_id: Some(agent.into()),
+            },
+        )
+        .await
+        .expect("project list succeeds");
+        assert!(project_list.get("setAside").is_none());
+        assert!(!core.space().taint().state(agent).read_private);
+
+        // Explicit scope="personal" returns sensitive personal entries and marks read_private.
+        let personal_list = tool_list(
+            &core,
+            &HarnessRequest {
+                id: "list-personal".into(),
+                method: "memory.list".into(),
+                params: json!({ "scope": "personal" }),
+                project,
+                agent_id: Some(agent.into()),
+            },
+        )
+        .await
+        .expect("personal list succeeds");
+        assert_eq!(personal_list["rules"].as_array().unwrap().len(), 2);
+        assert_eq!(personal_list["setAside"].as_array().unwrap().len(), 1);
+        assert!(core.space().taint().state(agent).read_private);
+    }
+
+    #[test]
+    fn polyrepo_memory_add_validates_against_all_shared_orgs() {
+        let taint = crate::server::space::taint::TaintRegistry::default();
+        let orgs = vec!["org-alpha".to_owned(), "org-beta".to_owned()];
+
+        // Session holding org-alpha context must be blocked from writing to a polyrepo also shared with org-beta.
+        taint.mark_org("agent-alpha", "org-alpha");
+        let err =
+            check_add_org_boundaries(&taint, "agent-alpha", None, None, &orgs, Store::Project)
+                .unwrap_err();
+        assert!(err.contains("org-beta"), "unexpected error: {err}");
+
+        // Session holding org-beta context must also be blocked (not bypassed by checking only .first()).
+        taint.mark_org("agent-beta", "org-beta");
+        let err = check_add_org_boundaries(&taint, "agent-beta", None, None, &orgs, Store::Project)
+            .unwrap_err();
+        assert!(err.contains("org-alpha"), "unexpected error: {err}");
+
+        // Writing to personal scope from a multi-org polyrepo is blocked.
+        assert!(check_add_org_boundaries(
+            &taint,
+            "agent-clean",
+            None,
+            None,
+            &orgs,
+            Store::Personal
+        )
+        .is_err());
+
+        // Clean session with no cross-org taint succeeds on Store::Project.
+        assert!(
+            check_add_org_boundaries(&taint, "agent-clean", None, None, &orgs, Store::Project)
+                .is_ok()
         );
     }
 }
