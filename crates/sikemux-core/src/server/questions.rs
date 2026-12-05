@@ -402,7 +402,6 @@ fn open(
             approval: asked.approval,
             dialog: asked.dialog,
             holds: Vec::new(),
-            proof: asked.proof,
         })
         .collect();
     let mut state = core.harness().questions.state.locked();
@@ -717,7 +716,6 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             tab: tab.clone(),
             approval: None,
             dialog: None,
-            proof,
         }],
     );
     let question = match opened {
@@ -1122,7 +1120,6 @@ pub(crate) fn put_to_person(
             tab: None,
             approval: Some(approval),
             dialog: None,
-            proof: None,
         }],
     )
     .map(drop)
@@ -1159,7 +1156,6 @@ pub(crate) fn ask_for_dialog(
             tab: None,
             approval: None,
             dialog: Some(dialog),
-            proof: None,
         }],
     )
     .map(drop)
@@ -1218,7 +1214,6 @@ pub(crate) fn ask_from_cli(core: &Arc<Core>, agent_id: &str, input: &Value) -> S
                 tab: None,
                 approval: None,
                 dialog: None,
-                proof: None,
             })
         })
         .collect();

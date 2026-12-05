@@ -89,9 +89,6 @@ pub(super) struct Question {
     /// rather than going to the person as well.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) holds: Vec<String>,
-    /// Proof badge captured when the ask was raised, before attention classification.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) proof: Option<sikemux_view::proof::ProofBadge>,
 }
 
 impl Question {
@@ -198,7 +195,7 @@ impl Question {
             snoozed_until: None,
             answer: None,
             outcome: None,
-            proof: self.proof.clone(),
+            proof: None,
             lane: sikemux_view::attention::AttentionLane::Immediate,
             deck_release_at: None,
             outbound_hold: self
@@ -385,7 +382,6 @@ pub(super) struct Asked {
     pub(super) tab: Option<CallTab>,
     pub(super) approval: Option<Approval>,
     pub(super) dialog: Option<String>,
-    pub(super) proof: Option<sikemux_view::proof::ProofBadge>,
 }
 
 impl Questions {
@@ -844,7 +840,6 @@ mod store_tests {
             approval: None,
             dialog: None,
             holds: Vec::new(),
-            proof: None,
         }
     }
 
