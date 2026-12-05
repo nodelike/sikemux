@@ -27,7 +27,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.nodelike.sikemux.core.CallKind
 import com.nodelike.sikemux.core.CallOption
 import com.nodelike.sikemux.core.HostFiles
 import com.nodelike.sikemux.core.Hub
@@ -102,7 +101,7 @@ internal fun StoryDeckCardBody(
                 onOpenLink = onOpenLink,
                 onSelectOption = onSelectOption,
             )
-            val hasTiles = call.kind != CallKind.LOOK && call.options.isNotEmpty()
+            val hasTiles = StoryDeckRules.hasOptionTiles(call)
             StoryDeckQuestionSection(
                 parsed = parsed,
                 headlineOnly = hasTiles,

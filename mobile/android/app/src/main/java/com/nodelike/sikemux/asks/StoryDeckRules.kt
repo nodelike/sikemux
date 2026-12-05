@@ -248,6 +248,8 @@ object StoryDeckRules {
 
     fun optionLetter(index: Int): Char = 'A' + index % 26
 
+    fun hasOptionTiles(call: Call): Boolean = call.kind != CallKind.LOOK && call.options.isNotEmpty()
+
     fun hasWhyContent(
         call: PersonCall,
         parsed: StoryDeckQuestion = parseQuestion(call),
@@ -261,7 +263,7 @@ object StoryDeckRules {
             !parsed.inlineAgainst.isNullOrBlank() ||
             parsed.extraLines.isNotEmpty() ||
             (parsed.body != null && stripCallMarkdown(parsed.body).length > TRUNCATED_BODY_HINT_CHARS) ||
-            (parsed.heading != null && parsed.body != null && call.kind != CallKind.LOOK && call.options.isNotEmpty()) ||
+            (parsed.heading != null && parsed.body != null && hasOptionTiles(call)) ||
             call.options.any { !it.detail.isNullOrBlank() || it.label.length > LONG_OPTION_LABEL_CHARS }
 
     private const val SHORT_HEADING_MAX_CHARS = 85
