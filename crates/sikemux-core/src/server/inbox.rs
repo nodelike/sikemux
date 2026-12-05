@@ -139,16 +139,12 @@ impl Case {
 }
 
 /// Kinds whose own signal tells the person as they happen, with what answers them: a
-/// permission, a question, a terminal waiting for input, a turn's problem. A sign-in card shows
-/// in its chat alone. The inbox tells of every other item when it first needs the person.
+/// permission, a question, a terminal waiting for input, a turn's problem. The inbox tells
+/// of every other item (including sign-in cards) when it first needs the person.
 fn signalled(kind: InboxKind) -> bool {
     matches!(
         kind,
-        InboxKind::Permission
-            | InboxKind::Question
-            | InboxKind::Input
-            | InboxKind::SignIn
-            | InboxKind::Failed
+        InboxKind::Permission | InboxKind::Question | InboxKind::Input | InboxKind::Failed
     )
 }
 
@@ -1252,7 +1248,7 @@ fn needs(core: &Core, agents: &[Agent], sessions: &[SessionInfo]) -> Vec<InboxIt
     let questions: Vec<_> = core
         .harness()
         .questions
-        .for_person()
+        .for_person_on(core)
         .into_iter()
         .filter(|question| {
             core.person_calls()
@@ -2462,5 +2458,12 @@ mod tests {
             run(70_000, 60_000, AgentStatus::Working),
             vec!["c-sikemux", "w-newer", "w-older", "c-miq"]
         );
+    }
+
+    #[test]
+    fn sign_in_cards_are_not_skipped_as_already_signalled() {
+        assert!(!signalled(InboxKind::SignIn));
+        assert!(signalled(InboxKind::Permission));
+        assert!(signalled(InboxKind::Question));
     }
 }

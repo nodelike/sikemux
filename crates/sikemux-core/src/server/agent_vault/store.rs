@@ -14,8 +14,8 @@ use sikemux_calls::vault::{
 use sikemux_process::clock::epoch_ms;
 
 use super::crypto::{
-    domain_matches, mask_value, normalize_domain, open, parse_op_ref, seal, sha256_prefix,
-    valid_entry_id, Key,
+    candidate_domain_matches, domain_matches, mask_value, normalize_domain, open, parse_op_ref,
+    seal, sha256_prefix, valid_entry_id, Key,
 };
 
 const VAULT_DIR: &str = "agent-vault";
@@ -313,7 +313,7 @@ impl VaultStore {
                     || entry
                         .domains
                         .iter()
-                        .any(|pattern| domain_matches(pattern, target))
+                        .any(|pattern| candidate_domain_matches(pattern, target))
             })
             .filter(|entry| {
                 let Some(ref q) = query else {
@@ -763,9 +763,29 @@ fn build_fields(
         if let Some(ref reference) = op_ref {
             parse_op_ref(reference)?;
         }
+        let is_identity_field = matches!(
+            input.kind,
+            VaultFieldKind::Email
+                | VaultFieldKind::Url
+                | VaultFieldKind::Address
+                | VaultFieldKind::Phone
+        ) || matches!(
+            key.to_ascii_lowercase().as_str(),
+            "username"
+                | "user"
+                | "login"
+                | "email"
+                | "cardholder"
+                | "cardholder_name"
+                | "card_brand"
+                | "account_name"
+                | "public_key"
+                | "postal_pin"
+        );
         let sensitive = input.sensitive
             || input.kind.is_inherently_sensitive()
-            || matches!(category, VaultCategory::Secrets | VaultCategory::Payments);
+            || (matches!(category, VaultCategory::Secrets | VaultCategory::Payments)
+                && !is_identity_field);
         let value = match input.value {
             Some(val) if !val.is_empty() => Some(val),
             Some(_) => None,

@@ -923,6 +923,19 @@ impl PersonCalls {
         );
     }
 
+    /// Removes an already-delivered source from `id` before reopening on partial delivery failure.
+    pub(super) fn leave_source(&self, id: &str, source: Source) {
+        let mut book = self.book.locked();
+        self.write(
+            &mut book,
+            Entry::Left {
+                id: id.to_owned(),
+                source,
+                at: epoch_ms(),
+            },
+        );
+    }
+
     pub(super) fn settle(&self, id: &str, result: CallResult) {
         let mut book = self.book.locked();
         self.write(
@@ -944,21 +957,28 @@ pub(super) fn raised_by(kept: &Kept, source: &Source) -> bool {
 /// thing with the same options, and both askers waiting or both going on, since letting an
 /// assumption stand answers only an asker that goes on.
 fn same_decision(one: &PersonCall, other: &PersonCall) -> bool {
+    if one.tab.is_some() || other.tab.is_some() || one.action.is_some() || other.action.is_some() {
+        return false;
+    }
     let plain = |text: &str| {
         let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
         words.trim_end_matches(['?', '.', '!']).to_lowercase()
     };
-    let labels = |call: &PersonCall| -> Vec<String> {
+    let options = |call: &PersonCall| -> Vec<(String, Option<String>)> {
         call.options
             .iter()
-            .map(|option| plain(&option.label))
+            .map(|option| (plain(&option.label), option.detail.as_deref().map(plain)))
             .collect()
     };
     one.kind == other.kind
         && one.project == other.project
         && plain(&one.question) == plain(&other.question)
-        && labels(one) == labels(other)
+        && options(one) == options(other)
         && one.assumption.is_some() == other.assumption.is_some()
+        && one.page == other.page
+        && one.more_pages == other.more_pages
+        && one.link == other.link
+        && one.context.as_deref().map(plain) == other.context.as_deref().map(plain)
 }
 
 fn settled_at(call: &PersonCall) -> u64 {
@@ -1575,7 +1595,7 @@ pub fn graduation_candidates(core: &Core, project: &str) -> Vec<GraduationCandid
             } else {
                 0
             };
-            if bucket.matches < min_picks || match_pct < min_pct || overrules > 0 {
+            if bucket.matches < min_picks || match_pct < min_pct {
                 return None;
             }
             let hash = hex::encode(Sha256::digest(format!("{project}|{norm}").as_bytes()));
@@ -1608,23 +1628,31 @@ pub fn graduation_candidates(core: &Core, project: &str) -> Vec<GraduationCandid
     candidates
 }
 
-/// Every call the device view shows, with its headline, attention lane, and chief markers.
-pub fn shown(core: &Core) -> Vec<PersonCall> {
-    let chiefs = (core.repo_above().chief_all)(core);
+/// Classifies each open call's attention lane and deck release timestamp using its current fields
+/// (including `proof`, once attached).
+pub fn classify(core: &Core, calls: &mut [PersonCall]) {
     let now = epoch_ms();
     let taste_today = taste_answered_today(core, now);
-    let mut calls = core.person_calls().shown();
-    for call in &mut calls {
-        call.headline = sikemux_fold::first_words(&call.question);
+    for call in calls {
         if call.state == CallState::Open {
             let (lane, deck_release_at) = core.attention().classify_call(call, taste_today, now);
             call.lane = lane;
             call.deck_release_at = deck_release_at;
         }
+    }
+}
+
+/// Every call the device view shows, with its headline, attention lane, and chief markers.
+pub fn shown(core: &Core) -> Vec<PersonCall> {
+    let chiefs = (core.repo_above().chief_all)(core);
+    let mut calls = core.person_calls().shown();
+    for call in &mut calls {
+        call.headline = sikemux_fold::first_words(&call.question);
         for asker in std::iter::once(&mut call.asker).chain(call.joined.iter_mut()) {
             asker.chief = chiefs.contains(&asker.agent_id);
         }
     }
+    classify(core, &mut calls);
     calls
 }
 
@@ -1942,4 +1970,106 @@ pub async fn answer_from_teammate(
         core.person_calls().changed(core);
     }
     reached
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sikemux_view::calls::{CallLink, CallOption, CallPage, CallTab};
+
+    fn sample_call() -> PersonCall {
+        PersonCall {
+            id: "c1".into(),
+            project: "/proj".into(),
+            kind: CallKind::Taste,
+            title: None,
+            asker: CallAsker {
+                agent_id: "a1".into(),
+                name: "A".into(),
+                cli: "claude".into(),
+                chief: false,
+            },
+            joined: Vec::new(),
+            about: None,
+            from_person: None,
+            from_note: None,
+            forwarded: None,
+            returned_by: None,
+            page: None,
+            more_pages: Vec::new(),
+            shown_in: Vec::new(),
+            link: None,
+            tab: None,
+            question: "Pick a color?".into(),
+            headline: String::new(),
+            context: None,
+            assumption: None,
+            options: vec![CallOption {
+                id: "1".into(),
+                label: "Blue".into(),
+                detail: Some("Cool tone".into()),
+                picture: None,
+            }],
+            pick: None,
+            against: None,
+            evidence: Vec::new(),
+            opened: Vec::new(),
+            action: None,
+            brief: None,
+            place: None,
+            can_hand_back: false,
+            multi: false,
+            secret: false,
+            raised_at: 1,
+            state: CallState::Open,
+            snoozed_until: None,
+            answer: None,
+            outcome: None,
+            proof: None,
+            lane: sikemux_view::attention::AttentionLane::Immediate,
+            deck_release_at: None,
+            outbound_hold: false,
+        }
+    }
+
+    #[test]
+    fn same_decision_rejects_tab_action_and_distinguishes_metadata() {
+        let base = sample_call();
+        assert!(same_decision(&base, &base));
+
+        let mut with_tab = base.clone();
+        with_tab.tab = Some(CallTab {
+            agent_id: "a1".into(),
+            tab_id: "tab-1".into(),
+            profile_id: None,
+            url: "https://example.com".into(),
+        });
+        assert!(!same_decision(&with_tab, &with_tab));
+
+        let mut with_action = base.clone();
+        with_action.action = Some("deploy prod".into());
+        assert!(!same_decision(&with_action, &with_action));
+
+        let mut diff_page = base.clone();
+        diff_page.page = Some(CallPage {
+            id: "p1".into(),
+            title: "Mockup A".into(),
+        });
+        assert!(!same_decision(&base, &diff_page));
+
+        let mut diff_link = base.clone();
+        diff_link.link = Some(CallLink {
+            label: "PR".into(),
+            url: "https://example.com/pr/1".into(),
+        });
+        assert!(!same_decision(&base, &diff_link));
+
+        let mut diff_context = base.clone();
+        diff_context.context = Some("Different context".into());
+        assert!(!same_decision(&base, &diff_context));
+
+        let mut diff_detail = base.clone();
+        diff_detail.options[0].detail = Some("Warm tone".into());
+        assert!(!same_decision(&base, &diff_detail));
+    }
 }

@@ -28,6 +28,7 @@ use super::crypto::{
 use super::store::StoredEntry;
 
 const ONE_TIME_GRANT_TTL_MS: u64 = 600_000;
+const PAYMENT_LEASE_TTL_MS: u64 = 120_000;
 const APPROVAL_WAIT: Duration = Duration::from_secs(50);
 
 #[derive(Clone, Debug)]
@@ -67,6 +68,7 @@ pub(crate) struct OneTimeGrant {
     pub(crate) domain: String,
     pub(crate) expires_at: u64,
     pub(crate) ephemeral_values: BTreeMap<String, String>,
+    pub(crate) reusable: bool,
 }
 
 pub(crate) fn notify_wait_changed(core: &Core) {
@@ -385,15 +387,33 @@ pub(crate) async fn answer_approval(
         ephemeral_values: params.ephemeral_values.clone(),
     };
     let delivered_inline = open.waiter.is_some_and(|tx| tx.send(resolution).is_ok());
-    if !delivered_inline && params.approved {
-        let mut flows = core.agent_vault().flows.locked();
-        flows.one_time_grants.push(OneTimeGrant {
-            agent_id: open.view.agent_id.clone(),
-            entry_id: open.view.entry_id.clone(),
-            domain: normalize_domain(&open.view.domain),
-            expires_at: epoch_ms().saturating_add(ONE_TIME_GRANT_TTL_MS),
-            ephemeral_values: params.ephemeral_values,
-        });
+    if params.approved {
+        let is_payment_lease = open.view.category == VaultCategory::Payments;
+        if is_payment_lease || !delivered_inline {
+            let norm_domain = normalize_domain(&open.view.domain);
+            let ttl = if is_payment_lease {
+                PAYMENT_LEASE_TTL_MS
+            } else {
+                ONE_TIME_GRANT_TTL_MS
+            };
+            let mut flows = core.agent_vault().flows.locked();
+            if is_payment_lease {
+                flows.one_time_grants.retain(|g| {
+                    !(g.reusable
+                        && g.agent_id == open.view.agent_id
+                        && g.entry_id == open.view.entry_id
+                        && g.domain == norm_domain)
+                });
+            }
+            flows.one_time_grants.push(OneTimeGrant {
+                agent_id: open.view.agent_id.clone(),
+                entry_id: open.view.entry_id.clone(),
+                domain: norm_domain,
+                expires_at: epoch_ms().saturating_add(ttl),
+                ephemeral_values: params.ephemeral_values,
+                reusable: is_payment_lease,
+            });
+        }
     }
     core.changed(What::Read(Topic::Vault));
     notify_wait_changed(core);
@@ -959,8 +979,20 @@ async fn gate_fill(
         if let Some(pos) = flows.one_time_grants.iter().position(|grant| {
             grant.agent_id == agent_id && grant.entry_id == entry.id && grant.domain == norm_domain
         }) {
-            let grant = flows.one_time_grants.remove(pos);
-            return Ok(grant.ephemeral_values);
+            let reusable = flows
+                .one_time_grants
+                .get(pos)
+                .is_some_and(|grant| grant.reusable);
+            let ephemeral = if reusable {
+                flows
+                    .one_time_grants
+                    .get(pos)
+                    .map(|grant| grant.ephemeral_values.clone())
+                    .unwrap_or_default()
+            } else {
+                flows.one_time_grants.remove(pos).ephemeral_values
+            };
+            return Ok(ephemeral);
         }
         if let Some((existing_id, open)) = flows.approvals.iter_mut().find(|(_, open)| {
             open.view.agent_id == agent_id

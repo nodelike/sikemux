@@ -288,7 +288,9 @@ impl DeviceViewCore for Core {
     fn workspace_view_standing(&self) -> sikemux_view::workspace::Workspace {
         let mut workspace = self.workspace_view();
         let turns = super::turn_state::all(self);
-        let calls = super::person_calls::shown(self);
+        let mut calls = super::person_calls::shown(self);
+        super::call_desks::place(self, &mut calls);
+        super::person_calls::classify(self, &mut calls);
         stand_projects(self, &mut workspace.projects, &turns, &calls);
         workspace
     }
@@ -383,6 +385,7 @@ impl DeviceViewCore for Core {
         goals::view_moved(self, &inbox);
         let mut calls = super::person_calls::shown(self);
         super::call_desks::place(self, &mut calls);
+        super::person_calls::classify(self, &mut calls);
         let mut workspace = self.workspace_view();
         stand_projects(self, &mut workspace.projects, &turns, &calls);
         let now = super::now::projects(

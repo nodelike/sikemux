@@ -345,7 +345,9 @@ fn top_and_base(dir: &Path, amend: bool) -> Result<(PathBuf, Option<String>), St
         .next()
         .filter(|_| output.status.success())
         .map(str::to_owned);
-    Ok((PathBuf::from(top), base))
+    let raw_top = PathBuf::from(top);
+    let top = sikemux_process::files::real_path(&raw_top).unwrap_or(raw_top);
+    Ok((top, base))
 }
 
 /// The record of agents' edits laid over what `diff` says changed.

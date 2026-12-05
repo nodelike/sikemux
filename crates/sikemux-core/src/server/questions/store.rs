@@ -89,6 +89,9 @@ pub(super) struct Question {
     /// rather than going to the person as well.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) holds: Vec<String>,
+    /// Proof badge captured when the ask was raised, before attention classification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) proof: Option<sikemux_view::proof::ProofBadge>,
 }
 
 impl Question {
@@ -195,7 +198,7 @@ impl Question {
             snoozed_until: None,
             answer: None,
             outcome: None,
-            proof: None,
+            proof: self.proof.clone(),
             lane: sikemux_view::attention::AttentionLane::Immediate,
             deck_release_at: None,
             outbound_hold: self
@@ -209,6 +212,17 @@ impl Question {
     /// inbox do: a question another host took to put to the person is listed there alone.
     pub(super) fn listed_for_devices(&self) -> bool {
         self.asks_person() && !(self.relayed.is_some() && self.relay_taken)
+    }
+
+    /// Like [`Self::listed_for_devices`], falling back locally when the relayed host is unreachable.
+    pub(super) fn listed_for_devices_on(&self, core: &Core) -> bool {
+        if !self.asks_person() {
+            return false;
+        }
+        match (self.relayed.as_deref(), self.relay_taken) {
+            (Some(host), true) => !core.hosts().reachable(host),
+            _ => true,
+        }
     }
 
     pub(super) fn asks_person(&self) -> bool {
@@ -302,7 +316,6 @@ pub(crate) struct ForPerson {
     pub id: String,
     pub agent_id: String,
     pub text: String,
-    pub blocked: bool,
     /// It asks for a secret, such as a password or a token.
     pub secret: bool,
     /// The answers it can be given in one tap, in order.
@@ -372,6 +385,7 @@ pub(super) struct Asked {
     pub(super) tab: Option<CallTab>,
     pub(super) approval: Option<Approval>,
     pub(super) dialog: Option<String>,
+    pub(super) proof: Option<sikemux_view::proof::ProofBadge>,
 }
 
 impl Questions {
@@ -538,17 +552,25 @@ impl Questions {
         waiting
     }
 
-    /// The questions put to the person, oldest first: of those an agent waits on, only its
-    /// latest.
+    /// The questions put to the person, oldest first.
+    #[cfg(test)]
     pub(crate) fn for_person(&self) -> Vec<ForPerson> {
+        self.for_person_matching(|question| question.listed_for_devices())
+    }
+
+    /// The questions put to the person, falling back locally when a relayed host is unreachable.
+    pub(crate) fn for_person_on(&self, core: &Core) -> Vec<ForPerson> {
+        self.for_person_matching(|question| question.listed_for_devices_on(core))
+    }
+
+    fn for_person_matching(&self, keep: impl Fn(&Question) -> bool) -> Vec<ForPerson> {
         let state = self.state.locked();
-        let questions: Vec<ForPerson> = (state.open.iter())
-            .filter(|question| question.listed_for_devices())
+        (state.open.iter())
+            .filter(|question| keep(question))
             .map(|question| ForPerson {
                 id: question.id.clone(),
                 agent_id: question.agent_id.clone(),
                 text: question.text.clone(),
-                blocked: question.blocked,
                 secret: question.secret,
                 answers: (question.choices.iter())
                     .map(|choice| choice.label.clone())
@@ -565,18 +587,6 @@ impl Questions {
                 },
                 at: question.at,
             })
-            .collect();
-        let mut latest: HashMap<&str, (u64, &str)> = HashMap::new();
-        for question in questions.iter().filter(|question| question.blocked) {
-            let kept = latest.entry(&question.agent_id).or_insert((0, ""));
-            if kept.1.is_empty() || kept.0 < question.at {
-                *kept = (question.at, &question.id);
-            }
-        }
-        let shown: HashSet<String> = latest.values().map(|(_, id)| (*id).to_owned()).collect();
-        (questions.iter())
-            .filter(|question| !question.blocked || shown.contains(&question.id))
-            .cloned()
             .collect()
     }
 
@@ -797,5 +807,67 @@ impl Questions {
         if state.open.len() != before {
             self.changed(&mut state);
         }
+    }
+}
+
+#[cfg(test)]
+mod store_tests {
+    use super::*;
+
+    fn open_question(id: &str, agent_id: &str, at: u64) -> Question {
+        Question {
+            id: id.into(),
+            agent_id: agent_id.into(),
+            name: "Agent".into(),
+            cli: "claude".into(),
+            project: "/proj".into(),
+            asked: format!("Q {id}"),
+            text: format!("Q {id}"),
+            header: None,
+            choices: Vec::new(),
+            blocked: true,
+            secret: false,
+            kind: None,
+            about: None,
+            page: None,
+            more_pages: Vec::new(),
+            link: None,
+            tab: None,
+            opened: Vec::new(),
+            at,
+            stage: Stage::Person { lead: None },
+            relayed: None,
+            relay_taken: false,
+            undelivered: None,
+            from_host: None,
+            from_person: None,
+            approval: None,
+            dialog: None,
+            holds: Vec::new(),
+            proof: None,
+        }
+    }
+
+    #[test]
+    fn for_person_keeps_all_open_questions_from_cli_batch() {
+        let questions = Questions::new(None, |_| true);
+        {
+            let mut state = questions.state.locked();
+            state.open.push(open_question("q1", "agent-1", 10));
+            state.open.push(open_question("q2", "agent-1", 20));
+        }
+        let ids: Vec<String> = questions.for_person().into_iter().map(|q| q.id).collect();
+        assert_eq!(ids, vec!["q1", "q2"]);
+    }
+
+    #[test]
+    fn parse_call_kind_rejects_unknown_kind_strings() {
+        assert_eq!(
+            parse_call_kind(Some(&json!("taste"))).unwrap(),
+            Some(CallKind::Taste)
+        );
+        assert_eq!(parse_call_kind(None).unwrap(), None);
+        assert!(parse_call_kind(Some(&json!("urgent"))).is_err());
+        assert!(parse_call_kind(Some(&json!("typo"))).is_err());
     }
 }

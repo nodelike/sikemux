@@ -142,20 +142,26 @@ pub(super) async fn deliver(
                 _ => None,
             };
             let mut failed = None;
+            let mut delivered = Vec::new();
             for id in ids {
                 let params = AnswerParams {
-                    id,
+                    id: id.clone(),
                     answer: typed.clone(),
                     paths: paths.clone(),
                     choice: answer.option.as_ref().and_then(index),
                     answered_by: answered_by.clone(),
                     ..AnswerParams::default()
                 };
-                if let Err(error) = (core.repo_above().questions_answer)(core, params).await {
-                    failed = failed.or(Some(error));
+                match (core.repo_above().questions_answer)(core, params).await {
+                    Ok(()) => delivered.push(id),
+                    Err(error) => failed = failed.or(Some(error)),
                 }
             }
             if let Some(error) = failed {
+                for id in delivered {
+                    core.person_calls()
+                        .leave_source(&call.id, Source::Question(id));
+                }
                 return Err(error.into());
             }
             core.person_calls().settle(&call.id, CallResult::Heard);

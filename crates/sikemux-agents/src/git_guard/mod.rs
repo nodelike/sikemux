@@ -609,7 +609,29 @@ enum Touch {
     Stages(Vec<String>),
 }
 
+fn is_staged_only_restore(args: &[String]) -> bool {
+    let Some((sub, rest)) = args.split_first() else {
+        return false;
+    };
+    if sub != "restore" {
+        return false;
+    }
+    let has = |short: char, long: &str| {
+        flags_before_paths(rest).any(|flag| {
+            flag == long
+                || flag
+                    .strip_prefix('-')
+                    .filter(|letters| !letters.starts_with('-'))
+                    .is_some_and(|letters| letters.contains(short))
+        })
+    };
+    has('S', "--staged") && !has('W', "--worktree")
+}
+
 fn touches(args: &[String], private_index: bool) -> Option<Touch> {
+    if is_staged_only_restore(args) {
+        return None;
+    }
     if let Some(sweep) = sweeping(args, private_index) {
         return Some(Touch::Everything(sweep));
     }
@@ -626,21 +648,7 @@ fn touches(args: &[String], private_index: bool) -> Option<Touch> {
             });
         }
         "checkout" => &["-b", "-B", "--orphan"],
-        "restore" => {
-            let has = |short: char, long: &str| {
-                flags_before_paths(rest).any(|flag| {
-                    flag == long
-                        || flag
-                            .strip_prefix('-')
-                            .filter(|letters| !letters.starts_with('-'))
-                            .is_some_and(|letters| letters.contains(short))
-                })
-            };
-            if has('S', "--staged") && !has('W', "--worktree") {
-                return None;
-            }
-            &["-s", "--source"]
-        }
+        "restore" => &["-s", "--source"],
         _ => return None,
     };
     let (before, after) = match rest
@@ -796,6 +804,7 @@ fn sweeping(args: &[String], private_index: bool) -> Option<Sweep> {
             does: UNDOES,
             instead: "To move the branch, `git reset --keep` leaves uncommitted changes alone and stops if one is in the way.",
         }),
+        "restore" if is_staged_only_restore(args) => None,
         "checkout" | "restore" if everything(rest) => Some(Sweep {
             does: UNDOES,
             instead: "Undo only your own lines by editing them.",
@@ -1807,5 +1816,15 @@ mod tests {
             assert!(refused(line), "expected refused: {line}");
         }
         assert!(!refused("command -v git reset --hard HEAD"));
+    }
+
+    #[test]
+    fn restore_staged_dot_is_allowed_while_worktree_restore_dot_is_blocked() {
+        let to_args = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        assert!(touches(&to_args("restore --staged ."), false).is_none());
+        assert!(touches(&to_args("restore -S ."), false).is_none());
+        assert!(touches(&to_args("restore ."), false).is_some());
+        assert!(touches(&to_args("restore --staged --worktree ."), false).is_some());
+        assert!(touches(&to_args("restore -SW ."), false).is_some());
     }
 }

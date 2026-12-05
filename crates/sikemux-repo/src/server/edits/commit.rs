@@ -500,10 +500,11 @@ fn checked_before_push(
     let Some(runtime) = runtime.filter(|_| super::push::is_main_checkout(from)) else {
         return Ok(());
     };
-    let top = PathBuf::from(super::push::line(super::owners::git(
+    let raw_top = PathBuf::from(super::push::line(super::owners::git(
         from,
         &["rev-parse", "--show-toplevel"],
     )?));
+    let top = sikemux_process::files::real_path(&raw_top).unwrap_or(raw_top);
     let Ok(branch) = super::owners::git(&top, &["symbolic-ref", "--short", "-q", "HEAD"]) else {
         return Ok(());
     };
@@ -562,7 +563,8 @@ pub fn checkout_for(
             }
         };
         found.push(path);
-        tops.insert(PathBuf::from(top.trim()));
+        let raw_top = PathBuf::from(top.trim());
+        tops.insert(sikemux_process::files::real_path(&raw_top).unwrap_or(raw_top));
     }
     match tops.len() {
         0 => {
@@ -570,7 +572,9 @@ pub fn checkout_for(
                 .into_iter()
                 .find(|folder| git(folder, &["rev-parse", "--show-toplevel"]).is_ok())
             {
-                return Ok((folder.to_owned(), found));
+                let real = sikemux_process::files::real_path(folder)
+                    .unwrap_or_else(|_| folder.to_owned());
+                return Ok((real, found));
             }
             let mut holding = uncommitted_in(&changed());
             match holding.len() {
@@ -646,8 +650,10 @@ fn uncommitted_in(files: &HashSet<String>) -> Vec<PathBuf> {
             continue;
         };
         if let Ok(inside) = file.strip_prefix(top) {
+            let real_top =
+                sikemux_process::files::real_path(top).unwrap_or_else(|_| top.to_owned());
             by_top
-                .entry(top.to_owned())
+                .entry(real_top)
                 .or_default()
                 .push(format!(":(top,literal){}", inside.display()));
         }

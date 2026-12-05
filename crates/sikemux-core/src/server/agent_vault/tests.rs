@@ -820,14 +820,35 @@ async fn blind_fill_resolution_payment_and_first_time_secret_approval_gating() {
         }
     }
 
-    // Payment fill #2 on the EXACT same domain MUST STILL require approval (and declining blocks it)!
-    let core_pay2 = Arc::clone(&core);
+    // Payment fill #2 on the SAME (agent, card, domain) reuses the short-lived checkout session lease (1 Touch ID for the form)!
+    let pay2_same = resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-1".into(),
+            reference: format!("vault:{}.card_number", card.id),
+            domain: "billing.acme-cloud.com".into(),
+            tool: "browser.type".into(),
+            for_upload: false,
+        },
+    )
+    .await
+    .expect("same checkout session reuses payment lease");
+    match pay2_same {
+        VaultResolvedBrowser::Text { value, .. } => assert_eq!(value, "4242 4242 4242 4242"),
+        VaultResolvedBrowser::File { .. } | VaultResolvedBrowser::Credentials { .. } => {
+            panic!("expected text")
+        }
+    }
+
+    // Payments MUST NOT permanently approve domains even when remember_domain=true,
+    // and a different agent or domain MUST STILL require biometric approval (and declining blocks it)!
+    let core_pay3 = Arc::clone(&core);
     let num_ref = format!("vault:{}.card_number", card.id);
-    let pay_task2 = tokio::spawn(async move {
+    let pay_task3 = tokio::spawn(async move {
         resolve_for_browser(
-            &core_pay2,
+            &core_pay3,
             VaultResolveBrowserParams {
-                agent_id: "agent-1".into(),
+                agent_id: "agent-2".into(),
                 reference: num_ref,
                 domain: "billing.acme-cloud.com".into(),
                 tool: "browser.type".into(),
@@ -836,27 +857,108 @@ async fn blind_fill_resolution_payment_and_first_time_secret_approval_gating() {
         )
         .await
     });
-    let pending_pay2 = loop {
+    let pending_pay3 = loop {
         let open = approvals(&core, VaultApprovalsParams::default());
         if let Some(first) = open.into_iter().next() {
             break first;
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     };
-    assert!(pending_pay2.requires_biometric);
+    assert!(pending_pay3.requires_biometric);
     answer_approval(
         &core,
         &Peer::App,
         VaultApprovalAnswerParams {
-            id: pending_pay2.id,
+            id: pending_pay3.id,
             approved: false,
             remember_domain: false,
             ephemeral_values: BTreeMap::new(),
         },
     )
     .await
-    .expect("decline payment 2");
-    assert!(pay_task2.await.expect("join").is_err());
+    .expect("decline payment 3");
+    assert!(pay_task3.await.expect("join").is_err());
+}
+
+#[test]
+fn domain_matching_and_field_sensitivity_avoid_false_misses_and_redactions() {
+    use super::crypto::{candidate_domain_matches, normalize_domain};
+    assert_eq!(
+        normalize_domain("https://www.example.com/login"),
+        "example.com"
+    );
+    assert!(candidate_domain_matches(
+        "app.posthog.com",
+        "eu.posthog.com"
+    ));
+    assert!(candidate_domain_matches("example.com", "www.example.com"));
+    assert!(!candidate_domain_matches("a.vercel.app", "b.vercel.app"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let key = random_key().expect("key");
+    let mut store = VaultStore::new(Some(dir.path()), Some(key));
+    let secret = store
+        .upsert(
+            VaultUpsertParams {
+                id: None,
+                title: "PostHog".into(),
+                category: VaultCategory::Secrets,
+                scope: VaultScope::Personal,
+                source: VaultSource::Sikemux,
+                delivery_mode: None,
+                domains: vec!["app.posthog.com".into()],
+                require_approval: false,
+                fields: vec![
+                    VaultFieldInput {
+                        key: "username".into(),
+                        label: "Username".into(),
+                        kind: VaultFieldKind::Text,
+                        sensitive: false,
+                        value: Some("kishore".into()),
+                        op_ref: None,
+                    },
+                    VaultFieldInput {
+                        key: "email".into(),
+                        label: "Email".into(),
+                        kind: VaultFieldKind::Email,
+                        sensitive: false,
+                        value: Some("k@example.com".into()),
+                        op_ref: None,
+                    },
+                    VaultFieldInput {
+                        key: "password".into(),
+                        label: "Password".into(),
+                        kind: VaultFieldKind::Password,
+                        sensitive: true,
+                        value: Some("supersecret".into()),
+                        op_ref: None,
+                    },
+                ],
+                document: None,
+                subtitle: None,
+            },
+            "person",
+        )
+        .unwrap();
+    let fields: BTreeMap<String, bool> = secret
+        .fields
+        .iter()
+        .map(|f| (f.key.clone(), f.sensitive))
+        .collect();
+    assert_eq!(fields.get("username"), Some(&false));
+    assert_eq!(fields.get("email"), Some(&false));
+    assert_eq!(fields.get("password"), Some(&true));
+
+    let candidates = store
+        .list(&VaultListParams {
+            category: None,
+            scope: None,
+            domain: Some("eu.posthog.com".into()),
+            query: None,
+        })
+        .unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].id, secret.id);
 }
 
 #[test]
@@ -1668,7 +1770,7 @@ async fn document_entry_text_fields_blind_fill_and_bare_ref_uploads() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     };
-    assert_eq!(pending.domain, "www.ixigo.com");
+    assert_eq!(pending.domain, "ixigo.com");
     assert_eq!(pending.field_keys, vec!["given_name".to_owned()]);
     assert!(
         pending.reason.contains("filling fields from document"),

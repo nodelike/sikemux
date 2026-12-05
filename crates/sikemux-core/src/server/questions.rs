@@ -402,22 +402,50 @@ fn open(
             approval: asked.approval,
             dialog: asked.dialog,
             holds: Vec::new(),
+            proof: asked.proof,
         })
         .collect();
     let mut state = core.harness().questions.state.locked();
-    let open = state
-        .open
+    let added = questions
         .iter()
-        .filter(|open| open.agent_id == agent_id)
+        .filter(|question| counts_toward_open_cap(question))
         .count();
-    if open + questions.len() > MAX_OPEN_PER_AGENT {
-        return Err(format!(
-            "You would have more than {MAX_OPEN_PER_AGENT} questions waiting for answers; wait for those you asked first"
-        ));
+    if added > 0 {
+        let open = state
+            .open
+            .iter()
+            .filter(|open| open.agent_id == agent_id && counts_toward_open_cap(open))
+            .count();
+        if open + added > MAX_OPEN_PER_AGENT {
+            return Err(format!(
+                "You would have more than {MAX_OPEN_PER_AGENT} questions waiting for answers; wait for those you asked first"
+            ));
+        }
     }
     state.open.extend(questions.iter().cloned());
     core.harness().questions.changed(&mut state);
     Ok(questions)
+}
+
+fn counts_toward_open_cap(question: &Question) -> bool {
+    question.approval.is_none() && question.dialog.is_none() && question.about.is_none()
+}
+
+fn parse_call_kind(value: Option<&Value>) -> Result<Option<CallKind>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => match raw.as_str() {
+            "money" => Ok(Some(CallKind::Money)),
+            "taste" => Ok(Some(CallKind::Taste)),
+            "access" => Ok(Some(CallKind::Access)),
+            "do" => Ok(Some(CallKind::Do)),
+            "look" => Ok(Some(CallKind::Look)),
+            other => Err(format!(
+                "unknown kind \"{other}\"; expected one of: money, taste, access, do, look"
+            )),
+        },
+        Some(_) => Err("kind must be one of: money, taste, access, do, look".into()),
+    }
 }
 
 fn moves_on(question: &Question) -> &'static str {
@@ -540,7 +568,7 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         Some(Value::Bool(on)) => Ok(Some(*on)),
         Some(_) => Err(format!("{key} must be a boolean")),
     };
-    let kind = (params.get("kind")).and_then(|kind| CallKind::deserialize(kind).ok());
+    let kind = parse_call_kind(params.get("kind"))?;
     let secret = flag("secret")?.unwrap_or(false);
     let look = kind == Some(CallKind::Look);
     let blocked = secret || (!look && flag("blocked")?.unwrap_or(true));
@@ -606,7 +634,15 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         pages.extend((about.as_ref()).and_then(|about| last_page_of(core, &about.agent_id)));
     }
     let unknown_pages: Vec<String> = unknown_pages.into_iter().filter_map(Result::err).collect();
-    if look && core.attention().policy().auto_fold_look {
+    let proof_agent = about
+        .as_ref()
+        .map(|a| a.agent_id.as_str())
+        .unwrap_or(&agent_id);
+    let proof = super::board::verifier::badge_for_agent(core, &request.project, proof_agent, None);
+    let proof_failed = proof
+        .as_ref()
+        .is_some_and(|badge| badge.state == sikemux_view::proof::ProofState::Failed);
+    if look && core.attention().policy().auto_fold_look && !proof_failed {
         let (name, cli) = {
             let named = core.names().get(&agent_id);
             let cli = core
@@ -622,12 +658,6 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
                 cli,
             )
         };
-        let proof_agent = about
-            .as_ref()
-            .map(|a| a.agent_id.as_str())
-            .unwrap_or(&agent_id);
-        let proof =
-            super::board::verifier::badge_for_agent(core, &request.project, proof_agent, None);
         let page = pages.first().cloned();
         let more_pages: Vec<CallPage> = pages.iter().skip(1).cloned().collect();
         let page_ids: Vec<String> = pages.iter().map(|p| p.id.clone()).collect();
@@ -687,6 +717,7 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             tab: tab.clone(),
             approval: None,
             dialog: None,
+            proof,
         }],
     );
     let question = match opened {
@@ -1091,6 +1122,7 @@ pub(crate) fn put_to_person(
             tab: None,
             approval: Some(approval),
             dialog: None,
+            proof: None,
         }],
     )
     .map(drop)
@@ -1127,6 +1159,7 @@ pub(crate) fn ask_for_dialog(
             tab: None,
             approval: None,
             dialog: Some(dialog),
+            proof: None,
         }],
     )
     .map(drop)
@@ -1185,6 +1218,7 @@ pub(crate) fn ask_from_cli(core: &Arc<Core>, agent_id: &str, input: &Value) -> S
                 tab: None,
                 approval: None,
                 dialog: None,
+                proof: None,
             })
         })
         .collect();

@@ -696,7 +696,11 @@ fn infer_field_kind(category: VaultCategory, key: &str) -> VaultFieldKind {
         VaultFieldKind::Totp
     } else if has("cvc") || has("cvv") {
         VaultFieldKind::Cvc
-    } else if has("card") || lower.contains("card_number") {
+    } else if lower == "card"
+        || lower.contains("card_number")
+        || lower.contains("card_num")
+        || (has("card") && (has("number") || has("num") || has("no") || has("pan")))
+    {
         VaultFieldKind::CardNumber
     } else if has("exp") || has("expiry") || has("expiration") {
         VaultFieldKind::Expiry
@@ -706,14 +710,19 @@ fn infer_field_kind(category: VaultCategory, key: &str) -> VaultFieldKind {
         VaultFieldKind::Phone
     } else if has("address") || has("street") {
         VaultFieldKind::Address
-    } else if has("account") || has("routing") || has("iban") || has("ifsc") {
+    } else if has("routing")
+        || has("iban")
+        || has("ifsc")
+        || lower == "account"
+        || (has("account") && (has("number") || has("num") || has("no") || has("id")))
+    {
         VaultFieldKind::AccountNumber
-    } else if has("key")
+    } else if (has("key") && !has("public") && !has("pub"))
         || has("token")
         || has("secret")
         || has("bearer")
         || has("credential")
-        || has("pin")
+        || (has("pin") && !has("postal") && !has("zip") && !has("area") && !has("code"))
         || has("recovery")
         || has("seed")
         || has("mnemonic")
@@ -746,5 +755,27 @@ fn humanize_key(key: &str) -> String {
         key.to_owned()
     } else {
         words.join(" ")
+    }
+}
+
+#[cfg(test)]
+mod kind_tests {
+    use super::*;
+
+    #[test]
+    fn non_secret_keys_are_not_inferred_as_inherently_sensitive() {
+        for key in ["account_name", "card_brand", "public_key", "postal_pin"] {
+            let kind = infer_field_kind(VaultCategory::Details, key);
+            assert!(
+                !kind.is_inherently_sensitive(),
+                "{key} was inferred as sensitive kind {kind:?}"
+            );
+        }
+        assert!(infer_field_kind(VaultCategory::Payments, "card_number").is_inherently_sensitive());
+        assert!(infer_field_kind(VaultCategory::Secrets, "api_key").is_inherently_sensitive());
+        assert!(
+            infer_field_kind(VaultCategory::Details, "account_number").is_inherently_sensitive()
+        );
+        assert!(infer_field_kind(VaultCategory::Payments, "card_pin").is_inherently_sensitive());
     }
 }

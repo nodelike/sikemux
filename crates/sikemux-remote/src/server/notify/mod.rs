@@ -35,7 +35,7 @@ use crate::push::{self, MAX_PLAINTEXT};
 use crate::text::clipped_line;
 use sikemux_view::calls::PersonCall;
 use sikemux_view::chat::GuestMessage;
-use sikemux_view::inbox::InboxItem;
+use sikemux_view::inbox::{InboxItem, InboxKind};
 use sikemux_view::push::{
     NotificationCard, NotificationCategory, NotificationKind, NotificationOption,
 };
@@ -211,6 +211,12 @@ struct State {
     pending: HashMap<(String, String), Attention>,
     /// Agents' questions still waiting on the person, by agent and question.
     questions: HashMap<(String, String), Asked>,
+    /// Questions whose phone push was deferred by quiet hours or Decision Deck schedule.
+    deferred_questions: HashSet<(String, String)>,
+    /// Inbox entries whose phone push was deferred by quiet hours or Decision Deck schedule.
+    deferred_inbox: HashSet<String>,
+    /// Guest notifications deferred during quiet hours, by agent and guest message id.
+    deferred_guests: HashMap<(String, String), Draft>,
     /// What each inbox item that needs the person told them, by item; none
     /// until the inbox was first looked at, which tells of nothing.
     inbox: Option<HashMap<String, Draft>>,
@@ -285,6 +291,7 @@ pub async fn run(core: Arc<Core>) {
             _ = ticker.tick() => {
                 let now = epoch_ms();
                 noted(&core, away_now(&core).await, now);
+                release_deferred(&core, now);
                 if activity::refresh_due(&core, now) {
                     activity::tell(&core, now);
                 }
@@ -331,6 +338,56 @@ pub fn look_around(core: &Core, now: u64) {
     noted(core, core.notify().presence().away().unwrap_or(true), now);
 }
 
+#[cfg(any(test, feature = "testing"))]
+pub fn flush_deferred(core: &Core, now: u64) {
+    release_deferred(core, now);
+}
+
+fn release_deferred(core: &Core, now: u64) {
+    if (core.remote_above().attention_quiet_now)(core, now) {
+        return;
+    }
+    let (has_deferred_inbox, deferred_questions, deferred_guests) = {
+        let mut state = core.notify().state.locked();
+        let has_deferred_inbox = !state.deferred_inbox.is_empty();
+        let deferred_questions: Vec<((String, String), Asked)> = state
+            .deferred_questions
+            .iter()
+            .filter_map(|key| {
+                state
+                    .questions
+                    .get(key)
+                    .cloned()
+                    .map(|asked| (key.clone(), asked))
+            })
+            .collect();
+        let deferred_guests: Vec<Draft> = state
+            .deferred_guests
+            .drain()
+            .map(|(_, draft)| draft)
+            .collect();
+        (has_deferred_inbox, deferred_questions, deferred_guests)
+    };
+    if has_deferred_inbox {
+        inbox(core, now);
+    }
+    for ((agent_id, id), asked) in deferred_questions {
+        if let Some((draft, push_allowed)) = question(core, &agent_id, &id, &asked, now) {
+            if push_allowed {
+                core.notify()
+                    .state
+                    .locked()
+                    .deferred_questions
+                    .remove(&(agent_id, id));
+                alert_all_with(core, &draft, now, true);
+            }
+        }
+    }
+    for draft in deferred_guests {
+        alert_all_with(core, &draft, now, true);
+    }
+}
+
 /// Notes whether the person is here, and once they leave, sends what waited
 /// for that: permission requests and agents still waiting for input.
 fn noted(core: &Core, away: bool, now: u64) {
@@ -371,8 +428,8 @@ fn noted(core: &Core, away: bool, now: u64) {
         .map(|(key, asked)| (key.clone(), asked.clone()))
         .collect();
     for ((agent_id, id), asked) in questions {
-        if let Some(draft) = question(core, &agent_id, &id, &asked, now) {
-            alert_all(core, &draft, now);
+        if let Some((draft, push_allowed)) = question(core, &agent_id, &id, &asked, now) {
+            alert_all_with(core, &draft, now, push_allowed);
         }
     }
     let waiting: Vec<String> = core
@@ -388,15 +445,16 @@ fn noted(core: &Core, away: bool, now: u64) {
             alert_all(core, &draft, now);
         }
     }
-    let told: Vec<Draft> = core
-        .notify()
-        .state
-        .locked()
-        .inbox
-        .iter()
-        .flat_map(HashMap::values)
-        .cloned()
-        .collect();
+    let told: Vec<Draft> = {
+        let state = core.notify().state.locked();
+        state
+            .inbox
+            .iter()
+            .flat_map(HashMap::iter)
+            .filter(|(id, _)| !state.deferred_inbox.contains(*id))
+            .map(|(_, draft)| draft.clone())
+            .collect()
+    };
     for draft in told {
         alert_all(core, &draft, now);
     }
@@ -440,29 +498,34 @@ fn inbox(core: &Core, now: u64) {
         let first = state.inbox.is_none();
         let before = state.inbox.take().unwrap_or_default();
         let mut kept = HashMap::new();
+        let mut next_deferred = HashSet::new();
         let mut fresh = Vec::new();
         for (id, told) in told {
+            let was_deferred = state.deferred_inbox.contains(&id);
             match before.get(&id) {
-                Some(draft) => {
+                Some(draft) if !was_deferred => {
                     kept.insert(id, draft.clone());
                 }
-                None => {
-                    let draft = match told {
-                        Told::Item(item) => match needed(core, item, now) {
-                            Some(draft) => draft,
+                _ => {
+                    let (draft, push_allowed) = match told {
+                        Told::Item(item) => match needed(core, item, now, !was_deferred) {
+                            Some(pair) => pair,
                             None => continue,
                         },
                         Told::Call(call) => match called(core, call, id.clone(), now) {
-                            Some(draft) => draft,
+                            Some(pair) => pair,
                             None => continue,
                         },
                     };
+                    if !push_allowed {
+                        next_deferred.insert(id.clone());
+                    }
                     if first {
                         for to in std::iter::once(APP).chain(phones.iter().map(String::as_str)) {
                             state.alerted.insert((to.to_owned(), draft.card.clone()));
                         }
-                    } else {
-                        fresh.push(draft.clone());
+                    } else if !was_deferred || push_allowed {
+                        fresh.push((draft.clone(), push_allowed));
                     }
                     kept.insert(id, draft);
                 }
@@ -474,10 +537,11 @@ fn inbox(core: &Core, now: u64) {
             .map(|(_, draft)| draft)
             .collect();
         state.inbox = Some(kept);
+        state.deferred_inbox = next_deferred;
         (fresh, gone)
     };
-    for draft in fresh {
-        alert_all(core, &draft, now);
+    for (draft, push_allowed) in fresh {
+        alert_all_with(core, &draft, now, push_allowed);
     }
     for draft in gone {
         clear_all(core, &draft.agent_id, &draft.card, None, now);
@@ -545,24 +609,46 @@ fn apply(core: &Core, signal: Signal, now: u64) {
                 .locked()
                 .questions
                 .insert((agent_id.clone(), id.clone()), asked.clone());
-            if let Some(draft) = question(core, &agent_id, &id, &asked, now) {
-                alert_all(core, &draft, now);
+            if let Some((draft, push_allowed)) = question(core, &agent_id, &id, &asked, now) {
+                if !push_allowed {
+                    core.notify()
+                        .state
+                        .locked()
+                        .deferred_questions
+                        .insert((agent_id.clone(), id.clone()));
+                }
+                alert_all_with(core, &draft, now, push_allowed);
             }
         }
         Signal::QuestionCleared { id, agent_id } => {
-            core.notify()
-                .state
-                .locked()
-                .questions
-                .remove(&(agent_id.clone(), id.clone()));
+            let key = (agent_id.clone(), id.clone());
+            {
+                let mut state = core.notify().state.locked();
+                state.questions.remove(&key);
+                state.deferred_questions.remove(&key);
+            }
             clear_all(core, &agent_id, &question_card(&agent_id, &id), None, now);
         }
         Signal::Guest { agent_id, guest } => {
             if let Some(draft) = guest_wrote(core, &agent_id, &guest) {
-                alert_all(core, &draft, now);
+                let quiet = (core.remote_above().attention_quiet_now)(core, now);
+                if quiet {
+                    (core.remote_above().attention_note_quiet_held)(core);
+                    core.notify()
+                        .state
+                        .locked()
+                        .deferred_guests
+                        .insert((agent_id.clone(), guest.id.clone()), draft.clone());
+                }
+                alert_all_with(core, &draft, now, !quiet);
             }
         }
         Signal::GuestCleared { agent_id, id } => {
+            core.notify()
+                .state
+                .locked()
+                .deferred_guests
+                .remove(&(agent_id.clone(), id.clone()));
             clear_all(core, &agent_id, &guest_card(&agent_id, &id), None, now);
         }
         Signal::Pairing(device) => alert_all(core, &pairing(core, &device), now),
@@ -587,8 +673,9 @@ fn apply(core: &Core, signal: Signal, now: u64) {
             if long && !cancelled && !asking && !waits && !said_nothing() && !muted {
                 if quiet {
                     (core.remote_above().attention_note_quiet_held)(core);
-                } else if let Some(draft) = finished(core, &agent_id, now) {
-                    alert_all(core, &draft, now);
+                }
+                if let Some(draft) = finished(core, &agent_id, now) {
+                    alert_all_with(core, &draft, now, !quiet);
                 }
             }
         }
@@ -598,6 +685,7 @@ fn apply(core: &Core, signal: Signal, now: u64) {
             what,
             how,
         } => {
+            let mut push_allowed = true;
             if how == CiEnded::Passed {
                 achieve(core, &agent_id, Feat::ChecksPassed, now);
                 let quiet = (core.remote_above().attention_quiet_now)(core, now);
@@ -607,11 +695,11 @@ fn apply(core: &Core, signal: Signal, now: u64) {
                 }
                 if quiet {
                     (core.remote_above().attention_note_quiet_held)(core);
-                    return;
+                    push_allowed = false;
                 }
             }
             if let Some(draft) = ci_ended(core, &agent_id, &run, &what, how, now) {
-                alert_all(core, &draft, now);
+                alert_all_with(core, &draft, now, push_allowed);
             }
         }
         Signal::Landed { agent_id } => achieve(core, &agent_id, Feat::Landed, now),
@@ -862,7 +950,13 @@ fn permission(core: &Core, attention: &Attention) -> Option<Draft> {
     Some(draft)
 }
 
-fn question(core: &Core, agent_id: &str, id: &str, asked: &Asked, now: u64) -> Option<Draft> {
+fn question(
+    core: &Core,
+    agent_id: &str,
+    id: &str,
+    asked: &Asked,
+    now: u64,
+) -> Option<(Draft, bool)> {
     match (core.remote_above().person_calls_asked_by)(core, id) {
         Some(call) if call.id == id => {
             return called(core, &call, question_card(agent_id, id), now)
@@ -884,12 +978,16 @@ fn question(core: &Core, agent_id: &str, id: &str, asked: &Asked, now: u64) -> O
         &named.whereabouts(core, true),
         MAX_DETAIL_CHARS,
     ));
-    Some(draft)
+    Some((draft, true))
+}
+
+fn is_quiet_gated_inbox(id: &str, kind: InboxKind) -> bool {
+    kind == InboxKind::HostAlert || id.starts_with("memory:") || id.starts_with("no-progress:")
 }
 
 /// What the person is told of an inbox item that needs them, in the inbox's words:
 /// who, what is needed, and the detail or where.
-fn needed(core: &Core, item: &InboxItem, now: u64) -> Option<Draft> {
+fn needed(core: &Core, item: &InboxItem, now: u64, record_quiet: bool) -> Option<(Draft, bool)> {
     if let Some(hold) = item.hold.as_ref() {
         if let Some(call) = (core.remote_above().person_calls_open_call)(core, &hold.id) {
             return called(core, &call, inbox_card(&item.id), now);
@@ -929,6 +1027,15 @@ fn needed(core: &Core, item: &InboxItem, now: u64) -> Option<Draft> {
             expires_at: now + PERMISSION_LIFE_MS,
         },
     };
+    let mut push_allowed = true;
+    if is_quiet_gated_inbox(&item.id, item.kind)
+        && (core.remote_above().attention_quiet_now)(core, now)
+    {
+        if record_quiet {
+            (core.remote_above().attention_note_quiet_held)(core);
+        }
+        push_allowed = false;
+    }
     draft.title = clipped_line(&format!("{who}: {}", item.what), MAX_TITLE_CHARS);
     let place = match &named {
         Some(named) => named.whereabouts(core, true),
@@ -950,17 +1057,25 @@ fn needed(core: &Core, item: &InboxItem, now: u64) -> Option<Draft> {
         }
         None => draft.body = clipped_line(&place, MAX_BODY_CHARS),
     }
-    Some(draft)
+    Some((draft, push_allowed))
 }
 
 /// The most answers a call's card offers as buttons.
 const MAX_CARD_OPTIONS: usize = 4;
 
-fn called(core: &Core, call: &PersonCall, card: String, now: u64) -> Option<Draft> {
-    if !(core.remote_above().attention_allows_push)(core, call, now) {
-        return None;
-    }
-    let named = name(core, &call.asker.agent_id)?;
+fn called(core: &Core, call: &PersonCall, card: String, now: u64) -> Option<(Draft, bool)> {
+    let allows_push = (core.remote_above().attention_allows_push)(core, call, now);
+    let named = name(core, &call.asker.agent_id).unwrap_or_else(|| Named {
+        chat: false,
+        provider: call.asker.cli.clone(),
+        agent: if call.asker.name.trim().is_empty() {
+            "Sikemux".to_owned()
+        } else {
+            call.asker.name.clone()
+        },
+        title: None,
+        project: (!call.project.is_empty()).then(|| project_name(core, &call.project)),
+    });
     let mut draft = named.draft(
         NotificationKind::Input,
         card,
@@ -985,11 +1100,17 @@ fn called(core: &Core, call: &PersonCall, card: String, now: u64) -> Option<Draf
     let place = named
         .project
         .clone()
-        .unwrap_or_else(|| project_name(core, &call.project));
-    draft.detail = Some(clipped_line(
-        &format!("{place} · @{}", named.agent),
-        MAX_DETAIL_CHARS,
-    ));
+        .or_else(|| (!call.project.is_empty()).then(|| project_name(core, &call.project)));
+    let who = if call.asker.agent_id.is_empty() {
+        named.agent.clone()
+    } else {
+        format!("@{}", named.agent)
+    };
+    let detail = match place {
+        Some(place) if !place.is_empty() => format!("{place} · {who}"),
+        _ => who,
+    };
+    draft.detail = Some(clipped_line(&detail, MAX_DETAIL_CHARS));
     draft.call_id = Some(call.id.clone());
     draft.agent_id = call.desk().to_owned();
     draft.chat = core.chats().get(call.desk()).is_some();
@@ -1005,7 +1126,7 @@ fn called(core: &Core, call: &PersonCall, card: String, now: u64) -> Option<Draf
             })
             .collect();
     }
-    Some(draft)
+    Some((draft, allows_push))
 }
 
 fn guest_wrote(core: &Core, agent_id: &str, guest: &GuestMessage) -> Option<Draft> {
@@ -1259,7 +1380,15 @@ fn address(draft: &Draft, host: &str, host_name: &str, target: &NotifyTarget) ->
 const APP: &str = "";
 
 fn alert_all(core: &Core, draft: &Draft, now: u64) {
-    if draft.kind != NotificationKind::Pairing && due(core, APP, draft, now) {
+    alert_all_with(core, draft, now, true);
+}
+
+fn alert_all_with(core: &Core, draft: &Draft, now: u64, push_allowed: bool) {
+    let away = core.notify().state.locked().away;
+    if draft.kind != NotificationKind::Pairing
+        && (push_allowed || !away)
+        && due(core, APP, draft, now)
+    {
         let told = core.window().tell(Event::Notice {
             title: draft.title.clone(),
             body: draft.body.clone(),
@@ -1269,6 +1398,9 @@ fn alert_all(core: &Core, draft: &Draft, now: u64) {
         if told {
             sent(core, APP, draft, now);
         }
+    }
+    if !push_allowed {
+        return;
     }
     let phones = alert_phones(core, draft, now, |phone| {
         (draft.kind != NotificationKind::Pairing || answers_pairing(core, phone))
@@ -1410,5 +1542,22 @@ fn clear_all(core: &Core, agent_id: &str, card: &str, request_id: Option<String>
             blob,
             expires_at: draft.expires_at,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quiet_hours_gate_non_urgent_inbox_items_only() {
+        assert!(is_quiet_gated_inbox("memory:42", InboxKind::Held));
+        assert!(is_quiet_gated_inbox("no-progress:agent-1", InboxKind::Held));
+        assert!(is_quiet_gated_inbox(
+            "host-alert:h1:cpu",
+            InboxKind::HostAlert
+        ));
+        assert!(!is_quiet_gated_inbox("signin:agent-1", InboxKind::SignIn));
+        assert!(!is_quiet_gated_inbox("vault:v1", InboxKind::Vault));
     }
 }

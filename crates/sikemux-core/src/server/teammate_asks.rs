@@ -129,12 +129,14 @@ struct OutsideGate {
     writes: HashMap<String, Vec<u64>>,
 }
 
+type WorkerPings = HashMap<(String, String), Vec<(u64, String)>>;
+
 pub(crate) struct Teammates {
     file: KeptFile,
     kept: Mutex<Kept>,
     answering: Mutex<HashMap<String, usize>>,
     outside_gate: Mutex<OutsideGate>,
-    worker_pings: Mutex<HashMap<(String, String), Vec<u64>>>,
+    worker_pings: Mutex<WorkerPings>,
 }
 
 impl Teammates {
@@ -182,6 +184,18 @@ impl Teammates {
         kept.trust
             .get(&trust_key(org, member))
             .is_some_and(|record| record.state == TeammateTrustState::Allowed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allow_for_test(&self, org: &str, member: &str) {
+        self.set_trust_state(
+            Some(org),
+            member,
+            Some("Alice"),
+            None,
+            TeammateTrustState::Allowed,
+            epoch_ms(),
+        );
     }
 
     fn is_revoked(&self, org: Option<&str>, member: &str) -> bool {
@@ -1496,11 +1510,14 @@ const PING_BURST_CAP: usize = 3;
 
 pub(crate) struct OutsidePermit {
     core: Arc<Core>,
-    caller: String,
+    caller_id: Option<String>,
 }
 
 impl Drop for OutsidePermit {
     fn drop(&mut self) {
+        let Some(caller_id) = &self.caller_id else {
+            return;
+        };
         let mut gate = self
             .core
             .harness()
@@ -1509,10 +1526,10 @@ impl Drop for OutsidePermit {
             .teammates
             .outside_gate
             .locked();
-        if let Some(count) = gate.in_flight.get_mut(&self.caller) {
+        if let Some(count) = gate.in_flight.get_mut(caller_id) {
             *count = count.saturating_sub(1);
             if *count == 0 {
-                gate.in_flight.remove(&self.caller);
+                gate.in_flight.remove(caller_id);
             }
         }
     }
@@ -1521,56 +1538,67 @@ impl Drop for OutsidePermit {
 /// Enforces concurrency and hourly read/write quotas for `outside/` MCP callers.
 pub(crate) fn enter_outside(
     core: &Arc<Core>,
-    caller: &str,
+    caller_id: &str,
+    caller_label: &str,
     writes: bool,
+    counts_concurrent: bool,
 ) -> Result<OutsidePermit, String> {
     let policy = core.attention().policy();
-    let max_concurrent = policy.outside_max_concurrent.max(1) as usize;
+    let max_concurrent = policy.outside_max_concurrent as usize;
     let hourly_cap = if writes {
-        policy.outside_hourly_write_cap.max(1) as usize
+        policy.outside_hourly_write_cap as usize
     } else {
-        policy.outside_hourly_read_cap.max(1) as usize
+        policy.outside_hourly_read_cap as usize
     };
     let now = epoch_ms();
     let cutoff = now.saturating_sub(HOUR_MS);
     let mut gate = core.harness().mailbox.asks.teammates.outside_gate.locked();
-    let active = gate.in_flight.get(caller).copied().unwrap_or(0);
-    if active >= max_concurrent {
-        drop(gate);
-        core.attention().note_outside_throttled(now);
-        return Err(format!(
-            "Rate limit reached for {caller}: {active}/{max_concurrent} concurrent calls active. Wait for an in-flight call to finish and retry after 5s."
-        ));
+    if counts_concurrent && max_concurrent > 0 {
+        let active = gate.in_flight.get(caller_id).copied().unwrap_or(0);
+        if active >= max_concurrent {
+            drop(gate);
+            core.attention().note_outside_throttled(now);
+            return Err(format!(
+                "Rate limit reached for {caller_label}: {active}/{max_concurrent} concurrent calls active. Wait for an in-flight call to finish and retry after 5s."
+            ));
+        }
     }
-    let history = if writes {
-        gate.writes.entry(caller.to_owned()).or_default()
+    if hourly_cap > 0 {
+        let history = if writes {
+            gate.writes.entry(caller_id.to_owned()).or_default()
+        } else {
+            gate.reads.entry(caller_id.to_owned()).or_default()
+        };
+        history.retain(|&at| at >= cutoff);
+        if history.len() >= hourly_cap {
+            let retry_after = history
+                .first()
+                .map(|&oldest| {
+                    oldest
+                        .saturating_add(HOUR_MS)
+                        .saturating_sub(now)
+                        .div_ceil(1000)
+                        .max(1)
+                })
+                .unwrap_or(60);
+            drop(gate);
+            core.attention().note_outside_throttled(now);
+            return Err(format!(
+                "Rate limit reached for {caller_label}: {hourly_cap} {} calls/hour exceeded. Retry after {retry_after}s.",
+                if writes { "write" } else { "read" }
+            ));
+        }
+        history.push(now);
+    }
+    let tracked_caller = if counts_concurrent {
+        *gate.in_flight.entry(caller_id.to_owned()).or_insert(0) += 1;
+        Some(caller_id.to_owned())
     } else {
-        gate.reads.entry(caller.to_owned()).or_default()
+        None
     };
-    history.retain(|&at| at >= cutoff);
-    if history.len() >= hourly_cap {
-        let retry_after = history
-            .first()
-            .map(|&oldest| {
-                oldest
-                    .saturating_add(HOUR_MS)
-                    .saturating_sub(now)
-                    .div_ceil(1000)
-                    .max(1)
-            })
-            .unwrap_or(60);
-        drop(gate);
-        core.attention().note_outside_throttled(now);
-        return Err(format!(
-            "Rate limit reached for {caller}: {hourly_cap} {} calls/hour exceeded. Retry after {retry_after}s.",
-            if writes { "write" } else { "read" }
-        ));
-    }
-    history.push(now);
-    *gate.in_flight.entry(caller.to_owned()).or_insert(0) += 1;
     Ok(OutsidePermit {
         core: core.clone(),
-        caller: caller.to_owned(),
+        caller_id: tracked_caller,
     })
 }
 
@@ -1591,15 +1619,21 @@ pub(crate) fn intercept_worker_status_ping(
     }
     let pure_ping = looks_like_status_ping(text);
     let now = epoch_ms();
-    let burst_ping = if !pure_ping && text.chars().count() <= 140 && !has_actionable_signal(text) {
+    let burst_ping = if !pure_ping
+        && !text.contains('?')
+        && !text.trim().is_empty()
+        && text.chars().count() <= 140
+        && !has_actionable_signal(text)
+    {
+        let key_text = normalize_ping_text(text);
         let mut pings = core.harness().mailbox.asks.teammates.worker_pings.locked();
         let entry = pings
             .entry((from.to_owned(), target.agent_id.clone()))
             .or_default();
         let cutoff = now.saturating_sub(PING_WINDOW_MS);
-        entry.retain(|&at| at >= cutoff);
-        entry.push(now);
-        entry.len() > PING_BURST_CAP
+        entry.retain(|(at, _)| *at >= cutoff);
+        entry.push((now, key_text.clone()));
+        entry.iter().filter(|(_, msg)| msg == &key_text).count() > PING_BURST_CAP
     } else {
         false
     };
@@ -1630,15 +1664,16 @@ pub(crate) fn held_count(core: &Core) -> u32 {
     stopped
 }
 
-fn looks_like_status_ping(text: &str) -> bool {
+fn normalize_ping_text(text: &str) -> String {
     let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > 160 || trimmed.contains('\n') {
-        return false;
-    }
-    if has_actionable_signal(trimmed) {
-        return false;
-    }
-    let norm: String = trimmed
+    let without_mention = if let Some(rest) = trimmed.strip_prefix('@') {
+        rest.split_once(char::is_whitespace)
+            .map(|(_, tail)| tail.trim_start())
+            .unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    let norm: String = without_mention
         .to_ascii_lowercase()
         .chars()
         .map(|c| {
@@ -1649,7 +1684,22 @@ fn looks_like_status_ping(text: &str) -> bool {
             }
         })
         .collect();
-    let collapsed = norm.split_whitespace().collect::<Vec<_>>().join(" ");
+    norm.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn looks_like_status_ping(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 64
+        || trimmed.contains('\n')
+        || trimmed.contains('?')
+    {
+        return false;
+    }
+    if has_actionable_signal(trimmed) {
+        return false;
+    }
+    let collapsed = normalize_ping_text(trimmed);
     const PING_PHRASES: &[&str] = &[
         "ping",
         "status",
@@ -1670,11 +1720,7 @@ fn looks_like_status_ping(text: &str) -> bool {
         "quick update still working",
         "are you there",
     ];
-    PING_PHRASES.iter().any(|&phrase| {
-        collapsed == phrase
-            || collapsed.starts_with(&format!("{phrase} "))
-            || collapsed.ends_with(&format!(" {phrase}"))
-    })
+    PING_PHRASES.iter().any(|&phrase| collapsed == phrase)
 }
 
 fn has_actionable_signal(text: &str) -> bool {
@@ -1710,4 +1756,105 @@ fn has_actionable_signal(text: &str) -> bool {
         ".kt",
     ];
     ACTIONABLE.iter().any(|needle| lower.contains(needle))
+}
+
+#[cfg(test)]
+mod firewall_tests {
+    use super::*;
+    use crate::server::names::{Starting, Worker};
+    use crate::server::ServerCore;
+    use sikemux_wire::protocol::AgentStatus;
+    use std::collections::HashSet;
+
+    #[test]
+    fn looks_like_status_ping_matches_short_whole_pings_and_allows_questions_and_updates() {
+        assert!(looks_like_status_ping("ping"));
+        assert!(looks_like_status_ping("still working"));
+        assert!(looks_like_status_ping("@Chief checking in"));
+        assert!(!looks_like_status_ping("any update?"));
+        assert!(!looks_like_status_ping(
+            "Status of the OAuth token refresh migration is ready for staging"
+        ));
+        assert!(!looks_like_status_ping(
+            "Still working on checkout schema, should we keep column X?"
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn outside_gate_exempts_chat_wait_and_treats_zero_cap_as_unlimited() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
+        let mut policy = core.attention().policy();
+        policy.outside_max_concurrent = 1;
+        policy.outside_hourly_read_cap = 0;
+        core.attention().set_policy(policy);
+
+        let _p1 = enter_outside(&core, "client-1", "Claude", false, true).unwrap();
+        assert!(enter_outside(&core, "client-1", "Claude", false, true).is_err());
+        let _wait1 = enter_outside(&core, "client-1", "Claude", false, false).unwrap();
+        let _wait2 = enter_outside(&core, "client-1", "Claude", false, false).unwrap();
+        let _other = enter_outside(&core, "client-2", "Claude", false, true).unwrap();
+    }
+
+    #[test]
+    fn burst_ping_never_suppresses_questions_or_distinct_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+        let target = roster::Listed {
+            agent_id: "chief-1".into(),
+            name: Some("Chief".into()),
+            project: "/proj".into(),
+            cli: "claude".into(),
+            title: None,
+            status: AgentStatus::Idle,
+            parent: None,
+            active_at: None,
+            rank: 0,
+            reach: roster::Reach::Chat,
+        };
+        core.names().give(
+            Starting {
+                agent_id: "chief-1",
+                project: "/proj".into(),
+                provider: None,
+                resume_id: None,
+            },
+            HashSet::new(),
+        );
+        core.names()
+            .hire(
+                Worker {
+                    agent_id: "worker-1",
+                    lead: "chief-1",
+                    project: None,
+                    provider: "claude",
+                    session: None,
+                    reports: true,
+                    task: None,
+                },
+                HashSet::new(),
+            )
+            .unwrap();
+        for msg in [
+            "Switched schema to v2",
+            "Renamed cache helper",
+            "Adjusted retry delay",
+            "Updated form labels",
+            "Should we keep old endpoint?",
+        ] {
+            assert!(
+                intercept_worker_status_ping(&core, "worker-1", &target, msg).is_none(),
+                "unexpectedly suppressed: {msg}"
+            );
+        }
+        // 4 identical non-actionable repeats within window DO trip burst_ping.
+        for _ in 0..PING_BURST_CAP {
+            assert!(
+                intercept_worker_status_ping(&core, "worker-1", &target, "all good here").is_none()
+            );
+        }
+        assert!(
+            intercept_worker_status_ping(&core, "worker-1", &target, "all good here").is_some()
+        );
+    }
 }

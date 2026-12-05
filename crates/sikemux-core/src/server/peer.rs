@@ -21,6 +21,8 @@ use sikemux_process::clock::{epoch_ms, epoch_secs};
 use sikemux_process::sync::Locked;
 use sikemux_view::task_list::{SharedBy, TaskOf, TaskRow, TeammateTask};
 use sikemux_view::teammates::Teammate;
+use sikemux_wire::protocol::{read_frame_within, FrameKind, MAX_FRAME_BYTES};
+use tokio::io::AsyncRead;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
@@ -232,18 +234,17 @@ pub(crate) fn heard(core: &Arc<Core>) {
 
 pub(crate) async fn serve(core: Arc<Core>, connection: Connection) {
     let from = connection.remote_id().to_string();
-    let Ok(Ok((mut writer, reader))) = tokio::time::timeout(OPENING, connection.accept_bi()).await
+    let Ok(Ok((mut writer, mut reader))) =
+        tokio::time::timeout(OPENING, connection.accept_bi()).await
     else {
         return;
     };
-    let mut said = frames::<PeerSay>(reader);
-    let last = match tokio::time::timeout(OPENING, said.recv())
-        .await
-        .ok()
-        .flatten()
-    {
-        Some(PeerSay::Ticket { ticket }) => match core.remote().check_peer(&ticket, &from) {
-            Ok(()) => answer(&core, &from, ticket, &mut said, &mut writer).await,
+    let last = match join::receive::<PeerSay>(&mut reader, OPENING).await {
+        Ok(PeerSay::Ticket { ticket }) => match core.remote().check_peer(&ticket, &from) {
+            Ok(()) => {
+                let mut said = frames::<PeerSay>(reader);
+                answer(&core, &from, ticket, &mut said, &mut writer).await
+            }
             Err(refusal) => Some(refused(refusal.reason())),
         },
         _ => Some(refused("a session opens with a ticket")),
@@ -1229,11 +1230,24 @@ pub(crate) async fn heed_asking(core: &Core, orgs: &mut [SharedBy]) {
     }
 }
 
+async fn receive_frame<T: DeserializeOwned>(
+    reader: &mut (impl AsyncRead + Unpin),
+    max_bytes: usize,
+) -> std::io::Result<T> {
+    let frame = read_frame_within(reader, max_bytes)
+        .await?
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?;
+    if frame.kind != FrameKind::Control {
+        return Err(std::io::Error::other("unexpected frame"));
+    }
+    Ok(serde_json::from_slice(&frame.payload)?)
+}
+
 /// Each control frame read from `reader`, until it ends or sends something else.
 fn frames<T: DeserializeOwned + Send + 'static>(mut reader: RecvStream) -> mpsc::Receiver<T> {
     let (send, receive) = mpsc::channel(8);
     tokio::spawn(async move {
-        while let Ok(frame) = join::receive::<T>(&mut reader, Duration::MAX).await {
+        while let Ok(frame) = receive_frame::<T>(&mut reader, MAX_FRAME_BYTES).await {
             if send.send(frame).await.is_err() {
                 return;
             }
@@ -2769,5 +2783,44 @@ mod tests {
         .unwrap();
         assert_eq!(inspected["org"]["id"], org_id);
         assert_eq!(inspected["org"]["name"], "SwishX");
+    }
+
+    #[tokio::test]
+    async fn receive_frame_accepts_large_post_auth_payloads() {
+        let big_html = "x".repeat(64 * 1024);
+        let msg = PeerSay::GiveItem {
+            id: 7,
+            item: Box::new(sikemux_corekit::peer::GiveItemPayload {
+                item_id: "0123456789abcdef0123456789abcdef".into(),
+                project_key: String::new(),
+                project_name: "demo".into(),
+                kind: sikemux_corekit::peer::GiveItemKind::Artifact,
+                title: "Big".into(),
+                note: None,
+                html: big_html.clone(),
+                image_b64: None,
+                image_name: None,
+                chat_baton: None,
+                chat_transcript_tail: None,
+            }),
+        };
+        let mut wire = Vec::new();
+        join::send(&mut wire, &msg).await.unwrap();
+        assert!(wire.len() > 64 * 1024);
+        let mut small_cursor = wire.as_slice();
+        assert!(
+            join::receive::<PeerSay>(&mut small_cursor, Duration::from_secs(1))
+                .await
+                .is_err()
+        );
+        let mut cursor = wire.as_slice();
+        let decoded: PeerSay = receive_frame(&mut cursor, MAX_FRAME_BYTES).await.unwrap();
+        match decoded {
+            PeerSay::GiveItem { id, item } => {
+                assert_eq!(id, 7);
+                assert_eq!(item.html.len(), big_html.len());
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
     }
 }

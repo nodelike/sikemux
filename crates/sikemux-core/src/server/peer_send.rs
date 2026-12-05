@@ -193,6 +193,10 @@ impl Outbox {
     }
 }
 
+fn is_pending_trust(reason: &str) -> bool {
+    reason.starts_with("Waiting for ")
+}
+
 enum SendOutcome {
     Delivered,
     Refused(String),
@@ -330,7 +334,7 @@ pub(crate) async fn flush_outbox(core: &Arc<Core>, org: Option<&str>, member: Op
                 }
             }
             SendOutcome::Refused(reason) => {
-                if !reason.starts_with("Waiting for ") {
+                if !is_pending_trust(&reason) {
                     core.peer().outbox.remove_by_id(&entry.id);
                     if let QueuedKind::ForwardAsk { ask } = &entry.payload {
                         let _ = person_calls::reclaim_forwarded(core, &ask.forward_id);
@@ -639,6 +643,24 @@ pub(crate) async fn forward_ask(
                 item_id: Some(call.id),
             })
         }
+        SendOutcome::Refused(reason) if is_pending_trust(&reason) => {
+            core.peer().outbox.enqueue(OutboxEntry {
+                id: format!("ask:{}", call.id),
+                org: params.org,
+                member: params.member,
+                hosts,
+                created_at: now,
+                payload: QueuedKind::ForwardAsk {
+                    ask: Box::new(payload),
+                },
+            });
+            Ok(SendDeliveryResult {
+                delivered: false,
+                queued: true,
+                teammate_name: teammate.name,
+                item_id: Some(call.id),
+            })
+        }
         SendOutcome::Refused(reason) => {
             let _ = person_calls::reclaim_forwarded(core, &call.id);
             Err(reason.into())
@@ -810,9 +832,7 @@ pub(crate) async fn send_screenshot(
         (None, None) => return Err("screenshot requires a file path or image data".into()),
     };
     let name = safe_filename(&params.name, "screenshot.png");
-    let mime = image_mime(&name);
     let image_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    let html = render_screenshot_html(&name, mime, &image_b64);
     let (project_key, project_name) = params
         .project
         .as_deref()
@@ -827,7 +847,7 @@ pub(crate) async fn send_screenshot(
         kind: GiveItemKind::Screenshot,
         title: name.clone(),
         note: clean_note(params.note),
-        html,
+        html: String::new(),
         image_b64: Some(image_b64),
         image_name: Some(name),
         chat_baton: None,
@@ -862,6 +882,24 @@ async fn deliver_given_item(
             })
         }
         SendOutcome::Unreachable => {
+            core.peer().outbox.enqueue(OutboxEntry {
+                id: format!("give:{item_id}"),
+                org,
+                member,
+                hosts,
+                created_at: epoch_ms(),
+                payload: QueuedKind::GiveItem {
+                    item: Box::new(payload),
+                },
+            });
+            Ok(SendDeliveryResult {
+                delivered: false,
+                queued: true,
+                teammate_name: teammate.name,
+                item_id: Some(item_id),
+            })
+        }
+        SendOutcome::Refused(reason) if is_pending_trust(&reason) => {
             core.peer().outbox.enqueue(OutboxEntry {
                 id: format!("give:{item_id}"),
                 org,
@@ -1346,6 +1384,7 @@ pub(crate) async fn handle_give_item(
 
     let saved = blocking(move || {
         let mut image_path = None;
+        let mut rendered_html = html;
         if let Some(b64) = image_b64 {
             let decoded = base64::engine::general_purpose::STANDARD
                 .decode(&b64)
@@ -1362,8 +1401,13 @@ pub(crate) async fn handle_give_item(
             std::fs::write(&dest, decoded)
                 .map_err(|e| CoreError::from(format!("could not save screenshot: {e}")))?;
             image_path = Some(dest.to_string_lossy().into_owned());
+            if received_kind == ReceivedKind::Screenshot {
+                rendered_html = render_screenshot_html(&safe, image_mime(&safe), &b64);
+            }
+        } else if received_kind == ReceivedKind::Screenshot {
+            return Err("screenshot payload is missing image data".into());
         }
-        crate::pages::write_compressed_html(&pages_dir, &item_id, &html)
+        crate::pages::write_compressed_html(&pages_dir, &item_id, &rendered_html)
             .map_err(|e| CoreError::from(format!("could not write received page: {e}")))?;
         let page_sender = PageSender {
             person: sender.clone(),
@@ -1590,5 +1634,64 @@ fn image_mime(name: &str) -> &'static str {
         Some("webp") => "image/webp",
         Some("svg") => "image/svg+xml",
         _ => "image/png",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::ServerCore;
+
+    #[test]
+    fn pending_trust_reason_is_recognized_for_outbox_queueing() {
+        assert!(is_pending_trust(
+            "Waiting for Alice to accept your first request."
+        ));
+        assert!(!is_pending_trust("teammate is no longer sharing this org"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn handle_give_item_builds_screenshot_html_on_receiver() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
+        core.harness()
+            .mailbox
+            .asks
+            .teammates
+            .allow_for_test("org-1", "mem-1");
+
+        let raw = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+        let item_id = "0123456789abcdef0123456789abcdef".to_owned();
+        let ticket = PeerTicket {
+            v: 1,
+            key_id: String::new(),
+            org: "org-1".into(),
+            member: "mem-1".into(),
+            member_name: "Alice".into(),
+            from: "host-1".into(),
+            to: "host-2".into(),
+            issued_at: 1,
+            expires_at: 9_999_999_999,
+            signature: String::new(),
+        };
+        let payload = GiveItemPayload {
+            item_id: item_id.clone(),
+            project_key: String::new(),
+            project_name: "demo".into(),
+            kind: GiveItemKind::Screenshot,
+            title: "snap.png".into(),
+            note: None,
+            html: String::new(),
+            image_b64: Some(b64.clone()),
+            image_name: Some("snap.png".into()),
+            chat_baton: None,
+            chat_transcript_tail: None,
+        };
+        let ack = handle_give_item(&core, &ticket, 1, payload).await;
+        assert!(matches!(ack, PeerHear::Ack { ok: true, .. }), "{ack:?}");
+        let pages_dir = dir.path().join(crate::pages::FOLDER);
+        let stored_html = crate::pages::read_html(&pages_dir, &item_id).unwrap();
+        assert!(stored_html.contains(&format!("data:image/png;base64,{b64}")));
     }
 }
