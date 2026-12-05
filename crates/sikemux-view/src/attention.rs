@@ -67,6 +67,8 @@ pub struct AttentionPolicy {
     pub deck_windows_min: Vec<u16>,
     #[serde(default = "default_daily_taste_cap")]
     pub daily_taste_cap: u32,
+    #[serde(default)]
+    pub batch_all_taste_asks: bool,
     #[serde(default = "default_true")]
     pub auto_fold_look: bool,
     #[serde(default)]
@@ -83,6 +85,8 @@ pub struct AttentionPolicy {
     pub outside_hourly_read_cap: u32,
     #[serde(default = "default_true")]
     pub suppress_worker_status_pings: bool,
+    #[serde(default = "default_true")]
+    pub outbound_budget_enabled: bool,
     #[serde(default = "default_outbound_rules")]
     pub outbound_rules: Vec<OutboundBudgetRule>,
 }
@@ -129,7 +133,7 @@ pub fn default_outbound_rules() -> Vec<OutboundBudgetRule> {
             id: "default:recipient".into(),
             scope: OutboundScope::Recipient,
             target_pattern: "*".into(),
-            max_sends: 1,
+            max_sends: 5,
             window_secs: 24 * 3600,
             bundle_window_secs: None,
             release_cooldown_secs: None,
@@ -139,7 +143,7 @@ pub fn default_outbound_rules() -> Vec<OutboundBudgetRule> {
             id: "default:channel".into(),
             scope: OutboundScope::Channel,
             target_pattern: "*".into(),
-            max_sends: 3,
+            max_sends: 20,
             window_secs: 24 * 3600,
             bundle_window_secs: Some(30 * 60),
             release_cooldown_secs: None,
@@ -166,6 +170,7 @@ impl Default for AttentionPolicy {
             quiet_hours_end_min: default_quiet_end_min(),
             deck_windows_min: default_deck_windows(),
             daily_taste_cap: default_daily_taste_cap(),
+            batch_all_taste_asks: false,
             auto_fold_look: true,
             mute_non_urgent_completion_pushes: false,
             auto_graduate_min_picks: default_graduate_min_picks(),
@@ -174,6 +179,7 @@ impl Default for AttentionPolicy {
             outside_hourly_write_cap: default_outside_hourly_write_cap(),
             outside_hourly_read_cap: default_outside_hourly_read_cap(),
             suppress_worker_status_pings: true,
+            outbound_budget_enabled: true,
             outbound_rules: default_outbound_rules(),
         }
     }

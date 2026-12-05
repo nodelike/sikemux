@@ -91,23 +91,23 @@ pub fn classify_gate(
     is_curated_preset: bool,
     tool: &CachedTool,
 ) -> GateDecision {
-    if tool.drifted {
-        return GateDecision::PromptDrift;
-    }
-
     let destructive = tool.annotations.destructive_hint == Some(true);
     let declared_read_only = tool.annotations.read_only_hint == Some(true);
 
     match trust {
         RemoteTrustLevel::ReadOnly => {
-            if declared_read_only && !destructive && is_curated_preset {
-                GateDecision::Allow
-            } else {
+            if !(declared_read_only && !destructive) {
                 GateDecision::DenyReadOnly
+            } else if tool.drifted {
+                GateDecision::PromptDrift
+            } else {
+                GateDecision::Allow
             }
         }
         RemoteTrustLevel::ConfirmWrites => {
-            if destructive {
+            if tool.drifted {
+                GateDecision::PromptDrift
+            } else if destructive {
                 GateDecision::Prompt {
                     destructive: true,
                     reason: GateReason::Destructive,
@@ -127,7 +127,9 @@ pub fn classify_gate(
             }
         }
         RemoteTrustLevel::Trusted => {
-            if destructive {
+            if tool.drifted {
+                GateDecision::PromptDrift
+            } else if destructive {
                 GateDecision::Prompt {
                     destructive: true,
                     reason: GateReason::Destructive,
@@ -292,6 +294,66 @@ mod tests {
         assert_eq!(
             classify_gate(RemoteTrustLevel::Trusted, true, &drifted),
             GateDecision::PromptDrift
+        );
+    }
+
+    #[test]
+    fn read_only_trust_cannot_be_bypassed_by_drift_and_allows_custom_read_only_tools() {
+        let custom_ro = CachedTool {
+            name: "query".into(),
+            description: "Run read-only query".into(),
+            input_schema: json!({}),
+            annotations: ToolAnnotations {
+                read_only_hint: Some(true),
+                destructive_hint: Some(false),
+                ..Default::default()
+            },
+            schema_hash: "h1".into(),
+            pinned_hash: Some("h1".into()),
+            drifted: false,
+        };
+        assert_eq!(
+            classify_gate(RemoteTrustLevel::ReadOnly, false, &custom_ro),
+            GateDecision::Allow
+        );
+
+        let mut drifted_ro = custom_ro.clone();
+        drifted_ro.drifted = true;
+        assert_eq!(
+            classify_gate(RemoteTrustLevel::ReadOnly, false, &drifted_ro),
+            GateDecision::PromptDrift
+        );
+
+        let drifted_write = CachedTool {
+            name: "delete_all".into(),
+            description: "Delete records".into(),
+            input_schema: json!({}),
+            annotations: ToolAnnotations {
+                read_only_hint: Some(false),
+                destructive_hint: Some(true),
+                ..Default::default()
+            },
+            schema_hash: "h2".into(),
+            pinned_hash: Some("h1".into()),
+            drifted: true,
+        };
+        assert_eq!(
+            classify_gate(RemoteTrustLevel::ReadOnly, true, &drifted_write),
+            GateDecision::DenyReadOnly
+        );
+
+        let drifted_unannotated = CachedTool {
+            name: "mutate".into(),
+            description: "Mutate state".into(),
+            input_schema: json!({}),
+            annotations: ToolAnnotations::default(),
+            schema_hash: "h3".into(),
+            pinned_hash: Some("h1".into()),
+            drifted: true,
+        };
+        assert_eq!(
+            classify_gate(RemoteTrustLevel::ReadOnly, false, &drifted_unannotated),
+            GateDecision::DenyReadOnly
         );
     }
 }

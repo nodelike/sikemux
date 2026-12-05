@@ -870,7 +870,7 @@ pub(crate) fn line(turn: &TurnState) -> Option<String> {
                     return Some(match wait.agents.len() {
                         0 | 1 => format!("waiting on @{}", wait.what),
                         count => format!("waiting on @{} and {} more", wait.what, count - 1),
-                    })
+                    });
                 }
                 TurnWaitKind::Timer => "a timer",
                 TurnWaitKind::Watch => "a repeating check",
@@ -938,9 +938,7 @@ pub(crate) fn told(turn: &TurnState) -> Option<ChatContext> {
 }
 
 /// The person takes a next step on an agent's work with one click, one its line offers now: it
-/// goes to the agent as a step, not as the person's own words, so it answers no call. Shipping
-/// to production goes that way too, so the gate at production holds it and asks the person on
-/// its call; this ships nothing itself.
+/// goes to the agent as a step, not as the person's own words, so it answers no call.
 pub(crate) async fn take_step(core: &Arc<Core>, params: TakeStepParams) -> CoreResult<()> {
     let turn = {
         let (core, agent_id) = (core.clone(), params.agent_id.clone());

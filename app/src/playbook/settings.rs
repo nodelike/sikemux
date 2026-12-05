@@ -148,8 +148,10 @@ pub(super) fn filter_count(
         format!("check command {check_text}"),
         "new checkouts setup verify fresh checkout sikemux.json".to_owned(),
         "ports heavy commands one at a time".to_owned(),
-        "attention decision decks quiet hours always rings seen for me daily cap".to_owned(),
-        "outbound email slack discord stable releases digest limit".to_owned(),
+        "attention decision decks quiet hours always rings seen for me daily cap host-wide"
+            .to_owned(),
+        "outbound limits enabled email slack discord stable releases digest reject limit host-wide"
+            .to_owned(),
         "trust graduate decide without asking".to_owned(),
         "remove from sikemux".to_owned(),
     ];
@@ -214,7 +216,7 @@ pub(super) fn page(
         groups.push(gutter_group(
             t!("Attention"),
             None,
-            t!("When agents may reach you."),
+            t!("Host-wide rules for when agents may reach you."),
             None,
             attention_rows,
             wide,
@@ -229,7 +231,7 @@ pub(super) fn page(
         groups.push(gutter_group(
             t!("Outbound"),
             None,
-            t!("What agents may send, and how often."),
+            t!("Host-wide limits on what agents may send, and how often."),
             outbound_action,
             outbound_rows,
             wide,
@@ -2067,7 +2069,7 @@ fn attention_group(
         );
         rows.push(setting_row(
             t!("Decision decks"),
-            Some(t!("Taste asks wait for a deck").into()),
+            Some(t!("Taste asks wait for a deck once daily cap is hit").into()),
             false,
             narrow,
             div()
@@ -2270,7 +2272,7 @@ const OUTBOUND_CHANNELS: [OutboundChannelSpec; 4] = [
         icon: Icon::Gmail,
         name: n!("Email"),
         hint: n!("to one contact"),
-        presets: &[(1, 86_400), (2, 86_400), (3, 86_400)],
+        presets: &[(5, 86_400), (2, 86_400), (10, 86_400), (1, 86_400)],
     },
     OutboundChannelSpec {
         id: "channel:slack",
@@ -2280,7 +2282,7 @@ const OUTBOUND_CHANNELS: [OutboundChannelSpec; 4] = [
         icon: Icon::Slack,
         name: n!("Slack"),
         hint: n!("in one channel"),
-        presets: &[(5, 3600), (3, 3600), (10, 3600)],
+        presets: &[(20, 86_400), (5, 3600), (10, 3600), (50, 86_400)],
     },
     OutboundChannelSpec {
         id: "channel:discord",
@@ -2290,7 +2292,7 @@ const OUTBOUND_CHANNELS: [OutboundChannelSpec; 4] = [
         icon: Icon::Discord,
         name: n!("Discord"),
         hint: n!("in one channel"),
-        presets: &[(3, 3600), (1, 3600), (5, 3600)],
+        presets: &[(20, 86_400), (5, 3600), (10, 3600), (50, 86_400)],
     },
     OutboundChannelSpec {
         id: "default:release",
@@ -2300,7 +2302,7 @@ const OUTBOUND_CHANNELS: [OutboundChannelSpec; 4] = [
         icon: Icon::Rocket,
         name: n!("Stable releases"),
         hint: "",
-        presets: &[(1, 48 * 3600), (1, 24 * 3600), (1, 72 * 3600)],
+        presets: &[(1, 72 * 3600), (1, 48 * 3600), (1, 24 * 3600)],
     },
 ];
 
@@ -2367,6 +2369,33 @@ fn outbound_group(
     let t = Tokens::get(cx).clone();
     let mut rows = Vec::new();
 
+    if match_row(
+        query,
+        "outbound limits enabled toggle host-wide external sends caps",
+    ) {
+        let (this_sw, pol_sw) = (this.clone(), policy.clone());
+        let sw = Switch::new("home-out-enabled-sw")
+            .checked(policy.outbound_budget_enabled)
+            .on_change(move |checked, _, cx| {
+                let mut next = pol_sw.clone();
+                next.outbound_budget_enabled = *checked;
+                let msg = if *checked {
+                    t!("Outbound limits enabled").to_owned()
+                } else {
+                    t!("Outbound limits paused").to_owned()
+                };
+                this_sw.update(cx, |bench, cx| save_attention_policy(bench, next, msg, cx));
+            });
+        rows.push(setting_row(
+            t!("Outbound limits"),
+            Some(t!("Applies across all projects on this host").into()),
+            false,
+            narrow,
+            sw.into_any_element(),
+            cx,
+        ));
+    }
+
     for (ix, spec) in OUTBOUND_CHANNELS.iter().enumerate() {
         let name = crate::i18n::tr(spec.name);
         let hint = if spec.hint.is_empty() {
@@ -2415,11 +2444,10 @@ fn outbound_group(
             },
             cx,
         );
-        let is_digest = rule.overflow == OverflowMode::BundleIntoDigest;
-        let over_label = if is_digest {
-            t!("digest")
-        } else {
-            t!("ask me")
+        let over_label = match rule.overflow {
+            OverflowMode::BundleIntoDigest => t!("digest"),
+            OverflowMode::RejectWithBackoff => t!("reject"),
+            OverflowMode::HoldForPersonCall | OverflowMode::Unknown => t!("ask me"),
         };
         let (this_over, pol_over, rule_over) = (this.clone(), policy.clone(), rule.clone());
         let over_pill = clickable_pill(
@@ -2429,16 +2457,18 @@ fn outbound_group(
             move |_, cx| {
                 let mut next = pol_over.clone();
                 let mut updated = rule_over.clone();
-                let next_mode = if updated.overflow == OverflowMode::BundleIntoDigest {
-                    OverflowMode::HoldForPersonCall
-                } else {
-                    OverflowMode::BundleIntoDigest
+                let next_mode = match updated.overflow {
+                    OverflowMode::HoldForPersonCall | OverflowMode::Unknown => {
+                        OverflowMode::BundleIntoDigest
+                    }
+                    OverflowMode::BundleIntoDigest => OverflowMode::RejectWithBackoff,
+                    OverflowMode::RejectWithBackoff => OverflowMode::HoldForPersonCall,
                 };
                 updated.overflow = next_mode;
-                let text = if next_mode == OverflowMode::BundleIntoDigest {
-                    t!("digest")
-                } else {
-                    t!("ask me")
+                let text = match next_mode {
+                    OverflowMode::BundleIntoDigest => t!("digest"),
+                    OverflowMode::RejectWithBackoff => t!("reject"),
+                    OverflowMode::HoldForPersonCall | OverflowMode::Unknown => t!("ask me"),
                 };
                 upsert_outbound_rule(&mut next, updated);
                 this_over.update(cx, |bench, cx| {
@@ -2467,6 +2497,7 @@ fn outbound_group(
             .overflow_hidden()
             .px(px(10.))
             .py(px(4.))
+            .when(!policy.outbound_budget_enabled, |el| el.opacity(0.5))
             .flex()
             .items_center()
             .gap(SPACE_2H)
@@ -2507,18 +2538,31 @@ fn outbound_group(
         return None;
     }
 
-    let this_add = this.clone();
-    let add_btn = Button::new("home-out-add-limit", t!("Add a limit"), Variant::Ghost)
-        .icon(Icon::Plus)
+    let defaults = sikemux_view::attention::default_outbound_rules();
+    let reset_btn = (policy.outbound_rules != defaults).then(|| {
+        let (this_reset, pol_reset) = (this.clone(), policy.clone());
+        Button::new(
+            "home-out-reset-limits",
+            t!("Reset defaults"),
+            Variant::Ghost,
+        )
         .sized(24., 8., 11.5)
-        .on_click(move |_, window, cx| {
-            this_add.update(cx, |bench, cx| {
-                crate::settings::open(bench, crate::settings::Page::Connectors, window, cx);
+        .on_click(move |_, _, cx| {
+            let mut next = pol_reset.clone();
+            next.outbound_rules = sikemux_view::attention::default_outbound_rules();
+            this_reset.update(cx, |bench, cx| {
+                save_attention_policy(
+                    bench,
+                    next,
+                    t!("Outbound limits reset to defaults").to_owned(),
+                    cx,
+                );
             });
         })
-        .into_any_element();
+        .into_any_element()
+    });
 
-    Some((Some(add_btn), rows))
+    Some((reset_btn, rows))
 }
 
 fn trust_group(

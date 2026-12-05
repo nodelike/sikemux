@@ -301,7 +301,7 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
     let to = match request.params.get("to") {
         Some(Value::String(to)) if !to.trim().is_empty() && to.len() <= MAX_TO_BYTES => to.clone(),
         _ => {
-            return Err("to must be the agent's name or id, or several separated by commas".into())
+            return Err("to must be the agent's name or id, or several separated by commas".into());
         }
     };
     let text = message_text(core, &request.params)?;
@@ -616,7 +616,7 @@ async fn reopen(
 fn lead_answer_note(lead: &str, asked: &str) -> String {
     let lead = at_name(lead);
     format!(
-        "Sent by {lead}, your lead in Sikemux, not by the person, answering the question you asked: {asked}\nIt does not allow anything that stops for the person: a push, merge, deploy, publish or production write still waits for them."
+        "Sent by {lead}, your lead in Sikemux, not by the person, answering the question you asked: {asked}\nIt does not approve actions that require the person directly, such as Vault secrets, gated tool approvals, or external publishes."
     )
 }
 

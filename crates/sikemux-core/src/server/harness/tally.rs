@@ -12,6 +12,7 @@ pub(super) fn tool_name(request: &HarnessRequest) -> Option<String> {
         "plugins.call" => request
             .params
             .get("tool")
+            .or_else(|| request.params.get("name"))
             .and_then(Value::as_str)
             .map(str::to_owned),
         method => Some(method.to_owned()),
@@ -48,4 +49,30 @@ pub(super) fn add_tool_call(path: &Path, tool: &str, succeeded: bool) -> std::io
         &serde_json::to_vec_pretty(&tallies)?,
         false,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn plugin_tally_reads_tool_or_name_field() {
+        let with_tool = HarnessRequest {
+            id: "1".into(),
+            project: "/tmp".into(),
+            agent_id: None,
+            method: "plugins.call".into(),
+            params: json!({ "tool": "posthog_query" }),
+        };
+        let with_name = HarnessRequest {
+            id: "2".into(),
+            project: "/tmp".into(),
+            agent_id: None,
+            method: "plugins.call".into(),
+            params: json!({ "name": "notion_search" }),
+        };
+        assert_eq!(tool_name(&with_tool).as_deref(), Some("posthog_query"));
+        assert_eq!(tool_name(&with_name).as_deref(), Some("notion_search"));
+    }
 }

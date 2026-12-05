@@ -23,7 +23,7 @@ use crate::server::Core;
 
 const DEFAULT_TIMEOUT_MS: u64 = 45_000;
 const MIN_TIMEOUT_MS: u64 = 100;
-const MAX_TIMEOUT_MS: u64 = 115_000;
+const MAX_TIMEOUT_MS: u64 = 60_000;
 const MAX_SCRIPT_BYTES: usize = 40_000;
 const MAX_STEPS: usize = 200;
 const MAX_RESULT_BYTES: usize = 100_000;
@@ -34,7 +34,7 @@ const STACK_LIMIT: usize = 512 * 1024;
 
 const CODE_MODE_SDK_JS: &str = r#"
 (() => {
-    const FATAL_RE = /(Blocked by Lethal-Trifecta|Write-Promotion Gate|\[human_takeover\]|runs only once the person approves|Held for the person|Sikemux put this question|Waiting for the person|read-only in Settings|not a verified read-only tool|cannot be called inside sikemux_drive)/i;
+    const FATAL_RE = /(Blocked by Lethal-Trifecta|Write-Promotion Gate|Home\/Work boundary guard|Org boundary guard|Space boundary guard|\[human_takeover\]|runs only once the person approves|Held for the person|Held by OutboundBudget|Sent to the person to approve|External publish requires the person's confirmation|Sikemux put this question|Waiting for the person to trust this project's sikemux\.json|read-only in Settings|not a verified read-only tool|cannot be called inside sikemux_drive)/i;
     const isFatal = (err) => FATAL_RE.test(String(err || ''));
 
     const callTool = async (name, params, opts) => {
@@ -240,7 +240,7 @@ const CODE_MODE_SDK_JS: &str = r#"
     globalThis.sikemux = {
         call: callTool,
         plugin: (name, args, opts) => callTool('plugins.call', {
-            name: String(name || ''),
+            tool: String(name || ''),
             arguments: (args && typeof args === 'object') ? args : {},
         }, opts),
         plugins: (opts) => callTool('plugins.tools', {}, opts),
@@ -272,14 +272,20 @@ struct InvokeRequest {
     reply: oneshot::Sender<Result<Value, String>>,
 }
 
-struct InFlight<'a> {
+struct InFlight {
     step: usize,
     tool: String,
     method: String,
     summary: String,
     started: Instant,
     reply: Option<oneshot::Sender<Result<Value, String>>>,
-    future: Pin<Box<dyn Future<Output = Result<Value, String>> + 'a>>,
+    handle: tokio::task::JoinHandle<Result<Value, String>>,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
 }
 
 pub(super) async fn run(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
@@ -535,7 +541,7 @@ async fn run_local(
     let sleep_deadline = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
     tokio::pin!(sleep_deadline);
 
-    let mut in_flight: Vec<InFlight<'_>> = Vec::new();
+    let mut in_flight: Vec<InFlight> = Vec::new();
     let mut trace: Vec<Value> = Vec::new();
     let mut next_step: usize = 0;
     let mut fatal_gate_error: Option<String> = None;
@@ -545,6 +551,9 @@ async fn run_local(
             timed_out.store(true, Ordering::Release);
             for (_, cancel) in timers.locked().drain() {
                 let _ = cancel.send(());
+            }
+            for entry in in_flight.drain(..) {
+                entry.handle.abort();
             }
             return Poll::Ready(None);
         }
@@ -579,13 +588,8 @@ async fn run_local(
                 params,
             };
             let core_ref = Arc::clone(&core);
-            let handle = main_handle.clone();
-            let future = Box::pin(async move {
-                handle
-                    .spawn(async move { super::dispatch(&core_ref, child_request, None).await })
-                    .await
-                    .map_err(|error| format!("sikemux_drive step aborted: {error}"))?
-            });
+            let handle = main_handle
+                .spawn(async move { super::dispatch(&core_ref, child_request, None).await });
             in_flight.push(InFlight {
                 step,
                 tool: req.tool,
@@ -593,7 +597,7 @@ async fn run_local(
                 summary,
                 started: Instant::now(),
                 reply: Some(req.reply),
-                future,
+                handle,
             });
         }
 
@@ -604,8 +608,11 @@ async fn run_local(
                 let Some(entry) = in_flight.get_mut(idx) else {
                     break;
                 };
-                match entry.future.as_mut().poll(cx) {
-                    Poll::Ready(res) => Some(res),
+                match Pin::new(&mut entry.handle).poll(cx) {
+                    Poll::Ready(Ok(res)) => Some(res),
+                    Poll::Ready(Err(error)) => {
+                        Some(Err(format!("sikemux_drive step aborted: {error}")))
+                    }
                     Poll::Pending => None,
                 }
             };
@@ -615,16 +622,34 @@ async fn run_local(
                 let elapsed_ms = entry.started.elapsed().as_millis() as u64;
                 match res {
                     Ok(value) => {
-                        trace.push(json!({
-                            "step": entry.step,
-                            "tool": entry.tool,
-                            "method": entry.method,
-                            "ok": true,
-                            "durationMs": elapsed_ms,
-                            "summary": entry.summary,
-                        }));
-                        if let Some(reply) = entry.reply.take() {
-                            let _ = reply.send(Ok(value));
+                        if let Some(hold_msg) = approval_hold_message(&value) {
+                            if fatal_gate_error.is_none() {
+                                fatal_gate_error = Some(hold_msg.clone());
+                            }
+                            trace.push(json!({
+                                "step": entry.step,
+                                "tool": entry.tool,
+                                "method": entry.method,
+                                "ok": false,
+                                "durationMs": elapsed_ms,
+                                "summary": entry.summary,
+                                "error": hold_msg,
+                            }));
+                            if let Some(reply) = entry.reply.take() {
+                                let _ = reply.send(Err(hold_msg));
+                            }
+                        } else {
+                            trace.push(json!({
+                                "step": entry.step,
+                                "tool": entry.tool,
+                                "method": entry.method,
+                                "ok": true,
+                                "durationMs": elapsed_ms,
+                                "summary": entry.summary,
+                            }));
+                            if let Some(reply) = entry.reply.take() {
+                                let _ = reply.send(Ok(value));
+                            }
                         }
                     }
                     Err(error) => {
@@ -659,6 +684,10 @@ async fn run_local(
         Poll::Pending
     })
     .await;
+
+    for entry in in_flight.drain(..) {
+        entry.handle.abort();
+    }
 
     trace.sort_by_key(|entry| entry.get("step").and_then(Value::as_u64).unwrap_or(0));
     let captured_logs = logs.locked().clone();
@@ -833,28 +862,51 @@ fn resolve_call(tool_or_method: &str, params: Value) -> Result<(String, Value), 
     Ok((
         "plugins.call".to_owned(),
         json!({
-            "name": clean,
+            "tool": clean,
             "arguments": params,
         }),
     ))
+}
+
+fn approval_hold_message(value: &Value) -> Option<String> {
+    let text = value
+        .as_str()
+        .or_else(|| value.get("note").and_then(Value::as_str))?;
+    let lower = text.to_ascii_lowercase();
+    let is_hold = lower.contains("sent to the person to approve")
+        || lower.contains("held by outboundbudget")
+        || lower.contains("external publish requires the person's confirmation")
+        || lower.contains("waiting for the person to trust this project's sikemux.json");
+    is_hold.then(|| text.to_owned())
 }
 
 fn is_fatal_gate_error(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
     lower.contains("blocked by lethal-trifecta")
         || lower.contains("write-promotion gate")
+        || lower.contains("home/work boundary guard")
+        || lower.contains("org boundary guard")
+        || lower.contains("space boundary guard")
         || lower.contains("[human_takeover]")
         || lower.contains("runs only once the person approves")
         || lower.contains("held for the person")
+        || lower.contains("held by outboundbudget")
+        || lower.contains("sent to the person to approve")
+        || lower.contains("external publish requires the person's confirmation")
         || lower.contains("sikemux put this question")
-        || lower.contains("waiting for the person")
+        || lower.contains("waiting for the person to trust this project's sikemux.json")
         || lower.contains("set to read-only in settings")
         || lower.contains("not a verified read-only tool")
+        || lower.contains("cannot be called inside sikemux_drive")
 }
 
 fn summarize_step(method: &str, params: &Value) -> String {
     if method == "plugins.call" {
-        if let Some(name) = params.get("name").and_then(Value::as_str) {
+        if let Some(name) = params
+            .get("tool")
+            .or_else(|| params.get("name"))
+            .and_then(Value::as_str)
+        {
             return format!("plugin {name}");
         }
     }
@@ -927,4 +979,100 @@ fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
         .find(|at| input.is_char_boundary(*at))
         .unwrap_or(0);
     input.get(..cut).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_calls_emit_tool_key_and_summarize_accepts_tool_or_name() {
+        let (method, params) = resolve_call("posthog_query", json!({ "sql": "SELECT 1" })).unwrap();
+        assert_eq!(method, "plugins.call");
+        assert_eq!(
+            params.get("tool").and_then(Value::as_str),
+            Some("posthog_query")
+        );
+        assert_eq!(params.get("arguments"), Some(&json!({ "sql": "SELECT 1" })));
+        assert_eq!(
+            summarize_step("plugins.call", &params),
+            "plugin posthog_query"
+        );
+        assert_eq!(
+            summarize_step("plugins.call", &json!({ "name": "legacy_tool" })),
+            "plugin legacy_tool"
+        );
+        assert!(CODE_MODE_SDK_JS.contains("tool: String(name || '')"));
+        const { assert!(MAX_TIMEOUT_MS <= 60_000) };
+    }
+
+    #[test]
+    fn fatal_gate_errors_avoid_prose_false_positives_and_catch_boundaries_and_holds() {
+        assert!(!is_fatal_gate_error(
+            "Still waiting for the person to reply on the issue thread"
+        ));
+        assert!(is_fatal_gate_error(
+            "Waiting for the person to trust this project's sikemux.json in Sikemux."
+        ));
+        assert!(is_fatal_gate_error(
+            "Home/Work boundary guard refused write to personal scope"
+        ));
+        assert!(is_fatal_gate_error(
+            "Org boundary guard refused cross-org write into org-a"
+        ));
+        assert!(is_fatal_gate_error(
+            "Space boundary guard paused write to space 'ops'"
+        ));
+        assert!(is_fatal_gate_error(
+            "Held by OutboundBudget and sent to the person to approve."
+        ));
+        assert!(is_fatal_gate_error(
+            "External publish requires the person's confirmation and has been sent for approval."
+        ));
+        assert!(approval_hold_message(&json!(
+            "Sent to the person to approve. Stop here and end your turn."
+        ))
+        .is_some());
+        assert!(approval_hold_message(&json!({
+            "note": "Waiting for the person to trust this project's sikemux.json in Sikemux."
+        }))
+        .is_some());
+        assert!(approval_hold_message(&json!("Still waiting for the person")).is_none());
+    }
+
+    #[tokio::test]
+    async fn dropping_in_flight_aborts_spawned_task() {
+        let aborted = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&aborted);
+        struct AbortGuard(Arc<AtomicBool>);
+        impl Drop for AbortGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let handle = tokio::spawn(async move {
+            let _guard = AbortGuard(flag);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok(Value::Null)
+        });
+        tokio::task::yield_now().await;
+        let entry = InFlight {
+            step: 0,
+            tool: "slow".into(),
+            method: "plugins.call".into(),
+            summary: "slow".into(),
+            started: Instant::now(),
+            reply: None,
+            handle,
+        };
+        drop(entry);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !aborted.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "in-flight task was not aborted on drop"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
 }

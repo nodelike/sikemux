@@ -2013,7 +2013,6 @@ fn story_card(
         .flex()
         .items_center()
         .gap(SPACE_1H)
-        .children(changes(call, &t))
         .child(div().ml_auto().child(open_chat));
     let who = who(call, through, Some(tail.into_any_element()), cx);
     let has_tiles = !call.options.is_empty() && call.kind != CallKind::Look;
@@ -2650,24 +2649,6 @@ fn why_strip_and_drawer(
     });
 
     Some(div().flex().flex_col().child(strip).children(drawer))
-}
-
-fn changes(call: &PersonCall, t: &Tokens) -> Option<gpui_kit::Div> {
-    let place = call.place.as_ref()?;
-    let words = t!("Production · {place}", place = place.name);
-    Some(
-        div()
-            .h(px(19.))
-            .px(px(7.))
-            .flex()
-            .flex_none()
-            .items_center()
-            .rounded(radius_2())
-            .bg(Hsla { a: 0.1, ..t.warn })
-            .text_size(theme::ui_text(11.5))
-            .text_color(t.warn)
-            .child(words),
-    )
 }
 
 fn tiles(
