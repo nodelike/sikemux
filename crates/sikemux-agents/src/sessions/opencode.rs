@@ -32,6 +32,18 @@ pub fn opencode_data_dirs() -> Vec<PathBuf> {
     if let Some(dir) = environment_path("OPENCODE_DATA_DIR") {
         dirs.push(dir);
     }
+    if let Some(dir) = environment_path("XDG_DATA_HOME") {
+        dirs.push(dir.join("opencode"));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(dir) = environment_path("LOCALAPPDATA") {
+            dirs.push(dir.join("opencode"));
+        }
+        if let Some(dir) = environment_path("APPDATA") {
+            dirs.push(dir.join("opencode"));
+        }
+    }
     if let Some(home) = sikemux_process::paths::home() {
         dirs.push(home.join(".local/share/opencode"));
         dirs.push(home.join("Library/Application Support/opencode"));

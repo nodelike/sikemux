@@ -40,67 +40,269 @@ const MAX_PROBED: usize = 128;
 const TIMED_OUT: &str = "version check timed out";
 const NOT_INSTALLED: &str = "a mise shim for a tool mise has not installed";
 
-fn push_agent_candidate(candidates: &mut Vec<PathBuf>, candidate: PathBuf) {
-    if candidate.is_file() {
-        if !candidates.contains(&candidate) {
-            candidates.push(candidate);
-        }
-    } else {
-        push_windows_agent_candidates(candidates, &candidate);
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.is_file()
+        && path
+            .metadata()
+            .is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
+}
+
+fn push_unique(candidates: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !candidates.contains(&candidate) {
+        candidates.push(candidate);
     }
+}
+
+fn push_agent_candidate(candidates: &mut Vec<PathBuf>, candidate: PathBuf) {
+    #[cfg(windows)]
+    {
+        push_windows_candidate(candidates, &candidate);
+    }
+    #[cfg(not(windows))]
+    {
+        if is_executable_file(&candidate) {
+            push_unique(candidates, candidate);
+        }
+    }
+}
+
+/// On Windows, npm/pnpm/yarn install an extensionless POSIX shell script beside
+/// `.cmd` (for Git Bash). Prefer `.exe`/`.cmd`/`.bat`/`.com` ahead of a bare
+/// file so the POSIX shim never shadows the runnable Windows wrapper.
+#[cfg(any(windows, test))]
+fn push_windows_candidate(candidates: &mut Vec<PathBuf>, candidate: &Path) {
+    if candidate.extension().is_some() {
+        if candidate.is_file() {
+            push_unique(candidates, candidate.to_path_buf());
+        }
+        return;
+    }
+    let mut matched = false;
+    for extension in ["exe", "cmd", "bat", "com"] {
+        let with_ext = candidate.with_extension(extension);
+        if with_ext.is_file() {
+            push_unique(candidates, with_ext);
+            matched = true;
+        }
+    }
+    if !matched && candidate.is_file() {
+        push_unique(candidates, candidate.to_path_buf());
+    }
+}
+
+fn parse_semver_dir(name: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = name.strip_prefix('v').unwrap_or(name);
+    let mut parts = trimmed.split('.').map(|part| part.parse().ok());
+    Some((parts.next()??, parts.next()??, parts.next()??))
+}
+
+fn newest_semver_child(root: &Path, suffix: &[&str]) -> Option<PathBuf> {
+    let entries = fs::read_dir(root).ok()?;
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let mut path = entry.path();
+            for segment in suffix {
+                path = path.join(segment);
+            }
+            Some((parse_semver_dir(&name)?, path))
+        })
+        .filter(|(_, path)| path.is_dir())
+        .max_by_key(|(version, _)| *version)
+        .map(|(_, path)| path)
+}
+
+#[cfg(unix)]
+fn unix_fallback_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![
+        home.join(".local/bin"),
+        home.join(".npm-global/bin"),
+        home.join(".npm/bin"),
+        home.join(".local/share/pnpm"),
+        home.join("Library/pnpm"),
+        home.join(".bun/bin"),
+        home.join(".cargo/bin"),
+        home.join(".opencode/bin"),
+        home.join(".claude/local"),
+        home.join(".claude/local/bin"),
+        home.join(".claude/bin"),
+        home.join(".grok/bin"),
+        home.join(".volta/bin"),
+        home.join(".local/share/mise/shims"),
+        home.join(".mise/shims"),
+        home.join(".asdf/shims"),
+        home.join("Library/Application Support/fnm/aliases/default/bin"),
+        home.join(".local/share/fnm/aliases/default/bin"),
+        home.join(".fnm/aliases/default/bin"),
+        home.join(".nix-profile/bin"),
+    ];
+    if let Some(nvm) = newest_semver_child(&home.join(".nvm/versions/node"), &["bin"]) {
+        dirs.push(nvm);
+    }
+    for fnm_root in [
+        home.join(".local/share/fnm/node-versions"),
+        home.join(".fnm/node-versions"),
+        home.join("Library/Application Support/fnm/node-versions"),
+    ] {
+        if let Some(fnm) = newest_semver_child(&fnm_root, &["installation", "bin"]) {
+            dirs.push(fnm);
+        }
+    }
+    dirs.extend([
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/home/linuxbrew/.linuxbrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/snap/bin"),
+        PathBuf::from("/nix/var/nix/profiles/default/bin"),
+    ]);
+    dirs
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct WindowsDiscoveryEnv {
+    home: Option<PathBuf>,
+    app_data: Option<PathBuf>,
+    local_app_data: Option<PathBuf>,
+    program_files: Option<PathBuf>,
+    pnpm_home: Option<PathBuf>,
+    scoop: Option<PathBuf>,
+    volta_home: Option<PathBuf>,
+    nvm_symlink: Option<PathBuf>,
+    nvm_home: Option<PathBuf>,
+    fnm_dir: Option<PathBuf>,
+    npm_prefix: Option<PathBuf>,
 }
 
 #[cfg(windows)]
-fn push_windows_agent_candidates(candidates: &mut Vec<PathBuf>, candidate: &Path) {
-    if candidate.extension().is_some() {
-        return;
-    }
-    for extension in ["exe", "cmd", "bat"] {
-        let with_ext = candidate.with_extension(extension);
-        if with_ext.is_file() && !candidates.contains(&with_ext) {
-            candidates.push(with_ext);
+impl WindowsDiscoveryEnv {
+    fn from_env() -> Self {
+        let env_dir = |name: &str| {
+            user_environment::var_os(name)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        };
+        Self {
+            home: sikemux_process::paths::home(),
+            app_data: env_dir("APPDATA"),
+            local_app_data: env_dir("LOCALAPPDATA"),
+            program_files: env_dir("ProgramFiles"),
+            pnpm_home: env_dir("PNPM_HOME"),
+            scoop: env_dir("SCOOP"),
+            volta_home: env_dir("VOLTA_HOME"),
+            nvm_symlink: env_dir("NVM_SYMLINK"),
+            nvm_home: env_dir("NVM_HOME"),
+            fnm_dir: env_dir("FNM_DIR"),
+            npm_prefix: env_dir("NPM_CONFIG_PREFIX"),
         }
     }
 }
 
-#[cfg(not(windows))]
-fn push_windows_agent_candidates(_candidates: &mut Vec<PathBuf>, _candidate: &Path) {}
+#[cfg(any(windows, test))]
+fn windows_fallback_dirs(env: &WindowsDiscoveryEnv) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(app_data) = &env.app_data {
+        dirs.push(app_data.join("npm"));
+    }
+    if let Some(npm_prefix) = &env.npm_prefix {
+        dirs.push(npm_prefix.clone());
+        dirs.push(npm_prefix.join("bin"));
+    }
+    if let Some(pnpm_home) = &env.pnpm_home {
+        dirs.push(pnpm_home.clone());
+    }
+    if let Some(local_app_data) = &env.local_app_data {
+        dirs.push(local_app_data.join("pnpm"));
+        dirs.push(local_app_data.join("Volta").join("bin"));
+        dirs.push(local_app_data.join("mise").join("shims"));
+        dirs.push(local_app_data.join("agy").join("bin"));
+        dirs.push(local_app_data.join("hermes").join("bin"));
+        dirs.push(
+            local_app_data
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Links"),
+        );
+    }
+    if let Some(home) = &env.home {
+        dirs.push(home.join(".local").join("bin"));
+        dirs.push(home.join(".claude").join("local"));
+        dirs.push(home.join(".claude").join("local").join("bin"));
+        dirs.push(home.join(".claude").join("bin"));
+        dirs.push(home.join(".opencode").join("bin"));
+        dirs.push(home.join(".grok").join("bin"));
+        dirs.push(home.join(".bun").join("bin"));
+        dirs.push(home.join(".cargo").join("bin"));
+        dirs.push(home.join("scoop").join("shims"));
+        dirs.push(home.join(".volta").join("bin"));
+        dirs.push(home.join(".local").join("share").join("mise").join("shims"));
+        dirs.push(home.join(".mise").join("shims"));
+        dirs.push(home.join(".npm-global"));
+        dirs.push(home.join(".npm-global").join("bin"));
+    }
+    if let Some(scoop) = &env.scoop {
+        dirs.push(scoop.join("shims"));
+    }
+    if let Some(volta_home) = &env.volta_home {
+        dirs.push(volta_home.join("bin"));
+    }
+    if let Some(nvm_symlink) = &env.nvm_symlink {
+        dirs.push(nvm_symlink.clone());
+    }
+    for nvm_root in env
+        .nvm_home
+        .iter()
+        .cloned()
+        .chain(env.app_data.iter().map(|dir| dir.join("nvm")))
+        .chain(env.local_app_data.iter().map(|dir| dir.join("nvm")))
+    {
+        if let Some(dir) = newest_semver_child(&nvm_root, &[]) {
+            dirs.push(dir);
+        }
+    }
+    for fnm_root in env
+        .fnm_dir
+        .iter()
+        .cloned()
+        .chain(env.app_data.iter().map(|dir| dir.join("fnm")))
+        .chain(env.local_app_data.iter().map(|dir| dir.join("fnm")))
+    {
+        dirs.push(fnm_root.join("aliases").join("default"));
+        if let Some(dir) = newest_semver_child(&fnm_root.join("node-versions"), &["installation"]) {
+            dirs.push(dir);
+        }
+    }
+    if let Some(program_files) = &env.program_files {
+        dirs.push(program_files.join("nodejs"));
+    }
+    dirs
+}
 
 fn automatic_candidates(def: &AgentEntry) -> Vec<PathBuf> {
     if def.command.contains(['/', '\\']) || def.command.starts_with('~') {
-        let mut candidates = explicit_candidates(def.command);
-        candidates.retain(|candidate| candidate.is_file());
+        let mut candidates = Vec::new();
+        for candidate in explicit_candidates(def.command) {
+            push_agent_candidate(&mut candidates, candidate);
+        }
         return candidates;
     }
     let mut candidates = user_environment::find_agents(def.command);
     if user_environment::search_path_only() {
         return candidates;
     }
-    let home = sikemux_process::paths::home().unwrap_or_default();
-    for candidate in [
-        home.join(".local/bin").join(def.command),
-        home.join("Library/pnpm").join(def.command),
-        home.join(".npm/bin").join(def.command),
-        home.join(".bun/bin").join(def.command),
-    ] {
-        push_agent_candidate(&mut candidates, candidate);
+    #[cfg(unix)]
+    if let Some(home) = sikemux_process::paths::home() {
+        for dir in unix_fallback_dirs(&home) {
+            push_agent_candidate(&mut candidates, dir.join(def.command));
+        }
     }
     #[cfg(windows)]
     {
-        if let Some(local_app_data) = user_environment::var_os("LOCALAPPDATA").map(PathBuf::from) {
-            for dir in [
-                local_app_data.join("agy").join("bin"),
-                local_app_data.join("hermes").join("bin"),
-                local_app_data
-                    .join("Microsoft")
-                    .join("WinGet")
-                    .join("Links"),
-            ] {
-                push_agent_candidate(&mut candidates, dir.join(def.command));
-            }
-        }
-        if let Some(app_data) = user_environment::var_os("APPDATA").map(PathBuf::from) {
-            push_agent_candidate(&mut candidates, app_data.join("npm").join(def.command));
+        for dir in windows_fallback_dirs(&WindowsDiscoveryEnv::from_env()) {
+            push_agent_candidate(&mut candidates, dir.join(def.command));
         }
     }
     for path in def.install_paths {
@@ -425,7 +627,12 @@ pub fn error_detail(output: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{first_healthy, probe_agent_executable, probe_agent_executable_with_timeout};
+    #[cfg(unix)]
+    use super::unix_fallback_dirs;
+    use super::{
+        first_healthy, probe_agent_executable, probe_agent_executable_with_timeout,
+        push_windows_candidate, windows_fallback_dirs, WindowsDiscoveryEnv,
+    };
     use crate::agent_catalog::agent as catalog_agent;
 
     fn agent(name: &str) -> &'static crate::agent_catalog::AgentEntry {
@@ -705,5 +912,128 @@ mod tests {
             .is_err(),
             "other agents keep probing --version"
         );
+    }
+
+    #[test]
+    fn windows_candidate_prefers_cmd_and_exe_over_extensionless_npm_posix_shim() {
+        let dir = tempfile::tempdir().unwrap();
+        let npm = dir.path().join("npm");
+        std::fs::create_dir_all(&npm).unwrap();
+        let posix_shim = npm.join("claude");
+        let cmd_wrapper = npm.join("claude.cmd");
+        std::fs::write(&posix_shim, "#!/bin/sh\nexec node claude.js\n").unwrap();
+        std::fs::write(&cmd_wrapper, "@echo off\r\nnode claude.js %*\r\n").unwrap();
+
+        let mut candidates = Vec::new();
+        push_windows_candidate(&mut candidates, &npm.join("claude"));
+        assert_eq!(candidates, vec![cmd_wrapper.clone()]);
+
+        let exe = npm.join("claude.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        let mut with_exe = Vec::new();
+        push_windows_candidate(&mut with_exe, &npm.join("claude"));
+        assert_eq!(with_exe, vec![exe, cmd_wrapper]);
+    }
+
+    #[test]
+    fn windows_fallback_probe_finds_appdata_pnpm_scoop_nvm_fnm_volta_and_native_bins() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("Users/me");
+        let app_data = home.join("AppData/Roaming");
+        let local_app_data = home.join("AppData/Local");
+        let npm_dir = app_data.join("npm");
+        let pnpm_dir = local_app_data.join("pnpm");
+        let scoop_shims = home.join("scoop/shims");
+        let opencode_bin = home.join(".opencode/bin");
+        let claude_local = home.join(".claude/local");
+        let volta_bin = local_app_data.join("Volta/bin");
+        let nvm_dir = app_data.join("nvm/v22.14.0");
+        let fnm_dir = app_data.join("fnm/aliases/default");
+        for dir in [
+            &npm_dir,
+            &pnpm_dir,
+            &scoop_shims,
+            &opencode_bin,
+            &claude_local,
+            &volta_bin,
+            &nvm_dir,
+            &fnm_dir,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let claude_cmd = npm_dir.join("claude.cmd");
+        let codex_cmd = pnpm_dir.join("codex.cmd");
+        let opencode_exe = opencode_bin.join("opencode.exe");
+        let scoop_codex = scoop_shims.join("codex.exe");
+        let nvm_claude = nvm_dir.join("claude.cmd");
+        let volta_claude = volta_bin.join("claude.exe");
+        for file in [
+            &claude_cmd,
+            &codex_cmd,
+            &opencode_exe,
+            &scoop_codex,
+            &nvm_claude,
+            &volta_claude,
+        ] {
+            std::fs::write(file, b"stub").unwrap();
+        }
+
+        let env = WindowsDiscoveryEnv {
+            home: Some(home),
+            app_data: Some(app_data),
+            local_app_data: Some(local_app_data),
+            ..WindowsDiscoveryEnv::default()
+        };
+        let dirs = windows_fallback_dirs(&env);
+
+        let probe = |name: &str| {
+            let mut found = Vec::new();
+            for dir in &dirs {
+                push_windows_candidate(&mut found, &dir.join(name));
+            }
+            found
+        };
+
+        assert_eq!(probe("claude"), vec![claude_cmd, volta_claude, nvm_claude]);
+        assert_eq!(probe("codex"), vec![codex_cmd, scoop_codex]);
+        assert_eq!(probe("opencode"), vec![opencode_exe]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_fallback_dirs_cover_linux_node_and_package_manager_paths() {
+        let home = tempfile::tempdir().unwrap();
+        let nvm_bin = home.path().join(".nvm/versions/node/v22.14.0/bin");
+        let fnm_bin = home
+            .path()
+            .join(".local/share/fnm/node-versions/v22.9.0/installation/bin");
+        std::fs::create_dir_all(&nvm_bin).unwrap();
+        std::fs::create_dir_all(&fnm_bin).unwrap();
+
+        let dirs = unix_fallback_dirs(home.path());
+        for expected in [
+            home.path().join(".local/bin"),
+            home.path().join(".npm-global/bin"),
+            home.path().join(".local/share/pnpm"),
+            home.path().join(".volta/bin"),
+            home.path().join(".local/share/mise/shims"),
+            home.path().join(".mise/shims"),
+            home.path().join(".asdf/shims"),
+            home.path().join(".local/share/fnm/aliases/default/bin"),
+            home.path().join(".fnm/aliases/default/bin"),
+            home.path().join(".bun/bin"),
+            home.path().join(".cargo/bin"),
+            home.path().join(".opencode/bin"),
+            home.path().join(".claude/local"),
+            home.path().join(".claude/local/bin"),
+            home.path().join(".claude/bin"),
+            nvm_bin,
+            fnm_bin,
+            std::path::PathBuf::from("/usr/local/bin"),
+            std::path::PathBuf::from("/snap/bin"),
+            std::path::PathBuf::from("/home/linuxbrew/.linuxbrew/bin"),
+        ] {
+            assert!(dirs.contains(&expected), "missing {}", expected.display());
+        }
     }
 }

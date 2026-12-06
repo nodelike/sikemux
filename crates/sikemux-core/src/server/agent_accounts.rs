@@ -870,9 +870,8 @@ pub(super) fn forget(core: &Arc<Core>, forget: Forget) {
         usage::forget(provider, config_path);
         unpaid::clear(provider, config_path);
     }
-    if cfg!(windows) {
-        sikemux_process::user_environment::reread();
-    }
+    sikemux_process::user_environment::reread();
+    crate::launch::wsl::forget();
     discovery::forget_failures();
     tokio::spawn(refresh_launchers(core.clone()));
 }
@@ -1278,7 +1277,10 @@ fn setup_list(mut agents: Vec<Installed>) -> Vec<Installed> {
         let featured = at
             .and_then(|at| catalog.get(at))
             .is_some_and(|def| def.featured);
-        (!ready, !featured, at)
+        let free = at
+            .and_then(|at| catalog.get(at))
+            .is_some_and(|def| def.free_models);
+        (!ready, !featured, !free, at)
     });
     agents
 }
@@ -1351,5 +1353,16 @@ mod tests {
             .filter(|kind| given.contains(kind))
             .collect();
         assert_eq!(kinds, ["opencode", "claude", "codex", "hermes", "grok"]);
+    }
+
+    #[test]
+    fn setup_surfaces_free_model_agent_right_after_featured_when_none_are_ready() {
+        let ordered = setup_list(Vec::new());
+        let kinds: Vec<&str> = ordered
+            .iter()
+            .take(3)
+            .map(|agent| agent.kind.as_str())
+            .collect();
+        assert_eq!(kinds, ["claude", "codex", "opencode"]);
     }
 }

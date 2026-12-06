@@ -416,10 +416,17 @@ pub(crate) async fn antigravity_sign_in(
 
 pub(crate) async fn opencode_sign_in(providers: BTreeMap<String, String>) -> AgentStatus {
     let stored = crate::sessions::opencode::saved_credentials();
-    let shell = sikemux_pty::user_shell::login_shell_environment();
-    let environment = shell
+    let mut env_pairs: Vec<(String, String)> = OPENCODE_KEY_VARIABLES
         .iter()
-        .chain(providers.iter())
+        .chain(std::iter::once(&"OPENCODE_DISABLE_FREE_MODELS"))
+        .filter_map(|name| {
+            let value = sikemux_process::user_environment::shell_var(name)?;
+            Some(((*name).to_owned(), value))
+        })
+        .collect();
+    env_pairs.extend(providers);
+    let environment = env_pairs
+        .iter()
         .map(|(name, value)| (name.as_str(), value.as_str()));
     opencode_status(stored, environment)
 }

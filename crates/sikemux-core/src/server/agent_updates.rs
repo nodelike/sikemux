@@ -272,9 +272,7 @@ pub(super) async fn install(core: &Arc<Core>, asked: InstallAgent) -> super::Cor
         set(&core, def.kind, Some(Updating::Running { said: None }));
         let command = installer_command(script);
         let ended = run_command(&core, def.kind, command, "installer").await;
-        if cfg!(windows) {
-            user_environment::reread();
-        }
+        user_environment::reread();
         discovery::forget_failures();
         crate::agent_accounts::status::forget(Some(def.kind), None);
         let failed = ended.as_ref().err().cloned();
@@ -366,9 +364,7 @@ pub(super) async fn update(core: &Arc<Core>, asked: UpdateAgents) -> super::Core
             };
             set(&core, &kind, Some(Updating::Running { said: None }));
             let ended = run(&core, def, &program).await;
-            if cfg!(windows) {
-                user_environment::reread();
-            }
+            user_environment::reread();
             discovery::forget_failures();
             set(
                 &core,

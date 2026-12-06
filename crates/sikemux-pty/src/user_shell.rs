@@ -309,7 +309,34 @@ fn rfind_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// configures integration for a different shell than the one that runs.
 #[cfg(unix)]
 pub fn configured_shell() -> String {
-    std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string())
+    if let Ok(shell) = std::env::var("SHELL") {
+        let shell = shell.trim();
+        if !shell.is_empty() {
+            return shell.to_string();
+        }
+    }
+    default_unix_shell(|path| std::path::Path::new(path).is_file())
+}
+
+#[cfg(unix)]
+fn default_unix_shell(exists: impl Fn(&str) -> bool) -> String {
+    let candidates: &[&str] = if cfg!(target_os = "macos") {
+        &["/bin/zsh", "/bin/bash", "/bin/sh"]
+    } else {
+        &[
+            "/bin/bash",
+            "/usr/bin/bash",
+            "/bin/zsh",
+            "/usr/bin/zsh",
+            "/bin/sh",
+        ]
+    };
+    candidates
+        .iter()
+        .copied()
+        .find(|path| exists(path))
+        .unwrap_or("/bin/sh")
+        .to_string()
 }
 
 /// The executable a newly spawned interactive PTY will use: `SIKEMUX_SHELL`, else the
@@ -575,5 +602,14 @@ mod tests {
         // payload is unterminated and cannot be told apart from later output.
         let truncated = format!("{}HOME=/Users/x\0", super::LOGIN_ENV_SENTINEL);
         assert!(super::parse_login_shell_environment(truncated.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn default_unix_shell_falls_back_to_an_existing_shell() {
+        assert_eq!(
+            default_unix_shell(|path| path == "/bin/bash" || path == "/bin/sh"),
+            "/bin/bash"
+        );
+        assert_eq!(default_unix_shell(|_| false), "/bin/sh");
     }
 }
