@@ -43,6 +43,14 @@ struct Trust {
     own_path: Option<PathBuf>,
     /// True when this core runs from an installed Linux system or overlay location.
     installed_linux_core: bool,
+    #[cfg(windows)]
+    starter: Option<Starter>,
+}
+
+#[cfg(windows)]
+struct Starter {
+    pid: u32,
+    started: u64,
 }
 
 static TRUST: OnceLock<Trust> = OnceLock::new();
@@ -64,11 +72,20 @@ fn trust() -> &'static Trust {
             Some(own) if !team_signed => app_paths_beside(own),
             _ => Vec::new(),
         };
+        let own_path = (!team_signed).then_some(own).flatten();
+        #[cfg(windows)]
+        let starter = if cfg!(debug_assertions) && !team_signed {
+            starter(own_path.as_deref())
+        } else {
+            None
+        };
         Trust {
             team_signed,
             app_paths,
-            own_path: (!team_signed).then_some(own).flatten(),
+            own_path,
             installed_linux_core,
+            #[cfg(windows)]
+            starter,
         }
     })
 }
@@ -155,9 +172,7 @@ fn classify(credentials: &Credentials) -> LocalIdentity {
     let trust = trust();
     if outranks_core(credentials)
         || pid == std::process::id()
-        || cfg!(debug_assertions)
-            && !trust.team_signed
-            && Some(pid) == parent_id(trust.own_path.as_deref())
+        || cfg!(debug_assertions) && !trust.team_signed && is_starter(trust, pid)
     {
         return LocalIdentity {
             peer: Peer::App,
@@ -271,12 +286,19 @@ fn outranks_core(_credentials: &Credentials) -> bool {
 }
 
 #[cfg(unix)]
-fn parent_id(_own_path: Option<&Path>) -> Option<u32> {
-    Some(std::os::unix::process::parent_id())
+fn is_starter(_trust: &Trust, pid: u32) -> bool {
+    pid == std::os::unix::process::parent_id()
 }
 
 #[cfg(windows)]
-fn watcher_starter(parent: u32, parent_started: u64, own: &Path) -> Option<u32> {
+fn is_starter(trust: &Trust, pid: u32) -> bool {
+    trust.starter.as_ref().is_some_and(|starter| {
+        starter.pid == pid && sikemux_process::procs::started(pid) == Some(starter.started)
+    })
+}
+
+#[cfg(windows)]
+fn watcher_starter(parent: u32, parent_started: u64, own: &Path) -> Option<Starter> {
     let args = sikemux_process::procs::command_line(parent)?;
     let program = sikemux_process::files::real_path(args.first()?).ok()?;
     if program != own || args.get(1).map(String::as_str) != Some("--start-core") {
@@ -284,11 +306,14 @@ fn watcher_starter(parent: u32, parent_started: u64, own: &Path) -> Option<u32> 
     }
     let (starter, _) = sikemux_process::procs::parent(parent)?;
     let starter_started = sikemux_process::procs::started(starter)?;
-    (starter_started <= parent_started).then_some(starter)
+    (starter_started <= parent_started).then_some(Starter {
+        pid: starter,
+        started: starter_started,
+    })
 }
 
 #[cfg(windows)]
-fn parent_id(own_path: Option<&Path>) -> Option<u32> {
+fn starter(own_path: Option<&Path>) -> Option<Starter> {
     let (parent, own_started) = sikemux_process::procs::parent(std::process::id())?;
     let parent_started = sikemux_process::procs::started(parent)?;
     if parent_started > own_started {
@@ -296,7 +321,10 @@ fn parent_id(own_path: Option<&Path>) -> Option<u32> {
     }
     own_path
         .and_then(|own| watcher_starter(parent, parent_started, own))
-        .or(Some(parent))
+        .or(Some(Starter {
+            pid: parent,
+            started: parent_started,
+        }))
 }
 
 fn own_executable() -> Option<PathBuf> {
