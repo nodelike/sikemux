@@ -13,6 +13,10 @@ import {
   rewriteAssetAttributes,
   type SealedPage,
 } from "./chunkedAssets.ts";
+import {
+  ArtifactFooter,
+  isAttributionHiddenByQuery,
+} from "./ArtifactFooter.tsx";
 import { ReaderBar } from "./ReaderBar.tsx";
 import { homeAction, ShareGate } from "./ShareGate.tsx";
 import "../chat/styles.css";
@@ -133,6 +137,11 @@ async function fetchPage(
 export default function SharedPage() {
   const { isSignedIn } = useAuth();
   const link = useMemo(() => parsePageLink(location.href), []);
+  const hiddenByQuery = useMemo(
+    () => isAttributionHiddenByQuery(location.search),
+    [],
+  );
+  const [attributionDismissed, setAttributionDismissed] = useState(false);
   const [loaded, setLoaded] = useState<Loaded>({ kind: "loading" });
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const etagRef = useRef<string | null>(null);
@@ -389,6 +398,9 @@ export default function SharedPage() {
       />
     );
 
+  const showAttribution =
+    !attributionDismissed && !hiddenByQuery && !loaded.page.hideAttribution;
+
   return (
     <div className="shared-page">
       <ReaderBar title={title} />
@@ -399,6 +411,9 @@ export default function SharedPage() {
         sandbox="allow-scripts"
         srcDoc={loaded.srcDoc}
       />
+      {showAttribution ? (
+        <ArtifactFooter onDismiss={() => setAttributionDismissed(true)} />
+      ) : null}
     </div>
   );
 }

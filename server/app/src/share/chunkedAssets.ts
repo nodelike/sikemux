@@ -22,6 +22,7 @@ export interface SealedPage {
   html: string;
   chunkSize: number;
   assets: Record<string, ShareAssetEntry>;
+  hideAttribution?: boolean;
 }
 
 const ASSET_URL_REFRESH_BUFFER_MS = 60_000;
@@ -42,6 +43,7 @@ export function parseSealedPage(value: unknown): SealedPage | null {
   const page = value as Record<string, unknown>;
   if (typeof page.title !== "string" || typeof page.html !== "string")
     return null;
+  const hideAttribution = page.hideAttribution === true;
   if (page.version !== 2) {
     return {
       version: 1,
@@ -49,6 +51,7 @@ export function parseSealedPage(value: unknown): SealedPage | null {
       html: page.html,
       chunkSize: CHUNK_PLAIN_BYTES,
       assets: {},
+      ...(hideAttribution ? { hideAttribution: true } : {}),
     };
   }
   const chunkSize =
@@ -85,6 +88,7 @@ export function parseSealedPage(value: unknown): SealedPage | null {
     html: page.html,
     chunkSize,
     assets,
+    ...(hideAttribution ? { hideAttribution: true } : {}),
   };
 }
 
