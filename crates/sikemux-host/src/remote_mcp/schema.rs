@@ -53,6 +53,18 @@ pub enum GateReason {
     UnverifiedServer,
 }
 
+impl GateDecision {
+    pub fn bypasses_in_yolo(self) -> bool {
+        matches!(
+            self,
+            GateDecision::Prompt {
+                destructive: false,
+                reason: GateReason::WriteOrUnannotated | GateReason::UnverifiedServer,
+            }
+        )
+    }
+}
+
 pub fn hash_tool_schema(
     name: &str,
     description: &str,

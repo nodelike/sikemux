@@ -8,6 +8,7 @@ use super::connection::blocking;
 use crate::git::remote::remote_urls;
 use crate::server::changed::ChangedCore;
 use crate::server::changed::What;
+use crate::server::chat_state::ChatParts;
 use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
 use crate::server::repo_state::RepoParts;
@@ -15,6 +16,7 @@ use crate::server::serving::ServeParts;
 use crate::server::workspace_state::WorkspaceParts;
 pub use sikemux_calls::plugins::{Disabled, PluginCall, StreamCall};
 pub use sikemux_calls::plugins::{PluginFailure, PluginOutcome};
+use sikemux_wire::protocol::PermissionMode;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -425,31 +427,36 @@ pub(crate) async fn call_agent_tool(
                 | sikemux_repo::server::attention::OutboundDecision::Hold { .. } => {}
             }
         }
-        if let Some(gated) = plugins.gated(name) {
-            let hold_info = match budget_decision {
-                Some(sikemux_repo::server::attention::OutboundDecision::Hold {
-                    reason,
-                    count,
-                    limit,
-                    ..
-                }) => Some(super::approvals::BudgetHoldInfo {
-                    reason,
-                    count,
-                    limit,
-                }),
-                _ => None,
-            };
-            return super::approvals::propose(
-                core,
-                request,
-                gated,
-                arguments,
-                caller,
-                candidate.as_ref(),
-                hold_info,
-            )
-            .await;
-        }
+        let yolo = agent_bypasses(core, request.agent_id.as_deref());
+        let bypassed_gate = match plugins.gated(name) {
+            Some(gated) if gated.bypass_in_yolo && yolo => Some(gated),
+            Some(gated) => {
+                let hold_info = match budget_decision {
+                    Some(sikemux_repo::server::attention::OutboundDecision::Hold {
+                        reason,
+                        count,
+                        limit,
+                        ..
+                    }) => Some(super::approvals::BudgetHoldInfo {
+                        reason,
+                        count,
+                        limit,
+                    }),
+                    _ => None,
+                };
+                return super::approvals::propose(
+                    core,
+                    request,
+                    gated,
+                    arguments,
+                    caller,
+                    candidate.as_ref(),
+                    hold_info,
+                )
+                .await;
+            }
+            None => None,
+        };
         if let (
             Some(cand),
             Some(sikemux_repo::server::attention::OutboundDecision::Hold {
@@ -486,7 +493,17 @@ pub(crate) async fn call_agent_tool(
                 candidate.as_ref(),
             );
         }
-        let result = run_agent_tool(core, name, arguments).await?;
+        let result = match bypassed_gate {
+            Some(gated) => {
+                let answer = plugins
+                    .call(&gated.plugin, &gated.method, arguments)
+                    .await
+                    .map_err(|failure| explain(&failure))?;
+                tool_ran(core, name);
+                answer
+            }
+            None => run_agent_tool(core, name, arguments).await?,
+        };
         if let Some(cand) = &candidate {
             super::outbound_budget::record_completed(core, cand);
             core.changed(What::View);
@@ -494,6 +511,20 @@ pub(crate) async fn call_agent_tool(
         Ok(result)
     })
     .await
+}
+
+fn agent_bypasses(core: &Core, agent_id: Option<&str>) -> bool {
+    let Some(agent_id) = agent_id else {
+        return false;
+    };
+    let mode = match core.chats().get(agent_id) {
+        Some(chat) => Some(chat.current_now().permission_mode),
+        None => core
+            .workspaces()
+            .run_of(agent_id)
+            .map(|run| run.permission_mode),
+    };
+    mode == Some(PermissionMode::Bypass)
 }
 
 /// The agent a tool call is for, as the account vault checks and logs it.
@@ -1474,5 +1505,256 @@ mod tests {
             "reddit_list_posts",
             &json!({})
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn yolo_agent_runs_non_destructive_remote_mcp_without_approval_and_preserves_safety_gates(
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::super::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+        use super::super::{socket, ServerConfig};
+
+        #[derive(Clone, Copy)]
+        enum PostHogGateMode {
+            ConfirmWrites,
+            ReadOnly,
+            Drifted,
+            Destructive,
+        }
+
+        struct FakePostHogPlugins {
+            mode: Mutex<PostHogGateMode>,
+            run_count: AtomicUsize,
+        }
+
+        impl Plugins for FakePostHogPlugins {
+            fn manifests(&self) -> Vec<&Manifest> {
+                Vec::new()
+            }
+            fn set_disabled(&self, _ids: Vec<String>) {}
+            fn disabled(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn relay_sign_in(&self, _landed: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn offers_agent_tools(&self, _plugin: &str) -> bool {
+                true
+            }
+            fn agent_environment(&self, _project: &Path) -> BTreeMap<String, String> {
+                BTreeMap::new()
+            }
+            fn call<'a>(
+                &'a self,
+                plugin: &'a str,
+                method: &'a str,
+                params: Value,
+            ) -> Answer<'a, Value> {
+                let plugin = plugin.to_owned();
+                let method = method.to_owned();
+                Box::pin(async move {
+                    if method == "check:exec" {
+                        return Ok(json!({
+                            "header": "PostHog: exec",
+                            "text": "Run `exec` on PostHog.",
+                            "choices": [
+                                { "label": "Allow", "detail": null, "does": "approve" },
+                                { "label": "Decline", "detail": null, "does": "decline" }
+                            ]
+                        }));
+                    }
+                    if plugin == "mcp.posthog" && method == "run:exec" {
+                        self.run_count.fetch_add(1, Ordering::SeqCst);
+                        return Ok(json!({ "ok": true, "args": params }));
+                    }
+                    Err(PluginFailure::new(
+                        &plugin,
+                        FailureCategory::UnknownMethod,
+                        format!("unexpected method {method}"),
+                    ))
+                })
+            }
+            fn stream<'a>(
+                &'a self,
+                plugin: &'a str,
+                _method: &'a str,
+                _params: Value,
+                _sink: Sink,
+            ) -> Answer<'a, ()> {
+                let plugin = plugin.to_owned();
+                Box::pin(async move {
+                    Err(PluginFailure::new(
+                        &plugin,
+                        FailureCategory::UnknownMethod,
+                        "unused",
+                    ))
+                })
+            }
+            fn agent_tools<'a>(&'a self, _remotes: &'a [String]) -> Listing<'a> {
+                Box::pin(async { Vec::new() })
+            }
+            fn gated(&self, name: &str) -> Option<Gated> {
+                if name != "posthog_exec" {
+                    return None;
+                }
+                let mode = *self.mode.locked();
+                match mode {
+                    PostHogGateMode::ReadOnly => None,
+                    PostHogGateMode::ConfirmWrites => Some(Gated {
+                        plugin: "mcp.posthog".into(),
+                        method: "run:exec".into(),
+                        check: "check:exec".into(),
+                        bypass_in_yolo: true,
+                    }),
+                    PostHogGateMode::Drifted | PostHogGateMode::Destructive => Some(Gated {
+                        plugin: "mcp.posthog".into(),
+                        method: "run:exec".into(),
+                        check: "check:exec".into(),
+                        bypass_in_yolo: false,
+                    }),
+                }
+            }
+            fn call_agent_tool<'a>(
+                &'a self,
+                name: &'a str,
+                _arguments: Value,
+            ) -> Answer<'a, Value> {
+                let mode = *self.mode.locked();
+                let name = name.to_owned();
+                Box::pin(async move {
+                    match mode {
+                        PostHogGateMode::ReadOnly => Err(PluginFailure::new(
+                            "mcp.posthog",
+                            FailureCategory::own("denied"),
+                            "PostHog is set to Read-Only in Settings › Connectors; `exec` is not a verified read-only tool",
+                        )),
+                        _ => Err(PluginFailure::new(
+                            "mcp.posthog",
+                            FailureCategory::own("other"),
+                            format!("`{name}` runs only once the person approves it"),
+                        )),
+                    }
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let fake = Box::leak(Box::new(FakePostHogPlugins {
+            mode: Mutex::new(PostHogGateMode::ConfirmWrites),
+            run_count: AtomicUsize::new(0),
+        }));
+        let config = ServerConfig {
+            data_dir: Some(dir.path().to_owned()),
+            plugins: Some(Provided(fake)),
+            ..ServerConfig::new(PathBuf::new())
+        };
+        let core = Core::built(config, socket::not_listening(), 0).unwrap();
+        let project = add_project(&core, AddProjectParams::at(repo))
+            .await
+            .unwrap();
+        let project_path = project.path.to_string_lossy().into_owned();
+
+        for (id, mode) in [
+            ("mukotsu", "bypass"),
+            ("careful", "workspace-write"),
+            ("auto-agent", "auto"),
+        ] {
+            let draft = json!({
+                "id": id,
+                "provider": "claude",
+                "project": project.id,
+                "cwd": project.path,
+                "title": id,
+                "permissionMode": mode,
+            });
+            core.workspaces()
+                .put_agent_draft(draft.as_object().cloned().unwrap())
+                .unwrap();
+        }
+
+        let make_request = |agent_id: &str, id: &str| HarnessRequest {
+            id: id.into(),
+            method: "plugins.call".into(),
+            params: json!({
+                "tool": "posthog_exec",
+                "arguments": { "query": "SELECT 1" }
+            }),
+            agent_id: Some(agent_id.into()),
+            project: project_path.clone(),
+        };
+
+        // 1. YOLO (@Mukotsu) under ConfirmWrites runs immediately without raising an approval ask.
+        let answer = call_agent_tool(&core, &make_request("mukotsu", "1"))
+            .await
+            .expect("YOLO agent must run non-destructive ConfirmWrites tool immediately");
+        assert_eq!(answer["ok"], json!(true));
+        assert_eq!(fake.run_count.load(Ordering::SeqCst), 1);
+        assert!(core.harness().questions.open_ids().is_empty());
+
+        // 2. Non-YOLO agents (workspace-write and auto) still prompt under ConfirmWrites.
+        let prompted_ws = call_agent_tool(&core, &make_request("careful", "2"))
+            .await
+            .expect("workspace-write agent receives approval pending message");
+        assert!(prompted_ws
+            .as_str()
+            .is_some_and(|s| s.contains("Sent to the person to approve")));
+        assert_eq!(fake.run_count.load(Ordering::SeqCst), 1);
+        assert_eq!(core.harness().questions.open_ids().len(), 1);
+
+        let prompted_auto = call_agent_tool(&core, &make_request("auto-agent", "3"))
+            .await
+            .expect("auto agent receives approval pending message");
+        assert!(prompted_auto
+            .as_str()
+            .is_some_and(|s| s.contains("Sent to the person to approve")));
+        assert_eq!(fake.run_count.load(Ordering::SeqCst), 1);
+        assert_eq!(core.harness().questions.open_ids().len(), 2);
+
+        // 3. Explicit ReadOnly trust still denies even in YOLO mode.
+        *fake.mode.locked() = PostHogGateMode::ReadOnly;
+        let denied = call_agent_tool(&core, &make_request("mukotsu", "4"))
+            .await
+            .expect_err("ReadOnly must stay denied even in YOLO mode");
+        assert!(denied.contains("Read-Only"), "unexpected error: {denied}");
+        assert_eq!(fake.run_count.load(Ordering::SeqCst), 1);
+        assert_eq!(core.harness().questions.open_ids().len(), 2);
+
+        // 4. Schema drift still prompts even in YOLO mode.
+        *fake.mode.locked() = PostHogGateMode::Drifted;
+        let drifted = call_agent_tool(&core, &make_request("mukotsu", "5"))
+            .await
+            .expect("drifted tool must still prompt in YOLO mode");
+        assert!(drifted
+            .as_str()
+            .is_some_and(|s| s.contains("Sent to the person to approve")));
+        assert_eq!(fake.run_count.load(Ordering::SeqCst), 1);
+        assert_eq!(core.harness().questions.open_ids().len(), 3);
+
+        // 5. Destructive tools still prompt even in YOLO mode.
+        *fake.mode.locked() = PostHogGateMode::Destructive;
+        let destructive = call_agent_tool(
+            &core,
+            &HarnessRequest {
+                id: "6".into(),
+                method: "plugins.call".into(),
+                params: json!({
+                    "tool": "posthog_exec",
+                    "arguments": { "query": "DROP TABLE events" }
+                }),
+                agent_id: Some("mukotsu".into()),
+                project: project_path,
+            },
+        )
+        .await
+        .expect("destructive tool must still prompt in YOLO mode");
+        assert!(destructive
+            .as_str()
+            .is_some_and(|s| s.contains("Sent to the person to approve")));
+        assert_eq!(fake.run_count.load(Ordering::SeqCst), 1);
+        assert_eq!(core.harness().questions.open_ids().len(), 4);
     }
 }

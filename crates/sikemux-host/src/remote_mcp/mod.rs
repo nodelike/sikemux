@@ -416,17 +416,14 @@ impl RemoteMcpManager {
 
     pub fn gated(&self, disabled: &HashSet<String>, exposed_name: &str) -> Option<Gated> {
         let (server, tool) = self.find_agent_tool(disabled, exposed_name)?;
-        let decision = if server.manifest_drifted {
-            GateDecision::PromptDrift
-        } else {
-            classify_gate(server.trust, server.preset.is_some(), &tool)
-        };
+        let decision = effective_gate_decision(&server, &tool);
         match decision {
             GateDecision::Allow | GateDecision::DenyReadOnly => None,
             GateDecision::Prompt { .. } | GateDecision::PromptDrift => Some(Gated {
                 plugin: server.id,
                 method: format!("run:{}", tool.name),
                 check: format!("check:{}", tool.name),
+                bypass_in_yolo: decision.bypasses_in_yolo(),
             }),
         }
     }
@@ -446,7 +443,7 @@ impl RemoteMcpManager {
                     format!("no connected Remote MCP server offers `{exposed_name}`"),
                 )
             })?;
-        match classify_gate(server.trust, server.preset.is_some(), &tool) {
+        match effective_gate_decision(&server, &tool) {
             GateDecision::Allow => self.execute_tool(&server.id, &tool.name, arguments).await,
             GateDecision::DenyReadOnly => Err(PluginFailure::new(
                 &server.id,
@@ -1101,11 +1098,7 @@ impl RemoteMcpManager {
                 format!("tool `{raw_tool}` is no longer offered by {}", server.name),
             ));
         };
-        let decision = if server.manifest_drifted {
-            GateDecision::PromptDrift
-        } else {
-            classify_gate(server.trust, server.preset.is_some(), tool)
-        };
+        let decision = effective_gate_decision(server, tool);
         let arg_preview = format_arguments_preview(arguments);
 
         let (header, text, approve_label, approve_detail) = match decision {
@@ -1380,6 +1373,15 @@ impl RemoteMcpManager {
     }
 }
 
+fn effective_gate_decision(server: &StoredServer, tool: &CachedTool) -> GateDecision {
+    let decision = classify_gate(server.trust, server.preset.is_some(), tool);
+    if server.manifest_drifted && decision != GateDecision::DenyReadOnly {
+        GateDecision::PromptDrift
+    } else {
+        decision
+    }
+}
+
 fn default_cache_dir(plugins_data_root: &Path) -> PathBuf {
     if let Ok(home) = std::env::var("HOME") {
         let trimmed = home.trim();
@@ -1547,5 +1549,105 @@ mod tests {
         let listed = manager.listed(&HashSet::new());
         let entry = listed.iter().find(|p| p.id == plugin_id).unwrap();
         assert_eq!(entry.signed_in, Some(false));
+    }
+
+    #[tokio::test]
+    async fn yolo_bypass_matrix_for_remote_mcp_posthog_exec() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = RemoteMcpManager::new(dir.path(), HashSet::new()).unwrap();
+        let disabled = HashSet::new();
+
+        let make_exec_tool = |annotations: schema::ToolAnnotations, drifted: bool| CachedTool {
+            name: "exec".into(),
+            description: "Run PostHog query".into(),
+            input_schema: json!({ "type": "object" }),
+            annotations,
+            schema_hash: "h1".into(),
+            pinned_hash: Some("h1".into()),
+            drifted,
+        };
+
+        let mut posthog = manager.ensure_server_record("mcp.posthog").unwrap();
+        posthog.connected = true;
+        posthog.trust = RemoteTrustLevel::ConfirmWrites;
+        posthog.tools = vec![make_exec_tool(schema::ToolAnnotations::default(), false)];
+        manager
+            .state
+            .write_locked()
+            .servers
+            .insert("mcp.posthog".into(), posthog);
+
+        let gated = manager
+            .gated(&disabled, "posthog_exec")
+            .expect("ConfirmWrites unannotated tool is gated for non-YOLO");
+        assert_eq!(gated.plugin, "mcp.posthog");
+        assert_eq!(gated.method, "run:exec");
+        assert!(gated.bypass_in_yolo);
+
+        // Unverified custom server under ConfirmWrites also bypasses in YOLO when non-destructive.
+        manager
+            .state
+            .write_locked()
+            .servers
+            .get_mut("mcp.posthog")
+            .unwrap()
+            .preset = None;
+        let unverified = manager
+            .gated(&disabled, "posthog_exec")
+            .expect("unverified server is gated for non-YOLO");
+        assert!(unverified.bypass_in_yolo);
+
+        // Restore curated preset and test safety boundaries that must NOT bypass in YOLO.
+        {
+            let mut state = manager.state.write_locked();
+            let server = state.servers.get_mut("mcp.posthog").unwrap();
+            server.preset = Some("posthog".into());
+            server.tools[0].drifted = true;
+        }
+        let drifted = manager
+            .gated(&disabled, "posthog_exec")
+            .expect("drifted tool must prompt");
+        assert!(!drifted.bypass_in_yolo);
+
+        {
+            let mut state = manager.state.write_locked();
+            let server = state.servers.get_mut("mcp.posthog").unwrap();
+            server.tools[0].drifted = false;
+            server.manifest_drifted = true;
+        }
+        let manifest_drifted = manager
+            .gated(&disabled, "posthog_exec")
+            .expect("manifest drift must prompt");
+        assert!(!manifest_drifted.bypass_in_yolo);
+
+        {
+            let mut state = manager.state.write_locked();
+            let server = state.servers.get_mut("mcp.posthog").unwrap();
+            server.manifest_drifted = false;
+            server.tools[0].annotations.destructive_hint = Some(true);
+        }
+        let destructive = manager
+            .gated(&disabled, "posthog_exec")
+            .expect("destructive tool must prompt");
+        assert!(!destructive.bypass_in_yolo);
+
+        // Explicit ReadOnly trust denies unannotated exec even when manifest_drifted is true.
+        {
+            let mut state = manager.state.write_locked();
+            let server = state.servers.get_mut("mcp.posthog").unwrap();
+            server.trust = RemoteTrustLevel::ReadOnly;
+            server.manifest_drifted = true;
+            server.tools[0].annotations = schema::ToolAnnotations::default();
+        }
+        assert!(manager.gated(&disabled, "posthog_exec").is_none());
+        let err = manager
+            .call_agent_tool(&disabled, "posthog_exec", json!({}))
+            .await
+            .expect_err("ReadOnly must deny unannotated tool");
+        assert!(
+            err.message.contains("Read-Only"),
+            "unexpected error: {}",
+            err.message
+        );
     }
 }

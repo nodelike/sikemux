@@ -76,6 +76,7 @@ impl Plugins for PluginHost {
                 plugin: plugin.to_owned(),
                 method: tool.method.clone(),
                 check: tool.approve.as_ref()?.check.clone(),
+                bypass_in_yolo: false,
             });
         }
         self.remote_gated(name)
