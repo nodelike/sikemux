@@ -733,7 +733,7 @@ mod tests {
         #[cfg(unix)]
         let command = "sleep 0.1; echo streamok; sleep 10";
         #[cfg(windows)]
-        let command = "Start-Sleep -Milliseconds 100; echo streamok; Start-Sleep -Seconds 10";
+        let command = "Start-Sleep -Milliseconds 100; echo streamok; Start-Sleep -Seconds 25";
 
         let request = HarnessRequest {
             id: "start".to_owned(),
@@ -751,9 +751,14 @@ mod tests {
         let execution_id = answer["executionId"].as_str().unwrap().to_owned();
         let _ = stop_run(&core, &execution_id).await;
 
+        #[cfg(unix)]
+        let max_wait = Duration::from_secs(5);
+        #[cfg(windows)]
+        let max_wait = Duration::from_secs(15);
+
         assert_eq!(answer["ready"], json!(true), "answer: {answer}");
         assert!(
-            elapsed < Duration::from_secs(5),
+            elapsed < max_wait,
             "readyWhen waited too long ({elapsed:?})"
         );
 

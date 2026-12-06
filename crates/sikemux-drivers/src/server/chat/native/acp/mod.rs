@@ -3567,6 +3567,14 @@ mod tests {
             .expect("/compact sent")
             .expect("compact payload");
 
+        #[cfg(unix)]
+        let steer_paths = vec!["/tmp/shot-1.png".to_owned(), "/tmp/shot-2.jpg".to_owned()];
+        #[cfg(windows)]
+        let steer_paths = vec![
+            r"C:\tmp\shot-1.png".to_owned(),
+            r"C:\tmp\shot-2.jpg".to_owned(),
+        ];
+
         // Steering a message with image paths and context during compaction must buffer and return
         // Injected (never PromptRequired), preserving attachments and order.
         let steered = driver
@@ -3577,7 +3585,7 @@ mod tests {
                 Prompt {
                     message_id: None,
                     text: "[Image #1] tf is this [Image #2]".to_owned(),
-                    paths: vec!["/tmp/shot-1.png".to_owned(), "/tmp/shot-2.jpg".to_owned()],
+                    paths: steer_paths,
                     context: vec![ChatContext {
                         uri: "sikemux://note/1".to_owned(),
                         title: "Note".to_owned(),
@@ -3649,6 +3657,11 @@ mod tests {
             .expect("initial prompt");
         let initial = rx.recv().await.expect("initial session/prompt");
 
+        #[cfg(unix)]
+        let steer_paths = vec!["/tmp/screen.png".to_owned()];
+        #[cfg(windows)]
+        let steer_paths = vec![r"C:\tmp\screen.png".to_owned()];
+
         // User steers while mid-turn compact is Pending (waiting on a tool).
         let steered = driver
             .steer_into_turn(
@@ -3658,7 +3671,7 @@ mod tests {
                 Prompt {
                     message_id: None,
                     text: "check this screenshot".to_owned(),
-                    paths: vec!["/tmp/screen.png".to_owned()],
+                    paths: steer_paths,
                     context: Vec::new(),
                     letter: false,
                     resent: false,

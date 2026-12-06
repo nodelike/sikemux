@@ -11,7 +11,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use sikemux_core::client::{ensure_running, frozen_request, probe};
-use sikemux_core::frozen::FrozenRequest;
+use sikemux_core::frozen::{FrozenReply, FrozenRequest};
 use sikemux_hostkit::login_item::{self, CoreLaunch};
 
 const IDENTIFIER: &str = "com.nodelike.sikemux.restart-test";
@@ -104,12 +104,17 @@ fn a_killed_core_comes_back_and_a_stopped_one_stays_down() {
     let second = back_after(&launch.socket, first)
         .unwrap_or_else(|| panic!("the killed core did not come back\n{}", log()));
 
-    frozen_request(
-        &launch.socket,
-        &FrozenRequest::StopEverything,
-        Duration::from_secs(10),
-    )
-    .unwrap();
+    assert_eq!(
+        frozen_request(
+            &launch.socket,
+            &FrozenRequest::StopEverything,
+            Duration::from_secs(10),
+        )
+        .unwrap(),
+        FrozenReply::Accepted,
+        "core refused StopEverything\n{}",
+        log()
+    );
     assert!(
         stays_down(&launch.socket, second),
         "a core told to stop came back\n{}",
