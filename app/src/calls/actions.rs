@@ -1,0 +1,579 @@
+//! Workbench call queries, answering, snoozing, and dismissal actions.
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use gpui_kit::{App, Context, Window};
+use sikemux_calls::call;
+use sikemux_view::calls::{
+    AnswerCallParams, CallKind, CallState, PersonCall, SnoozeCallParams, DO_DONE, LOOK_SEEN,
+};
+use sikemux_view::device::DeviceView;
+
+use super::popover::{answered_in_chat, CallPlace};
+use super::{
+    forwarded_in, listed_in, open_in, prose, reply, settled_at, snoozed_in, waits, CallsOf,
+    DeckOutcome, PendingCommit,
+};
+use crate::chat::Press;
+use crate::core::Target;
+use crate::hosts::Place;
+use crate::ui;
+use crate::workbench::Workbench;
+
+impl Workbench {
+    /// Each core's view this window holds, with where it is.
+    pub(crate) fn views(&self) -> impl Iterator<Item = (Place, &DeviceView)> {
+        let this = (self.feeds.this.view.as_ref()).map(|view| (Place::This, view));
+        let hosts = (self.feeds.hosts())
+            .filter_map(|(key, feed)| Some((Place::Account(key.clone()), feed.view.as_ref()?)));
+        this.into_iter().chain(hosts)
+    }
+
+    pub(crate) fn linked_host_of(&self, agent: &str) -> Option<String> {
+        self.views().find_map(|(place, view)| match place {
+            Place::Account(host) if view.workspace.agents.iter().any(|held| held.id == agent) => {
+                Some(host)
+            }
+            _ => None,
+        })
+    }
+
+    pub(crate) fn call_at(&self, id: &str) -> Option<(Place, &PersonCall)> {
+        self.views().find_map(|(place, view)| {
+            let call = view.calls.iter().find(|call| call.id == id)?;
+            Some((place, call))
+        })
+    }
+
+    /// The agent whose desk shows `call` at `place`: the one in front when its chat lists it, else
+    /// the first whose chat does.
+    pub(crate) fn desk_showing(&self, place: &Place, call: &PersonCall) -> String {
+        (self.front_agent().map(|(.., agent)| agent))
+            .filter(|agent| *place == self.place() && listed_in(call, agent))
+            .unwrap_or_else(|| call.desk().to_owned())
+    }
+
+    /// Opens artifact `page` of call `id` on the desk that shows the call, with its choices at
+    /// the foot.
+    pub(crate) fn open_call_page(&mut self, id: &str, page: &str, cx: &mut Context<Self>) {
+        let Some((place, call)) = self.call_at(id) else {
+            return;
+        };
+        let agent = self.desk_showing(&place, call);
+        self.open_call_page_on(&agent, id, page, place, cx);
+    }
+
+    /// Opens artifact `page` of call `id` on the call's first desk, whatever is in front, as when
+    /// the person comes from outside the window.
+    pub(crate) fn open_call_page_on_its_desk(
+        &mut self,
+        id: &str,
+        page: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((place, call)) = self.call_at(id) else {
+            return;
+        };
+        let desk = call.desk().to_owned();
+        self.open_call_page_on(&desk, id, page, place, cx);
+    }
+
+    fn open_call_page_on(
+        &mut self,
+        agent: &str,
+        id: &str,
+        page: &str,
+        place: Place,
+        cx: &mut Context<Self>,
+    ) {
+        self.calls.update(cx, |cards, cx| cards.open(id, cx));
+        let at = Target::new(&self.asks, place);
+        self.open_page(page, Some(agent), at, cx);
+    }
+
+    /// Opens what a notification about agent `agent` of this core told of: the artifact of the
+    /// latest ask its chat holds, else its chat.
+    pub(crate) fn open_notified(&mut self, agent: &str, cx: &mut Context<Self>) {
+        let asked = (self.open_calls(&Place::This, agent).into_iter().next())
+            .filter(|call| call.kind != CallKind::Look)
+            .and_then(|call| Some((call.id.clone(), call.page.as_ref()?.id.clone())));
+        match asked {
+            Some((call, page)) => self.open_call_page_on_its_desk(&call, &page, cx),
+            None => self.open_agent(agent, cx),
+        }
+    }
+
+    /// The calls actively waiting on the person on every core this window reaches, each with where
+    /// it waits, newest first.
+    pub(crate) fn calls_everywhere(&self) -> Vec<(Place, &PersonCall)> {
+        let mut open: Vec<(Place, &PersonCall)> = (self.reached_views())
+            .flat_map(|(place, view)| {
+                (view.calls.iter())
+                    .filter(|call| {
+                        call.state == CallState::Open && !call.snoozed() && !call.is_forwarded()
+                    })
+                    .map(move |call| (place.clone(), call))
+            })
+            .collect();
+        open.sort_by_key(|(_, call)| std::cmp::Reverse(call.raised_at));
+        open
+    }
+
+    /// The snoozed calls on every core this window reaches, soonest to resurface first (newest
+    /// first on ties).
+    pub(crate) fn snoozed_everywhere(&self) -> Vec<(Place, &PersonCall)> {
+        let mut snoozed: Vec<(Place, &PersonCall)> = (self.reached_views())
+            .flat_map(|(place, view)| {
+                (view.calls.iter())
+                    .filter(|call| call.snoozed())
+                    .map(move |call| (place.clone(), call))
+            })
+            .collect();
+        snoozed.sort_by_key(|(_, call)| (call.snoozed_until, std::cmp::Reverse(call.raised_at)));
+        snoozed
+    }
+
+    /// How many active calls wait on the person on every core this window reaches.
+    pub(super) fn count_everywhere(&self) -> usize {
+        (self.reached_views())
+            .flat_map(|(_, view)| &view.calls)
+            .filter(|call| call.state == CallState::Open && !call.snoozed() && !call.is_forwarded())
+            .count()
+    }
+
+    /// How many calls are snoozed on every core this window reaches.
+    pub(super) fn snoozed_count_everywhere(&self) -> usize {
+        (self.reached_views())
+            .flat_map(|(_, view)| &view.calls)
+            .filter(|call| call.snoozed())
+            .count()
+    }
+
+    pub(crate) fn reached_views(&self) -> impl Iterator<Item = (Place, &DeviceView)> {
+        self.views().filter(|(place, _)| self.feeds.reaches(place))
+    }
+
+    /// Where `call` waits, as a card names it: its project, and its host when that is not this one.
+    pub(super) fn call_place(&self, place: &Place, call: &PersonCall) -> CallPlace {
+        let project = (self.view_at(place).into_iter())
+            .flat_map(|view| &view.workspace.projects)
+            .find(|project| project.path.to_string_lossy() == call.project)
+            .map(|project| project.name.clone())
+            .unwrap_or_else(|| {
+                let path = std::path::Path::new(&call.project);
+                (path.file_name()).map_or_else(
+                    || call.project.clone(),
+                    |name| name.to_string_lossy().into_owned(),
+                )
+            });
+        let host = match place {
+            Place::This => None,
+            Place::Account(host) => Some(self.host_name(host).to_string()),
+        };
+        CallPlace {
+            project,
+            host,
+            host_kind: self.host_kind_at(place),
+        }
+    }
+
+    /// The calls on the host at `place` that actively wait on the person and that agent `agent`'s
+    /// chat lists, newest first.
+    pub(crate) fn open_calls(&self, place: &Place, agent: &str) -> Vec<&PersonCall> {
+        self.view_at(place)
+            .map_or_else(Vec::new, |view| open_in(&view.calls, agent))
+    }
+
+    /// The snoozed calls on the host at `place` that agent `agent`'s chat lists, soonest first.
+    pub(crate) fn snoozed_calls(&self, place: &Place, agent: &str) -> Vec<&PersonCall> {
+        self.view_at(place)
+            .map_or_else(Vec::new, |view| snoozed_in(&view.calls, agent))
+    }
+
+    /// The forwarded calls on the host at `place` waiting on teammates that agent `agent`'s chat lists.
+    pub(crate) fn forwarded_calls(&self, place: &Place, agent: &str) -> Vec<&PersonCall> {
+        self.view_at(place)
+            .map_or_else(Vec::new, |view| forwarded_in(&view.calls, agent))
+    }
+
+    /// The calls agent `agent`'s chat lists, as the core places them, newest first, and those
+    /// answered since its chat's last row.
+    pub(crate) fn calls_of(&self, place: &Place, agent: &str, last_row: u64) -> CallsOf {
+        let Some(view) = self.view_at(place) else {
+            return CallsOf::default();
+        };
+        let mut of = CallsOf::default();
+        for call in (view.calls.iter()).filter(|call| listed_in(call, agent)) {
+            match call.state {
+                CallState::Open if !call.snoozed() && !call.is_forwarded() => {
+                    of.open.push(call.clone())
+                }
+                CallState::Open => {}
+                _ if settled_at(call) >= last_row => of.settled.push(call.clone()),
+                _ => {}
+            }
+        }
+        of.open
+            .sort_by_key(|call| std::cmp::Reverse(call.raised_at));
+        of.settled.sort_by_key(settled_at);
+        of
+    }
+
+    /// The call agent `agent`'s chat answers when the person presses a key there, on the
+    /// host at `place`: the one chosen in the title bar's list while it waits on the agent, else the
+    /// oldest, drawn nearest the composer.
+    pub(crate) fn waiting_call(&self, place: &Place, agent: &str, cx: &App) -> Option<&PersonCall> {
+        let opened = self.calls.read(cx).opened.clone();
+        let open = (self.view_at(place)?.calls.iter()).filter(|call| {
+            call.state == CallState::Open
+                && !call.snoozed()
+                && !call.is_forwarded()
+                && waits(call, agent)
+        });
+        answered_in_chat(open, opened.as_deref())
+    }
+
+    /// The calls on the host at `place` that agent `agent` actively waits on or its chat lists.
+    pub(crate) fn calls_held<'a>(
+        &'a self,
+        place: &Place,
+        agent: &'a str,
+    ) -> impl Iterator<Item = &'a PersonCall> {
+        (self.view_at(place).into_iter())
+            .flat_map(|view| &view.calls)
+            .filter(move |call| {
+                call.state == CallState::Open
+                    && !call.snoozed()
+                    && !call.is_forwarded()
+                    && (waits(call, agent) || listed_in(call, agent))
+            })
+    }
+
+    /// The call `id` on the host at `place` that agent `agent` waits on, when its own chat does
+    /// not list it.
+    pub(crate) fn waits_elsewhere(
+        &self,
+        place: &Place,
+        id: &str,
+        agent: &str,
+    ) -> Option<&PersonCall> {
+        (self.view_at(place)?.calls.iter())
+            .find(|call| call.id == id && waits(call, agent) && !listed_in(call, agent))
+    }
+
+    /// Lets go of the cards and the composers of calls answered or gone, and of the composers of
+    /// desks gone, once a core's view says so.
+    pub(crate) fn keep_cards(&mut self, cx: &mut Context<Self>) {
+        let open: HashSet<&str> = (self.views())
+            .flat_map(|(_, view)| view.calls.iter())
+            .filter(|call| call.state == CallState::Open)
+            .map(|call| call.id.as_str())
+            .collect();
+        self.calls.update(cx, |cards, _| cards.keep(&open));
+        let closed: Vec<String> = (self.chats.replies.keys())
+            .filter(|owner| match reply::About::of(owner) {
+                Some(reply::About::Call(id)) => !open.contains(id),
+                Some(reply::About::Page { agent, .. }) => self.agent_by_id(agent).is_none(),
+                None => true,
+            })
+            .cloned()
+            .collect();
+        for owner in closed {
+            self.chats.replies.remove(&owner);
+        }
+    }
+
+    /// A key on call `id`'s card. Return answers it, as Go with this does; the rest choose its
+    /// rows, unless its field holds the keys. Says whether the card took it.
+    pub(crate) fn press_call(
+        &mut self,
+        id: &str,
+        press: Press,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((_, call)) = self.call_at(id) else {
+            return false;
+        };
+        let call = call.clone();
+        let cards = self.calls.clone();
+        if press == Press::Pick {
+            self.go_with(id, cx);
+            return true;
+        }
+        if cards.read(cx).field_focused(id, window, cx) {
+            return false;
+        }
+        cards.update(cx, |cards, cx| cards.press(&call, press, cx))
+    }
+
+    /// Answers call `id` with what its card holds.
+    pub(crate) fn go_with(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some((_, call)) = self.call_at(id) else {
+            return;
+        };
+        let Some(params) = self.calls.read(cx).answer(call, cx) else {
+            return;
+        };
+        self.send_answer(params, cx);
+    }
+
+    /// Clears each open look call that shows page `id`, now the person has opened it.
+    pub(crate) fn saw_page(&mut self, id: &str, cx: &mut Context<Self>) {
+        let looks: Vec<String> = (self.calls_everywhere().into_iter())
+            .filter(|(_, call)| call.kind == CallKind::Look)
+            .filter(|(_, call)| call.pages().any(|page| page.id == id))
+            .map(|(_, call)| call.id.clone())
+            .collect();
+        for look in looks {
+            self.seen_look(&look, cx);
+        }
+    }
+
+    /// Answers look call `id` as seen.
+    pub(crate) fn seen_look(&mut self, id: &str, cx: &mut Context<Self>) {
+        let params = AnswerCallParams {
+            id: id.to_owned(),
+            option: Some(LOOK_SEEN.to_owned()),
+            ..AnswerCallParams::default()
+        };
+        self.send_answer(params, cx);
+    }
+
+    /// Answers a do call `id` as done.
+    pub(crate) fn answer_call_done(&mut self, id: &str, cx: &mut Context<Self>) {
+        let params = AnswerCallParams {
+            id: id.to_owned(),
+            option: Some(DO_DONE.to_owned()),
+            ..AnswerCallParams::default()
+        };
+        self.send_answer(params, cx);
+    }
+
+    /// Opens the page look call `id` shows, which clears it.
+    pub(crate) fn open_look(&mut self, id: &str, cx: &mut Context<Self>) {
+        let shown = (self.call_at(id)).and_then(|(_, call)| Some(call.page.as_ref()?.id.clone()));
+        match shown {
+            Some(page) => self.open_call_page(id, &page, cx),
+            None => self.seen_look(id, cx),
+        }
+    }
+
+    /// Sends the answer `params` holds with a 3-second Undo window before dispatching to the core.
+    pub(crate) fn commit_call_undoable(
+        &mut self,
+        params: AnswerCallParams,
+        toast_msg: String,
+        cx: &mut Context<Self>,
+    ) {
+        let id = params.id.clone();
+        let Some((place, call)) = self.call_at(&id) else {
+            return;
+        };
+        let title = prose::plain_name(call);
+        let cards = self.calls.clone();
+        if cards.read(cx).sending(&id) || cards.read(cx).is_pending(&id) {
+            return;
+        }
+        let dispatch_id = id.clone();
+        let dispatch_params = params.clone();
+        let timer = cx.spawn(async move |bench, cx| {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let _ = bench.update(cx, |bench, cx| {
+                let still_pending = bench.calls.update(cx, |cards, cx| {
+                    let removed = cards.pending.remove(&dispatch_id).is_some();
+                    if removed {
+                        cx.notify();
+                    }
+                    removed
+                });
+                if still_pending {
+                    bench.send_answer(dispatch_params, cx);
+                }
+            });
+        });
+        cards.update(cx, |cards, cx| {
+            cards
+                .pending
+                .insert(id.clone(), PendingCommit { _timer: timer });
+            cards.record_outcome(
+                DeckOutcome {
+                    id: id.clone(),
+                    title,
+                    later: false,
+                    place: place.clone(),
+                },
+                cx,
+            );
+        });
+        let (handle, undo_id) = (cx.entity().downgrade(), id);
+        self.notify(
+            crate::toast::undoable(toast_msg, move |_, cx| {
+                let _ = handle.update(cx, |bench, cx| bench.undo_call(&undo_id, cx));
+            }),
+            cx,
+        );
+    }
+
+    pub(crate) fn undo_call(&mut self, id: &str, cx: &mut Context<Self>) {
+        let (cancelled_pending, snoozed_outcome) = self.calls.update(cx, |cards, cx| {
+            let cancelled = cards.pending.remove(id).is_some();
+            let outcome = cards
+                .session_outcomes
+                .iter()
+                .position(|item| item.id == id)
+                .map(|ix| cards.session_outcomes.remove(ix));
+            if cancelled || outcome.is_some() {
+                cards.opened = Some(id.to_owned());
+                cx.notify();
+            }
+            (cancelled, outcome)
+        });
+        if cancelled_pending {
+            self.notify(crate::toast::info(t!("Undone")), cx);
+            return;
+        }
+        if let Some(outcome) = snoozed_outcome.filter(|item| item.later) {
+            self.snooze_call_at(outcome.place, outcome.id, None, false, cx);
+            self.notify(
+                crate::toast::info(t!("{title} is back on the deck", title = outcome.title)),
+                cx,
+            );
+            return;
+        }
+        self.notify(crate::toast::info(t!("Already sent")), cx);
+    }
+
+    /// Snoozes call `id` from the Story Deck, recording it in the deck session for Undo.
+    pub(crate) fn snooze_call_deck(
+        &mut self,
+        id: &str,
+        until: u64,
+        toast_msg: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((place, call)) = self.call_at(id) else {
+            return;
+        };
+        let title = prose::plain_name(call);
+        let id_owned = id.to_owned();
+        self.calls.update(cx, |cards, cx| {
+            cards.record_outcome(
+                DeckOutcome {
+                    id: id_owned.clone(),
+                    title,
+                    later: true,
+                    place: place.clone(),
+                },
+                cx,
+            );
+        });
+        self.snooze_call_at(place, id_owned.clone(), Some(until), false, cx);
+        let handle = cx.entity().downgrade();
+        self.notify(
+            crate::toast::undoable(toast_msg, move |_, cx| {
+                let _ = handle.update(cx, |bench, cx| bench.undo_call(&id_owned, cx));
+            }),
+            cx,
+        );
+    }
+
+    /// Sends the answer `params` holds, once, its card sending until the core replies.
+    fn send_answer(&mut self, params: AnswerCallParams, cx: &mut Context<Self>) {
+        let id = params.id.clone();
+        let Some((place, _)) = self.call_at(&id) else {
+            return;
+        };
+        let cards = self.calls.clone();
+        if cards.read(cx).sending(&id) {
+            return;
+        }
+        cards.update(cx, |cards, cx| {
+            cards.sending.insert(id.clone());
+            cx.notify();
+        });
+        let asked = Target::new(&self.asks, place).request_typed::<call::AnswerCall>(params);
+        cx.spawn(async move |bench, cx| {
+            let failed = asked.await.err();
+            bench
+                .update(cx, |bench, cx| {
+                    bench.calls.update(cx, |cards, cx| {
+                        cards.sending.remove(&id);
+                        cx.notify();
+                    });
+                    if let Some(error) = failed {
+                        bench.notify(crate::toast::error(error), cx);
+                    }
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    /// Snoozes call `id` until `until`, or unsnoozes it immediately with none.
+    pub(crate) fn snooze_call(&mut self, id: &str, until: Option<u64>, cx: &mut Context<Self>) {
+        let Some((place, _)) = self.call_at(id) else {
+            return;
+        };
+        self.snooze_call_at(place, id.to_owned(), until, true, cx);
+    }
+
+    fn snooze_call_at(
+        &mut self,
+        place: Place,
+        id: String,
+        until: Option<u64>,
+        notify: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if until.is_some() && self.calls.read(cx).opened.as_deref() == Some(id.as_str()) {
+            self.calls.update(cx, |cards, cx| {
+                cards.opened = None;
+                cx.notify();
+            });
+        }
+        let asked = Target::new(&self.asks, place.clone()).request_typed::<call::SnoozeCall>(
+            SnoozeCallParams {
+                id: id.clone(),
+                until,
+            },
+        );
+        if notify {
+            match until {
+                Some(until) => {
+                    let (handle, undo_place, undo_id) =
+                        (cx.entity().downgrade(), place.clone(), id.clone());
+                    self.notify(
+                        crate::toast::undoable(
+                            t!("Snoozed until {time}", time = ui::time::clock(until)),
+                            move |_, cx| {
+                                let _ = handle.update(cx, |bench, cx| {
+                                    bench.snooze_call_at(
+                                        undo_place.clone(),
+                                        undo_id.clone(),
+                                        None,
+                                        false,
+                                        cx,
+                                    );
+                                });
+                            },
+                        ),
+                        cx,
+                    );
+                }
+                None => self.notify(crate::toast::info(t!("Unsnoozed")), cx),
+            }
+        }
+        cx.spawn(async move |bench, cx| {
+            if let Err(error) = asked.await {
+                bench
+                    .update(cx, |bench, cx| {
+                        bench.notify(crate::toast::error(error), cx);
+                    })
+                    .ok();
+            }
+        })
+        .detach();
+    }
+}
