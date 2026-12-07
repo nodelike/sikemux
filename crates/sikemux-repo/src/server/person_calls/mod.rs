@@ -1648,6 +1648,12 @@ pub fn shown(core: &Core) -> Vec<PersonCall> {
     let mut calls = core.person_calls().shown();
     for call in &mut calls {
         call.headline = sikemux_fold::first_words(&call.question);
+        for (ix, option) in call.options.iter_mut().enumerate() {
+            let clean = sikemux_view::calls::strip_option_prefix(ix, &option.label);
+            if clean.len() != option.label.len() {
+                option.label = clean.to_owned();
+            }
+        }
         for asker in std::iter::once(&mut call.asker).chain(call.joined.iter_mut()) {
             asker.chief = chiefs.contains(&asker.agent_id);
         }

@@ -71,7 +71,7 @@ pub(crate) fn forwarded_on_desk(bench: &Workbench, agent: &str) -> Vec<PersonCal
 }
 
 /// The Calls page of one agent's desk: queue list -> Story Deck card view with progress segments,
-/// hero-first previews, inline Why/Against drawer, 0.8s hold-to-confirm on gated asks, and All clear.
+/// hero-first previews, inline Why/Against drawer, and 0.8s hold-to-confirm on gated asks.
 pub struct Page {
     bench: WeakEntity<Workbench>,
     cards: Entity<Cards>,
@@ -79,7 +79,6 @@ pub struct Page {
     detail: Option<String>,
     detail_was_active: bool,
     last_detail_pos: usize,
-    deck_done: bool,
     why_open: bool,
     snooze_open: bool,
     snooze_custom: bool,
@@ -120,7 +119,6 @@ impl Page {
                 detail: None,
                 detail_was_active: false,
                 last_detail_pos: 0,
-                deck_done: false,
                 why_open: false,
                 snooze_open: false,
                 snooze_custom: false,
@@ -143,7 +141,6 @@ impl Page {
     pub(crate) fn open_detail(&mut self, id: &str, cx: &mut Context<Self>) {
         self.detail = Some(id.to_owned());
         self.detail_was_active = false;
-        self.deck_done = false;
         self.why_open = false;
         self.snooze_open = false;
         self.snooze_custom = false;
@@ -158,20 +155,12 @@ impl Page {
     pub(crate) fn back_to_list(&mut self, cx: &mut Context<Self>) {
         self.detail = None;
         self.detail_was_active = false;
-        self.deck_done = false;
         self.why_open = false;
         self.snooze_open = false;
         self.snooze_custom = false;
         self.hold = None;
         self.rendered = None;
         self.select.clear();
-        cx.notify();
-    }
-
-    fn clear_deck_done(&mut self, cx: &mut Context<Self>) {
-        self.deck_done = false;
-        self.cards
-            .update(cx, |cards, cx| cards.clear_session_outcomes(cx));
         cx.notify();
     }
 
@@ -267,12 +256,11 @@ impl Page {
     fn snooze_to_next_deck(&mut self, call_id: &str, cx: &mut Context<Self>) {
         let until = next_deck_until(&self.bench, cx);
         let clock = ui::time::clock(until);
-        let label = t!("Next deck {time}", time = clock);
         let toast = t!("Moved to the {time} deck", time = clock);
         self.snooze_open = false;
         self.snooze_custom = false;
         let _ = self.bench.update(cx, |bench, cx| {
-            bench.snooze_call_deck(call_id, until, label, toast, cx);
+            bench.snooze_call_deck(call_id, until, toast, cx);
         });
         cx.notify();
     }
@@ -445,30 +433,11 @@ impl Render for Page {
                 self.snooze_open = false;
                 self.snooze_custom = false;
                 self.hold = None;
-                if !self.cards.read(cx).session_outcomes().is_empty() {
-                    self.deck_done = true;
-                }
                 None
             }
         } else {
             None
         };
-
-        if detail_view.is_none() && self.deck_done {
-            let outcomes = self.cards.read(cx).session_outcomes().to_vec();
-            if !outcomes.is_empty() {
-                return all_clear_view(
-                    &outcomes,
-                    &forwarded,
-                    self.waiting_open,
-                    &this,
-                    &self.bench,
-                    &t,
-                    cx,
-                );
-            }
-            self.deck_done = false;
-        }
 
         let Some((open, nav)) = detail_view else {
             self.rendered = None;
@@ -969,12 +938,7 @@ fn snooze_dropdown(
     let tom_until = tomorrow_morning_until();
     let tom_clock = ui::time::clock(tom_until);
 
-    let preset_row = |id: &'static str,
-                      title: String,
-                      hint: String,
-                      until: u64,
-                      outcome: String,
-                      toast: String| {
+    let preset_row = |id: &'static str, title: String, hint: String, until: u64, toast: String| {
         let (page, bench, call_id) = (page.clone(), bench.clone(), call.id.clone());
         BaseButton::new(id)
             .w_full()
@@ -990,7 +954,7 @@ fn snooze_dropdown(
             .on_click(move |_, _, cx| {
                 let _ = page.update(cx, |page, cx| page.close_overlays(cx));
                 let _ = bench.update(cx, |bench, cx| {
-                    bench.snooze_call_deck(&call_id, until, outcome.clone(), toast.clone(), cx);
+                    bench.snooze_call_deck(&call_id, until, toast.clone(), cx);
                 });
             })
             .child(div().flex_1().child(title))
@@ -1118,10 +1082,9 @@ fn snooze_dropdown(
             .child(t!("Snooze until {when}", when = chosen_label.clone()))
             .on_click(move |_, _, cx| {
                 let _ = page_apply.update(cx, |page, cx| page.close_overlays(cx));
-                let outcome = t!("Until {when}", when = chosen_label);
                 let toast = t!("Snoozed until {when}", when = chosen_label);
                 let _ = bench_apply.update(cx, |bench, cx| {
-                    bench.snooze_call_deck(&call_id, until, outcome, toast, cx);
+                    bench.snooze_call_deck(&call_id, until, toast, cx);
                 });
             });
         div()
@@ -1167,7 +1130,6 @@ fn snooze_dropdown(
                     t!("Next deck").to_owned(),
                     deck_clock.clone(),
                     deck_until,
-                    t!("Next deck {time}", time = deck_clock),
                     t!("Snoozed to the {time} deck", time = deck_clock),
                 ))
                 .child(preset_row(
@@ -1175,7 +1137,6 @@ fn snooze_dropdown(
                     t!("In 1 hour").to_owned(),
                     hour_clock.clone(),
                     hour_until,
-                    t!("Until {time}", time = hour_clock),
                     t!("Snoozed for 1 hour, back at {time}", time = hour_clock),
                 ))
                 .child(preset_row(
@@ -1183,211 +1144,10 @@ fn snooze_dropdown(
                     t!("Tomorrow").to_owned(),
                     tom_clock.clone(),
                     tom_until,
-                    t!("Tomorrow {time}", time = tom_clock),
                     t!("Snoozed until tomorrow {time}", time = tom_clock),
                 ))
                 .child(custom_toggle)
                 .children(custom_panel),
-        )
-        .into_any_element()
-}
-
-fn all_clear_view(
-    outcomes: &[DeckOutcome],
-    forwarded: &[PersonCall],
-    waiting_open: bool,
-    page: &WeakEntity<Page>,
-    bench: &WeakEntity<Workbench>,
-    t: &Tokens,
-    cx: &App,
-) -> AnyElement {
-    let decided = outcomes.iter().filter(|o| !o.later).count();
-    let snoozed = outcomes.iter().filter(|o| o.later).count();
-    let next_clock = ui::time::clock(next_deck_until(bench, cx));
-    let summary = if snoozed > 0 {
-        t!(
-            "{decided} decided, {snoozed} snoozed · next deck {time}",
-            decided = decided,
-            snoozed = snoozed,
-            time = next_clock
-        )
-    } else {
-        t!(
-            "{decided} decided · next deck {time}",
-            decided = decided,
-            time = next_clock
-        )
-    };
-    let hover = t.surface_hover;
-    let ink = t.text_primary;
-    let page_back = page.clone();
-    let head = header_bar(
-        div()
-            .child(
-                BaseButton::new("calls-clear-back")
-                    .h(px(24.))
-                    .pl(px(4.))
-                    .pr(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .rounded(radius_2())
-                    .text_size(theme::ui_text(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.text_secondary)
-                    .hover(move |s| s.bg(hover).text_color(ink))
-                    .on_click(move |_, _, cx| {
-                        let _ = page_back.update(cx, |page, cx| page.clear_deck_done(cx));
-                    })
-                    .child(ui::icon(Icon::ArrowLeft, 13.))
-                    .child(t!("Asks")),
-            )
-            .child(
-                div()
-                    .pl(px(8.))
-                    .border_l(theme::border())
-                    .border_color(t.border)
-                    .text_size(theme::ui_text(12.5))
-                    .text_color(t.text_tertiary)
-                    .child(t!("Deck done")),
-            ),
-        t,
-    );
-    let rows = outcomes.iter().enumerate().map(|(ix, item)| {
-        let (bench_undo, page_undo, id) = (bench.clone(), page.clone(), item.id.clone());
-        let label_color = if item.later { t.warn } else { t.text_tertiary };
-        div()
-            .w_full()
-            .py(px(9.))
-            .px(px(2.))
-            .border_b(theme::border())
-            .border_color(t.line_soft)
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(theme::ui_text(12.5))
-                    .text_color(t.text_primary)
-                    .child(item.title.clone()),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(theme::ui_text(12.5))
-                    .text_color(label_color)
-                    .child(item.label.clone()),
-            )
-            .child(
-                BaseButton::new(SharedString::from(format!("calls-clear-undo-{ix}")))
-                    .h(px(22.))
-                    .px(px(4.))
-                    .flex()
-                    .items_center()
-                    .rounded(radius_2())
-                    .text_size(theme::ui_text(12.5))
-                    .text_color(t.text_tertiary)
-                    .hover(move |s| s.text_color(ink))
-                    .on_click(move |_, _, cx| {
-                        let _ = bench_undo.update(cx, |bench, cx| bench.undo_call(&id, cx));
-                        let _ = page_undo.update(cx, |page, cx| page.open_detail(&id, cx));
-                    })
-                    .child(t!("Undo")),
-            )
-    });
-    let page_done = page.clone();
-    div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .child(head)
-        .child(story_segments(outcomes.len(), 0, 0, t))
-        .child(
-            div()
-                .flex_1()
-                .w_full()
-                .max_w(px(520.))
-                .mx_auto()
-                .px(px(SIDE))
-                .pt(px(48.))
-                .pb(px(18.))
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .size(px(48.))
-                        .rounded_full()
-                        .bg(Hsla {
-                            a: 0.14,
-                            ..t.accent
-                        })
-                        .border(theme::border())
-                        .border_color(Hsla {
-                            a: 0.35,
-                            ..t.accent
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(ui::icon(Icon::Check, 22.).text_color(t.accent)),
-                )
-                .child(
-                    div()
-                        .mt(px(4.))
-                        .text_size(theme::ui_text(20.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.text_primary)
-                        .child(t!("All clear")),
-                )
-                .child(
-                    div()
-                        .text_size(theme::ui_text(12.5))
-                        .text_color(t.text_tertiary)
-                        .child(summary),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .mt(px(14.))
-                        .border_t(theme::border())
-                        .border_color(t.line)
-                        .flex()
-                        .flex_col()
-                        .children(rows),
-                )
-                .children(waiting_on_teammates_tray(
-                    "calls-clear-waiting",
-                    forwarded,
-                    waiting_open,
-                    page,
-                    bench,
-                    t,
-                    cx,
-                ))
-                .child(div().flex_1())
-                .child(
-                    BaseButton::new("calls-clear-done")
-                        .h(px(30.))
-                        .px(px(14.))
-                        .flex()
-                        .items_center()
-                        .rounded(px(7.))
-                        .border(theme::border())
-                        .border_color(t.border_strong)
-                        .text_size(theme::ui_text(13.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.text_secondary)
-                        .hover(move |s| s.bg(hover).text_color(ink))
-                        .on_click(move |_, _, cx| {
-                            let _ = page_done.update(cx, |page, cx| page.clear_deck_done(cx));
-                        })
-                        .child(t!("Back to Asks")),
-                ),
         )
         .into_any_element()
 }
@@ -2474,9 +2234,12 @@ fn fact_kv_row(label: &str, value: String, t: &Tokens) -> gpui_kit::Div {
         )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn option_letter(ix: usize) -> char {
-    char::from(b'A' + (ix % 26) as u8)
+fn format_option_label(ix: usize, label: &str) -> String {
+    format!(
+        "{} · {}",
+        sikemux_view::calls::option_letter(ix),
+        sikemux_view::calls::strip_option_prefix(ix, label)
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2587,11 +2350,7 @@ fn why_strip_and_drawer(
                             .text_color(t.text_tertiary)
                             .child(selectable::plain(
                                 SharedString::from(format!("call-option-detail-{}-{ix}", call.id)),
-                                format!(
-                                    "{} · {}: {detail}",
-                                    option_letter(ix),
-                                    option.label.trim()
-                                ),
+                                format!("{}: {detail}", format_option_label(ix, &option.label)),
                             )),
                     )
                 }),
@@ -2712,7 +2471,7 @@ fn tile(
                 .truncate()
                 .text_size(theme::ui_text(13.))
                 .text_color(t.text_primary)
-                .child(format!("{} · {}", option_letter(ix), option.label.trim())),
+                .child(format_option_label(ix, &option.label)),
         )
         .children(picked.then(|| pick_pill(t)))
         .children(num_key)
@@ -3612,4 +3371,27 @@ pub(super) fn chat_row(
             ),
         })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_option_label;
+
+    #[test]
+    fn format_option_label_never_repeats_leading_letter_or_number_prefix() {
+        assert_eq!(format_option_label(0, "A · Drop icons"), "A · Drop icons");
+        assert_eq!(
+            format_option_label(1, "B. Group by host"),
+            "B · Group by host"
+        );
+        assert_eq!(format_option_label(2, "C) Flat list"), "C · Flat list");
+        assert_eq!(format_option_label(0, "Option A: Keep"), "A · Keep");
+        assert_eq!(format_option_label(0, "Allow"), "A · Allow");
+        assert_eq!(format_option_label(0, "Add a rule"), "A · Add a rule");
+        assert_eq!(
+            format_option_label(1, "Build Option A"),
+            "B · Build Option A"
+        );
+        assert_eq!(format_option_label(0, "A"), "A · A");
+    }
 }

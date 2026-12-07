@@ -328,7 +328,7 @@ pub(super) fn call_options(choices: &[QuestionChoice]) -> (Vec<CallOption>, Opti
     let options = (choices.iter().enumerate())
         .map(|(index, choice)| CallOption {
             id: id(index),
-            label: choice.label.clone(),
+            label: sikemux_view::calls::strip_option_prefix(index, &choice.label).to_owned(),
             detail: choice.detail.clone(),
             picture: choice.picture.clone(),
         })
@@ -639,7 +639,9 @@ impl Questions {
                 "{id} is your own open call \"{}\", not a question {name} asked you. If it is settled, withdraw it with ask, edit: \"{id}\" and withdraw: true; then send this without answers",
                 call.header.as_deref().unwrap_or(&call.text)
             ),
-            None => format!("{name} has no open question {id} that it asked you; it was answered already, or leave out answers to send this as a plain message"),
+            None => format!(
+                "{name} has no open question {id} that it asked you; it was answered already, or leave out answers to send this as a plain message"
+            ),
         }
     }
 

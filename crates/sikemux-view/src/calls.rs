@@ -474,3 +474,115 @@ pub struct SnoozeCallParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<u64>,
 }
+
+/// The letter shown before option `index` in ask cards (`A`, `B`, `C`, ...).
+pub fn option_letter(index: usize) -> char {
+    char::from(b'A' + (index % 26) as u8)
+}
+
+/// Strips a redundant leading option prefix matching `index` (`A · `, `B. `, `C) `, `Option A: `,
+/// `1. `, etc.) when followed by real text, so UIs that prepend `A · ` never double it.
+pub fn strip_option_prefix(index: usize, label: &str) -> &str {
+    let trimmed = label.trim();
+    let candidate = strip_option_word(trimmed).unwrap_or(trimmed);
+    let Some(after_marker) = strip_option_marker(index, candidate) else {
+        return trimmed;
+    };
+    let Some(after_sep) = strip_option_separator(after_marker) else {
+        return trimmed;
+    };
+    let rest = after_sep.trim_start();
+    if rest.is_empty() {
+        trimmed
+    } else {
+        rest
+    }
+}
+
+fn strip_option_word(s: &str) -> Option<&str> {
+    let (head, tail) = s.split_at_checked("option".len())?;
+    if !head.eq_ignore_ascii_case("option") {
+        return None;
+    }
+    tail.starts_with(char::is_whitespace)
+        .then(|| tail.trim_start())
+}
+
+fn strip_option_marker(index: usize, s: &str) -> Option<&str> {
+    let letter = option_letter(index);
+    let mut chars = s.chars();
+    if let Some(first) = chars.next() {
+        if first.is_ascii_alphabetic() && first.eq_ignore_ascii_case(&letter) {
+            return Some(chars.as_str());
+        }
+    }
+    let number = (index + 1).to_string();
+    if let Some(rest) = s.strip_prefix(&number) {
+        if !rest.starts_with(|c: char| c.is_ascii_digit()) {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+fn strip_option_separator(s: &str) -> Option<&str> {
+    if let Some(rest) = s.trim_start().strip_prefix('·') {
+        return Some(rest);
+    }
+    if let Some(rest) = s
+        .strip_prefix('.')
+        .or_else(|| s.strip_prefix(')'))
+        .or_else(|| s.strip_prefix(':'))
+    {
+        return rest.starts_with(char::is_whitespace).then_some(rest);
+    }
+    if s.starts_with(char::is_whitespace) {
+        let trimmed = s.trim_start();
+        if let Some(rest) = trimmed
+            .strip_prefix('-')
+            .or_else(|| trimmed.strip_prefix('—'))
+            .or_else(|| trimmed.strip_prefix('–'))
+        {
+            return rest.starts_with(char::is_whitespace).then_some(rest);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_option_prefix_removes_matching_prefixes_and_preserves_ordinary_labels() {
+        assert_eq!(strip_option_prefix(0, "A · Drop icons"), "Drop icons");
+        assert_eq!(strip_option_prefix(0, "A ·Drop icons"), "Drop icons");
+        assert_eq!(strip_option_prefix(0, "a · Drop icons"), "Drop icons");
+        assert_eq!(strip_option_prefix(1, "B. Group by host"), "Group by host");
+        assert_eq!(strip_option_prefix(2, "C) Flat list"), "Flat list");
+        assert_eq!(strip_option_prefix(0, "Option A: Keep"), "Keep");
+        assert_eq!(strip_option_prefix(0, "Option A · Keep"), "Keep");
+        assert_eq!(strip_option_prefix(1, "Option B. Group"), "Group");
+        assert_eq!(strip_option_prefix(2, "Option C - Flat"), "Flat");
+        assert_eq!(strip_option_prefix(0, "A - Drop icons"), "Drop icons");
+        assert_eq!(strip_option_prefix(0, "A — Drop icons"), "Drop icons");
+        assert_eq!(strip_option_prefix(0, "1. Drop icons"), "Drop icons");
+        assert_eq!(strip_option_prefix(1, "2) Group by host"), "Group by host");
+        assert_eq!(strip_option_prefix(0, "Option 1: Keep"), "Keep");
+
+        assert_eq!(strip_option_prefix(0, "Allow"), "Allow");
+        assert_eq!(strip_option_prefix(0, "Add a rule"), "Add a rule");
+        assert_eq!(strip_option_prefix(1, "Build Option A"), "Build Option A");
+        assert_eq!(strip_option_prefix(0, "A fast path"), "A fast path");
+        assert_eq!(strip_option_prefix(0, "A-frame"), "A-frame");
+        assert_eq!(strip_option_prefix(0, "1.5x faster"), "1.5x faster");
+        assert_eq!(strip_option_prefix(0, "1:1 ratio"), "1:1 ratio");
+        assert_eq!(
+            strip_option_prefix(0, "B · Wrong letter"),
+            "B · Wrong letter"
+        );
+        assert_eq!(strip_option_prefix(0, "A"), "A");
+        assert_eq!(strip_option_prefix(0, "Option A"), "Option A");
+        assert_eq!(strip_option_prefix(0, "A ·"), "A ·");
+    }
+}

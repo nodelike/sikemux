@@ -1091,3 +1091,91 @@ Please let me know whether you want to proceed right now using the Indian passpo
     .await
     .expect("short edit must pass");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ask_strips_redundant_option_prefixes_and_keeps_pick_matching() {
+    use crate::cli::protocol::HarnessRequest;
+    use crate::server::person_calls;
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::{Core, ServerCore};
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let project =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(dir.path().to_owned()))
+            .await
+            .expect("the project");
+    let path = project.path.to_string_lossy().into_owned();
+    let draft: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_value(serde_json::json!({
+            "id": "agent-prefix",
+            "provider": "claude",
+            "project": project.id,
+            "cwd": dir.path(),
+            "title": "Prefix strip test",
+            "permissionMode": "auto",
+        }))
+        .expect("draft");
+    core.workspaces().put_agent_draft(draft).expect("agent");
+
+    let make_req = |id: &str, params: serde_json::Value| HarnessRequest {
+        id: id.into(),
+        project: path.clone(),
+        agent_id: Some("agent-prefix".into()),
+        method: "ask".into(),
+        params,
+    };
+
+    let created = super::ask(
+        &core,
+        &make_req(
+            "r1",
+            serde_json::json!({
+                "question": "Which rail layout should we ship?",
+                "choices": [
+                    "A · Drop icons",
+                    "B. Group by host",
+                    "C) Flat list",
+                    "Option D: Keep",
+                ],
+                "pick": "A · Drop icons",
+            }),
+        ),
+    )
+    .await
+    .expect("ask should succeed");
+    let call_id = created["questionId"].as_str().expect("id").to_owned();
+    super::settle(&core);
+
+    let call = person_calls::shown(&core)
+        .into_iter()
+        .find(|call| call.id == call_id)
+        .expect("call shown");
+    let labels: Vec<&str> = call.options.iter().map(|opt| opt.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        vec!["Drop icons", "Group by host", "Flat list", "Keep"]
+    );
+    assert_eq!(call.pick.as_deref(), Some("1"));
+
+    super::ask(
+        &core,
+        &make_req(
+            "r2",
+            serde_json::json!({
+                "edit": call_id,
+                "pick": "B. Group by host",
+            }),
+        ),
+    )
+    .await
+    .expect("edit pick with prefix should match normalized choice");
+    super::settle(&core);
+
+    let edited = person_calls::shown(&core)
+        .into_iter()
+        .find(|call| call.id == call_id)
+        .expect("edited call shown");
+    assert_eq!(edited.pick.as_deref(), Some("2"));
+}

@@ -197,7 +197,6 @@ struct PendingCommit {
 pub(crate) struct DeckOutcome {
     pub id: String,
     pub title: String,
-    pub label: String,
     pub later: bool,
     pub place: Place,
 }
@@ -252,13 +251,6 @@ impl Cards {
         self.session_outcomes.retain(|item| item.id != outcome.id);
         self.session_outcomes.push(outcome);
         cx.notify();
-    }
-
-    pub(crate) fn clear_session_outcomes(&mut self, cx: &mut Context<Self>) {
-        if !self.session_outcomes.is_empty() {
-            self.session_outcomes.clear();
-            cx.notify();
-        }
     }
 
     fn field_focused(&self, id: &str, window: &Window, cx: &App) -> bool {
@@ -867,7 +859,6 @@ impl Workbench {
     pub(crate) fn commit_call_undoable(
         &mut self,
         params: AnswerCallParams,
-        outcome_label: String,
         toast_msg: String,
         cx: &mut Context<Self>,
     ) {
@@ -905,7 +896,6 @@ impl Workbench {
                 DeckOutcome {
                     id: id.clone(),
                     title,
-                    label: outcome_label,
                     later: false,
                     place: place.clone(),
                 },
@@ -950,12 +940,11 @@ impl Workbench {
         self.notify(crate::toast::info(t!("Already sent")), cx);
     }
 
-    /// Snoozes call `id` from the Story Deck, recording it in the deck session for All clear + Undo.
+    /// Snoozes call `id` from the Story Deck, recording it in the deck session for Undo.
     pub(crate) fn snooze_call_deck(
         &mut self,
         id: &str,
         until: u64,
-        label: String,
         toast_msg: String,
         cx: &mut Context<Self>,
     ) {
@@ -969,7 +958,6 @@ impl Workbench {
                 DeckOutcome {
                     id: id_owned.clone(),
                     title,
-                    label,
                     later: true,
                     place: place.clone(),
                 },

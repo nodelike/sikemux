@@ -410,7 +410,7 @@ impl Workbench {
             return;
         }
         let id_owned = id.to_owned();
-        let (params, outcome_label, toast_msg) = match (explicit, words) {
+        let (params, toast_msg) = match (explicit, words) {
             (None, None) => {
                 let note = if !paths.is_empty() {
                     t!("Pick a choice or write a line to go with the files")
@@ -427,7 +427,6 @@ impl Workbench {
                     paths,
                     ..AnswerCallParams::default()
                 },
-                t!("Your words, no pick").to_owned(),
                 t!(
                     "Sent to @{name} in your words · no pick",
                     name = call.asker.name
@@ -440,13 +439,7 @@ impl Workbench {
                     .find(|opt| opt.id == option_id)
                     .map(short_option_label)
                     .unwrap_or_else(|| option_id.clone());
-                let has_note = note.is_some();
-                let outcome = if has_note {
-                    t!("{label} + note", label = label)
-                } else {
-                    label.clone()
-                };
-                let toast = if has_note {
+                let toast = if note.is_some() {
                     t!("{label} + note · sent", label = label)
                 } else {
                     t!("Chose {label}", label = label)
@@ -459,13 +452,12 @@ impl Workbench {
                         paths,
                         ..AnswerCallParams::default()
                     },
-                    outcome,
                     toast,
                 )
             }
         };
         self.emptied(&owner(id), window, cx);
-        self.commit_call_undoable(params, outcome_label, toast_msg, cx);
+        self.commit_call_undoable(params, toast_msg, cx);
     }
 
     /// Commits a 1-gesture pick (or explicitly selected option) from the Story Deck CTA with 3s Undo.
@@ -493,7 +485,7 @@ impl Workbench {
             option: Some(opt.id.clone()),
             ..AnswerCallParams::default()
         };
-        self.commit_call_undoable(params, label, toast, cx);
+        self.commit_call_undoable(params, toast, cx);
     }
 
     /// Sends what call `id`'s composer holds to its asker's chat as a note on the call, and

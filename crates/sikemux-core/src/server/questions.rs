@@ -224,7 +224,8 @@ fn choices(value: Option<&Value>) -> Result<Vec<QuestionChoice>, String> {
         return Err(format!("choices holds at most {MAX_CHOICES}"));
     }
     list.iter()
-        .map(|choice| {
+        .enumerate()
+        .map(|(index, choice)| {
             let (label, detail, picture) = match choice {
                 Value::String(label) => (label.as_str(), None, None),
                 Value::Object(choice) => (
@@ -241,6 +242,7 @@ fn choices(value: Option<&Value>) -> Result<Vec<QuestionChoice>, String> {
                 _ => ("", None, None),
             };
             let (label, recommended) = recommended(label);
+            let label = sikemux_view::calls::strip_option_prefix(index, label);
             if label.is_empty() {
                 return Err("each choice needs a label".to_owned());
             }
@@ -260,8 +262,11 @@ fn choices(value: Option<&Value>) -> Result<Vec<QuestionChoice>, String> {
 
 /// Marks the choice labelled `pick` as the one the asker recommends, when there is one.
 fn mark_pick(pick: &str, choices: &mut [QuestionChoice]) {
-    let pick = pick.trim();
-    if let Some(at) = (choices.iter()).position(|choice| choice.label.eq_ignore_ascii_case(pick)) {
+    let (pick, _) = recommended(pick);
+    if let Some(at) = choices.iter().enumerate().position(|(index, choice)| {
+        let stripped = sikemux_view::calls::strip_option_prefix(index, pick);
+        choice.label.eq_ignore_ascii_case(pick) || choice.label.eq_ignore_ascii_case(stripped)
+    }) {
         for (index, choice) in choices.iter_mut().enumerate() {
             choice.recommended = index == at;
         }
