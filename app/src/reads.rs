@@ -702,11 +702,18 @@ impl Workbench {
                 }
             }
             Read::Runs => {
-                if !keep_decoded(&mut self.feeds.at_mut(&place).runs, value, "process runs") {
+                let Some(runs) = decoded(value, "process runs") else {
+                    return;
+                };
+                let changed = keep(&mut self.feeds.at_mut(&place).runs, runs);
+                let first = place == self.place() && !self.desks.read(cx).runs_read;
+                if !changed && !first {
                     return;
                 }
                 self.place_agent_runs(cx);
-                self.show_started_runs();
+                if changed {
+                    self.show_started_runs();
+                }
                 self.parts.redraw_set(PartSet::BAR | PartSet::STAGE, cx);
             }
             Read::Activity => {

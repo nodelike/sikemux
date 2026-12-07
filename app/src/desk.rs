@@ -97,7 +97,7 @@ pub struct Desks {
     /// The runs whose terminals have been put on a desk, keyed by execution id -> agent id.
     placed_runs: HashMap<String, String>,
     /// Whether the runs have been read once; runs going by then join their desks behind.
-    runs_read: bool,
+    pub(crate) runs_read: bool,
     /// The agents whose desks the layout held when the app started, each shut once looked at
     /// if it came back with nothing on it.
     restored: Option<HashSet<String>>,
