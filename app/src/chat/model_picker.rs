@@ -298,7 +298,7 @@ impl Menu {
             }
         });
         if !bench.read(cx).agent_setup.knows(picked.target.place()) {
-            bench.update(cx, |bench, cx| crate::agents::setup::read(bench, cx));
+            bench.update(cx, crate::agents::setup::read);
         }
         Self {
             bench: bench.downgrade(),

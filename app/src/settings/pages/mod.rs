@@ -104,6 +104,14 @@ pub fn prepare(bench: &Workbench, page: Page, window: &Window, cx: &mut Context<
     let agents: Option<Make> = match &pages.agents {
         None => Some(agents::make),
         Some(fields) if agents::stale(fields, page) => Some(agents::rebuild_choices),
+        Some(_)
+            if page == Page::Agents
+                && bench.agent_setup.found.is_none()
+                && !bench.agent_setup.checking
+                && bench.agent_setup.load_error.is_none() =>
+        {
+            Some(|bench, _, cx| crate::agents::setup::read(bench, cx))
+        }
         Some(_) => None,
     };
     let connectors: Option<Make> = match &pages.connectors {

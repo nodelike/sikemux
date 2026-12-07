@@ -656,6 +656,29 @@ async fn recheck(
     .await
 }
 
+#[cfg(not(test))]
+const SETUP_STATUS_WAIT: Duration = Duration::from_secs(4);
+#[cfg(test)]
+const SETUP_STATUS_WAIT: Duration = Duration::from_secs(10);
+
+async fn wait_or_background(
+    task: impl std::future::Future<Output = status::Checked> + Send + 'static,
+    wait: Duration,
+) -> status::Checked {
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let checked = task.await;
+        let _ = done_tx.send(checked);
+    });
+    match tokio::time::timeout(wait, done_rx).await {
+        Ok(Ok(checked)) => checked,
+        _ => status::Checked {
+            status: status::AgentStatus::Unknown,
+            account: None,
+        },
+    }
+}
+
 /// What is known of an account, at once whenever anything is: an answer that
 /// no longer holds is given while the account is asked again behind it.
 async fn checked(
@@ -663,6 +686,16 @@ async fn checked(
     provider: &str,
     config_path: Option<&str>,
     program: &Path,
+) -> status::Checked {
+    checked_within(core, provider, config_path, program, None).await
+}
+
+async fn checked_within(
+    core: &Arc<Core>,
+    provider: &str,
+    config_path: Option<&str>,
+    program: &Path,
+    wait: Option<Duration>,
 ) -> status::Checked {
     let ask = || {
         recheck(
@@ -678,7 +711,10 @@ async fn checked(
             tokio::spawn(ask());
             checked
         }
-        None => ask().await,
+        None => match wait {
+            Some(budget) => wait_or_background(ask(), budget).await,
+            None => ask().await,
+        },
     }
 }
 
@@ -728,12 +764,24 @@ pub(super) async fn check_launchers(core: &Arc<Core>) {
 }
 
 pub(super) async fn availability(core: &Arc<Core>, account: Account) -> CoreResult<Availability> {
+    availability_within(core, account, None).await
+}
+
+async fn availability_within(
+    core: &Arc<Core>,
+    account: Account,
+    status_wait: Option<Duration>,
+) -> CoreResult<Availability> {
     follow_late_answers(core);
     let (provider, config_path) = (&account.provider, account.config_path.as_deref());
     let spec = core.workspaces().account_spec(provider, config_path);
     let (program, failures) = status::locate(&spec).await;
     let status = match &program {
-        Some(program) => checked(core, provider, config_path, program).await.status,
+        Some(program) => {
+            checked_within(core, provider, config_path, program, status_wait)
+                .await
+                .status
+        }
         None => status::unfound(&failures),
     };
     Ok(Availability {
@@ -1175,16 +1223,30 @@ pub(super) async fn installed(core: &Arc<Core>) -> CoreResult<Vec<Installed>> {
         .accounts()
         .unwrap_or_default()
         .with_built_ins();
-    let listed = crate::agent_catalog::all().into_iter().filter_map(|def| {
-        let profile = book.in_use(def.kind);
-        let explicit = profile.and_then(|profile| profile.executable_path.as_deref());
-        (def.accounts
-            || custom_agents::is_custom(def.kind)
-            || !discovery::candidates(def, explicit).is_empty())
-        .then_some((def, profile, explicit))
-    });
-    futures_util::future::try_join_all(listed.map(|(def, profile, explicit)| async move {
-        let config_path = profile.and_then(|profile| profile.config_path.clone());
+    let listed = blocking(move || {
+        let entries: Vec<_> = crate::agent_catalog::all()
+            .into_iter()
+            .filter_map(|def| {
+                let profile = book.in_use(def.kind).cloned();
+                let explicit = profile
+                    .as_ref()
+                    .and_then(|profile| profile.executable_path.as_deref());
+                (def.accounts
+                    || custom_agents::is_custom(def.kind)
+                    || !discovery::candidates(def, explicit).is_empty())
+                .then_some((def, profile))
+            })
+            .collect();
+        Ok(entries)
+    })
+    .await?;
+    futures_util::future::try_join_all(listed.into_iter().map(|(def, profile)| async move {
+        let config_path = profile
+            .as_ref()
+            .and_then(|profile| profile.config_path.clone());
+        let explicit = profile
+            .as_ref()
+            .and_then(|profile| profile.executable_path.clone());
         let account = Account {
             provider: def.kind.to_owned(),
             config_path: config_path.clone(),
@@ -1193,7 +1255,7 @@ pub(super) async fn installed(core: &Arc<Core>) -> CoreResult<Vec<Installed>> {
             program,
             failures,
             status,
-        } = availability(core, account).await?;
+        } = availability_within(core, account, Some(SETUP_STATUS_WAIT)).await?;
         let warning = program.as_ref().and_then(|path| {
             (!failures.is_empty())
                 .then(|| format!("Skipped {}; using {}", failures.join("; "), path.display()))
@@ -1208,12 +1270,12 @@ pub(super) async fn installed(core: &Arc<Core>) -> CoreResult<Vec<Installed>> {
             command: program
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned())
-                .or_else(|| explicit.map(str::to_owned))
+                .or(explicit)
                 .unwrap_or_else(|| def.command.to_owned()),
             available: program.is_some(),
             error,
             warning,
-            profile_id: profile.map(|profile| profile.id.clone()),
+            profile_id: profile.map(|profile| profile.id),
             default_model: defaults::configured_default_model(def.kind, config_path.as_deref()),
             default_effort: defaults::configured_default_effort(def.kind, config_path.as_deref()),
             config_path,
@@ -1364,5 +1426,29 @@ mod tests {
             .map(|agent| agent.kind.as_str())
             .collect();
         assert_eq!(kinds, ["claude", "codex", "opencode"]);
+    }
+
+    #[tokio::test]
+    async fn slow_status_probe_returns_unknown_within_budget_while_finishing_in_background() {
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+        let started = std::time::Instant::now();
+        let checked = wait_or_background(
+            async move {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let _ = finished_tx.send(());
+                status::Checked {
+                    status: status::AgentStatus::Ready { account: None },
+                    account: None,
+                }
+            },
+            Duration::from_millis(25),
+        )
+        .await;
+        assert_eq!(checked.status, status::AgentStatus::Unknown);
+        assert!(started.elapsed() < Duration::from_millis(100));
+        tokio::time::timeout(Duration::from_secs(1), finished_rx)
+            .await
+            .expect("background status probe should still complete")
+            .unwrap();
     }
 }

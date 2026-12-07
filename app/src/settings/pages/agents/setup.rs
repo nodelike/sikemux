@@ -243,13 +243,30 @@ pub fn render(
         .into_any_element()
     };
     if bench.agent_setup.found.is_none() {
+        let body = match bench.agent_setup.load_error.as_deref() {
+            Some(error) => {
+                let this = this.clone();
+                let retry =
+                    ui::Button::new("agent-setup-retry", t!("Try again"), ui::Variant::Outline)
+                        .on_click(move |_, _, cx| this.update(cx, crate::agents::setup::read));
+                rows::row_with(
+                    None,
+                    t!("Could not load agents"),
+                    Some(SharedString::from(error.to_owned())),
+                    retry,
+                    cx,
+                )
+                .into_any_element()
+            }
+            None => rows::note(t!("Looking for agents…"), cx).into_any_element(),
+        };
         return vec![rows::section_with(
             n!("Ready"),
             None,
             Some(add_custom),
             None,
             lit("Ready"),
-            rows::note(t!("Looking for agents…"), cx),
+            body,
             cx,
         )];
     }

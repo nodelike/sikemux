@@ -85,12 +85,17 @@ pub fn pane(
     _window: &Window,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
-    if bench.agent_setup.found.is_none() && !bench.agent_setup.checking {
+    if bench.agent_setup.found.is_none()
+        && !bench.agent_setup.checking
+        && bench.agent_setup.load_error.is_none()
+    {
         let this = cx.entity();
         cx.defer(move |cx| {
             this.update(cx, |bench, cx| {
-                if bench.agent_setup.found.is_none() && !bench.agent_setup.checking {
-                    bench.agent_setup.checking = true;
+                if bench.agent_setup.found.is_none()
+                    && !bench.agent_setup.checking
+                    && bench.agent_setup.load_error.is_none()
+                {
                     crate::agents::setup::read(bench, cx);
                 }
             });

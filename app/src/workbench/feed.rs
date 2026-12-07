@@ -89,6 +89,9 @@ impl Workbench {
                 self.files.relist_shown(&self.target());
                 self.pages_moved(&Place::This, cx);
                 crate::editor::reconnected(self, cx);
+                if self.agent_setup.found.is_none() && self.agent_setup.load_error.is_some() {
+                    crate::agents::setup::read(self, cx);
+                }
                 self.redraw_all(cx);
             }
             Update::View(place, view) => self.view_arrived(place, *view, cx),
@@ -101,6 +104,9 @@ impl Workbench {
                     self.pages_moved(&place, cx);
                     crate::editor::host_reached(self, &place, cx);
                     self.read_approval(Some(host.clone()), cx);
+                    if self.agent_setup.found.is_some() {
+                        crate::agents::setup::read_host(self, host, cx);
+                    }
                 } else {
                     let feed = self.feeds.host_mut(&host);
                     if feed.reached {
@@ -508,7 +514,12 @@ impl Workbench {
         if topic == Topic::AgentStatus {
             crate::accounts::statuses_moved_on(self, &place, cx);
             if self.agent_setup.found.is_some() {
-                crate::agents::setup::read(self, cx);
+                match &place {
+                    Place::This => crate::agents::setup::read(self, cx),
+                    Place::Account(host) => {
+                        crate::agents::setup::read_host(self, host.clone(), cx);
+                    }
+                }
             }
         }
         if place != Place::This {
