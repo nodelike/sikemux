@@ -2286,6 +2286,7 @@ pub(crate) fn delivered(core: &Arc<Core>, delivery: HookDelivery) -> Result<(), 
 
 /// The request as its trigger carries it, with as much of its body as fits in a prompt.
 fn fired_request(delivery: HookDelivery) -> FiredRequest {
+    let (sender, summary) = github::named(&delivery.headers, &delivery.body);
     let mut body = String::from_utf8_lossy(&delivery.body).into_owned();
     if body.len() > MAX_REQUEST_BYTES {
         let mut cut = MAX_REQUEST_BYTES;
@@ -2306,6 +2307,8 @@ fn fired_request(delivery: HookDelivery) -> FiredRequest {
             .collect(),
         body,
         body_tree: None,
+        sender,
+        summary,
     }
 }
 

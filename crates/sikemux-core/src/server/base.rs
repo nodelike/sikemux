@@ -595,6 +595,7 @@ pub(super) fn board_above() -> BoardAbove {
                 Some(reached)
             })
         },
+        trigger_letter: messages::trigger_letter,
         messages_overruled: |core, overruled| {
             Box::pin(async move {
                 let answered = messages::Answered {

@@ -980,6 +980,16 @@ pub(crate) async fn from_trigger(
     deliver(core, &target, letter).await
 }
 
+/// A trigger's text as the letter its agent reads, for work handed to it with a prompt.
+pub(crate) fn trigger_letter(text: String, note: String) -> String {
+    wrapped(&Letter::from_sender(
+        Sender::Trigger,
+        MessageKind::Message,
+        text,
+        Some(note),
+    ))
+}
+
 /// Hands an agent a note from Sikemux itself, about work it shares with
 /// other agents. Fails when the agent has stopped or is gone.
 pub(crate) async fn from_sikemux(

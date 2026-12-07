@@ -442,13 +442,15 @@ fn trigger_letter(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let t = Tokens::get(cx).clone();
+    if let Some(request) = &trigger.request {
+        return event_card(row, ix, trigger, request, pen, looks, window, cx);
+    }
     let id = SharedString::from(format!("{}:{}", row.message.id, letter_doc(ix)));
     let key = format!("fired:{id}");
     let open = looks.reading.opened.contains(&key);
     let says = vec![
         ui::icon(Icon::Timer, 13.)
-            .text_color(t.cmd)
+            .text_color(Tokens::get(cx).cmd)
             .into_any_element(),
         div()
             .min_w_0()
@@ -462,14 +464,6 @@ fn trigger_letter(
             let look = looks.styles.borrow().user.clone();
             pen.markdown_with(&look, id.clone(), &doc.markdown, window, cx)
         });
-        let request = trigger.request.as_ref().map(|request| {
-            let body = row.doc(&request_doc(ix)).map(|doc| {
-                let look = looks.styles.borrow().text.clone();
-                let body_id = SharedString::from(format!("{id}:request"));
-                pen.markdown_with(&look, body_id, &doc.markdown, window, cx)
-            });
-            fired_request(&format!("request:{id}"), request, body, looks, &t)
-        });
         div().w_full().min_w_0().pt(SPACE_1).child(letter_frame(
             looks,
             div()
@@ -478,8 +472,7 @@ fn trigger_letter(
                 .flex()
                 .flex_col()
                 .gap(SPACE_1H)
-                .children(prompt)
-                .children(request),
+                .children(prompt),
         ))
     });
     div()
@@ -638,48 +631,158 @@ fn from(
     letter_frame(looks, entry)
 }
 
-/// The webhook request that fired a trigger: one line saying what it was, which opens onto
-/// its headers and body.
-pub(super) fn fired_request(
-    key: &str,
+/// A trigger a webhook request fired: the sender's mark, the trigger's name and when, what
+/// happened, and folds that open onto the prompt and the request.
+#[allow(clippy::too_many_arguments)]
+fn event_card(
+    row: &ChatRow,
+    ix: usize,
+    trigger: &TriggerFired,
     request: &FiredRequest,
-    body: Option<AnyElement>,
+    pen: &Pen,
     looks: &Drawn,
-    t: &Tokens,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
-    let open = looks.reading.opened.contains(key);
-    let kind = request
-        .headers
-        .iter()
-        .find(|header| header.name == "content-type")
-        .and_then(|header| header.value.split(';').next())
-        .map(str::trim);
+    let t = Tokens::get(cx).clone();
+    let id = SharedString::from(format!("{}:{}", row.message.id, letter_doc(ix)));
+    let mark = match request.sender.as_deref() {
+        Some("github") => Icon::Github,
+        _ => Icon::Bolt,
+    };
+    let when = row.message.sent_at.and_then(meta::clock).map(|when| {
+        div()
+            .flex_none()
+            .text_size(crate::theme::ui_text(TEXT_2XS_H))
+            .text_color(looks.faint)
+            .child(when)
+    });
+    let head = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(SPACE_2)
+        .child(ui::icon(mark, 16.).flex_none().text_color(looks.ink))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(crate::theme::ui_text(TEXT_XS_H))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(looks.ink)
+                .child(trigger.title.clone()),
+        )
+        .children(when);
+    let summary = request.summary.as_ref().map(|summary| {
+        let (subject, happened) = match summary.split_once(" · ") {
+            Some((subject, happened)) => (subject.to_owned(), format!(" · {happened}")),
+            None => (summary.clone(), String::new()),
+        };
+        div()
+            .min_w_0()
+            .pl(CARD_INDENT)
+            .flex()
+            .font_family(theme::mono_font())
+            .text_size(crate::theme::ui_text(TEXT_3XS_H))
+            .child(div().flex_none().text_color(looks.quiet).child(subject))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(looks.faint)
+                    .child(happened),
+            )
+    });
+    let prompt_key = format!("fired:{id}:prompt");
+    let payload_key = format!("request:{id}");
+    let has_prompt =
+        !trigger.prompt.trim().is_empty() && trigger.prompt.trim() != trigger.title.trim();
     let size = match request.body.len() {
         bytes @ 0..1024 => format!("{bytes} B"),
         bytes => format!("{:.1} KB", bytes as f64 / 1024.),
     };
-    let summary = [Some(request.method.as_str()), kind, Some(size.as_str())]
-        .into_iter()
-        .flatten()
-        .map(str::to_owned)
-        .chain((!request.query.is_empty()).then(|| format!("?{}", request.query)))
-        .collect::<Vec<_>>()
-        .join(" · ");
-    let (reader, toggled, hover) = (
-        looks.reader.clone(),
-        key.to_owned(),
-        crate::see_through::mix_on_tier(t.text_primary, t.surface_raised, 0.05),
-    );
-    let line = div()
-        .id(SharedString::from(key.to_owned()))
+    let folds = div()
+        .pl(CARD_INDENT)
+        .flex()
+        .gap(px(18.))
+        .when(has_prompt, |folds| {
+            folds.child(card_fold(&prompt_key, t!("Prompt").to_string(), looks))
+        })
+        .child(card_fold(
+            &payload_key,
+            t!("Payload · {size}", size = size).to_string(),
+            looks,
+        ));
+    let prompt_open = has_prompt && looks.reading.opened.contains(&prompt_key);
+    let prompt = unfolding(&prompt_key, prompt_open, window, cx, |window, cx| {
+        let doc = row.doc(&letter_doc(ix)).map(|doc| {
+            let look = looks.styles.borrow().user.clone();
+            pen.markdown_with(&look, id.clone(), &doc.markdown, window, cx)
+        });
+        div()
+            .w_full()
+            .min_w_0()
+            .pl(CARD_INDENT)
+            .pt(SPACE_1)
+            .children(doc)
+    });
+    let payload_open = looks.reading.opened.contains(&payload_key);
+    let payload = unfolding(&payload_key, payload_open, window, cx, |window, cx| {
+        let body = row.doc(&request_doc(ix)).map(|doc| {
+            let look = looks.styles.borrow().text.clone();
+            let body_id = SharedString::from(format!("{id}:request"));
+            pen.markdown_with(&look, body_id, &doc.markdown, window, cx)
+        });
+        div()
+            .w_full()
+            .min_w_0()
+            .pl(CARD_INDENT)
+            .pt(SPACE_1)
+            .child(request_payload(request, body, looks, &t))
+    });
+    div()
+        .w_full()
         .min_w_0()
-        .py(px(3.))
-        .px(px(9.))
+        .pt(px(11.))
+        .pb(SPACE_2)
+        .px(px(13.))
+        .flex()
+        .flex_col()
+        .gap(SPACE_1)
+        .bg(t.surface_raised)
+        .border(crate::theme::border())
+        .border_color(looks.line)
+        .rounded(theme::radius_3())
+        .child(head)
+        .children(summary)
+        .child(folds)
+        .children(prompt)
+        .children(payload)
+        .into_any_element()
+}
+
+/// How far a card's lines sit in from its edge, past the sender's mark.
+const CARD_INDENT: Pixels = px(24.);
+
+/// A quiet fold at the foot of an event card, opened and closed by `key`.
+fn card_fold(key: &str, label: String, looks: &Drawn) -> AnyElement {
+    let open = looks.reading.opened.contains(key);
+    let (reader, toggled, ink) = (looks.reader.clone(), key.to_owned(), looks.ink);
+    div()
+        .id(SharedString::from(format!("fold:{key}")))
+        .h(px(22.))
         .flex()
         .items_center()
         .gap(SPACE_1H)
-        .rounded(theme::radius_2())
-        .hover(move |line| line.bg(hover))
+        .text_size(crate::theme::ui_text(TEXT_XS))
+        .text_color(looks.quiet)
+        .cursor_pointer()
+        .hover(move |fold| fold.text_color(ink))
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
+        .test_support()
         .clicks(move |_, _, cx| {
             reader.update(cx, |reading, cx| {
                 reading.toggle(&toggled);
@@ -690,65 +793,56 @@ pub(super) fn fired_request(
             format!("{key}:chevron"),
             motion::fold_angle(open),
             motion::DETAIL_FOLD,
-            ui::icon(Icon::Chevron, 9.).text_color(looks.quiet),
+            ui::icon(Icon::Chevron, 10.).text_color(looks.quiet),
         ))
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .font_family(theme::mono_font())
-                .text_size(crate::theme::ui_text(TEXT_3XS_H))
-                .text_color(looks.faint)
-                .child(summary),
-        );
-    let details = open.then(|| {
-        let headers = request.headers.iter().map(|header| {
-            div()
-                .flex()
-                .gap(SPACE_2)
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(looks.faint)
-                        .child(header.name.clone()),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .text_color(looks.ink)
-                        .child(header.value.clone()),
-                )
-        });
+        .child(label)
+        .into_any_element()
+}
+
+/// The request that fired a trigger: its headers over its body.
+fn request_payload(
+    request: &FiredRequest,
+    body: Option<AnyElement>,
+    looks: &Drawn,
+    t: &Tokens,
+) -> Div {
+    let headers = request.headers.iter().map(|header| {
         div()
-            .w_full()
-            .p(SPACE_2H)
             .flex()
-            .flex_col()
             .gap(SPACE_2)
-            .border(crate::theme::border())
-            .border_color(looks.line)
-            .rounded(theme::radius_2())
-            .bg(t.surface_raised)
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap(SPACE_0)
-                    .font_family(theme::mono_font())
-                    .text_size(crate::theme::ui_text(TEXT_3XS_H))
-                    .children(headers),
+                    .flex_none()
+                    .text_color(looks.faint)
+                    .child(header.name.clone()),
             )
-            .children(body)
+            .child(
+                div()
+                    .min_w_0()
+                    .text_color(looks.ink)
+                    .child(header.value.clone()),
+            )
     });
     div()
-        .max_w_full()
+        .w_full()
+        .p(SPACE_2H)
         .flex()
         .flex_col()
-        .items_start()
-        .gap(SPACE_1)
-        .child(line)
-        .children(details)
-        .into_any_element()
+        .gap(SPACE_2)
+        .border(crate::theme::border())
+        .border_color(looks.line)
+        .rounded(theme::radius_2())
+        .bg(t.surface_sunken)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(SPACE_0)
+                .font_family(theme::mono_font())
+                .text_size(crate::theme::ui_text(TEXT_3XS_H))
+                .children(headers),
+        )
+        .children(body)
 }
 
 /// Messages other agents sent and the person's answers to questions, which the core hands

@@ -228,13 +228,15 @@ async fn take_up(core: Arc<Core>, project: String, card: u64, task: String) {
     })
     .await;
     taken_up(&core, &project, card);
+    let note = format!("Sent by a trigger the person set up for the board, as the task of card #{card}; not typed by them now.");
+    let letter = (core.board_above().trigger_letter)(task, note);
     match started {
         Ok((agent, started)) => {
             hand_task(
                 &core,
                 &agent,
                 started,
-                task,
+                letter,
                 Vec::new(),
                 chat::Whose::NOT_PERSON,
             )

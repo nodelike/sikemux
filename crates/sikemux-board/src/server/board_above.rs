@@ -62,6 +62,8 @@ pub struct BoardAbove {
     /// Hands an agent a trigger's note, reopening it when it has closed and waking it when it
     /// sleeps, and answers the agent that took it, or none when it could not be reopened.
     pub messages_reopening: for<'a> fn(&'a Arc<Core>, String, String, String) -> Reached<'a>,
+    /// A trigger's text as the letter its agent reads, under the given note.
+    pub trigger_letter: fn(String, String) -> String,
     /// Hands an agent the person's overruling of a decision as an answer.
     pub messages_overruled: for<'a> fn(&'a Arc<Core>, Overruled) -> Told<'a>,
     /// Whether a question the agent asked the person blocks it.

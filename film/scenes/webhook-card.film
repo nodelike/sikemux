@@ -1,0 +1,18 @@
+# A GitHub webhook that a board trigger handed to its worker: the event card closed, then its
+# Prompt fold open, then its Payload too.
+stage 1440 900
+window 1440 900
+replies webhook-card.json
+prefer themeId aura-noir
+project storefront shop
+chat Mira
+title "pr-fan on #256"
+say webhook-card.txt
+settle 6
+snap webhook-card
+click "Prompt"
+settle 2
+snap webhook-card-prompt
+click "Payload · 20.5 KB"
+settle 2
+snap webhook-card-open

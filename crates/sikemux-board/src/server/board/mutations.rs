@@ -181,7 +181,7 @@ pub fn add_for_trigger(
     if !free {
         return Ok(TriggerCard::Kept);
     }
-    let task = format!("{}\n\n{}", card.title, card.details);
+    let task = sikemux_fold::trigger::titled(&card.title, &card.details);
     state.change_work(project, id, |work| work.taking_up = true);
     Ok(TriggerCard::TakeUp { card: id, task })
 }
@@ -213,14 +213,14 @@ pub(super) fn to_owner(
     card.status = CardStatus::Progress;
     card.checked = None;
     let text = format!(
-        "{} came again about {}, which {} holds{}. What came:\n\n{}",
+        "{}\n\nThis came again about {}, which {} holds{}.\n\n{}",
         adding.title,
         subject.about,
         card.label(),
         if reopened { " and is open again" } else { "" },
         adding.details
     );
-    let task = format!("{}\n\n{}", card.title, adding.details);
+    let task = sikemux_fold::trigger::titled(&card.title, &adding.details);
     let starting = state
         .work_of(project, id)
         .is_some_and(|work| work.taking_up);

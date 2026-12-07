@@ -728,7 +728,12 @@ impl World {
                     self.client.ask(ask::AcpPrompt {
                         agent_id: chat,
                         message_id: None,
-                        text: step.text(0)?.to_owned(),
+                        text: match step.text(0)? {
+                            file if file.ends_with(".txt") => {
+                                std::fs::read_to_string(self.scenes.join(file))?
+                            }
+                            text => text.to_owned(),
+                        },
                         paths: (1..)
                             .map_while(|at| step.text(at).ok())
                             .map(|path| self.scenes.join(path).to_string_lossy().into_owned())

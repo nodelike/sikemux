@@ -63,6 +63,46 @@ pub(super) fn read(headers: &[(String, String)], body: &[u8]) -> Read {
     Read::About(subject(&body))
 }
 
+/// The sender a request names, and what happened subject first, such as
+/// "nodelike/sikemux#256 · pull_request.opened". Read before the body is cut, since a cut JSON
+/// body no longer parses.
+pub(super) fn named(headers: &[(String, String)], body: &[u8]) -> (Option<String>, Option<String>) {
+    let header = |wanted: &str| {
+        (headers.iter())
+            .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
+            .map(|(_, value)| value.as_str())
+    };
+    let event = header("x-github-event");
+    let hookshot = header("user-agent").is_some_and(|agent| agent.starts_with("GitHub-Hookshot"));
+    if event.is_none() && !hookshot {
+        return (None, None);
+    }
+    let sender = Some("github".to_owned());
+    let Some(event) = event else {
+        return (sender, None);
+    };
+    let body = serde_json::from_slice::<Value>(body).ok();
+    let action = (body.as_ref())
+        .and_then(|body| body.pointer("/action"))
+        .and_then(Value::as_str);
+    let happened = match action {
+        Some(action) => format!("{event}.{action}"),
+        None => event.to_owned(),
+    };
+    let about = (body.as_ref()).and_then(|body| {
+        subject(body).map(|subject| subject.about).or_else(|| {
+            (body.pointer("/repository/full_name"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+    });
+    let summary = match about {
+        Some(about) => format!("{about} · {happened}"),
+        None => happened,
+    };
+    (sender, Some(summary))
+}
+
 fn subject(body: &Value) -> Option<Subject> {
     let number = |path: &str| body.pointer(path).and_then(Value::as_u64);
     let repository = body.pointer("/repository/full_name")?.as_str()?;

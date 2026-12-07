@@ -1286,6 +1286,12 @@ pub struct FiredRequest {
     /// The body as a code block, laid out when it is JSON, for the apps to draw.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_tree: Option<PartTree>,
+    /// Who sent it, when the core knows the sender, such as "github".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<String>,
+    /// What happened, subject first, such as "nodelike/sikemux#256 · pull_request.opened".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
