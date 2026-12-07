@@ -801,7 +801,7 @@ pub fn commit(
                 if let Some(signer) = signer.as_ref().filter(|_| !attributed) {
                     committer::record(core, &diff.top, &commit, signer);
                 }
-                tidy(core, &diff.top, agent_id, &changes, &unformatted);
+                tidy(core, &diff.top, agent_id, &commit, &changes, &unformatted);
                 underway.finish();
                 let resolved = !underway.merged.is_empty();
                 let note = share(&diff.top, &changes, &blobs, resolved).err();
@@ -905,9 +905,11 @@ fn tidy(
     core: &Core,
     top: &Path,
     agent_id: &str,
+    commit: &str,
     changes: &[Change],
     unformatted: &[Option<Vec<u8>>],
 ) {
+    let mut at = None;
     for (change, before) in changes.iter().zip(unformatted) {
         let (Some(before), Some(content)) = (before, &change.content) else {
             continue;
@@ -919,8 +921,24 @@ fn tidy(
             if let (Ok(before_text), Ok(after_text)) =
                 (std::str::from_utf8(before), std::str::from_utf8(content))
             {
-                core.edits()
-                    .record_formatted(core, top, agent_id, &file, before_text, after_text);
+                let recorded_at = *at.get_or_insert_with(|| {
+                    git(top, &["show", "-s", "--format=%ct", commit])
+                        .ok()
+                        .and_then(|ts| ts.trim().parse::<u64>().ok())
+                        .map_or_else(
+                            || sikemux_process::clock::epoch_ms().saturating_sub(1000),
+                            |sec| sec.saturating_sub(1).saturating_mul(1000),
+                        )
+                });
+                core.edits().record_formatted_at(
+                    core,
+                    top,
+                    agent_id,
+                    &file,
+                    before_text,
+                    after_text,
+                    recorded_at,
+                );
             }
         }
     }
