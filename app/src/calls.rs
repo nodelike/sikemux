@@ -215,10 +215,6 @@ impl Cards {
         self.pending.contains_key(id)
     }
 
-    pub(crate) fn session_outcomes(&self) -> &[DeckOutcome] {
-        &self.session_outcomes
-    }
-
     pub(crate) fn record_outcome(&mut self, outcome: DeckOutcome, cx: &mut Context<Self>) {
         self.session_outcomes.retain(|item| item.id != outcome.id);
         self.session_outcomes.push(outcome);

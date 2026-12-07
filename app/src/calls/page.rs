@@ -19,6 +19,8 @@ use std::rc::Rc;
 
 const COLUMN: f32 = 720.;
 const SIDE: f32 = 24.;
+const ARROW: f32 = 30.;
+const ARROW_INSET: f32 = 10.;
 const PROSE: f32 = 620.;
 const ATTACHMENT_HEIGHT: f32 = 240.;
 const HERO_PREVIEW_HEIGHT: f32 = 300.;
@@ -66,7 +68,7 @@ pub(crate) fn forwarded_on_desk(bench: &Workbench, agent: &str) -> Vec<PersonCal
         .collect()
 }
 
-/// The Calls page of one agent's desk: queue list -> Story Deck card view with progress segments,
+/// The Calls page of one agent's desk: queue list -> one ask at a time with side arrows,
 /// hero-first previews and an inline Why/Against drawer.
 pub struct Page {
     bench: WeakEntity<Workbench>,
@@ -147,6 +149,21 @@ impl Page {
         self.rendered = None;
         self.select.clear();
         cx.notify();
+    }
+
+    fn neighbour(&self, id: &str, forward: bool, cx: &App) -> Option<String> {
+        let bench = self.bench.upgrade()?;
+        let cards = self.cards.read(cx);
+        let calls: Vec<PersonCall> = on_desk(bench.read(cx), &self.agent)
+            .into_iter()
+            .filter(|call| !cards.is_pending(&call.id))
+            .collect();
+        let pos = calls.iter().position(|call| call.id == id)?;
+        let to = match forward {
+            true => pos + 1,
+            false => pos.checked_sub(1)?,
+        };
+        calls.get(to).map(|call| call.id.clone())
     }
 
     fn toggle_why(&mut self, cx: &mut Context<Self>) {
@@ -245,6 +262,12 @@ impl Page {
                     let _ = self
                         .bench
                         .update(cx, |bench, cx| bench.commit_deck_pick(&id, cx));
+                }
+                cx.stop_propagation();
+            }
+            "left" | "right" if !composer_busy => {
+                if let Some(id) = self.neighbour(&open.id, key == "right", cx) {
+                    self.open_detail(&id, cx);
                 }
                 cx.stop_propagation();
             }
@@ -400,7 +423,6 @@ impl Render for Page {
                 .into_any_element();
         };
 
-        let outcomes_count = self.cards.read(cx).session_outcomes().len();
         let header = detail_header(
             &open,
             nav.as_ref(),
@@ -410,9 +432,20 @@ impl Render for Page {
             &t,
             cx,
         );
-        let progress = nav
-            .as_ref()
-            .map(|(pos, total, _, _)| story_segments(outcomes_count, *pos - 1, *total, &t));
+        let arrows =
+            nav.as_ref()
+                .filter(|(_, total, _, _)| *total > 1)
+                .map(|(_, _, prev, next)| {
+                    [
+                        prev.clone().map(|id| carousel_arrow(id, false, &this, &t)),
+                        next.clone().map(|id| carousel_arrow(id, true, &this, &t)),
+                    ]
+                });
+        let gutter = if arrows.is_some() {
+            ARROW_INSET + ARROW + 4.
+        } else {
+            0.
+        };
         let (rendered, changed) = RenderedCall::sync(&mut self.rendered, &open);
         if changed {
             self.select.clear();
@@ -436,16 +469,18 @@ impl Render for Page {
                     key_page.update(cx, |page, cx| page.handle_key(event, &key_open, window, cx));
             })
             .child(
-                div()
-                    .w_full()
-                    .max_w(px(COLUMN + 2. * SIDE))
-                    .min_h_full()
-                    .mx_auto()
-                    .px(px(SIDE))
-                    .pt(px(14.))
-                    .flex()
-                    .flex_col()
-                    .child(ui::pinned_foot(card, answering.actions)),
+                div().w_full().min_h_full().flex().px(px(gutter)).child(
+                    div()
+                        .w_full()
+                        .max_w(px(COLUMN + 2. * SIDE))
+                        .min_h_full()
+                        .mx_auto()
+                        .px(px(SIDE))
+                        .pt(px(14.))
+                        .flex()
+                        .flex_col()
+                        .child(ui::pinned_foot(card, answering.actions)),
+                ),
             );
         let snooze_overlay = self.snooze_open.then(|| {
             snooze_dropdown(
@@ -464,14 +499,14 @@ impl Render for Page {
             .flex_1()
             .min_h_0()
             .child(shown)
-            .child(prose.drag_overlay(self.scroll.clone()));
+            .child(prose.drag_overlay(self.scroll.clone()))
+            .children(arrows.into_iter().flatten().flatten());
         let page = div()
             .size_full()
             .relative()
             .flex()
             .flex_col()
             .child(header)
-            .children(progress)
             .child(body)
             .children(snooze_overlay);
         match answering.with {
@@ -564,45 +599,7 @@ fn detail_header(
         .children(proof);
 
     let right: AnyElement = match nav {
-        Some((pos, total, prev, next)) => {
-            let nav_btn = |id: &'static str,
-                           target_id: Option<String>,
-                           rotate_up: bool,
-                           tip: &'static str| {
-                let page_nav = page.clone();
-                let enabled = target_id.is_some();
-                let color = if enabled {
-                    t.text_tertiary
-                } else {
-                    t.text_disabled
-                };
-                let icon =
-                    ui::icon(Icon::ChevronDown, 13.)
-                        .text_color(color)
-                        .when(rotate_up, |icon| {
-                            icon.with_transformation(gpui_kit::Transformation::rotate(
-                                gpui_kit::Radians(std::f32::consts::PI),
-                            ))
-                        });
-                BaseButton::new(id)
-                    .size(px(24.))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .rounded(radius_2())
-                    .disabled(!enabled)
-                    .when(enabled, |btn| {
-                        btn.hover(move |style| style.bg(hover))
-                            .tooltip(ui::tooltip(tip))
-                    })
-                    .on_click(move |_, _, cx| {
-                        if let Some(target_id) = &target_id {
-                            let _ = page_nav.update(cx, |page, cx| page.open_detail(target_id, cx));
-                        }
-                    })
-                    .child(icon)
-            };
+        Some((pos, total, _, _)) => {
             let send_btn = call.can_forward().then(|| {
                 let bench_send = bench.clone();
                 let call_id = call.id.clone();
@@ -664,27 +661,17 @@ fn detail_header(
                 .flex()
                 .items_center()
                 .gap(px(4.))
-                .child(
-                    div()
-                        .px(px(2.))
-                        .text_size(theme::ui_text(12.))
-                        .font_features(theme::tabular())
-                        .text_color(t.text_tertiary)
-                        .whitespace_nowrap()
-                        .child(t!("{pos} of {total}", pos = pos, total = total)),
-                )
-                .child(nav_btn(
-                    "calls-detail-prev",
-                    prev.clone(),
-                    true,
-                    t!("Previous ask"),
-                ))
-                .child(nav_btn(
-                    "calls-detail-next",
-                    next.clone(),
-                    false,
-                    t!("Next ask"),
-                ))
+                .when(*total > 1, |row| {
+                    row.child(
+                        div()
+                            .px(px(6.))
+                            .text_size(theme::ui_text(11.5))
+                            .font_features(theme::tabular())
+                            .text_color(t.text_tertiary)
+                            .whitespace_nowrap()
+                            .child(t!("{pos} / {total}", pos = pos, total = total)),
+                    )
+                })
                 .children(send_btn)
                 .child(snz_btn)
                 .into_any_element()
@@ -745,20 +732,49 @@ fn detail_header(
     )
 }
 
-fn story_segments(done: usize, current_ix: usize, remaining: usize, t: &Tokens) -> gpui_kit::Div {
-    let total = (done + remaining).max(1);
-    let current = done + current_ix;
-    let bars = (0..total).map(|ix| {
-        let color = if ix < done {
-            t.text_tertiary
-        } else if ix == current {
-            t.accent
-        } else {
-            t.border_strong
-        };
-        div().flex_1().h(px(2.)).bg(color)
+fn carousel_arrow(
+    target: String,
+    forward: bool,
+    page: &WeakEntity<Page>,
+    t: &Tokens,
+) -> AnyElement {
+    let (id, tip) = match forward {
+        true => ("calls-detail-next", t!("Next ask")),
+        false => ("calls-detail-prev", t!("Previous ask")),
+    };
+    let (hover, hover_border, ink) = (t.surface_hover, t.border_strong, t.text_primary);
+    let page = page.clone();
+    let chevron = ui::icon(Icon::Chevron, 14.).when(!forward, |icon| {
+        icon.with_transformation(gpui_kit::Transformation::rotate(gpui_kit::Radians(
+            std::f32::consts::PI,
+        )))
     });
-    div().w_full().flex().gap(px(2.)).children(bars)
+    let button = BaseButton::new(id)
+        .size(px(ARROW))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(t.surface_raised)
+        .border(crate::theme::border())
+        .border_color(t.border)
+        .text_color(t.text_tertiary)
+        .hover(move |style| style.bg(hover).border_color(hover_border).text_color(ink))
+        .tooltip(ui::tooltip(tip))
+        .on_click(move |_, _, cx| {
+            let _ = page.update(cx, |page, cx| page.open_detail(&target, cx));
+        })
+        .child(chevron);
+    div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .when(forward, |side| side.right(px(ARROW_INSET)))
+        .when(!forward, |side| side.left(px(ARROW_INSET)))
+        .flex()
+        .items_center()
+        .child(button)
+        .into_any_element()
 }
 
 fn next_deck_until(bench: &WeakEntity<Workbench>, cx: &App) -> u64 {
