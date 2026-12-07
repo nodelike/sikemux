@@ -1483,15 +1483,8 @@ fn recent_row(bench: &Workbench, recent: &RecentInfo, cx: &mut Context<Workbench
         .into_any_element(),
         false => ui::mono(ui::time::age(recent.active_at), TEXT_2XS, cx).into_any_element(),
     };
-    let elsewhere = bench.found_host(&recent.id).map(|key| {
-        let said = t!("On {host}", host = bench.host_name(key));
-        host_mark(
-            format!("host-of-{}", recent.id),
-            bench.host_kind_by_key(key),
-            said.into(),
-            cx,
-        )
-    });
+    let elsewhere = (bench.found_host(&recent.id))
+        .map(|key| SharedString::from(t!("On {host}", host = bench.host_name(key))));
     let row = Row::new(
         SharedString::from(format!("recent-{}", recent.id)),
         recent.title.clone(),
@@ -1501,7 +1494,7 @@ fn recent_row(bench: &Workbench, recent: &RecentInfo, cx: &mut Context<Workbench
     .when_some(bench.said_in(&recent.id), |row, said| {
         row.subtitle(crate::pickers::recent::said_line(said, cx))
     })
-    .children(elsewhere)
+    .tip(elsewhere)
     .child(tail)
     .on_click(cx.listener({
         let recent = recent.clone();
@@ -2200,7 +2193,7 @@ fn agent_row(
     let place_name = (show_project && hang.depth == 0)
         .then(|| project.clone())
         .flatten();
-    let host = host_tag(surface, bench, agent, cx);
+    let (host_tip, host) = host_tag(bench, agent, cx);
     let lead_apart = (hang.lead_apart.as_deref())
         .and_then(|lead| bench.agent_by_id(lead))
         .and_then(|lead| lead.name)
@@ -2274,6 +2267,7 @@ fn agent_row(
     .compact(bench.rail_compact())
     .status(status)
     .when(away, Row::quiet)
+    .tip(host_tip)
     .on_click(cx.listener({
         let id = id.clone();
         let agent_place = agent.place.clone();
@@ -2506,20 +2500,14 @@ fn chief_row(
         });
     let place = named.then(|| project_place(project.name.clone(), cx).pl(SPACE_2));
     let home = project.chief_home.as_ref().map(|home| {
-        let said = match home.away_since {
+        SharedString::from(match home.away_since {
             Some(since) => t!(
                 "Runs on {host}, out of reach since {at}",
                 host = home.host_name,
                 at = ui::time::clock(since)
             ),
             None => t!("Runs on {host}", host = home.host_name),
-        };
-        host_mark(
-            surface.key(format!("chief-home-{}", project.id)),
-            bench.host_kind_by_key(&home.host),
-            said.into(),
-            cx,
-        )
+        })
     });
     let take_over = project.chief_home.as_ref().map(|home| {
         let project_id = project.id.clone();
@@ -2564,8 +2552,8 @@ fn chief_row(
     .status(status)
     .detail(rows::chief_role())
     .children(fold_count_pill(fold, cx))
+    .tip(home)
     .children(place)
-    .children(home)
     .children(take_over)
     .when_some(away, |row, away| row.subtitle(away))
     .on_click(
@@ -2587,15 +2575,15 @@ fn chief_row(
     .into_any_element()
 }
 
-/// The host an agent runs on, on its row, while that is not this host.
+/// Where an agent on another host runs, for its row's tooltip, and the host in quiet text
+/// while it is out of reach.
 fn host_tag(
-    surface: RowSurface,
     bench: &Workbench,
     agent: &AgentRow,
     cx: &App,
-) -> Option<AnyElement> {
+) -> (Option<SharedString>, Option<gpui_kit::Div>) {
     let Place::Account(key) = &agent.place else {
-        return None;
+        return (None, None);
     };
     let host = bench.host_name(key);
     let mut said: String = match agent.reachable {
@@ -2616,32 +2604,13 @@ fn host_tag(
     } else if let Some(hint) = agent.pressure_hint.as_deref() {
         said.push_str(&format!(" · {hint}"));
     }
-    Some(host_mark(
-        surface.key(format!("host-of-{}", agent.id)),
-        bench.host_kind_by_key(key),
-        said.into(),
-        cx,
-    ))
-}
-
-fn host_mark(
-    id: String,
-    kind: sikemux_view::device::HostKind,
-    said: SharedString,
-    cx: &App,
-) -> AnyElement {
-    div()
-        .id(SharedString::from(id))
-        .flex_none()
-        .pl(SPACE_2)
-        .tooltip(ui::tooltip(said))
-        .child(crate::hosts::host_glyph(
-            crate::theme::ROW_GLYPH,
-            kind,
-            true,
-            cx,
-        ))
-        .into_any_element()
+    let away = (!agent.reachable).then(|| {
+        ui::text(t!("{host} away", host = host), TEXT_2XS, FontWeight::NORMAL)
+            .flex_none()
+            .pl(SPACE_2)
+            .text_color(Tokens::get(cx).text_tertiary)
+    });
+    (Some(said.into()), away)
 }
 
 /// A band of light that passes once over the row each time the agent is named with `@` or

@@ -228,10 +228,18 @@ pub fn side_rail(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoEle
         .this_view()
         .is_some_and(|view| !view.workspace.spaces.is_empty());
     let listed = bench.folded();
-    let projects: Vec<_> = (listed.iter())
+    let shown: Vec<_> = (listed.iter())
         .filter(|folded| space.is_none_or(|space| bench.space_of(folded) == Some(&space.id)))
         .filter(|folded| !bench.left_off_rail(folded))
-        .map(|folded| project_tree(bench, folded, cx).into_any_element())
+        .collect();
+    let projects: Vec<_> = (shown.iter())
+        .map(|folded| {
+            let named_alike = (shown.iter())
+                .filter(|other| other.name == folded.name)
+                .nth(1)
+                .is_some();
+            project_tree(bench, folded, named_alike, cx).into_any_element()
+        })
         .collect();
     let space_entry = space.map(|active_space| space_chief_row(bench, active_space, cx));
     let empty = match space {

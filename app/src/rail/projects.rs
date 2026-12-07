@@ -140,6 +140,7 @@ pub(super) fn actions<const N: usize>(
 pub(super) fn project_tree(
     bench: &Workbench,
     folded: &Folded,
+    named_alike: bool,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
     let in_front = bench.copy_in_front(folded).cloned();
@@ -187,7 +188,7 @@ pub(super) fn project_tree(
     let status = rollup(bench, folded, cx);
     let copy_note = crate::copies::copy_note(bench, folded, cx);
     let clone_note = crate::copies::clone_note(bench, folded, cx);
-    let where_held = crate::copies::where_held(bench, folded, cx);
+    let (held_tip, where_held) = crate::copies::where_held(bench, folded, named_alike, cx);
     let faces_budget = project_faces_budget(
         bench.rail_width(Rail::Side),
         status.is_some(),
@@ -214,6 +215,7 @@ pub(super) fn project_tree(
     .chosen(active)
     .padding_right(4.)
     .when(close.is_some(), |row| row.hover_padding(PROJECT_ROW, 28.))
+    .tip(held_tip)
     .on_click(go)
     .children(faces(&agents, faces_budget, cx))
     .children(copy_note)

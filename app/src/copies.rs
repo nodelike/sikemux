@@ -761,53 +761,39 @@ fn row_note(
         .into_any_element()
 }
 
-/// The host and how many hold `folded`, at the end of its row: the count of hosts when more than
-/// one holds it, the host's name when only another one does, else nothing. Two clones on one
-/// host count once.
-pub fn where_held(bench: &Workbench, folded: &Folded, cx: &App) -> Option<(AnyElement, f32)> {
-    let t = Tokens::get(cx);
+/// Where `folded` is held, for the row's tooltip, and the front copy's host in quiet text at
+/// the end of its row while another row reads the same name. Nothing when only this host holds it.
+pub fn where_held(
+    bench: &Workbench,
+    folded: &Folded,
+    named_alike: bool,
+    cx: &App,
+) -> (Option<SharedString>, Option<(AnyElement, f32)>) {
     let mut hosts: Vec<&HostCopy> = Vec::new();
     for copy in &folded.copies {
         if !hosts.iter().any(|held| held.place == copy.place) {
             hosts.push(copy);
         }
     }
-    let (label, kind): (SharedString, sikemux_view::device::HostKind) = match hosts.as_slice() {
-        [] => return None,
-        [only] if only.place == Place::This => return None,
-        [only] => (only.host.clone(), bench.host_kind_at(&only.place)),
-        [first, ..] => {
-            let place = bench
-                .front_copy(folded)
-                .map(|copy| &copy.place)
-                .unwrap_or(&first.place);
-            (hosts.len().to_string().into(), bench.host_kind_at(place))
-        }
-    };
-    let text_width = (label.chars().count() as f32 * 6.5).min(56.);
-    let width = crate::theme::ROW_GLYPH + 3. + text_width;
-    Some((
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(3.))
-            .text_color(t.host)
-            .child(crate::hosts::host_glyph(
-                crate::theme::ROW_GLYPH,
-                kind,
-                true,
-                cx,
-            ))
-            .child(
-                ui::text(label, TEXT_2XS, gpui_kit::FontWeight::MEDIUM)
-                    .max_w(px(56.))
-                    .overflow_hidden()
-                    .text_ellipsis(),
-            )
-            .into_any_element(),
-        width,
-    ))
+    if hosts.iter().all(|copy| copy.place == Place::This) {
+        return (None, None);
+    }
+    let names: Vec<&str> = hosts.iter().map(|copy| copy.host.as_ref()).collect();
+    let tip = SharedString::from(t!("On {host}", host = names.join(", ")));
+    let front = bench.front_copy(folded).or(hosts.first().copied());
+    let label = front
+        .filter(|copy| named_alike && copy.place != Place::This)
+        .map(|copy| {
+            let width = (copy.host.chars().count() as f32 * 6.5).min(56.);
+            let text = ui::text(copy.host.clone(), TEXT_2XS, gpui_kit::FontWeight::NORMAL)
+                .flex_none()
+                .max_w(px(56.))
+                .overflow_hidden()
+                .text_ellipsis()
+                .text_color(Tokens::get(cx).text_tertiary);
+            (text.into_any_element(), width)
+        });
+    (Some(tip), label)
 }
 
 #[cfg(test)]

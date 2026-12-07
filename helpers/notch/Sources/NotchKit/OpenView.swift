@@ -313,12 +313,10 @@ struct RowLine: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             ProjectLabel(project: entry.project).frame(maxWidth: 150, alignment: .trailing).fixedSize()
-            if entry.host != nil || entry.leadName != nil || entry.name != nil || entry.subagents > 0 || entry.tasks > 0 || entry.mark != .idle || entry.teamNeedsYou {
+            if (entry.host != nil && !entry.reachable) || entry.leadName != nil || entry.name != nil || entry.subagents > 0 || entry.tasks > 0 || entry.mark != .idle || entry.teamNeedsYou {
                 HStack(spacing: 8) {
-                    if let host = entry.host {
-                        IconView(icon: Icons.server, size: 11)
-                            .foregroundStyle(Theme.inkFaint)
-                            .help(entry.reachable ? "Runs on \(host)" : "Runs on \(host), out of reach")
+                    if let host = entry.host, !entry.reachable {
+                        Text("\(host) away").font(Theme.ui(11)).foregroundStyle(Theme.inkFaint).lineLimit(1).fixedSize()
                     }
                     if let leadName = entry.leadName {
                         Text("@\(leadName) ›").font(Theme.ui(11)).foregroundStyle(Theme.inkFaint).lineLimit(1).fixedSize()
@@ -337,6 +335,7 @@ struct RowLine: View {
             }
         }
         .padding(.leading, CGFloat(entry.depth) * 14)
+        .help(entry.host.map { entry.reachable ? "Runs on \($0)" : "Runs on \($0), out of reach" } ?? "")
     }
 }
 
