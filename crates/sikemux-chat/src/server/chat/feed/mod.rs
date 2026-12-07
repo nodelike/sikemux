@@ -1369,6 +1369,13 @@ impl Feed {
         inner.replay.person_wrote_directly()
     }
 
+    pub fn has_person_prompt(&self) -> bool {
+        let mut inner = self.inner.locked();
+        inner.replay.reload();
+        self.account(&inner);
+        inner.replay.has_person_prompt()
+    }
+
     pub fn last_answer(&self) -> Option<String> {
         let mut inner = self.inner.locked();
         inner.replay.reload();

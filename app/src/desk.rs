@@ -438,6 +438,10 @@ pub(crate) enum Heard {
         title: String,
         group: Option<(String, String)>,
     },
+    ArtifactShown {
+        agent: String,
+        turn_to_pages: bool,
+    },
     TakeoverTabClosed {
         owner_agent_id: String,
         tab_id: String,
@@ -1314,6 +1318,18 @@ impl Workbench {
                     );
                 });
                 self.parts.redraw_stage(cx);
+            }
+            Heard::ArtifactShown {
+                agent,
+                turn_to_pages,
+            } => {
+                if turn_to_pages {
+                    self.desks.update(cx, |desks, cx| {
+                        desks.clear_pending_artifact(&agent, cx);
+                        desks.turn_to_pages(&agent, cx);
+                    });
+                }
+                self.ensure_desk_open(&agent, cx);
             }
             Heard::BlindFill {
                 agent,

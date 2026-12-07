@@ -1319,6 +1319,18 @@ pub(super) fn is_background_agent(core: &Core, agent_id: &str) -> bool {
             .is_some_and(|chat| chat.feed.person_said().is_empty())
 }
 
+pub(super) fn is_quiet_page_agent(core: &Core, agent_id: &str) -> bool {
+    if core.names().reports_to(agent_id).is_some() {
+        return true;
+    }
+    if super::chief::is_chief(core, agent_id) || core.workspaces().person_wrote_to(agent_id) {
+        return false;
+    }
+    core.chats()
+        .get(agent_id)
+        .is_some_and(|chat| !chat.feed.has_person_prompt())
+}
+
 /// Opens what the tool names on the agent's desk, each kind with what the window needs of it.
 async fn ui_open(core: &Arc<Core>, request: HarnessRequest) -> Result<Value, String> {
     let mut request = request;

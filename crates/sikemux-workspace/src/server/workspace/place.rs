@@ -89,4 +89,13 @@ impl Workspaces {
             place.settled = None;
         });
     }
+
+    pub fn person_wrote_to(&self, agent_id: &str) -> bool {
+        let published = self.published.locked();
+        published
+            .saved
+            .agents
+            .iter()
+            .any(|kept| kept.agent.id == agent_id && kept.place.said_at.is_some())
+    }
 }

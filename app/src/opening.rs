@@ -822,7 +822,7 @@ impl Workbench {
         let quiet = request.params.get("quiet") == Some(&Value::Bool(true));
         let desk_open = self.desk_open_anywhere(&agent);
         let agent_in_front = self.agent_in_front(&agent);
-        let update_existing_only = picture && (quiet || (!desk_open && !agent_in_front));
+        let update_existing_only = picture && quiet;
         let shut = update_existing_only && !desk_open;
         let desks = self.desks.read(cx);
         let files = desks.page_files.clone();
@@ -842,6 +842,7 @@ impl Workbench {
                     .then(|| (owner_agent.clone(), resolved_title.clone()));
                 let url = files.kept_url(&id, &page, true)?;
                 let engine = files.engine()?;
+                let front = picture && !update_existing_only && agent_in_front;
                 let outcome = engine
                     .open_artifact(
                         &agent,
@@ -849,7 +850,7 @@ impl Workbench {
                             url: &url,
                             title: &resolved_title,
                             group: group.clone(),
-                            front: picture && !update_existing_only && agent_in_front,
+                            front,
                             pin: false,
                             respect_read_guard: picture,
                             update_existing_only,
@@ -864,6 +865,13 @@ impl Workbench {
                         id: id.clone(),
                         title: resolved_title,
                         group,
+                    });
+                } else if !update_existing_only
+                    && matches!(outcome, sikemux_browser::ArtifactOutcome::Shown { .. })
+                {
+                    let _ = told.send(crate::desk::Heard::ArtifactShown {
+                        agent: agent.clone(),
+                        turn_to_pages: !desk_open || front,
                     });
                 }
                 let shut = shut || matches!(outcome, sikemux_browser::ArtifactOutcome::Skipped);
