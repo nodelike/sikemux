@@ -276,6 +276,7 @@ crate::calls! {
     "snoozeCall" SnoozeCall (sikemux_view::calls::SnoozeCallParams) -> ();
     "sendTargets" SendTargets (crate::send_teammate::SendTargetsParams) -> Vec<crate::send_teammate::SendTeammateTarget>;
     "teamPresence" TeamPresence (sikemux_view::teammates::TeamPresenceParams) -> Option<sikemux_view::teammates::TeamPresence>;
+    "teamOnline" TeamOnline (crate::params::NoParams) -> Vec<sikemux_view::teammates::OrgOnline>;
     "forwardAskToTeammate" ForwardAskToTeammate (crate::send_teammate::ForwardAskParams) -> crate::send_teammate::SendDeliveryResult;
     "reclaimForwardedAsk" ReclaimForwardedAsk (crate::send_teammate::ReclaimAskParams) -> ();
     "sendBackForwardedAsk" SendBackForwardedAsk (crate::send_teammate::SendBackAskParams) -> ();

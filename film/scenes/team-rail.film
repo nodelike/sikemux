@@ -1,0 +1,23 @@
+# A person on Acme's recorded team: the bar shows Acme's people on the project Acme shares and
+# none on a personal one, and Acme is a workspace in the footer's menu, not a row in the rail.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+team acme https://acme.invalid/storefront.git
+project storefront shop-site
+chat Senku
+title "Invoice pay button"
+project notes line-shop https://github.com/ines/notes.git
+settle 6
+snap team-rail-org
+click "All workspaces"
+settle 2
+snap team-rail-workspaces
+key escape
+click "notes"
+settle 3
+snap team-rail-personal
+key ctrl-4
+settle 3
+snap team-rail-acme

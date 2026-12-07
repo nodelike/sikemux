@@ -403,6 +403,7 @@ impl Workbench {
             );
         }
         self.parts.redraw(&self.parts.side, cx);
+        crate::team_presence::moved(self, cx);
     }
 
     /// Pans one tab over when the tab in front changed some other way than a swipe.

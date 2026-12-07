@@ -243,7 +243,6 @@ pub fn side_rail(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoEle
         .child(masthead(bench, cx))
         .child(host_band(bench, cx))
         .child(crate::track::workspaces(bench, projects_page, cx))
-        .children(crate::team_presence::rail_row(bench, cx))
         .children(crate::updates::rail_chip(bench, cx))
         .children(add_account_bar(bench, cx))
         .children(pager_dots(bench, cx))

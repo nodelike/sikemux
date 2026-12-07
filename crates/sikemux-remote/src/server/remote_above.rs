@@ -74,6 +74,8 @@ pub struct RemoteAbove {
     pub host_rows: fn(&Core) -> Vec<HostRow>,
     /// The hosts linked with this one, as its devices are shown them.
     pub linked_hosts: fn(&Core) -> Vec<LinkedHost>,
+    /// What the account shows changed, its orgs among it.
+    pub account_changed: fn(&Core),
     /// A newer release is looked for soon.
     pub check_updates_soon: fn(&Core),
     /// Each plugin's sign-ins for the vault, with the folder the plugin keeps them in.

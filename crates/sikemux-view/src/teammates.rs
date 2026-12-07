@@ -364,7 +364,18 @@ impl TeamPresence {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TeamPresenceParams {
-    /// The project in front, whose shared org comes first; else the first org the account is in.
+    /// The project in front: its org's people, and none for a project no org shares.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// The workspace shown, whose org's people show while no project is in front.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<String>,
+}
+
+/// How many of an org's people, the person left out, are online now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgOnline {
+    pub org: String,
+    pub online: usize,
 }

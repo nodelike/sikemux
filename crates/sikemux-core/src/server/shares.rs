@@ -699,6 +699,7 @@ fn told(core: &Arc<Core>) {
     super::peer::heard(core);
     super::memory::shares_changed(core);
     super::org_routes::sweep(core);
+    super::org_spaces::link(core);
     core.changed(What::View);
 }
 

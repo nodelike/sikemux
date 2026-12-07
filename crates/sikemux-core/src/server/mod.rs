@@ -72,6 +72,7 @@ mod goals;
 mod handover;
 pub mod harness;
 mod hooks;
+mod org_spaces;
 pub(crate) mod peer_send;
 mod team_presence;
 mod teammate_asks;

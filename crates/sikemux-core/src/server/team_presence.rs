@@ -5,9 +5,10 @@ use std::collections::{HashMap, HashSet};
 use sikemux_view::calls::CallState;
 use sikemux_view::task_list::TaskSection;
 use sikemux_view::teammates::{
-    PresenceState, PresenceWork, TeamPresence, TeamPresenceParams, TeammatePresence,
+    OrgOnline, PresenceState, PresenceWork, TeamPresence, TeamPresenceParams, TeammatePresence,
     TeammateTrustState,
 };
+use sikemux_view::workspace::ProjectInfo;
 
 use super::repo_state::RepoParts;
 use super::{peer, shares, teammate_asks, Core};
@@ -16,19 +17,9 @@ use crate::server::workspace_state::WorkspaceParts;
 pub(crate) fn team_presence(core: &Core, params: TeamPresenceParams) -> Option<TeamPresence> {
     let registry = peer::known_registry(core)?;
     let projects = core.workspaces().projects();
-    let front = params.project.as_deref().and_then(|project| {
-        projects
-            .iter()
-            .find(|known| known.id == project || known.path.to_string_lossy() == project)
-    });
-    let shared = front.and_then(|known| {
-        shares::effective_shared_org(core, &known.path.to_string_lossy()).map(|org| org.org)
-    });
-    let shown = |org: &str| !shares::hidden(core, org) && shares::active(core, org);
+    let wanted = front_org(core, &params, &projects)?;
     let list = (registry.orgs.iter())
-        .filter(|list| shown(&list.org))
-        .find(|list| shared.as_deref() == Some(list.org.as_str()))
-        .or_else(|| registry.orgs.iter().find(|list| shown(&list.org)))?;
+        .find(|list| list.org == wanted && !shares::hidden(core, &list.org))?;
     let org = list.org.clone();
 
     let online = peer::online_members(core);
@@ -133,4 +124,186 @@ pub(crate) fn team_presence(core: &Core, params: TeamPresenceParams) -> Option<T
         org,
         people,
     })
+}
+
+/// The org whose people the window shows: the front project's, a workspace home's, else the
+/// shown workspace's while no project is in front. A project no org shares shows none.
+fn front_org(core: &Core, params: &TeamPresenceParams, projects: &[ProjectInfo]) -> Option<String> {
+    let front = params.project.as_deref().and_then(|project| {
+        (projects.iter())
+            .find(|known| known.id == project || known.path.to_string_lossy() == project)
+    });
+    let org = match front {
+        Some(known) => (known.space_home)
+            .then(|| space_org(core, known.space.as_deref()))
+            .flatten()
+            .or_else(|| peer::connected_org(core, &known.path.to_string_lossy())),
+        None => space_org(core, params.space.as_deref()),
+    }?;
+    shares::active(core, &org).then_some(org)
+}
+
+fn space_org(core: &Core, space: Option<&str>) -> Option<String> {
+    core.workspaces().space_info(space?)?.org_id
+}
+
+/// How many of each org's people are online now, for the orgs this host shows.
+pub(crate) fn online(core: &Core) -> Vec<OrgOnline> {
+    let Some(registry) = peer::known_registry(core) else {
+        return Vec::new();
+    };
+    let online = peer::online_members(core);
+    (registry.orgs.iter())
+        .filter(|list| !shares::hidden(core, &list.org) && shares::active(core, &list.org))
+        .map(|list| {
+            let members: HashSet<&str> = (list.members.iter())
+                .filter(|member| !member.you)
+                .map(|member| member.id.as_str())
+                .collect();
+            OrgOnline {
+                org: list.org.clone(),
+                online: (online.iter())
+                    .filter(|(org, member)| *org == list.org && members.contains(member.as_str()))
+                    .count(),
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use sikemux_calls::workspace::SpacesParams;
+    use sikemux_git::remote::ProjectIdentities;
+    use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole};
+    use sikemux_view::workspace::SpaceInfo;
+
+    use super::*;
+    use crate::accounts::protocol::{OrgShareList, ShareMember, ShareRegistry};
+    use crate::server::parts::Parts;
+    use crate::server::remote_state::RemoteParts;
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::{board, workspace, ServerCore};
+
+    fn org(id: &str, name: &str) -> AccountOrg {
+        AccountOrg {
+            id: id.into(),
+            name: name.into(),
+            role: OrgRole::User,
+            active: true,
+            preview: false,
+            hidden: false,
+            logo: None,
+        }
+    }
+
+    fn members(org: &str, teammate: &str) -> OrgShareList {
+        OrgShareList {
+            org: org.into(),
+            members: vec![
+                ShareMember {
+                    id: "member-me".into(),
+                    name: "Me".into(),
+                    image_url: None,
+                    you: true,
+                },
+                ShareMember {
+                    id: format!("member-{teammate}"),
+                    name: teammate.into(),
+                    image_url: None,
+                    you: false,
+                },
+            ],
+            shares: vec![],
+            mine: vec![],
+            allowed_repos: None,
+            pending_repo_requests: None,
+        }
+    }
+
+    async fn project(core: &Arc<Core>, root: &Path, name: &str, org: Option<&str>) -> String {
+        let path = root.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        let added = workspace::add_project(core, AddProjectParams::at(path))
+            .await
+            .unwrap();
+        if let Some(org) = org {
+            shares::set_identities(
+                core,
+                &[(
+                    added.path.clone(),
+                    Some(ProjectIdentities::Single(format!(
+                        "github.com/{org}/{name}"
+                    ))),
+                )],
+            );
+            let folder = added.path.to_string_lossy().into_owned();
+            board::person_share(core, folder, Some(org.to_owned()))
+                .await
+                .unwrap();
+        }
+        added.id
+    }
+
+    fn shown(core: &Core, project: Option<&str>, space: Option<&str>) -> Option<String> {
+        let params = TeamPresenceParams {
+            project: project.map(str::to_owned),
+            space: space.map(str::to_owned),
+        };
+        team_presence(core, params).map(|team| team.org)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_bar_shows_only_the_front_projects_org() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+        core.account().stand_in(AccountInfo {
+            name: Some("Me".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            orgs: vec![org("org-swishx", "SwishX"), org("org-acme", "Acme")],
+        });
+        let marketing = project(&core, dir.path(), "marketingiq", Some("org-swishx")).await;
+        let acme = project(&core, dir.path(), "acme-api", Some("org-acme")).await;
+        let personal = project(&core, dir.path(), "sikemux", None).await;
+        core.peer().set_registry_for_test(ShareRegistry {
+            orgs: vec![members("org-swishx", "Vikas"), members("org-acme", "Ada")],
+        });
+        workspace::set_spaces(
+            &core,
+            SpacesParams {
+                spaces: vec![SpaceInfo {
+                    id: "space-work".into(),
+                    name: "Work".into(),
+                    icon: String::new(),
+                    browser_profile: None,
+                    org_id: Some("org-swishx".into()),
+                    chief: None,
+                    overlap_spaces: Vec::new(),
+                }],
+            },
+        )
+        .unwrap();
+
+        assert_eq!(shown(&core, Some(&personal), None), None);
+        assert_eq!(shown(&core, Some(&personal), Some("space-work")), None);
+        assert_eq!(
+            shown(&core, Some(&marketing), None).as_deref(),
+            Some("org-swishx")
+        );
+        assert_eq!(shown(&core, Some(&acme), None).as_deref(), Some("org-acme"));
+        assert_eq!(
+            shown(&core, None, Some("space-work")).as_deref(),
+            Some("org-swishx")
+        );
+        assert_eq!(shown(&core, None, None), None);
+    }
 }

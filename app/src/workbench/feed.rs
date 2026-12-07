@@ -387,6 +387,8 @@ impl Workbench {
                 shown.calls != view.calls
                     || shown.account != view.account
                     || shown.inbox.projects != view.inbox.projects
+                    || shown.layout.active_project != view.layout.active_project
+                    || shown.workspace.spaces != view.workspace.spaces
             });
         let (dirty, agents_dirty) = self.diff_view(&place, &view, cx);
         if agents_dirty {

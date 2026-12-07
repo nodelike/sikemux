@@ -294,6 +294,7 @@ calls! { core, client, method, params;
     "moveProject" = MoveProject: Owner => workspace::move_project(&core, params)?,
     "setSpaces" = SetSpaces: Owner, counted => {
         workspace::set_spaces(&core, params)?;
+        super::org_spaces::link(&core);
         super::memory::rekey(&core, &[]);
     },
     "setPinnedChats" = SetPinnedChats: Owner => workspace::set_pinned_chats(&core, params)?,
@@ -610,6 +611,7 @@ calls! { core, client, method, params;
     },
     "sendTargets" = SendTargets: Watch => super::peer_send::send_targets(&core, params),
     "teamPresence" = TeamPresence: Watch => super::team_presence::team_presence(&core, params),
+    "teamOnline" = TeamOnline: Watch => super::team_presence::online(&core),
     "forwardAskToTeammate" = ForwardAskToTeammate: Full, counted => super::peer_send::forward_ask(&core, &client.peer, params).await?,
     "reclaimForwardedAsk" = ReclaimForwardedAsk: Full, counted => super::peer_send::reclaim_ask(&core, &client.peer, params).await?,
     "sendBackForwardedAsk" = SendBackForwardedAsk: Full, counted => super::peer_send::send_back_ask(&core, &client.peer, params).await?,

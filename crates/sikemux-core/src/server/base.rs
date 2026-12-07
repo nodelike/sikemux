@@ -397,6 +397,7 @@ pub(super) fn remote_above() -> RemoteAbove {
         forget_hosts_off_account: hosts::account::forget_hosts_off_account,
         host_rows: hosts::rows,
         linked_hosts: hosts::views,
+        account_changed: super::org_spaces::link,
         check_updates_soon: |core| core.updates().check_soon(),
         vault_books: |core| {
             (core.config().plugins)

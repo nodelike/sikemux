@@ -271,6 +271,7 @@ pub async fn show(core: &Core) {
     };
     if changed {
         core.changed(What::Read(Topic::Account));
+        (core.remote_above().account_changed)(core);
         (core.remote_above().check_updates_soon)(core);
     }
 }

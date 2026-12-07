@@ -1,5 +1,5 @@
-//! The faces of the person's teammates, where each stands now: a pile on the top bar, a row
-//! in the side rail, and the list both open.
+//! The faces of the person's teammates, where each stands now: a pile on the top bar and the
+//! list it opens, and how many of each org's people are online.
 
 use gpui_kit::base::{Button as BaseButton, Popover};
 use gpui_kit::prelude::FluentBuilder;
@@ -8,15 +8,16 @@ use gpui_kit::{
     IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, WeakEntity,
 };
 use sikemux_calls::call;
+use sikemux_calls::params::NoParams;
 use sikemux_view::layout::PaneKind;
 use sikemux_view::teammates::{
-    PresenceState, TeamPresence, TeamPresenceParams, Teammate, TeammatePresence,
+    OrgOnline, PresenceState, TeamPresence, TeamPresenceParams, Teammate, TeammatePresence,
 };
 
 use crate::core::Target;
 use crate::icons::Icon;
 use crate::picture::{Picture, Remote};
-use crate::theme::{self, radius_2, radius_4, Tokens, SPACE_1, SPACE_1H};
+use crate::theme::{self, radius_2, radius_4, Tokens, SPACE_1H};
 use crate::ui::{self, Clicks};
 use crate::workbench::{Strip, Workbench};
 
@@ -26,18 +27,25 @@ const PILE_OVERLAP: f32 = 5.;
 const PILE_RING: f32 = 2.;
 const PILE_SHOWN: usize = 3;
 const ROW_FACE: f32 = 24.;
-const RAIL_FACE: f32 = 18.;
 
 /// The team as the core last said it, and whose work the list has open.
 #[derive(Default)]
 pub struct Team {
     shown: Option<TeamPresence>,
+    online: Vec<OrgOnline>,
     opened: Option<String>,
     asking: bool,
     again: bool,
 }
 
 impl Team {
+    /// How many of org `org`'s people are online now.
+    pub(crate) fn online_in(&self, org: &str) -> usize {
+        (self.online.iter())
+            .find(|online| online.org == org)
+            .map_or(0, |online| online.online)
+    }
+
     fn opened(&self) -> Option<&TeammatePresence> {
         let member = self.opened.as_deref()?;
         (self.shown.as_ref()?.people.iter()).find(|teammate| teammate.person.member == member)
@@ -46,13 +54,23 @@ impl Team {
 
 /// Asks the core where the team stands, once at a time: a change heard while asking asks again.
 pub(crate) fn moved(bench: &Workbench, cx: &mut App) {
-    let team = bench.team.clone();
-    let target = Target::here(&bench.asks);
-    let project = bench.project().map(|project| project.id.clone());
-    refresh(team, target, project, cx);
+    refresh(
+        bench.team.clone(),
+        Target::here(&bench.asks),
+        front(bench),
+        cx,
+    );
 }
 
-fn refresh(team: Entity<Team>, target: Target, project: Option<String>, cx: &mut App) {
+/// What the window has in front, whose org's people the bar shows.
+fn front(bench: &Workbench) -> TeamPresenceParams {
+    TeamPresenceParams {
+        project: bench.project().map(|project| project.id.clone()),
+        space: bench.shown_space(),
+    }
+}
+
+fn refresh(team: Entity<Team>, target: Target, front: TeamPresenceParams, cx: &mut App) {
     let busy = team.update(cx, |team, _| {
         team.again = team.asking;
         std::mem::replace(&mut team.asking, true)
@@ -60,15 +78,15 @@ fn refresh(team: Entity<Team>, target: Target, project: Option<String>, cx: &mut
     if busy {
         return;
     }
-    ask(team, target, project, cx);
+    ask(team, target, front, cx);
 }
 
-fn ask(team: Entity<Team>, target: Target, project: Option<String>, cx: &mut App) {
-    let asked = target.request_typed::<call::TeamPresence>(TeamPresenceParams {
-        project: project.clone(),
-    });
+fn ask(team: Entity<Team>, target: Target, front: TeamPresenceParams, cx: &mut App) {
+    let asked = target.request_typed::<call::TeamPresence>(front.clone());
+    let counted = target.request_typed::<call::TeamOnline>(NoParams {});
     cx.spawn(async move |cx| {
         let heard = asked.await;
+        let counted = counted.await;
         let again = team.update(cx, |team, cx| {
             if let Ok(shown) = heard {
                 if team.shown != shown {
@@ -76,11 +94,17 @@ fn ask(team: Entity<Team>, target: Target, project: Option<String>, cx: &mut App
                     cx.notify();
                 }
             }
+            if let Ok(online) = counted {
+                if team.online != online {
+                    team.online = online;
+                    cx.notify();
+                }
+            }
             team.asking = std::mem::take(&mut team.again);
             team.asking
         });
         if again {
-            cx.update(|cx| ask(team, target, project, cx));
+            cx.update(|cx| ask(team, target, front, cx));
         }
     })
     .detach();
@@ -113,111 +137,34 @@ pub(crate) fn pile(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<Any
     let words = tip(&shown);
     let weak = cx.entity().downgrade();
     let team = bench.team.clone();
-    let opened = popover_of("team-pile-popover", Anchor::TopRight, &team, &weak).trigger_with(
-        move |open, _, _| {
-            BaseButton::new("team-pile")
-                .accessibility_label(words.clone())
-                .group("team-pile")
-                .h(px(26.))
-                .pl(px(2.))
-                .pr(px(if more > 0 { 7. } else { 2. }))
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .rounded_full()
-                .cursor_pointer()
-                .when(!open, |pile| pile.tooltip(ui::tooltip(words.clone())))
-                .map(|pile| match open {
-                    true => pile.bg(hover),
-                    false => pile.hover(move |style| style.bg(hover)),
-                })
-                .child(faces)
-                .when(more > 0, |pile| {
-                    pile.child(
-                        ui::text(format!("+{more}"), theme::TEXT_XS, FontWeight::MEDIUM)
-                            .font_features(theme::tabular())
-                            .text_color(t.text_tertiary),
-                    )
-                })
-                .into_any_element()
-        },
-    );
+    let opened = popover_of(&team, &weak).trigger_with(move |open, _, _| {
+        BaseButton::new("team-pile")
+            .accessibility_label(words.clone())
+            .group("team-pile")
+            .h(px(26.))
+            .pl(px(2.))
+            .pr(px(if more > 0 { 7. } else { 2. }))
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .rounded_full()
+            .cursor_pointer()
+            .when(!open, |pile| pile.tooltip(ui::tooltip(words.clone())))
+            .map(|pile| match open {
+                true => pile.bg(hover),
+                false => pile.hover(move |style| style.bg(hover)),
+            })
+            .child(faces)
+            .when(more > 0, |pile| {
+                pile.child(
+                    ui::text(format!("+{more}"), theme::TEXT_XS, FontWeight::MEDIUM)
+                        .font_features(theme::tabular())
+                        .text_color(t.text_tertiary),
+                )
+            })
+            .into_any_element()
+    });
     Some(opened.into_any_element())
-}
-
-/// The side rail's one row for the team, opening the same list as the bar's pile.
-pub(crate) fn rail_row(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement> {
-    let shown = bench.team.read(cx).shown.clone()?;
-    if shown.people.is_empty() {
-        return None;
-    }
-    let t = Tokens::get(cx).clone();
-    let hover = t.surface_hover;
-    let ring = t.surface;
-    let faces = stack(
-        &shown.people,
-        Stack {
-            size: RAIL_FACE,
-            ring: 1.5,
-            overlap: 5.,
-            ring_color: ring,
-            hover_ring: ring,
-        },
-        bench,
-        cx,
-    );
-    let mark = ui::org_mark(&shown.org_name, &shown.org, 16., cx);
-    let online = shown.online();
-    let more = shown.people.len().saturating_sub(PILE_SHOWN);
-    let org_name: SharedString = shown.org_name.clone().into();
-    let weak = cx.entity().downgrade();
-    let team = bench.team.clone();
-    let opened = popover_of("team-rail-popover", Anchor::BottomLeft, &team, &weak).trigger_with(
-        move |open, _, _| {
-            BaseButton::new("team-rail-row")
-                .accessibility_label(org_name.clone())
-                .mx(SPACE_1H)
-                .h(px(30.))
-                .px(px(8.))
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .rounded(radius_2())
-                .cursor_pointer()
-                .map(|row| match open {
-                    true => row.bg(hover),
-                    false => row.hover(move |style| style.bg(hover)),
-                })
-                .child(mark)
-                .child(
-                    ui::text(org_name.clone(), theme::TEXT_SM, FontWeight::MEDIUM)
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .text_color(t.text_secondary),
-                )
-                .child(faces)
-                .when(more > 0, |row| {
-                    row.child(
-                        ui::text(format!("+{more}"), theme::TEXT_3XS, FontWeight::MEDIUM)
-                            .font_features(theme::tabular())
-                            .text_color(t.text_tertiary),
-                    )
-                })
-                .child(
-                    ui::text(
-                        t!("{count} online", count = online),
-                        theme::TEXT_3XS,
-                        FontWeight::NORMAL,
-                    )
-                    .font_features(theme::tabular())
-                    .text_color(t.text_tertiary),
-                )
-                .into_any_element()
-        },
-    );
-    Some(div().pb(SPACE_1).child(opened).into_any_element())
 }
 
 fn tip(shown: &TeamPresence) -> SharedString {
@@ -229,16 +176,11 @@ fn tip(shown: &TeamPresence) -> SharedString {
     .into()
 }
 
-fn popover_of(
-    id: &'static str,
-    anchor: Anchor,
-    team: &Entity<Team>,
-    bench: &WeakEntity<Workbench>,
-) -> Popover {
+fn popover_of(team: &Entity<Team>, bench: &WeakEntity<Workbench>) -> Popover {
     let on_open = (team.clone(), bench.clone());
     let content = (team.clone(), bench.clone());
-    Popover::new(id)
-        .anchor(anchor)
+    Popover::new("team-pile-popover")
+        .anchor(Anchor::TopRight)
         .offset(SPACE_1H)
         .on_open_change(move |open, _, cx| {
             let (team, bench) = &on_open;
@@ -246,9 +188,7 @@ fn popover_of(
             if *open {
                 if let Some(bench) = bench.upgrade() {
                     let read = bench.read(cx);
-                    let target = Target::here(&read.asks);
-                    let project = read.project().map(|project| project.id.clone());
-                    refresh(team.clone(), target, project, cx);
+                    refresh(team.clone(), Target::here(&read.asks), front(read), cx);
                 }
             }
         })

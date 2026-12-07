@@ -1022,6 +1022,18 @@ fn copies_of(core: &Core, folder: &str) -> Vec<Copy> {
     found
 }
 
+/// The org the project at `folder` is shared with, else one whose members share its repository.
+pub(crate) fn connected_org(core: &Core, folder: &str) -> Option<String> {
+    shares::effective_shared_org(core, folder)
+        .map(|org| org.org)
+        .or_else(|| {
+            copies_of(core, folder)
+                .into_iter()
+                .next()
+                .map(|copy| copy.org)
+        })
+}
+
 /// The teammate who owns `host` among the Team plan shares this host reads, if any.
 pub(crate) fn teammate_of_host(core: &Core, host: &str) -> Option<Teammate> {
     let (org, member) = {

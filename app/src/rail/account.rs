@@ -37,7 +37,7 @@ pub(super) fn account(bench: &Workbench, cx: &mut Context<Workbench>) -> impl In
     let orgs: Vec<AccountOrg> = sikemux_corekit::accounts::shown_orgs(account)
         .cloned()
         .collect();
-    let workspaces = workspaces(bench, &orgs);
+    let workspaces = workspaces(bench, &orgs, bench.team.read(cx));
     let shown = bench.shown_space();
     let front = workspaces.iter().find(|workspace| workspace.id == shown);
     let mark = match front.map(|workspace| &workspace.mark) {
@@ -206,9 +206,15 @@ struct Workspace {
     mark: WorkspaceMark,
     /// Its org's plan has lapsed.
     lapsed: bool,
+    /// How many of its org's people are online.
+    online: usize,
 }
 
-fn workspaces(bench: &Workbench, orgs: &[AccountOrg]) -> Vec<Workspace> {
+fn workspaces(
+    bench: &Workbench,
+    orgs: &[AccountOrg],
+    team: &crate::team_presence::Team,
+) -> Vec<Workspace> {
     let spaces = bench
         .this_view()
         .map_or(&[][..], |view| view.workspace.spaces.as_slice());
@@ -217,12 +223,13 @@ fn workspaces(bench: &Workbench, orgs: &[AccountOrg]) -> Vec<Workspace> {
         name: t!("All workspaces").into(),
         mark: WorkspaceMark::Icon(Some(Icon::Stack)),
         lapsed: false,
+        online: 0,
     };
     let spaces = spaces.iter().map(|space| {
         let org = (space.org_id.as_ref()).and_then(|id| orgs.iter().find(|org| org.id == *id));
         Workspace {
             id: Some(space.id.clone()),
-            name: space.name.clone().into(),
+            name: org.map_or(&space.name, |org| &org.name).clone().into(),
             mark: match org {
                 Some(org) => WorkspaceMark::Org {
                     name: org.name.clone(),
@@ -231,6 +238,7 @@ fn workspaces(bench: &Workbench, orgs: &[AccountOrg]) -> Vec<Workspace> {
                 None => WorkspaceMark::Icon(Icon::named(&space.icon)),
             },
             lapsed: org.is_some_and(|org| !org.active),
+            online: org.map_or(0, |org| team.online_in(&org.id)),
         }
     });
     std::iter::once(all).chain(spaces).collect()
@@ -275,6 +283,16 @@ fn workspace_item(workspace: Workspace, at: usize, chosen: bool) -> PopupMenuIte
             )
             .when(workspace.lapsed, |row| {
                 row.child(ui::plan_lapsed_mark(10., cx))
+            })
+            .when(workspace.online > 0, |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .text_size(crate::theme::ui_text(TEXT_2XS))
+                        .font_features(crate::theme::tabular())
+                        .text_color(t.text_tertiary)
+                        .child(t!("{count} online", count = workspace.online)),
+                )
             })
             .when_some(keys, |row, keys| {
                 row.child(
