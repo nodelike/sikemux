@@ -638,11 +638,18 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         pages.extend((about.as_ref()).and_then(|about| last_page_of(core, &about.agent_id)));
     }
     let unknown_pages: Vec<String> = unknown_pages.into_iter().filter_map(Result::err).collect();
-    let proof_agent = about
-        .as_ref()
-        .map(|a| a.agent_id.as_str())
-        .unwrap_or(&agent_id);
-    let proof = super::board::verifier::badge_for_agent(core, &request.project, proof_agent, None);
+    let chief = super::chief::all(core).contains(&agent_id);
+    let proof = if look {
+        about
+            .as_ref()
+            .map(|a| a.agent_id.as_str())
+            .or_else(|| (!chief).then_some(agent_id.as_str()))
+            .and_then(|proof_agent| {
+                super::board::verifier::badge_for_agent(core, &request.project, proof_agent, None)
+            })
+    } else {
+        None
+    };
     let proof_failed = proof
         .as_ref()
         .is_some_and(|badge| badge.state == sikemux_view::proof::ProofState::Failed);
@@ -671,7 +678,7 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
                 project: request.project.clone(),
                 title: header,
                 asker: CallAsker {
-                    chief: super::chief::all(core).contains(&agent_id),
+                    chief,
                     agent_id: agent_id.clone(),
                     name,
                     cli,

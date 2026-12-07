@@ -846,7 +846,23 @@ fn summarize_badge(
                 on_sha
             }
         }
-        None => receipts.to_vec(),
+        None => match receipts.last().copied() {
+            Some(latest) if latest.commit.is_some() => {
+                let sha = latest.commit.as_deref().unwrap_or_default();
+                receipts
+                    .iter()
+                    .copied()
+                    .filter(|receipt| receipt.matches_commit(sha))
+                    .collect()
+            }
+            Some(latest) if latest.card_id.is_some() => receipts
+                .iter()
+                .copied()
+                .filter(|receipt| receipt.card_id == latest.card_id)
+                .collect(),
+            Some(latest) => vec![latest],
+            None => Vec::new(),
+        },
     };
 
     if let Some(latest) = scoped.last().copied() {
@@ -862,7 +878,7 @@ fn summarize_badge(
         } else {
             ProofState::Verified
         };
-        let label = badge_label(latest, state);
+        let label = badge_label(latest, state, highest_tier);
         return Some(ProofBadge {
             state,
             tier: highest_tier,
@@ -920,8 +936,8 @@ fn summarize_badge(
     })
 }
 
-fn badge_label(receipt: &VerifierReceipt, state: ProofState) -> String {
-    if state == ProofState::Unverified && receipt.tier == RiskTier::High {
+fn badge_label(receipt: &VerifierReceipt, state: ProofState, highest_tier: RiskTier) -> String {
+    if state == ProofState::Unverified && highest_tier == RiskTier::High {
         return "high-risk unverified".to_owned();
     }
     let short = match receipt.kind {

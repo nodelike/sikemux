@@ -5,7 +5,8 @@ use std::collections::{HashMap, HashSet};
 use super::Core;
 use crate::server::parts::Parts;
 use crate::server::workspace_state::WorkspaceParts;
-use sikemux_view::calls::PersonCall;
+use sikemux_view::calls::{CallKind, PersonCall};
+use sikemux_view::proof::ProofBadge;
 
 /// Names on each call the chats that show it, the one that opens it first: an agent no agent
 /// started shows its own, a worker's is on the desk of the lead at the top, and its project's
@@ -54,14 +55,20 @@ pub(crate) fn place<'a>(core: &Core, calls: impl IntoIterator<Item = &'a mut Per
             shown_in.push(open.unwrap_or(&call.asker.agent_id).clone());
         }
         call.shown_in = shown_in;
-        let subject = call
-            .about
-            .as_ref()
-            .map_or(call.asker.agent_id.as_str(), |about| {
-                about.agent_id.as_str()
-            });
-        call.proof = super::board::verifier::badge_for_agent(core, &call.project, subject, None);
+        call.proof = call_proof(core, call);
     }
+}
+
+fn call_proof(core: &Core, call: &PersonCall) -> Option<ProofBadge> {
+    if call.kind != CallKind::Look {
+        return None;
+    }
+    let subject = call
+        .about
+        .as_ref()
+        .map(|about| about.agent_id.as_str())
+        .or_else(|| (!call.asker.chief).then_some(call.asker.agent_id.as_str()))?;
+    super::board::verifier::badge_for_agent(core, &call.project, subject, None)
 }
 
 /// `call` with the chats that show it named.
@@ -287,5 +294,104 @@ mod tests {
         assert_eq!(team.desks(&call), ["worker"]);
         team.chief();
         assert_eq!(team.desks(&call), ["chief"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn proof_badge_only_attaches_to_worker_look_asks() {
+        use crate::server::board::verifier::{self, NewReceipt};
+        use sikemux_view::proof::{ProofKind, ProofState, RiskTier};
+
+        let team = Team::new().await;
+        team.chief();
+        team.open("worker", Some("chief"));
+
+        verifier::record(
+            &team.core,
+            &team.path,
+            NewReceipt {
+                kind: ProofKind::RustCheck,
+                tier: RiskTier::Standard,
+                command: "cargo check".into(),
+                exit_code: 1,
+                tree_hash: "deadbeef".into(),
+                commit: Some("deadbeef".into()),
+                agents: vec!["chief".into()],
+                card_id: None,
+                host_key: None,
+                duration_ms: 10,
+                output_excerpt: None,
+            },
+        );
+        verifier::record(
+            &team.core,
+            &team.path,
+            NewReceipt {
+                kind: ProofKind::RustCheck,
+                tier: RiskTier::Standard,
+                command: "cargo check".into(),
+                exit_code: 0,
+                tree_hash: "cafebabe".into(),
+                commit: Some("cafebabe".into()),
+                agents: vec!["worker".into()],
+                card_id: None,
+                host_key: None,
+                duration_ms: 10,
+                output_excerpt: None,
+            },
+        );
+
+        let raise_kind = |kind: CallKind, agent: &str, chief: bool| {
+            let id = person_calls::raise(
+                &team.core,
+                Raise {
+                    project: team.path.clone(),
+                    kind,
+                    asker: CallAsker {
+                        agent_id: agent.to_owned(),
+                        name: agent.to_owned(),
+                        cli: "claude".into(),
+                        chief,
+                    },
+                    question: "Look right?".into(),
+                    context: None,
+                    options: Vec::new(),
+                    pick: None,
+                    against: None,
+                    evidence: Vec::new(),
+                    action: None,
+                    brief: None,
+                    place: None,
+                    key: None,
+                    yes: None,
+                },
+            )
+            .expect("raised");
+            let mut calls = person_calls::shown(&team.core);
+            place(&team.core, &mut calls);
+            calls.into_iter().find(|call| call.id == id).expect("shown")
+        };
+
+        assert!(raise_kind(CallKind::Taste, "chief", true).proof.is_none());
+        assert!(raise_kind(CallKind::Look, "chief", true).proof.is_none());
+        assert!(raise_kind(CallKind::Taste, "worker", false).proof.is_none());
+
+        let worker_look = raise_kind(CallKind::Look, "worker", false);
+        assert_eq!(
+            worker_look.proof.as_ref().map(|b| b.state),
+            Some(ProofState::Verified)
+        );
+
+        let mut chief_look_about = raise_kind(CallKind::Look, "chief", true);
+        chief_look_about.about = Some(CallAsker {
+            agent_id: "worker".into(),
+            name: "worker".into(),
+            cli: "claude".into(),
+            chief: false,
+        });
+        let chief_look_about = placed(&team.core, chief_look_about);
+        assert_eq!(
+            chief_look_about.proof.as_ref().map(|b| b.state),
+            Some(ProofState::Verified)
+        );
     }
 }

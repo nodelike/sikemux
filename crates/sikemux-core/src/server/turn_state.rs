@@ -562,16 +562,14 @@ fn failed(core: &Core, agent_id: &str, ended: &Ended) -> Option<TurnFailed> {
 /// Where the chat's work is, as git last said, and what can be done with it.
 fn done(core: &Core, agent_id: &str, _ended: &Ended, work: &Work) -> TurnDone {
     let changes = work.changes;
-    let proof = (work.changes != WorkAt::Uncommitted)
-        .then(|| {
-            super::board::verifier::badge_for_agent(
-                core,
-                &work.project,
-                agent_id,
-                work.head.as_deref(),
-            )
-        })
-        .flatten();
+    let proof = matches!(
+        work.changes,
+        WorkAt::Committed | WorkAt::Landed | WorkAt::Staged | WorkAt::Shipped
+    )
+    .then(|| {
+        super::board::verifier::badge_for_agent(core, &work.project, agent_id, work.head.as_deref())
+    })
+    .flatten();
     let verdict = (work.changes != WorkAt::Uncommitted)
         .then_some(work.head.as_deref())
         .flatten()
