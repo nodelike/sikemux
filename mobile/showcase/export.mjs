@@ -5,7 +5,7 @@
  *   node showcase/export.mjs <out.json>
  */
 import { execFileSync, spawn } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
@@ -57,9 +57,27 @@ try {
     if (attached.inner?.viewJson) chats[agentId] = JSON.parse(attached.inner.viewJson);
   }
   const calls = {};
-  for (const method of ['questions', 'agentCatalog', 'closedAgents', 'agentSessions', 'codeHostTracked']) {
+  for (const method of ['questions', 'agentCatalog', 'closedAgents', 'agentSessions', 'codeHostTracked', 'browserTabs']) {
     calls[method] = JSON.parse(await connection.call(method, '{}'));
   }
+  const page = readFileSync(join(root, 'film/scenes/tasks/invoice.jpg')).toString('base64');
+  const frame = (data) => ({
+    streamId: 'showcase-stream',
+    tabId: 'tab-invoice',
+    agentId: 'chat-dark-mode',
+    seq: 1,
+    changed: Boolean(data),
+    width: 1440,
+    height: 900,
+    url: 'https://pay.acme.test/invoices/INV-2041',
+    title: 'Invoice INV-2041',
+    loading: false,
+    canGoBack: true,
+    canGoForward: false,
+    ...(data && { mimeType: 'image/jpeg', data }),
+  });
+  calls.browserStreamStart = frame(page);
+  calls.browserStreamNext = frame();
   const details = Object.fromEntries(RECORDED.map((chat) => [chat.agentId, chat.recorded.details]));
   const paired = JSON.parse(globalThis.sikemuxTestFiles.get('file:///document/paired-devices.json'));
   writeFileSync(out, JSON.stringify({ view, host: JSON.parse(await connection.host()), calls, chats, details, paired }));

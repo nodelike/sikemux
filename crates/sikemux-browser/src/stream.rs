@@ -680,6 +680,64 @@ pub fn stop(manager: &BrowserManager, params: StreamStopParams) {
     sweep_expired(manager);
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamTabsParams {
+    pub agent_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamCloseTabParams {
+    pub agent_id: String,
+    pub tab_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamNewTabParams {
+    pub agent_id: String,
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamTabs {
+    pub tabs: Vec<StreamTab>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_tab_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamTab {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub favicon: Option<String>,
+}
+
+pub fn tabs(manager: &BrowserManager, agent_id: &str) -> StreamTabs {
+    let Ok(snapshot) = manager.snapshot(agent_id) else {
+        return StreamTabs::default();
+    };
+    StreamTabs {
+        tabs: snapshot
+            .tabs
+            .into_iter()
+            .map(|tab| StreamTab {
+                id: tab.id,
+                title: tab.title,
+                url: tab.url,
+                favicon: tab.favicon,
+            })
+            .collect(),
+        active_tab_id: snapshot.active_tab_id,
+    }
+}
+
 pub async fn execute(
     manager: &Arc<BrowserManager>,
     method: &str,
@@ -708,6 +766,19 @@ pub async fn execute(
             let params: StreamStopParams =
                 serde_json::from_value(params).map_err(|error| error.to_string())?;
             stop(manager, params);
+            Ok(Value::Null)
+        }
+        "browser.stream.tabs" => {
+            let params: StreamTabsParams =
+                serde_json::from_value(params).map_err(|error| error.to_string())?;
+            serde_json::to_value(tabs(manager, &params.agent_id)).map_err(|error| error.to_string())
+        }
+        "browser.stream.closeTab" => {
+            let params: StreamCloseTabParams =
+                serde_json::from_value(params).map_err(|error| error.to_string())?;
+            manager
+                .close_tab_by_person(&params.agent_id, &params.tab_id)
+                .map_err(|error| error.to_string())?;
             Ok(Value::Null)
         }
         other => Err(format!("unknown browser stream method: {other}")),

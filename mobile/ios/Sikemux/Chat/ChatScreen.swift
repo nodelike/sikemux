@@ -44,6 +44,8 @@ private struct ChatPane: View {
     @State private var open: String?
     @State private var editing: String?
     @State private var menu = false
+    @State private var browserOpen = false
+    @State private var browserTabs: BrowserTabsWatch
     @State private var showLive = false
     @State private var find: ChatFind?
     @State private var away = false
@@ -55,6 +57,7 @@ private struct ChatPane: View {
         let session = ChatSession.of(core: core, agentId: agentId)
         let info = Hub.shared.live(core).view?.chats.first { $0.agentId == agentId }
         _session = State(initialValue: session)
+        _browserTabs = State(initialValue: BrowserTabsWatch(core: core, agentId: agentId))
         _context = State(
             initialValue: TranscriptContext(
                 provider: info?.provider ?? "agent", core: core, agentId: agentId, folds: session.folds,
@@ -85,6 +88,27 @@ private struct ChatPane: View {
                     chief: rows.head.chief == true || listed?.chief == true,
                     crumbs: Crew.crumbs(of: agentId, project: listed?.project, in: live.view))
             } end: {
+                if !watchOnly {
+                    Button {
+                        Haptics.tap()
+                        browserOpen = true
+                    } label: {
+                        IconView(icon: Icons.monitor, size: 16).foregroundStyle(palette.tertiary)
+                            .overlay(alignment: .topTrailing) {
+                                if !browserTabs.tabs.isEmpty {
+                                    Circle().fill(palette.live)
+                                        .frame(width: 6, height: 6)
+                                        .overlay(Circle().strokeBorder(palette.ground, lineWidth: 1.5).padding(-1.5))
+                                        .offset(x: 3, y: -2)
+                                }
+                            }
+                            .frame(width: 40, height: 40)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(ActiveFill(radius: 20))
+                    .accessibilityLabel(
+                        browserTabs.tabs.isEmpty ? "Browser" : "Browser, \(browserTabs.tabs.count) tabs open")
+                }
                 Button {
                     menu = true
                 } label: {
@@ -138,6 +162,16 @@ private struct ChatPane: View {
         .sheet(shown: $away) {
             if let listed {
                 AwaySheet(core: core, shown: listed, onClose: { away = false }, onDone: { Router.shared.back() })
+            }
+        }
+        .task(id: watchOnly) {
+            guard !watchOnly else { return }
+            await browserTabs.follow()
+        }
+        .fullScreenCover(isPresented: $browserOpen) {
+            BrowserTakeoverSheet(core: core, agentId: agentId) {
+                browserOpen = false
+                Task { await browserTabs.refresh() }
             }
         }
         .sheet(shown: $menu) {

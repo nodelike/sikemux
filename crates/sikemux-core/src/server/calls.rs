@@ -806,6 +806,9 @@ calls! { core, client, method, params;
     "browserStreamNext" = BrowserStreamNext: Owner => super::browser_stream::next(&core, params).await?,
     "browserStreamInput" = BrowserStreamInput: Owner => super::browser_stream::input(&core, params).await?,
     "browserStreamStop" = BrowserStreamStop: Owner => super::browser_stream::stop(&core, params).await?,
+    "browserTabs" = BrowserTabs: Owner => super::browser_stream::tabs(&core, params).await?,
+    "browserNewTab" = BrowserNewTab: Owner => super::browser_stream::new_tab(&core, params).await?,
+    "browserCloseTab" = BrowserCloseTab: Owner => super::browser_stream::close_tab(&core, params).await?,
 }
 
 pub(super) fn parse<T: for<'de> Deserialize<'de>>(params: Value) -> CoreResult<T> {

@@ -462,7 +462,10 @@ impl Workbench {
             "browser.stream.start"
             | "browser.stream.next"
             | "browser.stream.input"
-            | "browser.stream.stop" => return self.browser_stream(request, answer, cx),
+            | "browser.stream.stop"
+            | "browser.stream.tabs"
+            | "browser.stream.closeTab" => return self.browser_stream(request, answer, cx),
+            "browser.stream.newTab" => return self.browser_new_tab(request, answer, cx),
             _ => {}
         }
         let is_sim = is_sim_method(&request.method);
@@ -984,6 +987,42 @@ impl Workbench {
         let params = request.params;
         crate::desk::spawn(async move {
             answer(sikemux_browser::stream::execute(&engine, &method, params).await);
+        });
+    }
+
+    fn browser_new_tab(
+        &self,
+        request: HarnessRequest,
+        answer: impl FnOnce(Result<Value, String>) + Send + 'static,
+        cx: &App,
+    ) {
+        let Some(engine) = self.desks.read(cx).engine.clone() else {
+            return answer(Err("no browser engine is open in this window".into()));
+        };
+        let params: sikemux_browser::stream::StreamNewTabParams =
+            match serde_json::from_value(request.params) {
+                Ok(params) => params,
+                Err(error) => return answer(Err(error.to_string())),
+            };
+        let profile = self.default_tab_profile_for_agent(&params.agent_id);
+        crate::desk::spawn(async move {
+            let opened = engine
+                .open_tab_in_profile(
+                    &params.agent_id,
+                    params.url.as_deref(),
+                    None,
+                    true,
+                    false,
+                    profile,
+                )
+                .await;
+            answer(match opened {
+                Ok(tab_id) => {
+                    engine.keep(&params.agent_id, &tab_id);
+                    Ok(json!({ "tabId": tab_id }))
+                }
+                Err(error) => Err(error.to_string()),
+            });
         });
     }
 }

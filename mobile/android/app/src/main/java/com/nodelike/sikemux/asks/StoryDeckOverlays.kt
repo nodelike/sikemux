@@ -3,6 +3,7 @@ package com.nodelike.sikemux.asks
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.platform.LocalUriHandler
 import com.nodelike.sikemux.browser.BrowserTakeoverSheet
+import com.nodelike.sikemux.browser.HandBack
 import com.nodelike.sikemux.core.AnswerCallParams
 import com.nodelike.sikemux.core.CallKind
 import com.nodelike.sikemux.core.Hub
@@ -57,21 +58,22 @@ internal fun StoryDeckOverlays(
         BrowserTakeoverSheet(
             hub = hub,
             core = core,
-            tab = liveTab,
-            askerName = call.asker.name,
+            agentId = liveTab.agentId,
+            tabId = liveTab.tabId,
             onClose = onDismissTakeover,
-            onHandBackDone = {
-                onDismissTakeover()
-                commitDeckPrimary(
-                    store = store,
-                    core = core,
-                    call = call,
-                    draft = draft,
-                    canAnswer = store.canAnswer(core),
-                    optionOverride = CallWords.DONE_ID,
-                    useUndo = false,
-                )
-            },
+            handBack =
+                HandBack(askerName = call.asker.name) {
+                    onDismissTakeover()
+                    commitDeckPrimary(
+                        store = store,
+                        core = core,
+                        call = call,
+                        draft = draft,
+                        canAnswer = store.canAnswer(core),
+                        optionOverride = CallWords.DONE_ID,
+                        useUndo = false,
+                    )
+                },
         )
     }
 }

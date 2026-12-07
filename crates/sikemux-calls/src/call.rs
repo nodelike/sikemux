@@ -437,4 +437,7 @@ crate::calls! {
     "browserStreamNext" BrowserStreamNext (crate::browser_stream::BrowserStreamNextParams) -> crate::browser_stream::BrowserStreamFrame;
     "browserStreamInput" BrowserStreamInput (crate::browser_stream::BrowserStreamInputParams) -> crate::browser_stream::BrowserStreamInputResult;
     "browserStreamStop" BrowserStreamStop (crate::browser_stream::BrowserStreamStopParams) -> ();
+    "browserTabs" BrowserTabs (crate::browser_stream::BrowserTabsParams) -> crate::browser_stream::BrowserTabList;
+    "browserNewTab" BrowserNewTab (crate::browser_stream::BrowserNewTabParams) -> crate::browser_stream::BrowserTabOpened;
+    "browserCloseTab" BrowserCloseTab (crate::browser_stream::BrowserCloseTabParams) -> ();
 }

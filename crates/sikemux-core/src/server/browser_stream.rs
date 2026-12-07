@@ -5,8 +5,9 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::json;
 use sikemux_calls::browser_stream::{
-    BrowserStreamFrame, BrowserStreamInputParams, BrowserStreamInputResult,
-    BrowserStreamNextParams, BrowserStreamStartParams, BrowserStreamStopParams,
+    BrowserCloseTabParams, BrowserNewTabParams, BrowserStreamFrame, BrowserStreamInputParams,
+    BrowserStreamInputResult, BrowserStreamNextParams, BrowserStreamStartParams,
+    BrowserStreamStopParams, BrowserTabList, BrowserTabOpened, BrowserTabsParams,
 };
 use sikemux_wire::protocol::WindowCall;
 
@@ -91,5 +92,28 @@ pub async fn stop(core: &Arc<Core>, params: BrowserStreamStopParams) -> CoreResu
         return Ok(());
     }
     let _: serde_json::Value = forward(core, "browser.stream.stop", params, None).await?;
+    Ok(())
+}
+
+pub async fn tabs(core: &Arc<Core>, params: BrowserTabsParams) -> CoreResult<BrowserTabList> {
+    if !core.window().is_open() {
+        return Ok(BrowserTabList::default());
+    }
+    let agent_id = params.agent_id.clone();
+    forward(core, "browser.stream.tabs", params, Some(&agent_id)).await
+}
+
+pub async fn new_tab(
+    core: &Arc<Core>,
+    params: BrowserNewTabParams,
+) -> CoreResult<BrowserTabOpened> {
+    let agent_id = params.agent_id.clone();
+    forward(core, "browser.stream.newTab", params, Some(&agent_id)).await
+}
+
+pub async fn close_tab(core: &Arc<Core>, params: BrowserCloseTabParams) -> CoreResult<()> {
+    let agent_id = params.agent_id.clone();
+    let _: serde_json::Value =
+        forward(core, "browser.stream.closeTab", params, Some(&agent_id)).await?;
     Ok(())
 }

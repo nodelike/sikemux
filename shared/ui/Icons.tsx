@@ -382,6 +382,13 @@ export const IconLaptop = makeSvgIcon(
         <path d="M20.054 15.987H3.946" />
     </>,
 );
+export const IconMonitor = makeSvgIcon(
+    <>
+        <rect x="2" y="3" width="20" height="14" rx="2" />
+        <path d="M8 21h8" />
+        <path d="M12 17v4" />
+    </>,
+);
 export const IconKey = makeSvgIcon(
     <>
         <path d="m2 21 9.6-9.6" />

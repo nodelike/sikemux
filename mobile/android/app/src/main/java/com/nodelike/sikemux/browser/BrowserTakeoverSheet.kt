@@ -1,12 +1,7 @@
 package com.nodelike.sikemux.browser
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,88 +18,88 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nodelike.sikemux.core.BrowserStreamInput
-import com.nodelike.sikemux.core.CallTab
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.design.Hairline
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.Haptics
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+@Immutable
+data class HandBack(
+    val askerName: String,
+    val onDone: () -> Unit,
+)
 
 @Composable
 fun BrowserTakeoverSheet(
     hub: Hub,
     core: String,
-    tab: CallTab,
-    askerName: String,
+    agentId: String,
     onClose: () -> Unit,
-    onHandBackDone: () -> Unit,
+    tabId: String? = null,
+    handBack: HandBack? = null,
 ) {
     val scope = rememberCoroutineScope()
+    val tabs = rememberBrowserTabs(hub, core, agentId, following = true, everyMs = 3_000L)
+    val tabsState by tabs.state.collectAsStateWithLifecycle()
+    var picked by remember { mutableStateOf(tabId) }
+    var restarts by remember { mutableIntStateOf(0) }
+    var showingTabs by remember { mutableStateOf(false) }
+    var keyboardOpen by remember { mutableStateOf(false) }
+    val empty = tabsState.listed && tabsState.tabs.isEmpty()
+
     val controller =
-        remember(hub, core, tab.tabId, tab.agentId) {
-            BrowserStreamController(
-                hub = hub,
-                core = core,
-                tabId = tab.tabId,
-                agentId = tab.agentId,
-                tier = BrowserStreamTier.Interactive,
-                scope = scope,
-            )
+        remember(picked, empty, restarts) {
+            BrowserStreamController(hub, core, picked, agentId, BrowserStreamTier.Interactive, scope)
         }
-    DisposableEffect(controller) {
-        controller.start()
+    DisposableEffect(controller, empty) {
+        if (!empty) controller.start()
         onDispose { controller.stop(notifyHandback = false) }
     }
     val streamState by controller.state.collectAsStateWithLifecycle()
     val live = streamState as? BrowserStreamState.Live
-    var scrollMode by remember { mutableStateOf(false) }
-    var keyboardOpen by remember { mutableStateOf(false) }
-    var zoomScale by remember { mutableFloatStateOf(1f) }
-    var panOffset by remember { mutableStateOf(Offset.Zero) }
-    var tapIndicator by remember { mutableStateOf<Offset?>(null) }
+    val frame = live?.frame
+    LaunchedEffect(frame?.seq) {
+        val shown = frame ?: return@LaunchedEffect
+        shown.bitmap?.let { BrowserThumbs.keep(core, shown.tabId, it) }
+    }
 
-    LaunchedEffect(tapIndicator) {
-        if (tapIndicator != null) {
-            delay(TAP_FLASH_MS)
-            tapIndicator = null
+    fun close() {
+        controller.stop(notifyHandback = false)
+        onClose()
+    }
+
+    fun openNewTab() {
+        scope.launch {
+            val opened = runCatching { tabs.newTab() }.getOrNull() ?: return@launch
+            Haptics.select()
+            picked = opened
+            showingTabs = false
         }
     }
 
     Dialog(
-        onDismissRequest = {
-            controller.stop(notifyHandback = false)
-            onClose()
-        },
-        properties =
-            DialogProperties(
-                usePlatformDefaultWidth = false,
-                decorFitsSystemWindows = false,
-            ),
+        onDismissRequest = ::close,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
         val palette = SikemuxTheme.palette
-        Column(
+        Box(
             modifier =
                 Modifier
                     .fillMaxSize()
@@ -113,249 +108,130 @@ fun BrowserTakeoverSheet(
                     .navigationBarsPadding()
                     .imePadding(),
         ) {
-            TakeoverTopBar(
-                url = live?.frame?.url?.ifBlank { tab.url } ?: tab.url,
-                title = live?.frame?.title.orEmpty(),
-                isLive = live != null,
-                canGoBack = live?.frame?.canGoBack == true,
-                canGoForward = live?.frame?.canGoForward == true,
-                onBack = { controller.sendInput(BrowserStreamInput.Back) },
-                onForward = { controller.sendInput(BrowserStreamInput.Forward) },
-                onReload = { controller.sendInput(BrowserStreamInput.Reload) },
-                onClose = {
-                    controller.stop(notifyHandback = false)
-                    onClose()
-                },
-            )
-            if (live?.frame?.loading == true || live?.inputPending == true) {
-                LinearProgressIndicator(
-                    color = palette.accent,
-                    trackColor = palette.sunken,
-                    modifier = Modifier.fillMaxWidth().height(2.dp),
+            Column(modifier = Modifier.fillMaxSize()) {
+                TakeoverTopBar(
+                    url = frame?.url.orEmpty(),
+                    canGoBack = frame?.canGoBack == true,
+                    isLive = live != null,
+                    tabCount = tabsState.tabs.size.takeIf { tabsState.listed },
+                    onBack = { controller.sendInput(BrowserStreamInput.Back) },
+                    onNavigate = { controller.sendInput(BrowserStreamInput.Navigate(url = it)) },
+                    onReload = { controller.sendInput(BrowserStreamInput.Reload) },
+                    onShowTabs = {
+                        Haptics.select()
+                        scope.launch { tabs.refresh() }
+                        showingTabs = true
+                    },
+                    onClose = ::close,
                 )
-            } else {
-                Hairline()
-            }
-            TakeoverViewport(
-                state = streamState,
-                scrollMode = scrollMode,
-                zoomScale = zoomScale,
-                panOffset = panOffset,
-                tapIndicator = tapIndicator,
-                onTransform = { scale, pan ->
-                    zoomScale = scale
-                    panOffset = pan
-                },
-                onTapViewport = { screenPos, vx, vy, clicks ->
-                    tapIndicator = screenPos
-                    Haptics.select()
-                    controller.sendInput(BrowserStreamInput.Tap(x = vx, y = vy, clicks = clicks.toLong()))
-                },
-                onScrollViewport = { vx, vy, dx, dy ->
-                    controller.sendInput(BrowserStreamInput.Scroll(x = vx, y = vy, deltaX = dx, deltaY = dy))
-                },
-                modifier = Modifier.weight(1f).fillMaxWidth(),
-            )
-            AnimatedVisibility(visible = keyboardOpen) {
-                BrowserKeyboardBar(
-                    onSendText = { text -> controller.sendInput(BrowserStreamInput.Text(text)) },
-                    onSendKey = { key -> controller.sendInput(BrowserStreamInput.Key(key)) },
-                )
-            }
-            TakeoverBottomBar(
-                askerName = askerName,
-                scrollMode = scrollMode,
-                keyboardOpen = keyboardOpen,
-                zoomed = zoomScale > 1.05f,
-                onToggleScroll = {
-                    Haptics.select()
-                    scrollMode = !scrollMode
-                },
-                onToggleKeyboard = {
-                    Haptics.select()
-                    keyboardOpen = !keyboardOpen
-                },
-                onResetZoom = {
-                    zoomScale = 1f
-                    panOffset = Offset.Zero
-                },
-                onHandBackDone = {
-                    Haptics.askApprove()
-                    controller.stop(notifyHandback = true)
-                    onHandBackDone()
-                },
-            )
-        }
-    }
-}
-
-@Composable
-private fun TakeoverViewport(
-    state: BrowserStreamState,
-    scrollMode: Boolean,
-    zoomScale: Float,
-    panOffset: Offset,
-    tapIndicator: Offset?,
-    onTransform: (Float, Offset) -> Unit,
-    onTapViewport: (Offset, Double, Double, Int) -> Unit,
-    onScrollViewport: (Double, Double, Double, Double) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val palette = SikemuxTheme.palette
-    var boxSize by remember { mutableStateOf(IntSize.Zero) }
-    val live = state as? BrowserStreamState.Live
-
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier =
-            modifier
-                .background(palette.sunken)
-                .onSizeChanged { boxSize = it }
-                .pointerInput(live?.frame?.streamId, zoomScale, panOffset, scrollMode) {
-                    detectTapGestures(
-                        onTap = { pos ->
-                            mapScreenToViewport(pos, boxSize, live?.frame, zoomScale, panOffset)
-                                ?.let { (vx, vy) -> onTapViewport(pos, vx, vy, 1) }
-                        },
-                        onDoubleTap = { pos ->
-                            mapScreenToViewport(pos, boxSize, live?.frame, zoomScale, panOffset)
-                                ?.let { (vx, vy) -> onTapViewport(pos, vx, vy, 2) }
-                        },
-                    )
-                }.pointerInput(live?.frame?.streamId, scrollMode, zoomScale, panOffset) {
-                    if (scrollMode) {
-                        detectDragGestures { change, dragAmount ->
-                            change.consume()
-                            val point =
-                                mapScreenToViewport(change.position, boxSize, live?.frame, zoomScale, panOffset)
-                                    ?: return@detectDragGestures
-                            onScrollViewport(
-                                point.first,
-                                point.second,
-                                -dragAmount.x.toDouble() * 1.4,
-                                -dragAmount.y.toDouble() * 1.4,
-                            )
-                        }
-                    } else {
-                        detectTransformGestures { centroid, pan, zoom, _ ->
-                            val nextScale = (zoomScale * zoom).coerceIn(1f, 3f)
-                            if (nextScale > 1.02f || zoom != 1f) {
-                                val nextPan = if (nextScale <= 1.02f) Offset.Zero else panOffset + pan
-                                onTransform(nextScale, nextPan)
-                            } else if (pan != Offset.Zero) {
-                                val point =
-                                    mapScreenToViewport(centroid, boxSize, live?.frame, zoomScale, panOffset)
-                                        ?: return@detectTransformGestures
-                                onScrollViewport(
-                                    point.first,
-                                    point.second,
-                                    -pan.x.toDouble() * 1.4,
-                                    -pan.y.toDouble() * 1.4,
-                                )
-                            }
-                        }
-                    }
-                },
-    ) {
-        TakeoverViewportContent(
-            state = state,
-            zoomScale = zoomScale,
-            panOffset = panOffset,
-            tapIndicator = tapIndicator,
-        )
-    }
-}
-
-@Composable
-private fun TakeoverViewportContent(
-    state: BrowserStreamState,
-    zoomScale: Float,
-    panOffset: Offset,
-    tapIndicator: Offset?,
-) {
-    val palette = SikemuxTheme.palette
-    when (state) {
-        is BrowserStreamState.Live -> {
-            state.frame.bitmap?.let { bitmap ->
-                Image(
-                    bitmap = bitmap,
-                    contentDescription = state.frame.title.ifBlank { "Live browser viewport" },
-                    contentScale = ContentScale.Fit,
-                    modifier =
-                        Modifier
-                            .fillMaxSize()
-                            .graphicsLayer {
-                                scaleX = zoomScale
-                                scaleY = zoomScale
-                                translationX = panOffset.x
-                                translationY = panOffset.y
-                            },
-                )
-            }
-            tapIndicator?.let { pos ->
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    drawCircle(color = palette.accent.copy(alpha = 0.25f), radius = 22.dp.toPx(), center = pos)
-                    drawCircle(
+                if (frame?.loading == true || live?.inputPending == true) {
+                    LinearProgressIndicator(
                         color = palette.accent,
-                        radius = 22.dp.toPx(),
-                        center = pos,
-                        style = Stroke(2.dp.toPx()),
+                        trackColor = palette.sunken,
+                        modifier = Modifier.fillMaxWidth().height(2.dp),
+                    )
+                } else {
+                    Hairline()
+                }
+                TakeoverStage(
+                    empty = empty,
+                    streamState = streamState,
+                    showKeyboardButton = !keyboardOpen,
+                    onNewTab = ::openNewTab,
+                    onKeyboard = { keyboardOpen = true },
+                    send = controller::sendInput,
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                )
+                AnimatedVisibility(visible = keyboardOpen) {
+                    BrowserKeyboardBar(
+                        onSendText = { controller.sendInput(BrowserStreamInput.Text(it)) },
+                        onSendKey = { controller.sendInput(BrowserStreamInput.Key(it)) },
+                        onHide = { keyboardOpen = false },
                     )
                 }
+                if (handBack != null) {
+                    HandBackBar(askerName = handBack.askerName) {
+                        Haptics.askApprove()
+                        controller.stop(notifyHandback = true)
+                        handBack.onDone()
+                    }
+                }
+            }
+            if (showingTabs) {
+                BrowserTabGrid(
+                    core = core,
+                    tabs = tabsState.tabs,
+                    shownId = frame?.tabId ?: picked ?: tabsState.activeTabId,
+                    canClose = tabsState.canClose,
+                    onPick = {
+                        picked = it
+                        showingTabs = false
+                    },
+                    onClose = { closing ->
+                        scope.launch { tabs.close(closing) }
+                        if (closing == (frame?.tabId ?: picked)) {
+                            picked = null
+                            restarts += 1
+                        }
+                    },
+                    onNew = ::openNewTab,
+                    onDone = { showingTabs = false },
+                )
             }
         }
-        is BrowserStreamState.Unavailable -> {
+    }
+}
+
+@Composable
+private fun TakeoverStage(
+    empty: Boolean,
+    streamState: BrowserStreamState,
+    showKeyboardButton: Boolean,
+    onNewTab: () -> Unit,
+    onKeyboard: () -> Unit,
+    send: (BrowserStreamInput) -> Unit,
+    modifier: Modifier,
+) {
+    val frame = (streamState as? BrowserStreamState.Live)?.frame
+    val bitmap = frame?.bitmap
+    Box(modifier = modifier) {
+        when {
+            empty -> NoTabsOpen(onNewTab = onNewTab, modifier = Modifier.fillMaxSize())
+            frame != null && bitmap != null ->
+                BrowserLiveViewport(frame = frame, bitmap = bitmap, send = send, modifier = Modifier.fillMaxSize())
+            else -> StreamWaiting(streamState, Modifier.fillMaxSize())
+        }
+        if (!empty && showKeyboardButton) {
+            KeyboardFab(
+                onClick = onKeyboard,
+                modifier = Modifier.align(Alignment.BottomEnd).padding(SikemuxSpace.s4),
+            )
+        }
+    }
+}
+
+@Composable
+private fun StreamWaiting(
+    state: BrowserStreamState,
+    modifier: Modifier,
+) {
+    val palette = SikemuxTheme.palette
+    Box(contentAlignment = Alignment.Center, modifier = modifier.background(palette.sunken)) {
+        if (state is BrowserStreamState.Unavailable) {
             Text(
                 text = state.reason,
                 style = SikemuxTheme.typography.body,
                 color = palette.secondary,
                 modifier = Modifier.padding(SikemuxSpace.s5),
             )
-        }
-        BrowserStreamState.Idle, BrowserStreamState.Connecting -> {
+        } else {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
             ) {
-                CircularProgressIndicator(
-                    color = palette.accent,
-                    strokeWidth = 2.dp,
-                    modifier = Modifier.size(22.dp),
-                )
-                Text(
-                    text = "Opening live browser tab…",
-                    style = SikemuxTheme.typography.meta,
-                    color = palette.tertiary,
-                )
+                CircularProgressIndicator(color = palette.accent, strokeWidth = 2.dp, modifier = Modifier.size(22.dp))
+                Text(text = "Opening live browser tab", style = SikemuxTheme.typography.meta, color = palette.tertiary)
             }
         }
     }
 }
-
-private fun mapScreenToViewport(
-    screenOffset: Offset,
-    boxSize: IntSize,
-    frame: BrowserFrameData?,
-    zoomScale: Float,
-    panOffset: Offset,
-): Pair<Double, Double>? {
-    if (frame == null || boxSize.width <= 0 || boxSize.height <= 0) return null
-    val bw = boxSize.width.toFloat()
-    val bh = boxSize.height.toFloat()
-    val fw = frame.viewportWidth.toFloat()
-    val fh = frame.viewportHeight.toFloat()
-    val fitScale = minOf(bw / fw, bh / fh)
-    val drawW = fw * fitScale
-    val drawH = fh * fitScale
-    val originX = (bw - drawW) / 2f
-    val originY = (bh - drawH) / 2f
-    val cx = bw / 2f
-    val cy = bh / 2f
-    val unzoomedX = (screenOffset.x - cx - panOffset.x) / zoomScale + cx
-    val unzoomedY = (screenOffset.y - cy - panOffset.y) / zoomScale + cy
-    val vx = ((unzoomedX - originX) / drawW * fw).coerceIn(0f, fw).toDouble()
-    val vy = ((unzoomedY - originY) / drawH * fh).coerceIn(0f, fh).toDouble()
-    return vx to vy
-}
-
-private const val TAP_FLASH_MS = 380L

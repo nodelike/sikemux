@@ -168,10 +168,9 @@ struct StoryDeckView: View {
             if let item = currentItem, let tab = item.call.tab {
                 BrowserTakeoverSheet(
                     core: item.core,
-                    tab: tab,
-                    askerName: item.call.asker.name,
-                    onClose: { takeoverOpen = false },
-                    onHandBackDone: {
+                    agentId: tab.agentId,
+                    tabId: tab.tabId,
+                    handBack: .init(askerName: item.call.asker.name) {
                         takeoverOpen = false
                         commitPrimary(
                             core: item.core,
@@ -180,7 +179,8 @@ struct StoryDeckView: View {
                             optionOverride: CallWords.doneId,
                             useUndo: false
                         )
-                    }
+                    },
+                    onClose: { takeoverOpen = false }
                 )
             }
         }

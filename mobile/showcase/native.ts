@@ -330,6 +330,14 @@ const HOST_CALLS: { [M in keyof CoreCalls]?: (params: CoreCalls[M]['params']) =>
   answerCall: () => null,
   callNotMine: () => null,
   takeStep: () => null,
+  browserTabs: () => ({
+    tabs: [
+      { id: 'tab-invoice', title: 'Invoice INV-2041', url: 'https://pay.acme.test/invoices/INV-2041' },
+      { id: 'tab-cart', title: 'Your cart', url: 'https://shop.acme.test/cart' },
+      { id: 'tab-orders', title: 'Orders', url: 'http://localhost:5173/orders' },
+    ],
+    activeTabId: 'tab-invoice',
+  }),
   openChief: ({ project }) => ({ agentId: PROJECTS.find((known) => known.id === project && 'chief' in known)?.chief ?? CHATS[0].agentId }),
 };
 

@@ -1,229 +1,271 @@
 import SwiftUI
 
+/// An agent's host browser, live and in the person's hands: the chat header opens it on the agent's front tab, and an
+/// Ask opens it on the tab the agent handed over, with Done handing it back.
 struct BrowserTakeoverSheet: View {
+    struct HandBack {
+        let askerName: String
+        let onDone: () -> Void
+    }
+
     @Environment(\.palette) private var palette
     let core: String
-    let tab: CallTab
-    let askerName: String
+    let agentId: String
+    let handBack: HandBack?
     let onClose: () -> Void
-    let onHandBackDone: () -> Void
 
+    @State private var tabs: BrowserTabsWatch
+    @State private var picked: String?
+    @State private var restarts = 0
     @State private var controller: BrowserStreamController?
-    @State private var scrollMode = false
+    @State private var showingTabs = false
     @State private var keyboardOpen = false
     @State private var typedText = ""
-    @State private var zoomScale: CGFloat = 1
-    @State private var panOffset: CGSize = .zero
-    @State private var tapPoint: CGPoint?
-    @State private var tapClearTask: Task<Void, Never>?
+    @State private var address = ""
+    @FocusState private var addressFocused: Bool
+    @FocusState private var typingFocused: Bool
+
+    init(core: String, agentId: String, tabId: String? = nil, handBack: HandBack? = nil, onClose: @escaping () -> Void)
+    {
+        self.core = core
+        self.agentId = agentId
+        self.handBack = handBack
+        self.onClose = onClose
+        _tabs = State(initialValue: BrowserTabsWatch(core: core, agentId: agentId))
+        _picked = State(initialValue: tabId)
+    }
 
     private var handle: String {
-        let trimmed = askerName.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "@", with: "")
+        let trimmed = (handBack?.askerName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "@", with: "")
         return trimmed.isEmpty ? "agent" : trimmed
     }
 
     var body: some View {
         let state = controller?.state ?? .connecting
-        let liveFrame: BrowserFrameData? =
-            if case .live(let frame, _) = state { frame } else { nil }
-        let inputPending: Bool =
-            if case .live(_, let pending) = state { pending } else { false }
+        let frame: BrowserFrameData? = if case .live(let frame, _) = state { frame } else { nil }
+        let pending: Bool = if case .live(_, let pending) = state { pending } else { false }
+        let empty = tabs.listed && tabs.tabs.isEmpty
 
-        VStack(spacing: 0) {
-            topBar(frame: liveFrame)
-            if liveFrame?.loading == true || inputPending {
-                ProgressView()
-                    .progressViewStyle(.linear)
-                    .tint(palette.accent)
-            } else {
-                Hairline(color: palette.border)
-            }
-            viewport(state: state)
+        ZStack {
+            VStack(spacing: 0) {
+                topBar(frame: frame, empty: empty)
+                if frame?.loading == true || pending {
+                    ProgressView().progressViewStyle(.linear).tint(palette.accent).frame(height: 1)
+                } else {
+                    Hairline(color: palette.border)
+                }
+                Group {
+                    if empty {
+                        noTabs
+                    } else {
+                        viewport(state: state)
+                    }
+                }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            if keyboardOpen {
-                keyboardBar
+                .overlay(alignment: .bottomTrailing) {
+                    if frame != nil && !keyboardOpen { keyboardButton }
+                }
+                if keyboardOpen { keyboardBar }
+                if let handBack { handBackBar(handBack) }
             }
-            bottomBar
+            .background(palette.ground.ignoresSafeArea())
+            if showingTabs {
+                BrowserTabGrid(
+                    core: core, tabs: tabs.tabs, shownId: frame?.tabId ?? picked ?? tabs.activeTabId,
+                    canClose: tabs.canClose,
+                    onPick: { id in
+                        picked = id
+                        showingTabs = false
+                    },
+                    onClose: { id in
+                        let wasShown = id == (frame?.tabId ?? picked)
+                        Task {
+                            await tabs.close(id)
+                            if wasShown {
+                                picked = nil
+                                restarts += 1
+                            }
+                        }
+                    },
+                    onNew: openNewTab,
+                    onDone: { showingTabs = false }
+                )
+                .transition(.opacity)
+            }
         }
-        .background(palette.ground.ignoresSafeArea())
-        .task(id: "\(core)|\(tab.tabId)") {
-            let created = BrowserStreamController(
-                core: core,
-                tabId: tab.tabId,
-                agentId: tab.agentId,
-                tier: .interactive
-            )
+        .animation(.easeOut(duration: 0.16), value: showingTabs)
+        .task { await tabs.follow(every: .seconds(3)) }
+        .task(id: "\(picked ?? "")|\(empty)|\(restarts)") {
+            controller?.stop(notifyHandback: false)
+            guard !empty else {
+                controller = nil
+                return
+            }
+            let created = BrowserStreamController(core: core, tabId: picked, agentId: agentId, tier: .interactive)
             controller = created
             created.start()
         }
-        .onDisappear {
-            tapClearTask?.cancel()
-            controller?.stop(notifyHandback: false)
+        .onChange(of: frame?.seq) { _, _ in
+            if let frame, let image = frame.image { BrowserThumbs.shared.keep(image, core: core, tabId: frame.tabId) }
         }
+        .onChange(of: frame?.url) { _, url in
+            if !addressFocused { address = url ?? "" }
+        }
+        .onDisappear { controller?.stop(notifyHandback: false) }
     }
 
-    private func topBar(frame: BrowserFrameData?) -> some View {
+    private func topBar(frame: BrowserFrameData?, empty: Bool) -> some View {
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
-        return HStack(spacing: 6) {
-            Button {
-                controller?.sendInput(.back)
-            } label: {
-                IconView(icon: Icons.chevron, size: 15)
-                    .rotationEffect(.degrees(180))
-                    .foregroundStyle(palette.ink)
-                    .frame(width: 34, height: 34)
-            }
-            .buttonStyle(PressFade())
-            .disabled(frame?.canGoBack != true)
-            .opacity(frame?.canGoBack == true ? 1 : 0.35)
-
-            Button {
-                controller?.sendInput(.reload)
-            } label: {
-                IconView(icon: Icons.refresh, size: 15)
-                    .foregroundStyle(palette.secondary)
-                    .frame(width: 34, height: 34)
-            }
-            .buttonStyle(PressFade())
-            .disabled(frame == nil)
-            .opacity(frame != nil ? 1 : 0.35)
-
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(frame != nil ? palette.live : palette.warn)
-                        .frame(width: 6, height: 6)
-                    Text(frame?.title.isEmpty == false ? frame!.title : (frame?.url ?? tab.url))
-                        .font(Theme.ui(12.5, .medium))
-                        .foregroundStyle(palette.ink)
-                        .lineLimit(1)
-                }
-                Text(frame?.url.isEmpty == false ? frame!.url : tab.url)
-                    .font(Theme.mono(10.5))
+        let canBack = frame?.canGoBack == true
+        return HStack(spacing: 4) {
+            barButton(Icons.chevron, label: "Back", flipped: true, enabled: canBack) { controller?.sendInput(.back) }
+            TextField(
+                "",
+                text: $address,
+                prompt: Text(frame?.title.isEmpty == false ? frame!.title : "Search or enter address")
                     .foregroundStyle(palette.tertiary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            )
+            .font(Theme.ui(13))
+            .foregroundStyle(palette.ink)
+            .tint(palette.accent)
+            .keyboardType(.URL)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .submitLabel(.go)
+            .focused($addressFocused)
+            .onSubmit(navigate)
             .padding(.horizontal, 10)
-            .padding(.vertical, 5)
+            .frame(height: 34)
             .background(shape.fill(palette.sunken))
-            .overlay(shape.strokeBorder(palette.border, lineWidth: 1))
-
-            if frame?.canGoForward == true {
+            .overlay(shape.strokeBorder(addressFocused ? palette.accent : palette.border, lineWidth: 1))
+            .disabled(frame == nil)
+            .onChange(of: addressFocused) { _, focused in
+                if !focused { address = frame?.url ?? address }
+            }
+            barButton(Icons.refresh, label: "Reload", enabled: frame != nil) { controller?.sendInput(.reload) }
+            if tabs.listed {
                 Button {
-                    controller?.sendInput(.forward)
+                    Haptics.select()
+                    addressFocused = false
+                    showingTabs = true
                 } label: {
-                    IconView(icon: Icons.chevron, size: 15)
-                        .foregroundStyle(palette.secondary)
-                        .frame(width: 32, height: 34)
+                    Text("\(tabs.tabs.count)")
+                        .font(Theme.ui(11.5, .bold))
+                        .monospacedDigit()
+                        .foregroundStyle(palette.ink)
+                        .frame(width: 21, height: 21)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .strokeBorder(palette.ink, lineWidth: 1.6)
+                        )
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(PressFade())
+                .accessibilityLabel("\(tabs.tabs.count) tabs")
             }
-
-            Button {
+            barButton(Icons.close, label: "Close", enabled: true) {
                 controller?.stop(notifyHandback: false)
                 onClose()
-            } label: {
-                IconView(icon: Icons.close, size: 16)
-                    .foregroundStyle(palette.ink)
-                    .frame(width: 34, height: 34)
             }
-            .buttonStyle(PressFade())
-            .accessibilityLabel("Close")
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 6)
     }
 
+    private func barButton(
+        _ icon: IconDef, label: String, flipped: Bool = false, enabled: Bool, action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            IconView(icon: icon, size: 15)
+                .rotationEffect(.degrees(flipped ? 180 : 0))
+                .foregroundStyle(palette.ink)
+                .frame(width: 36, height: 36)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PressFade())
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.35)
+        .accessibilityLabel(label)
+    }
+
+    @ViewBuilder
     private func viewport(state: BrowserStreamState) -> some View {
-        GeometryReader { geo in
+        switch state {
+        case .live(let frame, _):
+            if let image = frame.image {
+                BrowserLiveViewport(frame: frame, image: image) { controller?.sendInput($0) }
+                    .id(frame.tabId)
+            } else {
+                opening
+            }
+        case .unavailable(let reason, _):
             ZStack {
                 palette.sunken
-                switch state {
-                case .live(let frame, _):
-                    if let image = frame.image {
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFit()
-                            .scaleEffect(zoomScale)
-                            .offset(panOffset)
-                            .frame(width: geo.size.width, height: geo.size.height)
-                            .contentShape(Rectangle())
-                            .gesture(
-                                SpatialTapGesture()
-                                    .onEnded { value in
-                                        let mapped = mapPoint(value.location, in: geo.size, frame: frame)
-                                        flashTap(at: value.location)
-                                        Haptics.select()
-                                        controller?.sendInput(.tap(.init(x: mapped.x, y: mapped.y, clicks: 1)))
-                                    }
-                            )
-                            .simultaneousGesture(
-                                DragGesture(minimumDistance: 8)
-                                    .onEnded { value in
-                                        if zoomScale > 1.05 && !scrollMode {
-                                            panOffset = CGSize(
-                                                width: panOffset.width + value.translation.width,
-                                                height: panOffset.height + value.translation.height
-                                            )
-                                        } else {
-                                            let mapped = mapPoint(value.startLocation, in: geo.size, frame: frame)
-                                            controller?.sendInput(
-                                                .scroll(
-                                                    .init(
-                                                        x: mapped.x,
-                                                        y: mapped.y,
-                                                        deltaX: Double(-value.translation.width * 1.4),
-                                                        deltaY: Double(-value.translation.height * 1.4)
-                                                    )
-                                                )
-                                            )
-                                        }
-                                    }
-                            )
-                            .simultaneousGesture(
-                                MagnificationGesture()
-                                    .onChanged { value in
-                                        zoomScale = min(3.0, max(1.0, value))
-                                        if zoomScale <= 1.02 { panOffset = .zero }
-                                    }
-                            )
-                    }
-                    if let tapPoint {
-                        Circle()
-                            .fill(palette.accent.opacity(0.24))
-                            .overlay(Circle().strokeBorder(palette.accent, lineWidth: 2))
-                            .frame(width: 44, height: 44)
-                            .position(tapPoint)
-                            .allowsHitTesting(false)
-                    }
-                case .unavailable(let reason, _):
-                    Text(reason)
-                        .font(Theme.ui(14))
-                        .foregroundStyle(palette.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(24)
-                case .idle, .connecting:
-                    VStack(spacing: 10) {
-                        ProgressView().tint(palette.accent)
-                        Text("Opening live browser tab…")
-                            .font(Theme.meta)
-                            .foregroundStyle(palette.tertiary)
-                    }
-                }
+                Text(reason)
+                    .font(Theme.ui(14))
+                    .foregroundStyle(palette.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(24)
             }
-            .clipped()
+        case .idle, .connecting:
+            opening
         }
+    }
+
+    private var opening: some View {
+        ZStack {
+            palette.sunken
+            ProgressView().tint(palette.accent)
+        }
+    }
+
+    private var noTabs: some View {
+        VStack(spacing: 14) {
+            IconView(icon: Icons.monitor, size: 26).foregroundStyle(palette.tertiary)
+            Text("No tabs open")
+                .font(Theme.ui(15, .semibold))
+                .foregroundStyle(palette.ink)
+            Button(action: openNewTab) {
+                HStack(spacing: 6) {
+                    IconView(icon: Icons.plus, size: 13)
+                    Text("New tab").font(Theme.ui(14, .semibold))
+                }
+                .foregroundStyle(palette.ground)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .background(Capsule().fill(palette.accent))
+            }
+            .buttonStyle(PressFade())
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(palette.sunken)
+    }
+
+    private var keyboardButton: some View {
+        Button {
+            Haptics.select()
+            keyboardOpen = true
+            typingFocused = true
+        } label: {
+            IconView(icon: Icons.keyboard, size: 17)
+                .foregroundStyle(palette.ink)
+                .frame(width: 44, height: 44)
+                .background(Circle().fill(palette.raised.opacity(0.94)))
+                .overlay(Circle().strokeBorder(palette.borderStrong, lineWidth: 1))
+                .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
+        }
+        .buttonStyle(PressFade())
+        .padding(14)
+        .accessibilityLabel("Keyboard")
     }
 
     private var keyboardBar: some View {
         VStack(spacing: 8) {
             HStack(spacing: 6) {
-                ForEach(
-                    [("Enter", "Enter"), ("Backspace", "Delete"), ("Tab", "Tab"), ("Escape", "Esc")],
-                    id: \.0
-                ) { pair in
+                ForEach([("Enter", "Enter"), ("Backspace", "Delete"), ("Tab", "Tab"), ("Escape", "Esc")], id: \.0) {
+                    pair in
                     Button {
                         Haptics.select()
                         controller?.sendInput(.key(.init(key: pair.0)))
@@ -234,138 +276,82 @@ struct BrowserTakeoverSheet: View {
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
                             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.overlay))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .strokeBorder(palette.border, lineWidth: 1)
-                            )
                     }
                     .buttonStyle(PressFade())
                 }
                 Spacer(minLength: 4)
+                Button {
+                    typingFocused = false
+                    keyboardOpen = false
+                } label: {
+                    IconView(icon: Icons.close, size: 13)
+                        .foregroundStyle(palette.secondary)
+                        .frame(width: 30, height: 30)
+                }
+                .buttonStyle(PressFade())
+                .accessibilityLabel("Hide keyboard")
             }
-            HStack(spacing: 8) {
-                TextField(
-                    "",
-                    text: $typedText,
-                    prompt: Text("Type into focused page field…").foregroundStyle(palette.inkFaint)
-                )
-                .font(Theme.ui(14))
-                .foregroundStyle(palette.ink)
-                .tint(palette.accent)
-                .submitLabel(.send)
-                .onSubmit { sendTypedText() }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.composer))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(palette.borderStrong, lineWidth: 1)
-                )
-
-                Button("Type") { sendTypedText() }
-                    .font(Theme.ui(13.5, .semibold))
-                    .foregroundStyle(palette.ground)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(typedText.isEmpty ? palette.overlay : palette.accent)
-                    )
-                    .disabled(typedText.isEmpty)
-                    .buttonStyle(PressFade())
-            }
+            TextField(
+                "", text: $typedText,
+                prompt: Text("Type into the page").foregroundStyle(palette.inkFaint)
+            )
+            .font(Theme.ui(14))
+            .foregroundStyle(palette.ink)
+            .tint(palette.accent)
+            .submitLabel(.send)
+            .focused($typingFocused)
+            .onSubmit(sendTyped)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.composer))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(palette.borderStrong, lineWidth: 1))
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .background(palette.raised)
     }
 
-    private var bottomBar: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 8) {
-                toolPill(scrollMode ? "Scroll mode" : "Tap mode", active: scrollMode) {
-                    Haptics.select()
-                    scrollMode.toggle()
-                }
-                toolPill("Keyboard", active: keyboardOpen) {
-                    Haptics.select()
-                    keyboardOpen.toggle()
-                }
-                if zoomScale > 1.05 {
-                    toolPill("Reset zoom", active: false) {
-                        zoomScale = 1
-                        panOffset = .zero
-                    }
-                }
-                Spacer(minLength: 4)
-                IconView(icon: Icons.shield, size: 12).foregroundStyle(palette.tertiary)
-                Text("E2EE").font(Theme.mono(10.5)).foregroundStyle(palette.tertiary)
-            }
-            Button {
-                Haptics.success()
-                controller?.stop(notifyHandback: true)
-                onHandBackDone()
-            } label: {
-                Text("Done, hand back to @\(handle)")
-                    .font(Theme.ui(15, .semibold))
-                    .foregroundStyle(palette.ground)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 13)
-                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(palette.accent))
-            }
-            .buttonStyle(PressFade())
+    private func handBackBar(_ handBack: HandBack) -> some View {
+        Button {
+            Haptics.success()
+            controller?.stop(notifyHandback: true)
+            handBack.onDone()
+        } label: {
+            Text("Done, hand back to @\(handle)")
+                .font(Theme.ui(15, .semibold))
+                .foregroundStyle(palette.ground)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 13)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(palette.accent))
         }
+        .buttonStyle(PressFade())
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .background(palette.ground)
     }
 
-    private func toolPill(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        return Button(action: action) {
-            Text(title)
-                .font(Theme.ui(12.5, .medium))
-                .foregroundStyle(active ? palette.accent : palette.secondary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(shape.fill(active ? palette.accentSoft : palette.raised))
-                .overlay(shape.strokeBorder(active ? palette.accent : palette.border, lineWidth: 1))
-        }
-        .buttonStyle(PressFade())
+    private func navigate() {
+        let typed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !typed.isEmpty else { return }
+        Haptics.select()
+        controller?.sendInput(.navigate(.init(url: typed)))
     }
 
-    private func sendTypedText() {
+    private func sendTyped() {
         guard !typedText.isEmpty else { return }
         Haptics.select()
         controller?.sendInput(.text(.init(text: typedText)))
         typedText = ""
+        typingFocused = true
     }
 
-    private func flashTap(at point: CGPoint) {
-        tapClearTask?.cancel()
-        tapPoint = point
-        tapClearTask = Task {
-            try? await Task.sleep(for: .milliseconds(380))
-            if !Task.isCancelled { tapPoint = nil }
+    private func openNewTab() {
+        Task {
+            if let opened = try? await tabs.newTab() {
+                picked = opened
+                showingTabs = false
+            }
         }
-    }
-
-    private func mapPoint(_ pt: CGPoint, in box: CGSize, frame: BrowserFrameData) -> (x: Double, y: Double) {
-        let bw = max(1, box.width)
-        let bh = max(1, box.height)
-        let fw = CGFloat(max(1, frame.viewportWidth))
-        let fh = CGFloat(max(1, frame.viewportHeight))
-        let fit = min(bw / fw, bh / fh)
-        let drawW = fw * fit
-        let drawH = fh * fit
-        let originX = (bw - drawW) / 2
-        let originY = (bh - drawH) / 2
-        let cx = bw / 2
-        let cy = bh / 2
-        let unzoomedX = (pt.x - cx - panOffset.width) / zoomScale + cx
-        let unzoomedY = (pt.y - cy - panOffset.height) / zoomScale + cy
-        let vx = min(fw, max(0, (unzoomedX - originX) / drawW * fw))
-        let vy = min(fh, max(0, (unzoomedY - originY) / drawH * fh))
-        return (Double(vx), Double(vy))
     }
 }
