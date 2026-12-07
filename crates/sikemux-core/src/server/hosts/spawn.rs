@@ -595,10 +595,11 @@ pub(super) async fn start_here(
     .map_err(|error| error.to_string())?
     .map_err(|why| format!("{why}; {}", can_start_here(core, &params.cli)))?;
     let checked = {
-        let branch = params
-            .branch
-            .clone()
-            .unwrap_or_else(|| worktree::branch_for(&params.prompt));
+        let branch = local::checkout_branch(
+            params.branch.as_deref(),
+            params.title.as_deref(),
+            &params.prompt,
+        );
         let (core, host, agent_id, code) = (
             core.clone(),
             host.to_owned(),

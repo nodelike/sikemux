@@ -38,7 +38,7 @@ const MAX_INCLUDED: usize = 50;
 const SLUG_MAX: usize = 40;
 const BRANCH_WORDS: usize = 5;
 /// Words that only say what kind of change the work is, left out of its branch.
-const KIND_WORDS: [&str; 9] = [
+const KIND_WORDS: [&str; 14] = [
     "fix",
     "fixes",
     "fixing",
@@ -46,8 +46,18 @@ const KIND_WORDS: [&str; 9] = [
     "adds",
     "adding",
     "implement",
+    "implements",
+    "implementing",
+    "create",
+    "creates",
+    "creating",
     "feat",
     "feature",
+];
+/// Action words dropped only when they open a non-fix sentence, so nouns like
+/// "the build fails" stay intact.
+const LEADING_ACTION_WORDS: [&str; 9] = [
+    "build", "builds", "building", "make", "makes", "making", "write", "writes", "writing",
 ];
 /// Words that say the work mends something, which puts its branch under `fix/`.
 const MENDING_WORDS: [&str; 11] = [
@@ -87,11 +97,18 @@ pub fn branch_for(work: &str) -> String {
             continue;
         }
         mends |= words.iter().any(|word| MENDING_WORDS.contains(word));
-        let told: Vec<String> = words
+        let skip_leading = !mends
+            && words
+                .first()
+                .is_some_and(|word| LEADING_ACTION_WORDS.contains(word));
+        let mut told: Vec<String> = words
             .into_iter()
             .filter(|word| !FILLER_WORDS.contains(word) && !KIND_WORDS.contains(word))
             .map(str::to_owned)
             .collect();
+        if skip_leading && told.len() > 1 {
+            told.remove(0);
+        }
         if told.len() >= 2 || chosen.is_empty() {
             chosen = told;
         }
@@ -105,6 +122,15 @@ pub fn branch_for(work: &str) -> String {
         true => format!("{kind}/work"),
         false => format!("{kind}/{}", slug(&chosen.join(" "))),
     }
+}
+
+/// The branch for a task whose short `title` is preferred over the longer `prompt`.
+pub fn branch_for_task(title: Option<&str>, prompt: &str) -> String {
+    let source = title
+        .map(str::trim)
+        .filter(|title| title.chars().any(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or(prompt);
+    branch_for(source)
 }
 
 /// Cuts a worktree of `repo` at `start` on a new branch called `branch`, or
@@ -438,6 +464,41 @@ mod tests {
         assert_eq!(
             branch_for("ABC-123 Markdown preview find"),
             "feat/abc-123-markdown-preview-find"
+        );
+    }
+
+    #[test]
+    fn a_task_branch_uses_title_over_prompt_and_keeps_noun_uses_of_build() {
+        assert_eq!(
+            branch_for_task(
+                Some("Build Project right-click menu"),
+                "Kishore just approved Option 2 for the rail right-click menu.",
+            ),
+            "feat/project-right-click-menu"
+        );
+        assert_eq!(
+            branch_for_task(
+                Some("Fix host pill border contrast"),
+                "Kishore just sent a screenshot of the sidebar.",
+            ),
+            "fix/host-pill-border-contrast"
+        );
+        assert_eq!(
+            branch_for_task(Some("   "), "Fix broken sidebar layout"),
+            "fix/broken-sidebar-layout"
+        );
+        assert_eq!(
+            branch_for_task(None, "Create provider settings modal"),
+            "feat/provider-settings-modal"
+        );
+        assert_eq!(
+            branch_for("Fix Android build failure"),
+            "fix/android-build-failure"
+        );
+        assert_eq!(branch_for("Build fails on macOS"), "fix/build-fails-macos");
+        assert_eq!(
+            branch_for("The build pipeline is slow"),
+            "feat/build-pipeline-slow"
         );
     }
 }

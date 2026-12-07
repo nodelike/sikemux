@@ -187,6 +187,13 @@ fn reports_back(params: &Value) -> Result<bool, String> {
     }
 }
 
+pub(crate) fn checkout_branch(explicit: Option<&str>, title: Option<&str>, prompt: &str) -> String {
+    match explicit.map(str::trim).filter(|branch| !branch.is_empty()) {
+        Some(branch) => branch.to_owned(),
+        None => worktree::branch_for_task(title, prompt),
+    }
+}
+
 /// The short title of the task the new agent is started on, which names its row and its tab.
 fn task_title(params: &Value) -> Result<String, String> {
     match text_param(params, "title", MAX_TITLE_CHARS * 4)?.map(str::trim) {
@@ -466,12 +473,8 @@ fn start(
         .as_ref()
         .map_or(target_cwd, |resumed| resumed.cwd.clone());
     let (mut checkout, cwd) = if own {
-        let branch = match branch {
-            Some(branch) => branch.to_owned(),
-            None => worktree::branch_for(
-                text_param(params, "prompt", MAX_PROMPT_BYTES)?.unwrap_or_default(),
-            ),
-        };
+        let prompt = text_param(params, "prompt", MAX_PROMPT_BYTES)?.unwrap_or_default();
+        let branch = checkout_branch(branch, Some(&task), prompt);
         let from = repo.map_or_else(|| cwd.clone(), |repo| cwd.join(repo));
         let (checkout, tree_cwd) = match repo {
             Some(_) => worktree::agent::cut_for(&from, &cwd, &branch)?,
@@ -2220,5 +2223,33 @@ mod tests {
             true,
             false
         ));
+    }
+
+    #[test]
+    fn own_checkout_branch_uses_title_before_prompt() {
+        assert_eq!(
+            checkout_branch(
+                None,
+                Some("Build Project right-click menu"),
+                "Kishore just approved Option 2. Implement the right-click menu.",
+            ),
+            "feat/project-right-click-menu"
+        );
+        assert_eq!(
+            checkout_branch(
+                None,
+                Some("   "),
+                "Fix host pill border contrast in the left rail.",
+            ),
+            "fix/host-pill-border-contrast-left"
+        );
+        assert_eq!(
+            checkout_branch(
+                Some("fix/custom-name"),
+                Some("Build Project right-click menu"),
+                "Kishore just approved Option 2.",
+            ),
+            "fix/custom-name"
+        );
     }
 }
