@@ -6,13 +6,13 @@ use std::path::PathBuf;
 
 use base64::Engine as _;
 use gpui_kit::base::Button as BaseButton;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, AppContext, ClipboardItem, Context, Entity, FontWeight,
+    div, px, relative, AnyElement, App, AppContext, ClipboardItem, Context, Entity, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Task, WeakEntity, Window,
+    StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window,
 };
 use sikemux_calls::call;
 use sikemux_calls::send_teammate::{
@@ -21,6 +21,7 @@ use sikemux_calls::send_teammate::{
     SendTeammateTarget,
 };
 use sikemux_view::layout::PaneKind;
+use sikemux_view::teammates::Teammate;
 use sikemux_view::workspace::LauncherInfo;
 use tokio::sync::oneshot;
 
@@ -28,11 +29,12 @@ use crate::icons::Icon;
 use crate::picture::Picture;
 use crate::tabs::shows;
 use crate::theme::{
-    self, radius_2, radius_3, ui_text, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_3, TEXT_2XS,
-    TEXT_3XS_H, TEXT_XS,
+    self, radius_2, radius_4, ui_text, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3,
+    SPACE_3H, SPACE_4, TEXT_2XS, TEXT_SM, TEXT_XS,
 };
 use crate::toast;
 use crate::ui;
+use crate::ui::list_picker;
 use crate::workbench::{Strip, Workbench};
 
 /// An agent text can go to.
@@ -191,9 +193,9 @@ pub fn code_fence(text: &str) -> String {
     format!("{fence}\n{}\n{fence}", text.trim_end_matches('\n'))
 }
 
-// ---------- Unified "Send to Teammate" dropdown (Decision #523) ----------
+// ---------- Send to Teammate modal ----------
 
-/// What the unified "Send to Teammate" dropdown is sending.
+/// What the Send to Teammate modal is sending.
 #[derive(Clone)]
 pub enum SendSubject {
     Ask {
@@ -248,12 +250,68 @@ impl SendSubject {
 
 pub struct SendToTeammate {
     subject: SendSubject,
+    query: Entity<InputState>,
     note: Entity<InputState>,
     targets: Option<Vec<SendTeammateTarget>>,
     /// The one teammate offered, when the person picked them before the subject.
     only: Option<String>,
+    chosen: Option<String>,
     sending_member: Option<String>,
     error: Option<String>,
+    _typing: Subscription,
+}
+
+impl SendToTeammate {
+    /// The teammates whose names hold what is typed in the search, online ones first.
+    fn shown(&self, cx: &App) -> Vec<&SendTeammateTarget> {
+        let typed = self.query.read(cx).value().trim().to_lowercase();
+        self.targets
+            .iter()
+            .flatten()
+            .filter(|target| typed.is_empty() || target.person.name.to_lowercase().contains(&typed))
+            .collect()
+    }
+
+    fn chosen_target(&self) -> Option<&SendTeammateTarget> {
+        let chosen = self.chosen.as_deref()?;
+        self.targets
+            .iter()
+            .flatten()
+            .find(|target| target.person.member == chosen)
+    }
+
+    fn choose_first(&mut self, cx: &App) {
+        self.chosen = self
+            .shown(cx)
+            .into_iter()
+            .find(|target| target.connected)
+            .map(|target| target.person.member.clone());
+    }
+
+    fn step(&mut self, by: isize, cx: &App) {
+        let reachable: Vec<String> = self
+            .shown(cx)
+            .into_iter()
+            .filter(|target| target.connected)
+            .map(|target| target.person.member.clone())
+            .collect();
+        let at = (self.chosen.as_ref())
+            .and_then(|chosen| reachable.iter().position(|member| member == chosen));
+        let next = match at {
+            Some(at) => list_picker::stepped(at, by, reachable.len()),
+            None if by < 0 => reachable.len().saturating_sub(1),
+            None => 0,
+        };
+        if let Some(member) = reachable.get(next) {
+            self.chosen = Some(member.clone());
+        }
+    }
+}
+
+const CONTEXT: &str = "SendToTeammate";
+
+pub fn install(cx: &mut App) {
+    list_picker::bind("SendToTeammate > Input", list_picker::Tab::Nothing, cx);
 }
 
 fn first_name(name: &str) -> &str {
@@ -270,16 +328,51 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_send_to(subject, None, window, cx);
+    }
+
+    /// Offers `subject` to the one teammate `member` names.
+    pub(crate) fn open_send_to_member(
+        &mut self,
+        subject: SendSubject,
+        member: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_send_to(subject, Some(member), window, cx);
+    }
+
+    fn open_send_to(
+        &mut self,
+        subject: SendSubject,
+        only: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let project = subject.project();
+        let query = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Search teammates")));
         let note =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("Add a line (optional)")));
+        let typing = cx.subscribe_in(&query, window, |bench, _, event: &InputEvent, _, cx| {
+            if let InputEvent::Change = event {
+                if let Some(state) = bench.overlays.sending_teammate.as_mut() {
+                    state.choose_first(cx);
+                    cx.notify();
+                }
+            }
+        });
+        let typed_first = if only.is_some() { &note } else { &query };
+        typed_first.update(cx, |field, cx| field.focus(window, cx));
         self.overlays.sending_teammate = Some(SendToTeammate {
             subject,
+            query,
             note,
             targets: None,
-            only: None,
+            chosen: only.clone(),
+            only,
             sending_member: None,
             error: None,
+            _typing: typing,
         });
         cx.notify();
 
@@ -297,7 +390,9 @@ impl Workbench {
                         if let Some(member) = &state.only {
                             targets.retain(|target| &target.person.member == member);
                         }
+                        targets.sort_by_key(|target| (!target.online, !target.connected));
                         state.targets = Some(targets);
+                        state.choose_first(cx);
                     }
                     Err(error) => {
                         state.targets = Some(Vec::new());
@@ -310,17 +405,12 @@ impl Workbench {
         .detach();
     }
 
-    /// Offers `subject` to the one teammate `member` names.
-    pub(crate) fn open_send_to_member(
-        &mut self,
-        subject: SendSubject,
-        member: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_send_to_teammate(subject, window, cx);
-        if let Some(state) = self.overlays.sending_teammate.as_mut() {
-            state.only = Some(member);
+    fn send_to_chosen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = (self.overlays.sending_teammate.as_ref())
+            .and_then(SendToTeammate::chosen_target)
+            .cloned();
+        if let Some(target) = chosen {
+            self.dispatch_send_to_teammate(target, window, cx);
         }
     }
 
@@ -648,133 +738,184 @@ impl Workbench {
     }
 }
 
-/// Renders the unified "Send to Teammate" dropdown overlay across Asks, Artifacts, Chats,
-/// and Screenshots.
+/// What the modal's head says is being sent: its mark, what kind of thing, and its name.
+fn subject_head(subject: &SendSubject, bench: &Workbench) -> (Icon, &'static str, String) {
+    match subject {
+        SendSubject::Ask { asker_name, .. } => (
+            Icon::Hand,
+            t!("Send ask"),
+            t!("Ask from @{asker}", asker = asker_name),
+        ),
+        SendSubject::Artifact { title, .. } => (Icon::File, t!("Send artifact"), title.clone()),
+        SendSubject::Chat { agent_id, .. } => (
+            Icon::Message,
+            t!("Send chat"),
+            bench
+                .agent_by_id(agent_id)
+                .map(|row| row.title)
+                .unwrap_or_else(|| agent_id.clone()),
+        ),
+        SendSubject::Screenshot { name, .. } => (Icon::Image, t!("Send screenshot"), name.clone()),
+    }
+}
+
+/// A teammate's photo, or their initials on a quiet tint of their own hue.
+fn avatar(person: &Teammate, size: f32, bench: &Workbench, cx: &App) -> AnyElement {
+    if person.picture.is_some() {
+        return crate::task_list::face(person, size, &bench.asks, cx);
+    }
+    ui::quiet_initials(&person.name, &person.member, size).into_any_element()
+}
+
+fn status(target: &SendTeammateTarget, sending: bool, t: &Tokens) -> AnyElement {
+    let line = div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .text_size(ui_text(TEXT_2XS))
+        .text_color(t.text_tertiary);
+    if sending {
+        return line
+            .text_color(t.accent)
+            .child(t!("Sending…"))
+            .into_any_element();
+    }
+    if target.online {
+        return line
+            .child(div().size(px(6.)).rounded_full().bg(t.live))
+            .child(t!("online"))
+            .into_any_element();
+    }
+    if target.connected {
+        let label = if target.queued_count > 0 {
+            t!("{count} queued", count = target.queued_count)
+        } else {
+            t!("host asleep").to_owned()
+        };
+        return line
+            .child(div().size(px(6.)).rounded_full().bg(t.text_disabled))
+            .child(label)
+            .into_any_element();
+    }
+    line.text_color(t.text_disabled)
+        .child(t!("not connected"))
+        .into_any_element()
+}
+
+/// The shared Send to Teammate modal for Asks, Artifacts, Chats and Screenshots.
 pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement> {
     let state = bench.overlays.sending_teammate.as_ref()?;
     let t = Tokens::get(cx).clone();
     let hover = t.surface_hover;
     let ink = t.text_primary;
+    let busy = state.sending_member.is_some();
 
-    let note_input = div()
-        .w_full()
-        .h(px(32.))
-        .px(SPACE_2)
-        .rounded(radius_2())
-        .bg(t.surface_sunken)
-        .border(theme::border())
-        .border_color(t.border)
+    let (mark, kind, title) = subject_head(&state.subject, bench);
+    let head = div()
+        .px(SPACE_4)
+        .pt(SPACE_3H)
+        .pb(SPACE_3)
         .flex()
         .items_center()
-        .child(Input::new(&state.note).appearance(false));
-
-    let group_label = div()
-        .w_full()
-        .pt(px(2.))
-        .pb(px(4.))
-        .flex()
-        .items_center()
-        .gap(SPACE_2)
+        .gap(SPACE_2H)
         .child(
             div()
-                .text_size(ui_text(TEXT_3XS_H))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.text_tertiary)
-                .child(t!("SEND TO")),
+                .size(px(32.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(radius_2())
+                .bg(t.surface_sunken)
+                .border(theme::border())
+                .border_color(t.border)
+                .child(ui::icon(mark, 15.).text_color(t.text_secondary)),
         )
-        .child(div().flex_1().h(theme::border()).bg(t.border));
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .child(
+                    div()
+                        .text_size(ui_text(TEXT_2XS))
+                        .text_color(t.text_tertiary)
+                        .child(kind),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(ui_text(TEXT_SM))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_primary)
+                        .child(title),
+                ),
+        )
+        .child(ui::close_button(
+            "send-tm-close",
+            t!("Close"),
+            cx.listener(|bench, _, _, cx| bench.close_send_to_teammate(cx)),
+            cx,
+        ));
 
-    let rows_body: AnyElement = match &state.targets {
-        None => div()
-            .py(SPACE_2)
+    let quiet = |words: SharedString| {
+        div()
             .px(SPACE_2)
+            .py(SPACE_3)
             .text_size(ui_text(TEXT_XS))
             .text_color(t.text_tertiary)
-            .child(t!("Loading teammates…"))
-            .into_any_element(),
-        Some(targets) if targets.is_empty() => div()
-            .py(SPACE_2)
-            .px(SPACE_2)
-            .text_size(ui_text(TEXT_XS))
-            .text_color(t.text_tertiary)
-            .child(t!(
-                "No teammates connected yet. Connect a project in Settings to send to teammates."
-            ))
-            .into_any_element(),
-        Some(targets) => div()
+            .child(words)
+            .into_any_element()
+    };
+    let shown = state.shown(cx);
+    let list: AnyElement = match &state.targets {
+        None => quiet(t!("Loading teammates…").into()),
+        Some(targets) if targets.is_empty() => quiet(
+            t!("No teammates connected yet. Connect a project in Settings to send to teammates.")
+                .into(),
+        ),
+        Some(_) if shown.is_empty() => quiet(t!("No teammates match").into()),
+        Some(_) => div()
             .id("send-tm-list")
             .w_full()
-            .max_h(px(220.))
+            .max_h(px(264.))
             .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(2.))
-            .children(targets.iter().enumerate().map(|(ix, target)| {
-                let busy = state.sending_member.is_some();
-                let is_sending =
-                    state.sending_member.as_deref() == Some(target.person.member.as_str());
+            .children(shown.iter().map(|target| {
+                let member = target.person.member.clone();
+                let chosen = state.chosen.as_deref() == Some(member.as_str());
+                let sending = state.sending_member.as_deref() == Some(member.as_str());
                 let enabled = target.connected && !busy;
-                let avatar = crate::task_list::face(&target.person, 20., &bench.asks, cx);
-                let status: AnyElement = if is_sending {
-                    div()
-                        .text_size(ui_text(TEXT_2XS))
-                        .text_color(t.accent)
-                        .child(t!("Sending…"))
-                        .into_any_element()
-                } else if target.online {
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .text_size(ui_text(TEXT_2XS))
-                        .text_color(t.text_tertiary)
-                        .child(div().size(px(6.)).rounded_full().bg(t.live))
-                        .child(t!("online"))
-                        .into_any_element()
-                } else if target.connected {
-                    let label = if target.queued_count > 0 {
-                        t!("{count} queued", count = target.queued_count)
-                    } else {
-                        t!("host asleep").to_owned()
-                    };
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .text_size(ui_text(TEXT_2XS))
-                        .text_color(t.text_tertiary)
-                        .child(ui::icon(Icon::Moon, 11.).text_color(t.text_tertiary))
-                        .child(label)
-                        .into_any_element()
-                } else {
-                    div()
-                        .text_size(ui_text(TEXT_2XS))
-                        .text_color(t.text_disabled)
-                        .child(t!("not connected"))
-                        .into_any_element()
-                };
-                let clicked_target = target.clone();
-                BaseButton::new(SharedString::from(format!("send-tm-row-{ix}")))
+                BaseButton::new(SharedString::from(format!("send-tm-row-{member}")))
                     .w_full()
-                    .h(px(32.))
+                    .h(px(36.))
                     .px(SPACE_2)
                     .flex()
                     .items_center()
-                    .gap(SPACE_2)
+                    .gap(SPACE_2H)
                     .rounded(radius_2())
                     .disabled(!enabled)
                     .when(!target.connected, |row| row.opacity(0.5))
-                    .when(enabled, |row| row.hover(move |s| s.bg(hover)))
-                    .on_click(cx.listener(move |bench, _, window, cx| {
-                        bench.dispatch_send_to_teammate(clicked_target.clone(), window, cx);
+                    .when(chosen, |row| row.bg(t.surface_chosen))
+                    .when(enabled && !chosen, |row| row.hover(move |s| s.bg(hover)))
+                    .on_click(cx.listener(move |bench, _, _, cx| {
+                        if let Some(state) = bench.overlays.sending_teammate.as_mut() {
+                            state.chosen = Some(member.clone());
+                            cx.notify();
+                        }
                     }))
                     .child(
                         div()
-                            .size(px(20.))
+                            .size(px(24.))
+                            .flex_none()
                             .rounded_full()
                             .overflow_hidden()
-                            .flex_none()
-                            .child(avatar),
+                            .child(avatar(&target.person, 24., bench, cx)),
                     )
                     .child(
                         div()
@@ -786,21 +927,88 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
                             .text_color(t.text_primary)
                             .child(target.person.name.clone()),
                     )
-                    .child(status)
+                    .child(status(target, sending, &t))
             }))
             .into_any_element(),
     };
 
-    let footer = div()
-        .px(SPACE_1)
-        .pt(px(2.))
+    let picking: AnyElement = match &state.only {
+        None => div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .border_t(theme::border())
+                    .border_color(t.border)
+                    .child(ui::Field::new(&state.query).icon(Icon::Search).flush()),
+            )
+            .child(div().px(SPACE_2).py(SPACE_2).child(list))
+            .into_any_element(),
+        Some(_) => div().px(SPACE_2).pb(SPACE_2).child(list).into_any_element(),
+    };
+
+    let chosen = state.chosen_target();
+    let send_label: SharedString = match (chosen, busy) {
+        (_, true) => t!("Sending…").into(),
+        (Some(target), false) if !target.online && target.connected => {
+            t!("Queue for {who}", who = first_name(&target.person.name)).into()
+        }
+        (Some(target), false) => t!("Send to {who}", who = first_name(&target.person.name)).into(),
+        (None, false) => t!("Send").into(),
+    };
+    let can_send = chosen.is_some_and(|target| target.connected) && !busy;
+    let note_bar = div()
+        .px(SPACE_4)
+        .pt(SPACE_3)
+        .border_t(theme::border())
+        .border_color(t.border)
+        .flex()
+        .items_center()
+        .gap(SPACE_2)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h(px(34.))
+                .px(SPACE_2H)
+                .rounded(radius_2())
+                .bg(t.surface_sunken)
+                .border(theme::border())
+                .border_color(t.border)
+                .flex()
+                .items_center()
+                .text_size(ui_text(TEXT_XS))
+                .child(Input::new(&state.note).appearance(false)),
+        )
+        .child(
+            ui::Button::new("send-tm-send", send_label, ui::Variant::Primary)
+                .icon(Icon::Share)
+                .sized(34., 14., 13.)
+                .disabled(!can_send)
+                .on_click(cx.listener(|bench, _, window, cx| bench.send_to_chosen(window, cx))),
+        );
+
+    let sealed = div()
+        .px(SPACE_4)
+        .pt(SPACE_2)
+        .pb(SPACE_3H)
+        .flex()
+        .items_center()
+        .gap(SPACE_1H)
         .text_size(ui_text(TEXT_2XS))
         .text_color(t.text_tertiary)
-        .child(state.subject.footer_note());
+        .child(ui::icon(Icon::Lock, 11.).text_color(t.text_tertiary))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .child(state.subject.footer_note()),
+        );
 
     let error_line = state.error.as_deref().map(|err| {
         div()
-            .px(SPACE_1)
+            .px(SPACE_4)
+            .pt(SPACE_2)
             .text_size(ui_text(TEXT_2XS))
             .text_color(t.danger)
             .child(err.to_owned())
@@ -808,156 +1016,138 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
 
     let secondary_action = |id: &'static str, icon: Icon, label: &'static str| {
         BaseButton::new(id)
-            .w_full()
-            .h(px(30.))
+            .h(px(28.))
             .px(SPACE_2)
             .flex()
             .items_center()
-            .gap(SPACE_2)
+            .gap(SPACE_1H)
             .rounded(radius_2())
-            .text_size(ui_text(13.))
+            .text_size(ui_text(TEXT_XS))
             .text_color(t.text_secondary)
             .hover(move |s| s.bg(hover).text_color(ink))
-            .child(ui::icon(icon, 14.).text_color(t.text_tertiary))
+            .child(ui::icon(icon, 13.).text_color(t.text_tertiary))
             .child(label)
     };
 
-    let secondary_block: Option<AnyElement> = match &state.subject {
-        SendSubject::Ask { .. } => None,
+    let secondary_actions: Vec<AnyElement> = match &state.subject {
+        SendSubject::Ask { .. } => Vec::new(),
         SendSubject::Artifact { page_id, title, .. } => {
             let (id, title) = (page_id.clone(), title.clone());
             let existing_url = bench.pages.share_of(page_id).map(|s| s.url.clone());
-            Some(
-                div()
-                    .w_full()
-                    .pt(SPACE_1H)
-                    .mt(SPACE_1)
-                    .border_t(theme::border())
-                    .border_color(t.border)
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        secondary_action(
-                            "send-tm-copy-art-link",
-                            Icon::Link,
-                            t!("Copy public link"),
-                        )
-                        .on_click(cx.listener(move |bench, _, _, cx| {
-                            bench.close_send_to_teammate(cx);
-                            if let Some(url) = &existing_url {
-                                cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
-                                bench.notify(toast::success(t!("Public link copied")), cx);
-                            } else {
-                                bench.open_page_share(&id, &title, cx);
-                            }
-                        })),
-                    )
+            vec![
+                secondary_action("send-tm-copy-art-link", Icon::Link, t!("Copy public link"))
+                    .on_click(cx.listener(move |bench, _, _, cx| {
+                        bench.close_send_to_teammate(cx);
+                        if let Some(url) = &existing_url {
+                            cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                            bench.notify(toast::success(t!("Public link copied")), cx);
+                        } else {
+                            bench.open_page_share(&id, &title, cx);
+                        }
+                    }))
                     .into_any_element(),
-            )
+            ]
         }
         SendSubject::Chat { agent_id, .. } => {
             let agent = agent_id.clone();
             let existing_url = bench.share_of(agent_id).map(|s| s.url.clone());
-            Some(
-                div()
-                    .w_full()
-                    .pt(SPACE_1H)
-                    .mt(SPACE_1)
-                    .border_t(theme::border())
-                    .border_color(t.border)
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        secondary_action(
-                            "send-tm-copy-chat-link",
-                            Icon::Link,
-                            t!("Copy read-only link"),
-                        )
-                        .on_click(cx.listener(
-                            move |bench, _, window, cx| {
-                                bench.close_send_to_teammate(cx);
-                                if let Some(url) = &existing_url {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
-                                    bench.notify(toast::success(t!("Read-only link copied")), cx);
-                                } else {
-                                    bench.open_share(&agent, window, cx);
-                                }
-                            },
-                        )),
-                    )
-                    .into_any_element(),
+            vec![secondary_action(
+                "send-tm-copy-chat-link",
+                Icon::Link,
+                t!("Copy read-only link"),
             )
+            .on_click(cx.listener(move |bench, _, window, cx| {
+                bench.close_send_to_teammate(cx);
+                if let Some(url) = &existing_url {
+                    cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                    bench.notify(toast::success(t!("Read-only link copied")), cx);
+                } else {
+                    bench.open_share(&agent, window, cx);
+                }
+            }))
+            .into_any_element()]
         }
         SendSubject::Screenshot { picture, name, .. } => {
             let (pic_copy, name_copy) = (picture.clone(), name.clone());
             let pic_save = picture.clone();
-            Some(
-                div()
-                    .w_full()
-                    .pt(SPACE_1H)
-                    .mt(SPACE_1)
-                    .border_t(theme::border())
-                    .border_color(t.border)
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        secondary_action("send-tm-copy-img", Icon::Copy, t!("Copy image"))
-                            .on_click(cx.listener(move |bench, _, window, cx| {
-                                bench.close_send_to_teammate(cx);
-                                bench.copy_picture_to_clipboard(
-                                    pic_copy.clone(),
-                                    name_copy.clone(),
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(
-                        secondary_action(
-                            "send-tm-save-img",
-                            Icon::Download,
-                            t!("Save to Downloads"),
-                        )
-                        .on_click(cx.listener(
-                            move |bench, _, window, cx| {
-                                bench.close_send_to_teammate(cx);
-                                bench.keep_picture(&pic_save, window, cx);
-                            },
-                        )),
-                    )
+            vec![
+                secondary_action("send-tm-copy-img", Icon::Copy, t!("Copy image"))
+                    .on_click(cx.listener(move |bench, _, window, cx| {
+                        bench.close_send_to_teammate(cx);
+                        bench.copy_picture_to_clipboard(
+                            pic_copy.clone(),
+                            name_copy.clone(),
+                            window,
+                            cx,
+                        );
+                    }))
                     .into_any_element(),
-            )
+                secondary_action("send-tm-save-img", Icon::Download, t!("Save to Downloads"))
+                    .on_click(cx.listener(move |bench, _, window, cx| {
+                        bench.close_send_to_teammate(cx);
+                        bench.keep_picture(&pic_save, window, cx);
+                    }))
+                    .into_any_element(),
+            ]
         }
     };
+    let foot = (!secondary_actions.is_empty()).then(|| {
+        div()
+            .px(SPACE_3)
+            .py(SPACE_2)
+            .border_t(theme::border())
+            .border_color(t.border)
+            .bg(t.surface_sunken)
+            .flex()
+            .items_center()
+            .gap(SPACE_1)
+            .children(secondary_actions)
+    });
 
     let card = div()
         .id("send-to-teammate-panel")
-        .w(px(320.))
-        .p(SPACE_3)
-        .rounded(radius_3())
+        .key_context(CONTEXT)
+        .w(px(480.))
+        .max_w(relative(0.92))
+        .overflow_hidden()
+        .rounded(radius_4())
         .bg(crate::see_through::overlay(t.surface_overlay, &t))
         .border(theme::border())
         .border_color(t.border_strong)
         .shadow(t.shadow_float())
         .flex()
         .flex_col()
-        .gap(SPACE_2)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_action(cx.listener(|bench, _: &list_picker::Next, _, cx| {
+            if let Some(state) = bench.overlays.sending_teammate.as_mut() {
+                state.step(1, cx);
+                cx.notify();
+            }
+        }))
+        .on_action(cx.listener(|bench, _: &list_picker::Previous, _, cx| {
+            if let Some(state) = bench.overlays.sending_teammate.as_mut() {
+                state.step(-1, cx);
+                cx.notify();
+            }
+        }))
+        .on_action(cx.listener(|bench, _: &list_picker::Choose, window, cx| {
+            bench.send_to_chosen(window, cx)
+        }))
+        .on_action(
+            cx.listener(|bench, _: &list_picker::Close, _, cx| bench.close_send_to_teammate(cx)),
+        )
         .on_key_down(cx.listener(|bench, event: &KeyDownEvent, _, cx| {
             if event.keystroke.key.as_str() == "escape" {
                 bench.close_send_to_teammate(cx);
                 cx.stop_propagation();
             }
         }))
-        .child(note_input)
-        .child(group_label)
-        .child(rows_body)
+        .child(head)
+        .child(picking)
+        .child(note_bar)
         .children(error_line)
-        .child(footer)
-        .children(secondary_block);
+        .child(sealed)
+        .children(foot);
 
     Some(
         div()
@@ -965,17 +1155,17 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
             .absolute()
             .inset_0()
             .bg(gpui_kit::Hsla {
-                a: 0.45,
+                a: 0.55,
                 ..t.surface_sunken
             })
             .flex()
-            .items_start()
-            .justify_center()
-            .pt(px(88.))
+            .flex_col()
+            .items_center()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|bench, _, _, cx| bench.close_send_to_teammate(cx)),
             )
+            .child(div().flex_none().h(relative(list_picker::BACKDROP_TOP)))
             .child(card)
             .into_any_element(),
     )

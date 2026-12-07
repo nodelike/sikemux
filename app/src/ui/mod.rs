@@ -258,6 +258,23 @@ pub fn still_mark(
 /// Someone's initials on a colour of their own, picked by `key` when there is one, else
 /// their name, as today's history and code host draw people without a picture.
 pub fn initials(name: &str, key: &str, size: f32, cx: &App) -> Div {
+    let hue = hue_of(if key.is_empty() { name } else { key });
+    initials_disc(name, size)
+        .rounded_full()
+        .bg(gpui_kit::hsla(hue, 0.62, 0.64, 1.))
+        .text_color(Tokens::get(cx).on_accent)
+}
+
+/// A person's initials on a quiet tint of their own hue, as [`org_mark`] draws an org's letter.
+pub fn quiet_initials(name: &str, key: &str, size: f32) -> Div {
+    let hue = hue_of(if key.is_empty() { name } else { key });
+    initials_disc(name, size)
+        .rounded_full()
+        .bg(gpui_kit::hsla(hue, 0.5, 0.5, 0.2))
+        .text_color(gpui_kit::hsla(hue, 0.6, 0.68, 1.))
+}
+
+fn initials_disc(name: &str, size: f32) -> Div {
     let parts: Vec<&str> = name.split_whitespace().collect();
     let initials: String = match parts.as_slice() {
         [] => "?".into(),
@@ -269,16 +286,12 @@ pub fn initials(name: &str, key: &str, size: f32, cx: &App) -> Div {
             .collect::<String>()
             .to_uppercase(),
     };
-    let hue = hue_of(if key.is_empty() { name } else { key });
     div()
         .size(px(size))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .rounded_full()
-        .bg(gpui_kit::hsla(hue, 0.62, 0.64, 1.))
-        .text_color(Tokens::get(cx).on_accent)
         .text_size(px(size * 0.47))
         .font_weight(FontWeight::SEMIBOLD)
         .child(initials)
