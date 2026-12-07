@@ -223,6 +223,13 @@ enum Job {
     Saved(PathBuf),
     /// A file changed in a watched checkout.
     Changed,
+    /// Flushes queued edits and settles shell-command changes attributable to `agent_id`.
+    Flush {
+        top: PathBuf,
+        agent_id: String,
+        paths: Vec<PathBuf>,
+        reply: mpsc::Sender<()>,
+    },
 }
 
 pub struct Edits {
@@ -300,6 +307,22 @@ impl Edits {
 
     fn wake(&self) {
         let _ = self.jobs.send(Job::Changed);
+    }
+
+    pub fn flush_for(&self, top: &Path, agent_id: &str, paths: Vec<PathBuf>) {
+        let (reply, done) = mpsc::channel();
+        if self
+            .jobs
+            .send(Job::Flush {
+                top: top.to_owned(),
+                agent_id: agent_id.to_owned(),
+                paths,
+                reply,
+            })
+            .is_ok()
+        {
+            let _ = done.recv_timeout(Duration::from_secs(5));
+        }
     }
 
     pub fn record(&self, chat: &Chat, tool_call_id: String, changes: Changes) {
@@ -518,6 +541,7 @@ impl Store {
             };
             let Some(core) = core.upgrade() else { return };
             let mut done = Vec::new();
+            let mut flushes = Vec::new();
             for job in first.into_iter().chain(queue.try_iter()) {
                 match job {
                     Job::Done(finished) => done.push(finished),
@@ -528,10 +552,20 @@ impl Store {
                     } => self.outside.working(&core, self, &agent_id, at, command),
                     Job::Saved(path) => self.outside.saved(&core, self, &path),
                     Job::Changed => {}
+                    Job::Flush {
+                        top,
+                        agent_id,
+                        paths,
+                        reply,
+                    } => flushes.push((top, agent_id, paths, reply)),
                 }
             }
             if !done.is_empty() {
                 self.finished(&core, done);
+            }
+            for (top, agent_id, paths, reply) in flushes {
+                self.outside.flush_for(&core, self, &top, &agent_id, &paths);
+                let _ = reply.send(());
             }
             due = self.outside.settle(&core, self);
         }

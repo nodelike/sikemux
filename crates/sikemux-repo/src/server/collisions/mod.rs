@@ -1331,6 +1331,35 @@ impl Collisions {
         place: &Path,
         written: Written,
     ) -> (BTreeSet<String>, BTreeSet<String>) {
+        let (shells, terminals) = self
+            .writers_with_named(core, listed, project, place, written)
+            .0;
+        (shells, terminals)
+    }
+
+    /// Whether `agent_id`'s shell command that could have written `place` at `written`
+    /// explicitly named `place`.
+    pub fn command_named(
+        &self,
+        core: &Core,
+        listed: &[super::listed::Listed],
+        project: &str,
+        agent_id: &str,
+        place: &Path,
+        written: Written,
+    ) -> bool {
+        let (_, naming) = self.writers_with_named(core, listed, project, place, written);
+        naming.contains(agent_id)
+    }
+
+    fn writers_with_named(
+        &self,
+        core: &Core,
+        listed: &[super::listed::Listed],
+        project: &str,
+        place: &Path,
+        written: Written,
+    ) -> ((BTreeSet<String>, BTreeSet<String>), BTreeSet<String>) {
         let exact = written.exact
             && !self
                 .commands(core, project, place, written.at, 0, 0)
@@ -1347,13 +1376,13 @@ impl Collisions {
             .map(|(agent, _)| agent.clone())
             .collect();
         if !naming.is_empty() {
-            return (naming, BTreeSet::new());
+            return ((naming.clone(), BTreeSet::new()), naming);
         }
         let terminals = terminals_at_work(core, listed, project, place);
         if running.is_empty() {
-            return (in_background(core, project, place), terminals);
+            return ((in_background(core, project, place), terminals), naming);
         }
-        (running.into_keys().collect(), terminals)
+        ((running.into_keys().collect(), terminals), naming)
     }
 
     pub fn editing(&self, path: &Path) -> bool {
@@ -1483,6 +1512,9 @@ fn command_text(update: &Value) -> Option<Arc<str>> {
             .join(" "),
         _ => return None,
     };
+    if text.is_empty() {
+        return None;
+    }
     let mut end = text.len().min(MAX_COMMAND_BYTES);
     while !text.is_char_boundary(end) {
         end -= 1;

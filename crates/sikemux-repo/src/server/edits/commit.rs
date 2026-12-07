@@ -3,6 +3,7 @@
 //! moves only if no one moved it meanwhile. The checkout's files stay as they
 //! are, and the shared index takes in only what was committed.
 
+use crate::server::chat_state::ChatParts;
 use crate::server::remote_state::RemoteParts;
 use crate::server::repo_state::RepoParts;
 use crate::server::workspace_state::WorkspaceParts;
@@ -18,7 +19,7 @@ use uuid::Uuid;
 use super::committer;
 use super::footer::{agent, attributed, known};
 use super::named;
-use super::owners::{git, run, traced, Diff, FileOwners, Hunk, Owners};
+use super::owners::{git, run, traced_for_commit, Diff, FileOwners, Hunk, Owners};
 use crate::cli::protocol::HarnessRequest;
 use crate::server::connection::blocking;
 use crate::server::repo_events::{commit_made, CommitMade};
@@ -729,7 +730,7 @@ pub fn commit(
     for _ in 0..ATTEMPTS {
         let branch = git(dir, &["symbolic-ref", "-q", "HEAD"])
             .map_or_else(|_| "HEAD".to_owned(), |branch| branch.trim().to_owned());
-        let (owners, diff) = traced(core, dir, false)?;
+        let (owners, diff) = traced_for_commit(core, dir, agent_id)?;
         let named = named
             .iter()
             .map(|path| in_checkout(&diff.top, dir, path))
@@ -737,11 +738,12 @@ pub fn commit(
         let underway = Underway::of(&diff.top)?;
         let merging = underway.paths(&diff)?;
         let mine = super::owners::standing_for(&owners, core, agent_id);
+        let sole_own = sole_in_own_checkout(core, agent_id, &diff.top);
         let Plan {
             mut changes,
             left,
             unchanged,
-        } = plan(&owners, &diff, mine, &named, &merging)?;
+        } = plan(&owners, &diff, mine, &named, &merging, sole_own)?;
         if changes.is_empty() && !unchanged.is_empty() {
             return Err(Refusal::NothingYours(format!(
                 "Nothing was committed: {} {} nothing uncommitted in {}. A file changed in another checkout goes by its absolute path.",
@@ -1005,6 +1007,38 @@ pub fn names(paths: &[String], file: &str) -> bool {
     })
 }
 
+/// Whether `top` is `agent_id`'s own isolated worktree with no other open agent working in it.
+fn sole_in_own_checkout(core: &Core, agent_id: &str, top: &Path) -> bool {
+    let Some(own) = super::land::own_checkout_of(core, agent_id, top) else {
+        return false;
+    };
+    let top = sikemux_process::files::real_path(top).unwrap_or_else(|_| top.to_owned());
+    let own_top = super::land::top(&own.path)
+        .ok()
+        .map(|path| sikemux_process::files::real_path(&path).unwrap_or(path))
+        .unwrap_or_else(|| top.clone());
+    let inside = |path: &Path| {
+        let real = sikemux_process::files::real_path(path).unwrap_or_else(|_| path.to_owned());
+        real.starts_with(&own_top) || real.starts_with(&top)
+    };
+    let another_in_workspace = core.workspaces().view().agents.iter().any(|other| {
+        other.id != agent_id
+            && (inside(&other.cwd)
+                || other
+                    .worktree
+                    .as_ref()
+                    .is_some_and(|tree| inside(&tree.path)))
+    });
+    if another_in_workspace {
+        return false;
+    }
+    !core
+        .chats()
+        .all()
+        .iter()
+        .any(|chat| chat.agent_id() != agent_id && inside(&chat.launch.cwd))
+}
+
 /// What the commit holds of each changed file, what it leaves out, and the
 /// `named` paths with nothing uncommitted, for the committing agent whose
 /// authors are `mine`: with `named` paths, only changes in them. A lockfile
@@ -1015,6 +1049,7 @@ fn plan(
     mine: HashSet<usize>,
     named: &[String],
     merging: &[String],
+    sole_own: bool,
 ) -> Result<Plan, String> {
     let whole: Vec<String> = named.iter().chain(merging).cloned().collect();
     let mut paths: BTreeSet<&str> = diff
@@ -1024,11 +1059,20 @@ fn plan(
         .map(String::as_str)
         .collect();
     let deleted = match &diff.base {
-        Some(base) if !named.is_empty() => {
+        Some(base) if !named.is_empty() || sole_own => {
             let specs: Vec<String> = named.iter().map(|path| literal(path)).collect();
-            let mut args = vec!["diff", "-z", "--name-only", "--no-renames"];
-            args.extend(["--diff-filter=D", base, "--"]);
-            args.extend(specs.iter().map(String::as_str));
+            let mut args = vec![
+                "diff",
+                "-z",
+                "--name-only",
+                "--no-renames",
+                "--diff-filter=D",
+                base,
+            ];
+            if !specs.is_empty() {
+                args.push("--");
+                args.extend(specs.iter().map(String::as_str));
+            }
             git(&diff.top, &args)?
         }
         _ => String::new(),
@@ -1061,14 +1105,19 @@ fn plan(
     let mut changes = Vec::new();
     let mut left = Vec::new();
     for path in rest {
-        planner.take(path, names(&whole, path), &mut changes, &mut left)?;
+        planner.take(
+            path,
+            sole_own || names(&whole, path),
+            &mut changes,
+            &mut left,
+        )?;
     }
     for lock in locks {
         let follows = changes.iter().any(|change| locks_for(lock, &change.path));
         if named.is_empty() || follows || names(&whole, lock) {
             planner.take(
                 lock,
-                follows || names(&whole, lock),
+                sole_own || follows || names(&whole, lock),
                 &mut changes,
                 &mut left,
             )?;
@@ -1771,7 +1820,7 @@ mod tests {
         };
         let diff = super::super::owners::read_diff(&top, false, false, None, false).unwrap();
         let mine = HashSet::from([0]);
-        let changes = plan(&owners, &diff, mine, &["Cargo.toml".to_owned()], &[])
+        let changes = plan(&owners, &diff, mine, &["Cargo.toml".to_owned()], &[], false)
             .unwrap()
             .changes;
         let taken: Vec<&str> = changes.iter().map(|change| change.path.as_str()).collect();
@@ -1808,7 +1857,7 @@ mod tests {
         let diff = super::super::owners::read_diff(&top, false, false, None, false).unwrap();
         let taken = |named: &[&str]| {
             let named: Vec<String> = named.iter().map(|path| (*path).to_owned()).collect();
-            let changes = plan(&owners, &diff, HashSet::from([0, 1]), &named, &[])
+            let changes = plan(&owners, &diff, HashSet::from([0, 1]), &named, &[], false)
                 .unwrap()
                 .changes;
             changes
@@ -1858,7 +1907,7 @@ mod tests {
             authors: Vec::new(),
             files: Vec::new(),
         };
-        let changes = plan(&nobody, &diff, HashSet::new(), &[], &merging)
+        let changes = plan(&nobody, &diff, HashSet::new(), &[], &merging, false)
             .unwrap()
             .changes;
         let message = underway.message.clone().unwrap();

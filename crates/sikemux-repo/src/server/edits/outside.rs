@@ -186,7 +186,8 @@ impl Outside {
                 .iter()
                 .find(|session| session.owner().agent_id.as_deref() == Some(agent_id))
                 .and_then(|session| session.owner().project.clone())
-                .map(PathBuf::from),
+                .map(PathBuf::from)
+                .or_else(|| core.workspaces().agent(agent_id).map(|agent| agent.cwd)),
         };
         let top = cwd
             .and_then(|cwd| super::git(&cwd, &["rev-parse", "--show-toplevel"]).ok())
@@ -333,6 +334,104 @@ impl Outside {
             }
         }
         next
+    }
+
+    pub fn flush_for(
+        &self,
+        core: &Core,
+        store: &Store,
+        top: &Path,
+        agent_id: &str,
+        paths: &[PathBuf],
+    ) {
+        let top = sikemux_process::files::real_path(top).unwrap_or_else(|_| top.to_owned());
+        let Some((project, seen)) = self
+            .checkouts
+            .locked()
+            .get(&top)
+            .map(|checkout| (checkout.project.clone(), checkout.seen.clone()))
+        else {
+            return;
+        };
+        let now = epoch_ms();
+        let listed = (core.repo_above().roster_listed)(core);
+        let other_working = listed.iter().any(|agent| {
+            agent.agent_id != agent_id
+                && matches!(agent.status, AgentStatus::Working)
+                && self
+                    .top_of(core, &agent.agent_id)
+                    .is_some_and(|at| at == top)
+        });
+        let mut candidates: Vec<(PathBuf, Written, bool)> = seen
+            .locked()
+            .changed
+            .iter()
+            .map(|(path, written)| (path.clone(), *written, true))
+            .collect();
+        let queued: HashSet<PathBuf> = candidates.iter().map(|(path, _, _)| path.clone()).collect();
+        if !paths.is_empty() {
+            store.priors(&top, |priors| {
+                for path in paths {
+                    let path =
+                        sikemux_process::files::real_path(path).unwrap_or_else(|_| path.clone());
+                    if queued.contains(&path) {
+                        continue;
+                    }
+                    let Ok(meta) = std::fs::metadata(&path) else {
+                        continue;
+                    };
+                    if !meta.is_file() || priors.fresh(&path.to_string_lossy(), &meta) {
+                        continue;
+                    }
+                    if let Some(written) = Written::exact(&meta, now) {
+                        candidates.push((path, written, false));
+                    }
+                }
+            });
+        }
+        let sole_writer = |path: &Path, written: Written| {
+            let (shells, terminals) = core
+                .collisions()
+                .writers(core, &listed, &project, path, written);
+            shells.len() == 1 && shells.contains(agent_id) && terminals.is_empty()
+        };
+        let mut due = Vec::new();
+        let mut settled = Vec::new();
+        for (path, written, was_seen) in candidates {
+            if core.collisions().editing(&path) || !sole_writer(&path, written) {
+                continue;
+            }
+            let last = std::fs::metadata(&path)
+                .ok()
+                .and_then(|meta| Written::exact(&meta, now))
+                .filter(|last| last.at >= written.at)
+                .unwrap_or(written);
+            if last.at != written.at && !sole_writer(&path, last) {
+                continue;
+            }
+            if other_working
+                && !core
+                    .collisions()
+                    .command_named(core, &listed, &project, agent_id, &path, last)
+            {
+                continue;
+            }
+            if was_seen {
+                settled.push(path.clone());
+            }
+            due.push((path, written));
+        }
+        if due.is_empty() {
+            return;
+        }
+        if !settled.is_empty() {
+            let mut seen = seen.locked();
+            for path in &settled {
+                seen.changed.remove(path);
+            }
+        }
+        let mut agents = Some(listed);
+        look(core, store, &top, &project, &seen, due, &mut agents);
     }
 
     /// The person saved `path` in Sikemux's editor: the change is theirs.

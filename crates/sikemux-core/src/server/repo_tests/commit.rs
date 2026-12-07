@@ -395,3 +395,244 @@ async fn a_push_asked_for_during_another_agents_sends_its_own_commits_after() {
         wait_for("the second agent's commit goes", Box::new(sent));
     });
 }
+
+/// @Akaza edited StoryDeckHero.kt with both Edit/Write and a Bash/python command in an isolated
+/// own worktree; git_commit left the Bash hunk behind as "no agent", forcing a second commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_isolated_own_worktree_commits_unattributed_bash_hunks_without_paths() {
+    let repos = TwoRepos::new().await;
+    let tree = repos.folder.join("web.worktrees/feat-web");
+    let hero = tree.join("StoryDeckHero.kt");
+    let base = "fun top() = 1\n\n\nfun bottom() = 2\n";
+    std::fs::write(&hero, base).unwrap();
+    std::fs::write(tree.join("old.txt"), "remove me\n").unwrap();
+    git_in(&tree, &["add", "StoryDeckHero.kt", "old.txt"]);
+    git_in(&tree, &["commit", "-qm", "seed hero"]);
+
+    let after_edit = "fun top() = 10\n\n\nfun bottom() = 2\n";
+    std::fs::write(&hero, after_edit).unwrap();
+    repos
+        .core
+        .edits()
+        .record_formatted(&repos.core, &tree, "agent", &hero, base, after_edit);
+
+    let after_bash = "fun top() = 10\n\n\nfun bottom() = 20\n";
+    std::fs::write(&hero, after_bash).unwrap();
+    std::fs::write(tree.join("Generated.kt"), "val generated = true\n").unwrap();
+    std::fs::remove_file(tree.join("old.txt")).unwrap();
+
+    let committed = repos
+        .git_commit(serde_json::json!({ "message": "fix story deck hero" }))
+        .await
+        .unwrap();
+    assert_eq!(committed["left"].as_array().unwrap().len(), 0);
+    assert_eq!(git_in(&tree, &["status", "--porcelain"]), "");
+    assert_eq!(
+        git_in(&tree, &["show", "HEAD:StoryDeckHero.kt"]),
+        after_bash.trim_end()
+    );
+    assert_eq!(
+        git_in(&tree, &["show", "HEAD:Generated.kt"]),
+        "val generated = true"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_checkout_still_leaves_unattributed_hunks_and_protects_other_agents() {
+    let repos = TwoRepos::new().await;
+    let web = repos.folder.join("web");
+    let hero = web.join("StoryDeckHero.kt");
+    let base = "fun a() = 1\n\n\nfun b() = 2\n\n\nfun c() = 3\n";
+    std::fs::write(&hero, base).unwrap();
+    git_in(&web, &["add", "StoryDeckHero.kt"]);
+    git_in(&web, &["commit", "-qm", "seed shared hero"]);
+
+    let project = repos.core.workspaces().view().projects[0].id.clone();
+    let lead_in_web = serde_json::json!({
+        "id": "lead-web", "title": "claude", "provider": "claude",
+        "project": project, "cwd": web, "permissionMode": "bypass",
+    });
+    repos
+        .core
+        .workspaces()
+        .put_agent_draft(serde_json::from_value(lead_in_web).unwrap())
+        .unwrap();
+    let open = HashSet::from(["lead-web".to_owned(), "stray".to_owned()]);
+    for id in ["lead-web", "stray"] {
+        repos.core.names().give(
+            Starting {
+                agent_id: id,
+                project: repos.folder.to_string_lossy().into_owned(),
+                provider: None,
+                resume_id: None,
+            },
+            open.clone(),
+        );
+    }
+
+    let step1 = "fun a() = 10\n\n\nfun b() = 2\n\n\nfun c() = 3\n";
+    std::fs::write(&hero, step1).unwrap();
+    repos
+        .core
+        .edits()
+        .record_formatted(&repos.core, &web, "lead-web", &hero, base, step1);
+
+    let step2 = "fun a() = 10\n\n\nfun b() = 2\n\n\nfun c() = 30\n";
+    std::fs::write(&hero, step2).unwrap();
+    repos
+        .core
+        .edits()
+        .record_formatted(&repos.core, &web, "stray", &hero, step1, step2);
+
+    let step3 = "fun a() = 10\n\n\nfun b() = 20\n\n\nfun c() = 30\n";
+    std::fs::write(&hero, step3).unwrap();
+
+    let committed = repos
+        .git_commit_by(
+            "lead-web",
+            serde_json::json!({ "message": "lead hunk only" }),
+        )
+        .await
+        .unwrap();
+    let head = git_in(&web, &["show", "HEAD:StoryDeckHero.kt"]);
+    assert!(head.contains("fun a() = 10"), "{head}");
+    assert!(head.contains("fun b() = 2\n"), "{head}");
+    assert!(head.contains("fun c() = 3"), "{head}");
+    assert!(!head.contains("fun b() = 20"), "{head}");
+    assert!(!head.contains("fun c() = 30"), "{head}");
+    let left = committed["left"].as_array().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0]["path"], "StoryDeckHero.kt");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_own_worktree_shared_with_a_helper_does_not_auto_take_unattributed_hunks() {
+    let repos = TwoRepos::new().await;
+    let tree = repos.folder.join("web.worktrees/feat-web");
+    let project = repos.core.workspaces().view().projects[0].id.clone();
+    let helper = serde_json::json!({
+        "id": "second", "title": "claude", "provider": "claude",
+        "project": project, "cwd": tree, "permissionMode": "bypass",
+    });
+    repos
+        .core
+        .workspaces()
+        .put_agent_draft(serde_json::from_value(helper).unwrap())
+        .unwrap();
+
+    let hero = tree.join("StoryDeckHero.kt");
+    let base = "fun top() = 1\n\n\nfun bottom() = 2\n";
+    std::fs::write(&hero, base).unwrap();
+    git_in(&tree, &["add", "StoryDeckHero.kt"]);
+    git_in(&tree, &["commit", "-qm", "seed hero"]);
+
+    let after_edit = "fun top() = 10\n\n\nfun bottom() = 2\n";
+    std::fs::write(&hero, after_edit).unwrap();
+    repos
+        .core
+        .edits()
+        .record_formatted(&repos.core, &tree, "agent", &hero, base, after_edit);
+
+    let after_unowned = "fun top() = 10\n\n\nfun bottom() = 20\n";
+    std::fs::write(&hero, after_unowned).unwrap();
+
+    let committed = repos
+        .git_commit(serde_json::json!({ "message": "agent hunk only" }))
+        .await
+        .unwrap();
+    let head = git_in(&tree, &["show", "HEAD:StoryDeckHero.kt"]);
+    assert!(head.contains("fun top() = 10"), "{head}");
+    assert!(head.contains("fun bottom() = 2"), "{head}");
+    assert!(!head.contains("fun bottom() = 20"), "{head}");
+    let left = committed["left"].as_array().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0]["by"], serde_json::json!(["no agent"]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watched_shared_checkout_flushes_the_callers_bash_edit_before_grace() {
+    let home = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let repo = sikemux_process::files::real_path(home.path()).unwrap();
+    git_in(&repo, &["init", "-q", "-b", "main"]);
+    git_in(&repo, &["config", "user.name", "t"]);
+    git_in(&repo, &["config", "user.email", "t@t"]);
+    let hero = repo.join("StoryDeckHero.kt");
+    let other = repo.join("UntouchedByBash.kt");
+    let base = "fun top() = 1\n\n\nfun bottom() = 2\n";
+    std::fs::write(&hero, base).unwrap();
+    std::fs::write(&other, "val x = 1\n").unwrap();
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-qm", "seed"]);
+
+    let core = Core::new(Default::default(), Some(data.path())).unwrap();
+    let project = crate::server::workspace::add_project(&core, AddProjectParams::at(repo.clone()))
+        .await
+        .unwrap();
+    let writer = serde_json::json!({
+        "id": "writer", "title": "claude", "provider": "claude",
+        "project": project.id, "cwd": repo, "permissionMode": "bypass",
+    });
+    core.workspaces()
+        .put_agent_draft(serde_json::from_value(writer).unwrap())
+        .unwrap();
+    core.names().give(
+        Starting {
+            agent_id: "writer",
+            project: repo.to_string_lossy().into_owned(),
+            provider: Some("claude"),
+            resume_id: None,
+        },
+        HashSet::from(["writer".to_owned()]),
+    );
+
+    std::fs::write(&other, "val x = 999\n").unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    core.edits().working("writer");
+    core.edits().flush_for(&repo, "writer", Vec::new());
+
+    let after_edit = "fun top() = 10\n\n\nfun bottom() = 2\n";
+    std::fs::write(&hero, after_edit).unwrap();
+    core.edits()
+        .record_formatted(&core, &repo, "writer", &hero, base, after_edit);
+
+    let start = serde_json::json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "bash-1",
+        "kind": "execute",
+        "status": "in_progress",
+        "rawInput": { "command": "python3 -c 'edit StoryDeckHero.kt'" }
+    });
+    core.collisions().saw("writer", &repo, &start);
+    core.edits().command_began("writer");
+    let after_bash = "fun top() = 10\n\n\nfun bottom() = 20\n";
+    std::fs::write(&hero, after_bash).unwrap();
+    let end = serde_json::json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "bash-1",
+        "kind": "execute",
+        "status": "completed",
+        "rawInput": { "command": "python3 -c 'edit StoryDeckHero.kt'" }
+    });
+    core.collisions().saw("writer", &repo, &end);
+
+    let request = HarnessRequest {
+        id: "1".into(),
+        project: repo.to_string_lossy().into_owned(),
+        agent_id: Some("writer".into()),
+        method: "git.commit".into(),
+        params: serde_json::json!({ "message": "commit edit and bash hunk together" }),
+    };
+    let committed = call(&core, &request).await.unwrap();
+    assert_eq!(
+        git_in(&repo, &["show", "HEAD:StoryDeckHero.kt"]),
+        after_bash.trim_end()
+    );
+    assert_eq!(
+        git_in(&repo, &["show", "HEAD:UntouchedByBash.kt"]),
+        "val x = 1"
+    );
+    let left = committed["left"].as_array().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0]["path"], "UntouchedByBash.kt");
+}

@@ -150,6 +150,24 @@ pub fn traced(core: &Core, dir: &Path, staged: bool) -> Result<(Owners, Diff), S
     Ok((owners, diff))
 }
 
+pub fn traced_for_commit(
+    core: &Core,
+    dir: &Path,
+    agent_id: &str,
+) -> Result<(Owners, Diff), String> {
+    let mut diff = read_diff(dir, false, false, None, false)?;
+    let changed: Vec<PathBuf> = diff
+        .changed
+        .keys()
+        .chain(&diff.untracked)
+        .map(|path| diff.top.join(path))
+        .collect();
+    core.edits().flush_for(&diff.top, agent_id, changed);
+    let (owners, uncertain) = record_over_traced(core, dir, false, &diff);
+    diff.uncertain = uncertain;
+    Ok((owners, diff))
+}
+
 /// Who wrote each line staged in `index`, or in the checkout's own index, and
 /// what git said changed: since `HEAD`, or since its first parent when the
 /// commit made of it will `amend` `HEAD`.
