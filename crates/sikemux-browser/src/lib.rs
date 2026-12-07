@@ -172,6 +172,18 @@ pub struct BrowserTab {
     pub person_locked: bool,
 }
 
+impl BrowserTab {
+    pub fn is_artifact(&self) -> bool {
+        self.preview
+            || self.artifact_group.is_some()
+            || self
+                .local_file
+                .as_deref()
+                .and_then(sikemux_base::pages::page_id_of)
+                .is_some()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserSnapshot {

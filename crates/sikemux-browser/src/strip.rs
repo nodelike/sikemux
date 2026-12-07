@@ -168,12 +168,6 @@ impl TabStrip {
             .is_some_and(|page| page.preview && !page.pinned)
     }
 
-    pub fn is_artifact(&self, id: &str) -> bool {
-        self.pages
-            .get(id)
-            .is_some_and(|page| page.preview || page.artifact_group.is_some())
-    }
-
     pub fn preview_tab(&self) -> Option<String> {
         self.order.iter().find(|id| self.is_preview(id)).cloned()
     }

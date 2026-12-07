@@ -91,10 +91,7 @@ impl BrowserManager {
                     .iter()
                     .filter_map(|id| {
                         let page = agent.strip.pages.get(id)?;
-                        let is_artifact = page.preview
-                            || page.artifact_group.is_some()
-                            || self.shows_page(&page.url);
-                        if is_artifact && !page.pinned {
+                        if self.is_artifact_page(page) && !page.pinned {
                             return None;
                         }
                         Some(SavedTab {

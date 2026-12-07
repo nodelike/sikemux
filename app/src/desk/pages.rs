@@ -644,12 +644,10 @@ impl Workbench {
         let Some(strip) = desks.strips.get(agent) else {
             return (false, 0);
         };
-        let has_unpinned = strip.tabs.iter().any(|tab| {
-            !tab.pinned
-                && (tab.preview
-                    || tab.artifact_group.is_some()
-                    || tab.local_file.as_deref().and_then(page_id_of).is_some())
-        });
+        let has_unpinned = strip
+            .tabs
+            .iter()
+            .any(|tab| !tab.pinned && tab.is_artifact());
         let others = match keep_tab {
             Some(keep) => strip.tabs.iter().filter(|tab| tab.id != keep).count(),
             None => strip.tabs.len().saturating_sub(1),

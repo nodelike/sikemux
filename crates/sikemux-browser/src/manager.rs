@@ -398,6 +398,15 @@ impl BrowserManager {
             .is_some_and(|path| sikemux_base::pages::page_id_of(&path).is_some())
     }
 
+    pub fn is_artifact_page(&self, page: &crate::TabPage) -> bool {
+        page.preview || page.artifact_group.is_some() || self.shows_page(&page.url)
+    }
+
+    pub fn is_artifact_tab(&self, agent_id: &str, tab_id: &str) -> bool {
+        self.page(agent_id, tab_id)
+            .is_some_and(|page| self.is_artifact_page(&page))
+    }
+
     fn release_unused_files(&self) {
         let urls: Vec<String> = self
             .agents
@@ -2133,12 +2142,11 @@ impl BrowserManager {
                     .order
                     .iter()
                     .filter(|id| {
-                        agent.strip.pages.get(*id).is_some_and(|page| {
-                            !page.pinned
-                                && (page.preview
-                                    || page.artifact_group.is_some()
-                                    || self.shows_page(&page.url))
-                        })
+                        agent
+                            .strip
+                            .pages
+                            .get(*id)
+                            .is_some_and(|page| !page.pinned && self.is_artifact_page(page))
                     })
                     .cloned()
                     .collect()
