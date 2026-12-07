@@ -329,6 +329,15 @@ async fn within<T>(
     .await
 }
 
+async fn within_timeout<T>(
+    future: impl Future<Output = Result<T, String>>,
+    executor: &gpui_kit::BackgroundExecutor,
+    timeout: Duration,
+    timed_out: &'static str,
+) -> Result<T, String> {
+    within(future, executor.timer(timeout), timed_out).await
+}
+
 /// Draws the agents and the sheet again, on Settings or the welcome over the stage, and lets
 /// the messages that waited for an install go once it ended.
 fn redraw(bench: &mut Workbench, cx: &mut Context<Workbench>) {
@@ -400,9 +409,10 @@ pub fn read(bench: &mut Workbench, cx: &mut Context<Workbench>) {
     let here_asks = asks.clone();
     cx.spawn(async move |bench, cx| {
         let asked = Target::here(&here_asks).request_typed::<call::AgentSetup>(NoParams {});
-        let result = within(
+        let result = within_timeout(
             asked,
-            cx.background_executor().timer(LOCAL_READ_TIMEOUT),
+            cx.background_executor(),
+            LOCAL_READ_TIMEOUT,
             "Timed out looking for agents on this host.",
         )
         .await;
@@ -439,9 +449,10 @@ fn read_host_for(
     cx.spawn(async move |bench, cx| {
         let asked = Target::new(&asks, Place::Account(host.clone()))
             .request_typed::<call::AgentSetup>(NoParams {});
-        let result = within(
+        let result = within_timeout(
             asked,
-            cx.background_executor().timer(REMOTE_READ_TIMEOUT),
+            cx.background_executor(),
+            REMOTE_READ_TIMEOUT,
             "Timed out looking for agents on remote host.",
         )
         .await;
@@ -808,9 +819,10 @@ pub fn sign_in(
     let asked = Target::here(&bench.asks).request_typed::<call::AgentSetup>(NoParams {});
     let provider = provider.to_owned();
     cx.spawn(async move |bench, cx| {
-        let listed = within(
+        let listed = within_timeout(
             asked,
-            cx.background_executor().timer(LOCAL_READ_TIMEOUT),
+            cx.background_executor(),
+            LOCAL_READ_TIMEOUT,
             "Timed out looking for agents on this host.",
         )
         .await;
@@ -1076,9 +1088,10 @@ pub fn recheck(bench: &mut Workbench, cx: &mut Context<Workbench>) {
     let forgot =
         Target::here(&bench.asks).request_typed::<call::ForgetAgentStatus>(Forget::default());
     cx.spawn(async move |bench, cx| {
-        let _ = within(
+        let _ = within_timeout(
             forgot,
-            cx.background_executor().timer(FORGET_TIMEOUT),
+            cx.background_executor(),
+            FORGET_TIMEOUT,
             "Timed out clearing cached agent status.",
         )
         .await;

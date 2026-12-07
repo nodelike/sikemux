@@ -2,7 +2,7 @@
   "app/src/add_provider.rs": 1,
   "app/src/agents/card.rs": 2,
   "app/src/agents/limits.rs": 3,
-  "app/src/agents/setup.rs": 1,
+  "app/src/agents/setup.rs": 2,
   "app/src/battery.rs": 1,
   "app/src/boot.rs": 2,
   "app/src/calls.rs": 1,
