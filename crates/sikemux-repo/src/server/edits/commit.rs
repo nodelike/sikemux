@@ -700,6 +700,20 @@ pub fn repo_below(folder: &Path, path: &Path) -> Result<Option<PathBuf>, String>
         })
         .collect();
     holding.sort();
+    if holding.len() > 1 {
+        let changed: Vec<PathBuf> = holding
+            .iter()
+            .filter(|repo| {
+                let literal = format!(":(literal){}", inside.display());
+                git(repo, &["status", "--porcelain", "--", &literal])
+                    .is_ok_and(|status| !status.trim().is_empty())
+            })
+            .cloned()
+            .collect();
+        if changed.len() == 1 {
+            return Ok(changed.into_iter().next());
+        }
+    }
     match holding.len() {
         0 | 1 => Ok(holding.pop()),
         _ => Err(format!(
@@ -1930,5 +1944,34 @@ mod tests {
             git_in(&top, &["diff", "--name-only", "main", "HEAD"]),
             "a.txt"
         );
+    }
+
+    #[test]
+    fn a_path_in_two_repositories_goes_to_the_one_where_it_changed() {
+        let root = tempfile::tempdir().unwrap();
+        let root = sikemux_process::files::real_path(root.path()).unwrap();
+        for repo in ["web", "web-build"] {
+            let repo = root.join(repo);
+            std::fs::create_dir_all(repo.join("src/[id]")).unwrap();
+            std::fs::write(repo.join("src/[id]/api.ts"), "a\n").unwrap();
+            std::fs::create_dir_all(repo.join("src/i")).unwrap();
+            std::fs::write(repo.join("src/i/api.ts"), "a\n").unwrap();
+            let git = |args: &[&str]| run(&repo, args, None, None).unwrap();
+            git(&["init", "-q"]);
+            git(&["add", "."]);
+            git(&[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qm",
+                "base",
+            ]);
+        }
+        std::fs::write(root.join("web/src/[id]/api.ts"), "b\n").unwrap();
+        std::fs::write(root.join("web-build/src/i/api.ts"), "b\n").unwrap();
+        let place = root.join("src/[id]/api.ts");
+        assert_eq!(repo_below(&root, &place).unwrap(), Some(root.join("web")));
     }
 }
