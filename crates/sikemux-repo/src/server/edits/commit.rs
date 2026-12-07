@@ -193,7 +193,10 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
         }
         let (dir, named) = match checkout_for(&core, &agent_id, &project, &named) {
             Ok(found) => found,
-            Err(_) if !crate::server::worktree::snapshot::in_git(&agent_dir) => {
+            Err(_)
+                if !crate::server::worktree::snapshot::in_git(&agent_dir)
+                    && !crate::server::worktree::snapshot::holds_checkouts(&agent_dir) =>
+            {
                 let snap = crate::server::worktree::snapshot::commit_workspace(
                     &agent_dir,
                     &agent_id,
