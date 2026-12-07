@@ -227,7 +227,7 @@ impl Page {
                     let id = open.id.clone();
                     let _ = self.bench.update(cx, |bench, cx| {
                         if open.page.is_some() {
-                            bench.open_look(&id, cx);
+                            bench.open_look(&id, window, cx);
                         } else {
                             bench.seen_look(&id, cx);
                         }
@@ -1563,7 +1563,7 @@ fn story_card(
             cards.effective_pick(call).cloned(),
         )
     };
-    let open_chat = {
+    let open_chat = (!call.asker.agent_id.is_empty()).then(|| {
         let (bench, agent) = (through.bench.clone(), call.desk().to_owned());
         Button::new(
             SharedString::from(format!("call-page-chat-{}", call.id)),
@@ -1577,14 +1577,17 @@ fn story_card(
                 .update(cx, |bench, cx| bench.open_agent(&agent, cx))
                 .ok();
         })
-    };
-    let tail = div()
-        .flex_1()
-        .flex()
-        .items_center()
-        .gap(SPACE_1H)
-        .child(div().ml_auto().child(open_chat));
-    let who = who(call, through, Some(tail.into_any_element()), cx);
+    });
+    let tail = open_chat.map(|btn| {
+        div()
+            .flex_1()
+            .flex()
+            .items_center()
+            .gap(SPACE_1H)
+            .child(div().ml_auto().child(btn))
+            .into_any_element()
+    });
+    let who = who(call, through, tail, cx);
     let has_tiles = !call.options.is_empty() && call.kind != CallKind::Look;
     let question = match has_tiles {
         true => prose.selectable(prose.headline_only("call-page", &call.id, window, cx)),
@@ -1645,7 +1648,30 @@ fn forwarded_ask_banner(
             .map(|n| n.to_string_lossy().into_owned())
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| call.project.clone());
-        let heading = if project_name.is_empty() {
+        let is_share = call.kind == CallKind::Look;
+        let heading = if is_share {
+            let what = call
+                .page
+                .as_ref()
+                .and_then(|page| read.as_ref()?.read(cx).pages.page(&page.id))
+                .and_then(|listed| listed.from_teammate.as_ref())
+                .map(|received| match received.kind {
+                    sikemux_calls::harness::ReceivedKind::Artifact => t!("an artifact"),
+                    sikemux_calls::harness::ReceivedKind::Chat => t!("a chat"),
+                    sikemux_calls::harness::ReceivedKind::Screenshot => t!("a screenshot"),
+                })
+                .unwrap_or_else(|| t!("an artifact"));
+            if project_name.is_empty() {
+                t!("{who} shared {what}", who = sender.name, what = what)
+            } else {
+                t!(
+                    "{who} shared {what} · {project}",
+                    who = sender.name,
+                    what = what,
+                    project = project_name
+                )
+            }
+        } else if project_name.is_empty() {
             t!(
                 "{who} sent you an ask · @{agent}",
                 who = sender.name,
@@ -1659,29 +1685,31 @@ fn forwarded_ask_banner(
                 agent = call.asker.name
             )
         };
-        let (bench_back, call_id, sender_name) =
-            (through.bench.clone(), call.id.clone(), sender.name.clone());
-        let send_back = BaseButton::new(SharedString::from(format!("call-send-back-{}", call.id)))
-            .h(px(24.))
-            .px(px(8.))
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(5.))
-            .rounded(radius_2())
-            .border(theme::border())
-            .border_color(t.border_strong)
-            .text_size(theme::ui_text(11.5))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(t.text_primary)
-            .hover(move |s| s.bg(hover).text_color(ink))
-            .on_click(move |_, _, cx| {
-                let _ = bench_back.update(cx, |bench, cx| {
-                    bench.send_back_forwarded_ask(&call_id, &sender_name, cx);
-                });
-            })
-            .child(ui::icon(Icon::Reply, 12.).text_color(t.text_secondary))
-            .child(t!("Send back"));
+        let send_back = (!is_share).then(|| {
+            let (bench_back, call_id, sender_name) =
+                (through.bench.clone(), call.id.clone(), sender.name.clone());
+            BaseButton::new(SharedString::from(format!("call-send-back-{}", call.id)))
+                .h(px(24.))
+                .px(px(8.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(5.))
+                .rounded(radius_2())
+                .border(theme::border())
+                .border_color(t.border_strong)
+                .text_size(theme::ui_text(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text_primary)
+                .hover(move |s| s.bg(hover).text_color(ink))
+                .on_click(move |_, _, cx| {
+                    let _ = bench_back.update(cx, |bench, cx| {
+                        bench.send_back_forwarded_ask(&call_id, &sender_name, cx);
+                    });
+                })
+                .child(ui::icon(Icon::Reply, 12.).text_color(t.text_secondary))
+                .child(t!("Send back"))
+        });
 
         return Some(
             div()
@@ -1719,7 +1747,7 @@ fn forwarded_ask_banner(
                                 .text_color(t.text_primary)
                                 .child(heading),
                         )
-                        .child(send_back),
+                        .children(send_back),
                 )
                 .children(call.from_note.as_deref().map(|note| {
                     div()
@@ -1841,9 +1869,11 @@ fn hero_preview(
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.text_primary)
                 .hover(move |s| s.bg(hover))
-                .on_click(move |_, _, cx| {
+                .on_click(move |_, window, cx| {
                     cx.stop_propagation();
-                    let _ = bench.update(cx, |bench, cx| bench.open_call_page(&id, &page_id, cx));
+                    let _ = bench.update(cx, |bench, cx| {
+                        bench.open_call_page_with_window(&id, &page_id, window, cx)
+                    });
                 })
                 .child(ui::icon(Icon::Maximize, 11.5).text_color(t.text_secondary))
                 .child(t!("Open"))
@@ -2468,10 +2498,10 @@ fn deck_actions(
                 sending,
                 t,
             )
-            .on_click(move |_, _, cx| {
+            .on_click(move |_, window, cx| {
                 let _ = bench_look.update(cx, |bench, cx| {
                     if has_page {
-                        bench.open_look(&id_look, cx);
+                        bench.open_look(&id_look, window, cx);
                     } else {
                         bench.seen_look(&id_look, cx);
                     }

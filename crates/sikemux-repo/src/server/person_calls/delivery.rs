@@ -276,6 +276,9 @@ fn call_any(core: &Core, id: &str) -> Option<PersonCall> {
 /// Tells every agent waiting on the call, waiting for any that has stopped.
 async fn tell(core: &Arc<Core>, call: &PersonCall, text: &str) {
     for asker in std::iter::once(&call.asker).chain(&call.joined) {
+        if asker.agent_id.is_empty() {
+            continue;
+        }
         let to = asker.agent_id.clone();
         let _ = (core.repo_above().messages_for_person_waiting)(core, to, text.to_owned()).await;
     }

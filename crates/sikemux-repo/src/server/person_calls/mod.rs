@@ -266,6 +266,8 @@ pub const ACCOUNT_REFUSED: &str = "account-refused:";
 pub const ORG_WAITING: &str = "org-waiting:";
 /// The start of the key of a call Sikemux raises for a teammate's first ask request.
 pub const TEAMMATE_TRUST: &str = "teammate-trust:";
+/// The start of the key of a call Sikemux raises for an artifact, chat, or screenshot shared by a teammate.
+pub const TEAMMATE_SHARE: &str = "teammate-share:";
 
 /// The open calls of `project` raised with a key starting `prefix`, by id, with their keys.
 pub fn open_keyed(core: &Core, project: &str, prefix: &str) -> Vec<(String, String)> {
@@ -1702,6 +1704,7 @@ pub fn check_forwardable(core: &Core, peer: &Peer, id: &str) -> CoreResult<Perso
         if key.starts_with(ACCOUNT_REFUSED)
             || key.starts_with(ORG_WAITING)
             || key.starts_with(TEAMMATE_TRUST)
+            || key.starts_with(TEAMMATE_SHARE)
             || super::desktop_holds::DesktopHolds::is_key(key)
         {
             return Err("System asks stay local".into());
@@ -1800,6 +1803,133 @@ pub fn mark_returned(core: &Core, id: &str, org: &str, by: Teammate) -> CoreResu
     }
     calls.changed(core);
     Ok(true)
+}
+
+/// An artifact, chat snapshot, or screenshot shared by a teammate, surfaced as a Look ask.
+pub struct TeammateShare {
+    pub project: String,
+    pub item_id: String,
+    pub title: String,
+    pub question: String,
+    pub from_person: Teammate,
+    pub from_note: Option<String>,
+}
+
+/// Raises a `CallKind::Look` ask for an incoming teammate share, deduplicated by `item_id`.
+pub fn raise_teammate_share(core: &Core, share: TeammateShare) -> String {
+    let calls = core.person_calls();
+    let key = format!("{TEAMMATE_SHARE}{}", share.item_id);
+    let (id, newly_raised) = {
+        let mut book = calls.book.locked();
+        if let Some(existing) = book.iter().find(|kept| {
+            kept.call.state == CallState::Open && kept.key.as_deref() == Some(key.as_str())
+        }) {
+            return existing.call.id.clone();
+        }
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let call = PersonCall {
+            id: id.clone(),
+            project: share.project,
+            can_hand_back: false,
+            kind: CallKind::Look,
+            title: Some(share.title.clone()),
+            asker: CallAsker {
+                agent_id: String::new(),
+                name: share.from_person.name.clone(),
+                cli: String::new(),
+                chief: false,
+            },
+            joined: Vec::new(),
+            about: None,
+            from_person: Some(share.from_person),
+            from_note: share.from_note.clone(),
+            forwarded: None,
+            returned_by: None,
+            page: Some(CallPage {
+                id: share.item_id,
+                title: share.title,
+            }),
+            more_pages: Vec::new(),
+            shown_in: Vec::new(),
+            link: None,
+            tab: None,
+            question: share.question,
+            headline: String::new(),
+            context: share.from_note,
+            assumption: None,
+            options: vec![CallOption {
+                id: sikemux_view::calls::LOOK_SEEN.to_owned(),
+                label: "Seen".to_owned(),
+                detail: None,
+                picture: None,
+            }],
+            pick: Some(sikemux_view::calls::LOOK_SEEN.to_owned()),
+            against: None,
+            evidence: Vec::new(),
+            opened: Vec::new(),
+            action: None,
+            brief: None,
+            place: None,
+            multi: false,
+            secret: false,
+            raised_at: epoch_ms(),
+            state: CallState::Open,
+            snoozed_until: None,
+            answer: None,
+            outcome: None,
+            proof: None,
+            lane: AttentionLane::Immediate,
+            deck_release_at: None,
+            outbound_hold: false,
+        };
+        let raised = Entry::Raised {
+            call: Box::new(call.clone()),
+            source: Source::Raised,
+            also: Vec::new(),
+            key: Some(key),
+            yes: None,
+        };
+        calls.write(&mut book, raised);
+        (id, call)
+    };
+    let now = epoch_ms();
+    let taste_today = taste_answered_today(core, now);
+    core.attention()
+        .note_if_batched(&newly_raised, taste_today, now);
+    calls.changed(core);
+    id
+}
+
+/// Settles any open teammate-share ask for `item_id` with `result`.
+pub fn settle_teammate_share(core: &Core, item_id: &str, result: CallResult) -> bool {
+    let key = format!("{TEAMMATE_SHARE}{item_id}");
+    let calls = core.person_calls();
+    let targets: Vec<String> = {
+        let book = calls.book.locked();
+        book.iter()
+            .filter(|kept| {
+                kept.call.state == CallState::Open && kept.key.as_deref() == Some(key.as_str())
+            })
+            .map(|kept| kept.call.id.clone())
+            .collect()
+    };
+    if targets.is_empty() {
+        return false;
+    }
+    {
+        let mut book = calls.book.locked();
+        for id in targets {
+            calls.write(
+                &mut book,
+                Entry::Came {
+                    id,
+                    outcome: outcome(result),
+                },
+            );
+        }
+    }
+    calls.changed(core);
+    true
 }
 
 /// Raises a call received from a teammate on the receiver's Story Deck.

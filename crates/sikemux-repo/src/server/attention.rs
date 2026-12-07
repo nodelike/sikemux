@@ -536,7 +536,8 @@ impl AttentionKernel {
             return true;
         }
         let stored = self.state.locked();
-        if call.kind == CallKind::Look && stored.policy.auto_fold_look {
+        if call.kind == CallKind::Look && call.from_person.is_none() && stored.policy.auto_fold_look
+        {
             return false;
         }
         if is_quiet(&stored.policy, now_ms) {
@@ -665,7 +666,7 @@ fn classify_with(
     if is_urgent_breakthrough(call) {
         return (AttentionLane::Immediate, None);
     }
-    if call.kind == CallKind::Look && policy.auto_fold_look {
+    if call.kind == CallKind::Look && call.from_person.is_none() && policy.auto_fold_look {
         return (AttentionLane::FoldedDigest, None);
     }
     if call.kind == CallKind::Taste {
@@ -1198,5 +1199,50 @@ mod tests {
             reloaded.check_outbound(&cand, now + 10_000),
             OutboundDecision::Allow
         ));
+    }
+
+    #[test]
+    fn teammate_share_look_bypasses_auto_fold_and_allows_push() {
+        let attention = kernel();
+        let mut policy = attention.policy();
+        policy.quiet_hours_enabled = false;
+        policy.auto_fold_look = true;
+        attention.set_policy(policy);
+
+        let now = 1_700_000_000_000u64;
+        let agent_look: PersonCall = serde_json::from_value(serde_json::json!({
+            "id": "look-agent",
+            "project": "/repo",
+            "kind": "look",
+            "asker": { "agentId": "a1", "name": "Agent", "cli": "claude" },
+            "question": "Check the artifact",
+            "options": [{ "id": "seen", "label": "Seen" }],
+            "canHandBack": false,
+            "raisedAt": now,
+            "state": "open"
+        }))
+        .unwrap();
+        let (lane, _) = attention.classify_call(&agent_look, 0, now);
+        assert_eq!(lane, AttentionLane::FoldedDigest);
+        assert!(!attention.allows_push(&agent_look, 0, now));
+
+        let teammate_look: PersonCall = serde_json::from_value(serde_json::json!({
+            "id": "look-share",
+            "project": "/repo",
+            "kind": "look",
+            "asker": { "agentId": "", "name": "Alice", "cli": "" },
+            "fromPerson": { "member": "mem-1", "name": "Alice" },
+            "question": "Alice shared an artifact",
+            "options": [{ "id": "seen", "label": "Seen" }],
+            "pick": "seen",
+            "canHandBack": false,
+            "raisedAt": now,
+            "state": "open"
+        }))
+        .unwrap();
+        let (lane, release) = attention.classify_call(&teammate_look, 0, now);
+        assert_eq!(lane, AttentionLane::Immediate);
+        assert_eq!(release, None);
+        assert!(attention.allows_push(&teammate_look, 0, now));
     }
 }

@@ -321,7 +321,15 @@ pub(super) fn linked_page(
                     cards.update(cx, |cards, cx| cards.load_page_picture(&id, &target, cx));
                 });
             }
-            let place = t!("@{name}'s artifact", name = owner.name).into();
+            let place = if owner.agent_id.is_empty() {
+                if let Some(person) = &call.from_person {
+                    t!("Shared by {who}", who = person.name).into()
+                } else {
+                    owner.name.clone().into()
+                }
+            } else {
+                t!("@{name}'s artifact", name = owner.name).into()
+            };
             let open: crate::chat::page::Opens = {
                 let (bench, call, page) = (bench.clone(), call.id.clone(), page.id.clone());
                 let dismiss = dismiss.cloned();
@@ -329,7 +337,9 @@ pub(super) fn linked_page(
                     if let Some(dismiss) = &dismiss {
                         dismiss(window, cx);
                     }
-                    let _ = bench.update(cx, |bench, cx| bench.open_call_page(&call, &page, cx));
+                    let _ = bench.update(cx, |bench, cx| {
+                        bench.open_call_page_with_window(&call, &page, window, cx)
+                    });
                 })
             };
             let page = sikemux_view::chat::PageRef {
@@ -528,8 +538,8 @@ pub(super) fn card(
         bench,
         Workbench::go_with,
     );
-    let (owner, bench_chat, agent) = (target.clone(), bench.clone(), call.desk().to_owned());
-    let open_chat = {
+    let open_chat = (!call.asker.agent_id.is_empty()).then(|| {
+        let (owner, bench_chat, agent) = (target.clone(), bench.clone(), call.desk().to_owned());
         let dismiss = dismiss.clone();
         Button::new(
             SharedString::from(format!("call-chat-{}", call.id)),
@@ -547,7 +557,7 @@ pub(super) fn card(
                 })
                 .ok();
         })
-    };
+    });
     let buttons = match (call.kind, call.tab.as_ref(), takeover_state) {
         (CallKind::Do, Some(_), Some(TabTakeoverState::Waiting)) if !not_doing_picked => {
             let (bench_take, id_take, dismiss_take) =
@@ -571,7 +581,7 @@ pub(super) fn card(
                 .flex()
                 .items_center()
                 .gap(SPACE_1)
-                .child(open_chat)
+                .children(open_chat)
                 .child(take_over)
         }
         (CallKind::Do, Some(tab), Some(TabTakeoverState::Projected)) if !not_doing_picked => {
@@ -620,7 +630,7 @@ pub(super) fn card(
                 .flex()
                 .items_center()
                 .gap(SPACE_1)
-                .child(open_chat)
+                .children(open_chat)
                 .child(return_btn)
                 .child(done_btn)
         }
@@ -628,7 +638,7 @@ pub(super) fn card(
             .flex()
             .items_center()
             .gap(SPACE_1)
-            .child(open_chat)
+            .children(open_chat)
             .child(go),
     };
     let snooze = snooze_control(call, bench, "call-card", 26., cx);
@@ -675,17 +685,12 @@ pub(super) fn who(
 ) -> gpui_kit::Div {
     let Through { target, bench, .. } = through;
     let t = Tokens::get(cx).clone();
-    let asker = (bench.upgrade())
-        .map(|strong| asker_mark(strong.read(cx), call, 13., cx))
-        .unwrap_or_else(|| ui::mark(&call.asker.cli, 13., cx));
-    div()
-        .h(px(FACE))
-        .flex()
-        .items_center()
-        .gap(px(7.))
-        .text_size(theme::ui_text(12.))
-        .text_color(t.text_tertiary)
-        .child(crate::chat::agent_pill_of(
+    let has_agent = !call.asker.agent_id.is_empty();
+    let asker_pill = has_agent.then(|| {
+        let asker = (bench.upgrade())
+            .map(|strong| asker_mark(strong.read(cx), call, 13., cx))
+            .unwrap_or_else(|| ui::mark(&call.asker.cli, 13., cx));
+        crate::chat::agent_pill_of(
             &call.asker.agent_id,
             &call.asker.name,
             asker,
@@ -693,15 +698,34 @@ pub(super) fn who(
             target.clone(),
             bench,
             cx,
-        ))
+        )
+    });
+    let fallback_name = (!has_agent && call.from_person.is_none() && !call.asker.name.is_empty())
+        .then(|| {
+            div()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text_secondary)
+                .child(call.asker.name.clone())
+        });
+    div()
+        .h(px(FACE))
+        .flex()
+        .items_center()
+        .gap(px(7.))
+        .text_size(theme::ui_text(12.))
+        .text_color(t.text_tertiary)
+        .children(asker_pill)
+        .children(fallback_name)
         .when_some(call.from_person.as_ref(), |who, person| {
-            who.child(div().text_color(t.text_disabled).child("·"))
-                .child(teammate_chip(
-                    person,
-                    true,
-                    bench.upgrade().as_ref().map(|strong| strong.read(cx)),
-                    cx,
-                ))
+            who.when(has_agent, |who| {
+                who.child(div().text_color(t.text_disabled).child("·"))
+            })
+            .child(teammate_chip(
+                person,
+                true,
+                bench.upgrade().as_ref().map(|strong| strong.read(cx)),
+                cx,
+            ))
         })
         .child(div().text_color(t.text_disabled).child("·"))
         .child(ui::time::age(call.raised_at))

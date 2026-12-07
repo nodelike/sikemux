@@ -850,6 +850,11 @@ pub(crate) async fn read_page(core: &Core, params: PageParams) -> CoreResult<Pag
     if marked_read {
         core.changed(What::Read(Topic::Pages));
     }
+    crate::server::person_calls::settle_teammate_share(
+        core,
+        &params.id,
+        sikemux_view::calls::CallResult::Heard,
+    );
     let desk = desk_for(core, params.agent, shown);
     blocking(move || {
         use base64::Engine as _;

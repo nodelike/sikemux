@@ -595,15 +595,30 @@ pub(super) fn snoozed_row(
                 cx.notify();
             });
         })
-        .child(crate::chat::agent_pill_of(
-            &call.asker.agent_id,
-            &call.asker.name,
-            asker,
-            11.5,
-            target.clone(),
-            bench,
-            cx,
-        ))
+        .child(if call.asker.agent_id.is_empty() {
+            call.from_person
+                .as_ref()
+                .map(|person| {
+                    teammate_chip(
+                        person,
+                        true,
+                        bench.upgrade().as_ref().map(|strong| strong.read(cx)),
+                        cx,
+                    )
+                })
+                .unwrap_or_else(|| div().child(call.asker.name.clone()).into_any_element())
+        } else {
+            crate::chat::agent_pill_of(
+                &call.asker.agent_id,
+                &call.asker.name,
+                asker,
+                11.5,
+                target.clone(),
+                bench,
+                cx,
+            )
+            .into_any_element()
+        })
         .child(
             div()
                 .flex_1()
@@ -651,15 +666,30 @@ pub(super) fn folded(
                 cx.notify();
             });
         })
-        .child(crate::chat::agent_pill_of(
-            &call.asker.agent_id,
-            &call.asker.name,
-            asker,
-            11.5,
-            target.clone(),
-            bench,
-            cx,
-        ))
+        .child(if call.asker.agent_id.is_empty() {
+            call.from_person
+                .as_ref()
+                .map(|person| {
+                    teammate_chip(
+                        person,
+                        true,
+                        bench.upgrade().as_ref().map(|strong| strong.read(cx)),
+                        cx,
+                    )
+                })
+                .unwrap_or_else(|| div().child(call.asker.name.clone()).into_any_element())
+        } else {
+            crate::chat::agent_pill_of(
+                &call.asker.agent_id,
+                &call.asker.name,
+                asker,
+                11.5,
+                target.clone(),
+                bench,
+                cx,
+            )
+            .into_any_element()
+        })
         .child(
             div()
                 .flex_1()

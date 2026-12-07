@@ -289,9 +289,11 @@ pub(crate) fn ask_row(
                 .children(tab_profile)
                 .children(tab_btn.map(|btn| div().flex_none().child(btn)))
                 .children(teammate)
-                .child(asker_pill_slot(
-                    id_prefix, "asker", call, target, bench, read, cx,
-                ))
+                .children(
+                    (!call.asker.agent_id.is_empty()).then(|| {
+                        asker_pill_slot(id_prefix, "asker", call, target, bench, read, cx)
+                    }),
+                )
                 .child(tail),
         )
         .into_any_element()
@@ -390,10 +392,10 @@ pub(crate) fn snoozed_ask_row(
                 .items_center()
                 .gap(px(8.))
                 .children(teammate)
-                .child(
+                .children((!call.asker.agent_id.is_empty()).then(|| {
                     asker_pill_slot(id_prefix, "snoozed-asker", call, target, bench, read, cx)
-                        .opacity(0.55),
-                )
+                        .opacity(0.55)
+                }))
                 .children(until)
                 .child(unsnooze),
         )
@@ -455,6 +457,16 @@ pub(super) fn asker_pill(
     bench: &WeakEntity<Workbench>,
     cx: &App,
 ) -> AnyElement {
+    if call.asker.agent_id.is_empty() {
+        if let Some(person) = &call.from_person {
+            return teammate_chip(
+                person,
+                true,
+                bench.upgrade().as_ref().map(|strong| strong.read(cx)),
+                cx,
+            );
+        }
+    }
     match bench.upgrade() {
         Some(strong) => asker_pill_in(call, target, bench, strong.read(cx), cx),
         None => crate::chat::unknown_agent_pill(
@@ -478,6 +490,11 @@ fn asker_pill_in(
     read: &Workbench,
     cx: &App,
 ) -> AnyElement {
+    if call.asker.agent_id.is_empty() {
+        if let Some(person) = &call.from_person {
+            return teammate_chip(person, true, Some(read), cx);
+        }
+    }
     if let Some(known) = read.agent_by_id(&call.asker.agent_id) {
         return crate::chat::agent_pill(&known, 11.5, bench, cx).into_any_element();
     }

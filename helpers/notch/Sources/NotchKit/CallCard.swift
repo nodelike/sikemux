@@ -257,10 +257,13 @@ struct CallCard: View {
     }
 
     private var who: some View {
-        let entry = store.entries.first { $0.agentId == call.asker.agentId }
+        let isHuman = call.asker.agentId.isEmpty
+        let entry = isHuman ? nil : store.entries.first { $0.agentId == call.asker.agentId }
         return HStack(spacing: 7) {
             AskerLook(call: call, face: entry?.agent?.face)
-            Text("@\(call.asker.name)").font(Theme.ui(12, .medium)).foregroundStyle(Theme.inkSoft)
+            Text(isHuman ? call.asker.name : "@\(call.asker.name)")
+                .font(Theme.ui(12, .medium))
+                .foregroundStyle(Theme.inkSoft)
             if let project = store.projectName(call.project) {
                 Text("·").foregroundStyle(Theme.inkFaint)
                 Text(project).foregroundStyle(Theme.inkDim)
@@ -287,12 +290,13 @@ struct CallCard: View {
         let owner = call.about ?? call.asker
         let others = call.morePages?.count ?? 0
         let more = others > 0 ? " · +\(others) more" : ""
+        let subtitle = owner.agentId.isEmpty ? "Shared by \(owner.name)" : "@\(owner.name)'s artifact"
         return Button { store.openPage(page, of: call) } label: {
             HStack(spacing: 10) {
                 IconView(icon: Icons.window, size: 14).foregroundStyle(Theme.inkDim)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(page.title).font(Theme.ui(13, .medium)).foregroundStyle(Theme.ink).lineLimit(1)
-                    Text("@\(owner.name)'s artifact" + more).font(Theme.ui(11.5)).foregroundStyle(Theme.inkDim)
+                    Text(subtitle + more).font(Theme.ui(11.5)).foregroundStyle(Theme.inkDim)
                 }
                 Spacer(minLength: 8)
                 Text("Open").font(Theme.ui(12)).foregroundStyle(Theme.inkSoft)
@@ -430,7 +434,9 @@ struct CallCard: View {
 
     @ViewBuilder
     private var buttons: some View {
-        TextButton(title: "Open chat", icon: Icons.message) { store.focus(call.desk) }
+        if !call.asker.agentId.isEmpty {
+            TextButton(title: "Open chat", icon: Icons.message) { store.focus(call.desk) }
+        }
         if call.secret == true {
             GoButton(title: "Answer in Sikemux", enabled: true) { store.focus(call.desk) }
         } else {
@@ -620,7 +626,8 @@ private struct CallsLine: View {
                     .font(Theme.ui(11.5)).foregroundStyle(Theme.inkDim).lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if !open {
-                    Text("@\(newest.asker.name)").font(Theme.ui(11)).foregroundStyle(Theme.inkFaint).fixedSize()
+                    let whoLabel = newest.asker.agentId.isEmpty ? newest.asker.name : "@\(newest.asker.name)"
+                    Text(whoLabel).font(Theme.ui(11)).foregroundStyle(Theme.inkFaint).fixedSize()
                     Text(CallCard.age(newest.raisedAt)).font(Theme.ui(11.5)).monospacedDigit().foregroundStyle(Theme.warn).fixedSize()
                 }
                 IconView(icon: Icons.chevron, size: 10)
@@ -672,7 +679,8 @@ private struct CallRow: View {
     @State private var hovering = false
 
     var body: some View {
-        let entry = store.entries.first { $0.agentId == call.asker.agentId }
+        let isHuman = call.asker.agentId.isEmpty
+        let entry = isHuman ? nil : store.entries.first { $0.agentId == call.asker.agentId }
         let headline = call.previewHeadline
         Button(action: choose) {
             HStack(spacing: 10) {
@@ -683,7 +691,7 @@ private struct CallRow: View {
                 if open, let project = store.projectName(call.project) {
                     Text(project).font(Theme.ui(11.5)).foregroundStyle(Theme.inkDim).lineLimit(1)
                 }
-                Text("@\(call.asker.name)").font(Theme.ui(11)).foregroundStyle(Theme.inkFaint)
+                Text(isHuman ? call.asker.name : "@\(call.asker.name)").font(Theme.ui(11)).foregroundStyle(Theme.inkFaint)
                 Text(CallCard.age(call.raisedAt)).font(Theme.ui(11.5)).monospacedDigit().foregroundStyle(Theme.warn)
             }
             .frame(height: 36)
@@ -714,7 +722,15 @@ private struct AskerLook: View {
     let face: AgentFace?
 
     var body: some View {
-        if call.asker.chief == true {
+        if call.asker.agentId.isEmpty {
+            let initial = call.asker.name.trimmingCharacters(in: .whitespaces).first.map { String($0).uppercased() } ?? "?"
+            Text(initial)
+                .font(Theme.ui(10, .semibold))
+                .foregroundStyle(Theme.inkSoft)
+                .frame(width: 20, height: 20)
+                .background(Circle().fill(Theme.raised))
+                .overlay(Circle().strokeBorder(Theme.hairline, lineWidth: 1))
+        } else if call.asker.chief == true {
             IconView(icon: Icons.brand, size: 15).foregroundStyle(Theme.accent).frame(width: 20, height: 20)
         } else {
             AgentLook(face: face, provider: call.asker.cli, mark: .needs, size: 20)

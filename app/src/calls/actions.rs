@@ -64,6 +64,26 @@ impl Workbench {
         self.open_call_page_on(&agent, id, page, place, cx);
     }
 
+    /// Opens artifact `page` of call `id`, routing received teammate screenshots to the native
+    /// picture viewer when available.
+    pub(crate) fn open_call_page_with_window(
+        &mut self,
+        id: &str,
+        page: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(listed) = self.pages.page(page).cloned().filter(|listed| {
+            listed.from_teammate.as_ref().is_some_and(|sender| {
+                sender.kind == sikemux_calls::harness::ReceivedKind::Screenshot
+            })
+        }) {
+            self.open_received_item(listed, window, cx);
+            return;
+        }
+        self.open_call_page(id, page, cx);
+    }
+
     /// Opens artifact `page` of call `id` on the call's first desk, whatever is in front, as when
     /// the person comes from outside the window.
     pub(crate) fn open_call_page_on_its_desk(
@@ -322,7 +342,10 @@ impl Workbench {
     /// Clears each open look call that shows page `id`, now the person has opened it.
     pub(crate) fn saw_page(&mut self, id: &str, cx: &mut Context<Self>) {
         let looks: Vec<String> = (self.calls_everywhere().into_iter())
-            .filter(|(_, call)| call.kind == CallKind::Look)
+            .filter(|(_, call)| {
+                call.kind == CallKind::Look
+                    && !(call.from_person.is_some() && call.asker.agent_id.is_empty())
+            })
             .filter(|(_, call)| call.pages().any(|page| page.id == id))
             .map(|(_, call)| call.id.clone())
             .collect();
@@ -352,10 +375,10 @@ impl Workbench {
     }
 
     /// Opens the page look call `id` shows, which clears it.
-    pub(crate) fn open_look(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn open_look(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let shown = (self.call_at(id)).and_then(|(_, call)| Some(call.page.as_ref()?.id.clone()));
         match shown {
-            Some(page) => self.open_call_page(id, &page, cx),
+            Some(page) => self.open_call_page_with_window(id, &page, window, cx),
             None => self.seen_look(id, cx),
         }
     }
