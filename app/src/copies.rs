@@ -542,7 +542,7 @@ pub fn copy_menu(
             );
         }
         let this = this.clone();
-        popup.item(
+        popup.separator().item(
             ui::MenuRow::new(t!("Bring uncommitted changes"))
                 .item(cx)
                 .checked(!leaves)

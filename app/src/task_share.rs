@@ -294,7 +294,9 @@ pub(crate) fn button(
                     }
                 }
             }
-            popup.item(PopupMenuItem::element(|_, cx| footnote(cx)).disabled(true))
+            popup
+                .separator()
+                .item(PopupMenuItem::element(|_, cx| footnote(cx)).disabled(true))
         },
     );
     let drawn = Rc::new(Cell::new(0.));
