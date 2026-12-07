@@ -608,7 +608,13 @@ impl Store {
                 let top = match self.outside.checkout_of(path) {
                     Some((top, _)) => Some(top),
                     None => (self.outside.top_of(core, &edit.agent_id))
-                        .filter(|top| path.starts_with(top)),
+                        .filter(|top| path.starts_with(top))
+                        .or_else(|| {
+                            sikemux_process::files::repo_root(path).map(|root| {
+                                sikemux_process::files::real_path(root)
+                                    .unwrap_or_else(|_| root.to_owned())
+                            })
+                        }),
                 };
                 if let Some(top) = top {
                     let text = prior::text_of(path);

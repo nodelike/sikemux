@@ -730,3 +730,234 @@ async fn a_watched_shared_checkout_flushes_the_callers_bash_edit_before_grace() 
     assert_eq!(left.len(), 1);
     assert_eq!(left[0]["path"], "UntouchedByBash.kt");
 }
+
+/// @Ashiro worked in child-repo worktree `marketingiq-web.worktrees/story-in-input` under a
+/// non-git polyrepo parent while its session cwd briefly moved to non-git
+/// `notes/ads-studio/story-in-input`: `git_commit` with `paths` fell back to snapshotting the
+/// large non-git folder ("folder exceeds 512 MB") instead of resolving the git worktree.
+#[tokio::test(flavor = "multi_thread")]
+async fn child_worktree_with_moved_non_git_cwd_commits_paths_without_snapshotting_large_folder() {
+    let repos = TwoRepos::new().await;
+    let tree = repos.folder.join("web.worktrees/feat-web");
+    let ads_rel =
+        "app/(app-v2)/v2/w/[workspaceSlug]/studio/ads/_components/input/AdsMessageSection.tsx";
+    let test_rel = "__tests__/ads-edit-in-chat.test.tsx";
+    for root in [repos.folder.join("web"), tree.clone()] {
+        let ads = root.join(ads_rel);
+        std::fs::create_dir_all(ads.parent().unwrap()).unwrap();
+        std::fs::write(&ads, "export const Ads = () => 1;\n").unwrap();
+        git_in(&root, &["add", ads_rel]);
+        git_in(&root, &["commit", "-qm", "seed ads"]);
+    }
+
+    let notes = repos.folder.join("notes/ads-studio/story-in-input");
+    std::fs::create_dir_all(&notes).unwrap();
+    std::fs::File::create(notes.join("render.mov"))
+        .unwrap()
+        .set_len(512 * 1024 * 1024 + 1)
+        .unwrap();
+    repos
+        .core
+        .workspaces()
+        .edit_agent("agent", |agent| agent.cwd = notes.clone())
+        .unwrap();
+
+    let ads = tree.join(ads_rel);
+    let test_file = tree.join(test_rel);
+    std::fs::create_dir_all(test_file.parent().unwrap()).unwrap();
+    std::fs::write(&ads, "export const Ads = () => 2;\n").unwrap();
+    std::fs::write(&test_file, "test('ads', () => {});\n").unwrap();
+
+    let request = HarnessRequest {
+        id: "1".into(),
+        project: notes.to_string_lossy().into_owned(),
+        agent_id: Some("agent".into()),
+        method: "git.commit".into(),
+        params: serde_json::json!({
+            "message": "edit ads in chat",
+            "paths": [test_rel, ads_rel],
+        }),
+    };
+    let committed = call(&repos.core, &request).await.unwrap();
+    assert!(committed.get("commit").is_some(), "{committed}");
+    assert_eq!(git_in(&tree, &["status", "--porcelain"]), "");
+    assert_eq!(
+        git_in(&tree, &["show", &format!("HEAD:{ads_rel}")]),
+        "export const Ads = () => 2;"
+    );
+    assert_eq!(
+        git_in(&tree, &["show", &format!("HEAD:{test_rel}")]),
+        "test('ads', () => {});"
+    );
+
+    let missing = repos
+        .git_commit(serde_json::json!({
+            "message": "missing",
+            "paths": ["does-not-exist.tsx"],
+        }))
+        .await
+        .unwrap_err();
+    assert!(
+        !missing.contains("512 MB") && !missing.contains("snapshot"),
+        "{missing}"
+    );
+}
+
+/// @Ashiro edited files via Bash/python in an isolated child-repo worktree after its cwd visited a
+/// non-git folder: `git_commit` without `paths` must resolve the worktree and attribute those
+/// changes to the agent rather than reporting "no agent".
+#[tokio::test(flavor = "multi_thread")]
+async fn child_worktree_with_moved_non_git_cwd_attributes_bash_edits_without_paths() {
+    let repos = TwoRepos::new().await;
+    let tree = repos.folder.join("web.worktrees/feat-web");
+    let ads_rel =
+        "app/(app-v2)/v2/w/[workspaceSlug]/studio/ads/_components/input/AdsMessageSection.tsx";
+    let test_rel = "__tests__/ads-edit-in-chat.test.tsx";
+    let ads = tree.join(ads_rel);
+    std::fs::create_dir_all(ads.parent().unwrap()).unwrap();
+    std::fs::write(&ads, "export const Ads = () => 1;\n").unwrap();
+    git_in(&tree, &["add", ads_rel]);
+    git_in(&tree, &["commit", "-qm", "seed ads"]);
+
+    let notes = repos.folder.join("notes/ads-studio/story-in-input");
+    std::fs::create_dir_all(&notes).unwrap();
+    repos
+        .core
+        .workspaces()
+        .edit_agent("agent", |agent| agent.cwd = notes.clone())
+        .unwrap();
+
+    repos.core.edits().working("agent");
+    assert_eq!(
+        repos.core.edits().checkout_of(&repos.core, "agent"),
+        Some(tree.clone())
+    );
+
+    let test_file = tree.join(test_rel);
+    std::fs::create_dir_all(test_file.parent().unwrap()).unwrap();
+    std::fs::write(&ads, "export const Ads = () => 2;\n").unwrap();
+    std::fs::write(&test_file, "test('ads', () => {});\n").unwrap();
+
+    let committed = repos
+        .git_commit(serde_json::json!({ "message": "commit bash edits in worktree" }))
+        .await
+        .unwrap();
+    assert_eq!(committed["left"].as_array().unwrap().len(), 0);
+    assert_eq!(git_in(&tree, &["status", "--porcelain"]), "");
+    assert_eq!(
+        git_in(&tree, &["show", &format!("HEAD:{ads_rel}")]),
+        "export const Ads = () => 2;"
+    );
+    assert_eq!(
+        git_in(&tree, &["show", &format!("HEAD:{test_rel}")]),
+        "test('ads', () => {});"
+    );
+}
+
+/// Even when an agent in a non-git polyrepo has no recorded `worktree` and its cwd moved into a
+/// large non-git subfolder, `git_commit` with `paths` resolves the dirty child-repo worktree
+/// without snapshotting, and `git_commit` without `paths` flushes and attributes its own Bash
+/// edits in that worktree while still leaving unrelated unattributed files untouched.
+#[tokio::test(flavor = "multi_thread")]
+async fn polyrepo_agent_without_worktree_record_commits_and_attributes_child_worktree_bash_edits() {
+    let repos = TwoRepos::new().await;
+    let tree = repos.folder.join("web.worktrees/feat-web");
+    let ads_rel =
+        "app/(app-v2)/v2/w/[workspaceSlug]/studio/ads/_components/input/AdsMessageSection.tsx";
+    let test_rel = "__tests__/ads-edit-in-chat.test.tsx";
+    let untouched_rel = "Untouched.tsx";
+    for root in [repos.folder.join("web"), tree.clone()] {
+        let ads = root.join(ads_rel);
+        std::fs::create_dir_all(ads.parent().unwrap()).unwrap();
+        std::fs::write(&ads, "export const Ads = () => 1;\n").unwrap();
+        std::fs::write(root.join(untouched_rel), "export const X = 1;\n").unwrap();
+        git_in(&root, &["add", ads_rel, untouched_rel]);
+        git_in(&root, &["commit", "-qm", "seed ads"]);
+    }
+
+    let notes = repos.folder.join("notes/ads-studio/story-in-input");
+    std::fs::create_dir_all(&notes).unwrap();
+    std::fs::File::create(notes.join("render.mov"))
+        .unwrap()
+        .set_len(512 * 1024 * 1024 + 1)
+        .unwrap();
+    repos
+        .core
+        .workspaces()
+        .edit_agent("lead", |agent| agent.cwd = notes.clone())
+        .unwrap();
+
+    let ads = tree.join(ads_rel);
+    let test_file = tree.join(test_rel);
+    std::fs::create_dir_all(test_file.parent().unwrap()).unwrap();
+    std::fs::write(&ads, "export const Ads = () => 2;\n").unwrap();
+    std::fs::write(&test_file, "test('ads', () => {});\n").unwrap();
+
+    let with_paths = repos
+        .git_commit_by(
+            "lead",
+            serde_json::json!({
+                "message": "commit worktree paths from polyrepo subfolder",
+                "paths": [test_rel, ads_rel],
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(with_paths.get("commit").is_some(), "{with_paths}");
+    assert_eq!(git_in(&tree, &["status", "--porcelain"]), "");
+
+    std::fs::write(tree.join(untouched_rel), "export const X = 999;\n").unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+
+    let after_edit = "export const Ads = () => 3;\n";
+    std::fs::write(&ads, after_edit).unwrap();
+    repos.core.edits().record_formatted(
+        &repos.core,
+        &tree,
+        "lead",
+        &ads,
+        "export const Ads = () => 2;\n",
+        after_edit,
+    );
+
+    let start = serde_json::json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "bash-poly-1",
+        "kind": "execute",
+        "status": "in_progress",
+        "rawInput": { "command": "python3 -c 'edit ads-edit-in-chat.test.tsx'" }
+    });
+    repos.core.collisions().saw("lead", &notes, &start);
+    std::fs::write(&test_file, "test('ads v2', () => {});\n").unwrap();
+    let end = serde_json::json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "bash-poly-1",
+        "kind": "execute",
+        "status": "completed",
+        "rawInput": { "command": "python3 -c 'edit ads-edit-in-chat.test.tsx'" }
+    });
+    repos.core.collisions().saw("lead", &notes, &end);
+
+    let without_paths = repos
+        .git_commit_by(
+            "lead",
+            serde_json::json!({ "message": "commit edit and bash file in child worktree" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        git_in(&tree, &["show", &format!("HEAD:{ads_rel}")]),
+        "export const Ads = () => 3;"
+    );
+    assert_eq!(
+        git_in(&tree, &["show", &format!("HEAD:{test_rel}")]),
+        "test('ads v2', () => {});"
+    );
+    assert_eq!(
+        git_in(&tree, &["show", &format!("HEAD:{untouched_rel}")]),
+        "export const X = 1;"
+    );
+    let left = without_paths["left"].as_array().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0]["path"], untouched_rel);
+}

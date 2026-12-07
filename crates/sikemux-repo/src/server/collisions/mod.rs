@@ -1352,6 +1352,21 @@ impl Collisions {
         naming.contains(agent_id)
     }
 
+    /// Whether `agent_id` had a shell command running at `written`'s exact timestamp.
+    pub fn ran_during(
+        &self,
+        core: &Core,
+        project: &str,
+        agent_id: &str,
+        place: &Path,
+        written: Written,
+    ) -> bool {
+        written.exact
+            && self
+                .commands(core, project, place, written.at, 0, 0)
+                .contains_key(agent_id)
+    }
+
     fn writers_with_named(
         &self,
         core: &Core,

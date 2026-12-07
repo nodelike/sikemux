@@ -46,8 +46,14 @@ const MAX_AGENTS: usize = 256;
 #[derive(Default)]
 pub struct Outside {
     checkouts: Mutex<HashMap<PathBuf, Checkout>>,
-    /// The checkout each agent works in, as last found.
-    tops: Mutex<HashMap<String, Option<PathBuf>>>,
+    /// The checkout each agent works in, as last found for its cwd/worktree.
+    tops: Mutex<HashMap<String, CachedTop>>,
+}
+
+struct CachedTop {
+    cwd: Option<PathBuf>,
+    worktree: Option<PathBuf>,
+    top: Option<PathBuf>,
 }
 
 struct Checkout {
@@ -176,9 +182,7 @@ impl Outside {
 
     /// The top folder of the checkout `agent_id` works in, none outside one.
     pub fn top_of(&self, core: &Core, agent_id: &str) -> Option<PathBuf> {
-        if let Some(top) = self.tops.locked().get(agent_id) {
-            return top.clone();
-        }
+        let workspace_agent = core.workspaces().agent(agent_id);
         let cwd = match core.chats().get(agent_id) {
             Some(chat) => Some(chat.launch.cwd.clone()),
             None => core
@@ -187,10 +191,21 @@ impl Outside {
                 .find(|session| session.owner().agent_id.as_deref() == Some(agent_id))
                 .and_then(|session| session.owner().project.clone())
                 .map(PathBuf::from)
-                .or_else(|| core.workspaces().agent(agent_id).map(|agent| agent.cwd)),
+                .or_else(|| workspace_agent.as_ref().map(|agent| agent.cwd.clone())),
         };
-        let top = cwd
-            .and_then(|cwd| super::git(&cwd, &["rev-parse", "--show-toplevel"]).ok())
+        let worktree = workspace_agent
+            .and_then(|agent| agent.worktree)
+            .filter(|tree| !crate::server::worktree::snapshot::is_snapshot(&tree.path))
+            .map(|tree| tree.path);
+        if let Some(cached) = self.tops.locked().get(agent_id) {
+            if cached.cwd == cwd && cached.worktree == worktree {
+                return cached.top.clone();
+            }
+        }
+        let top = [cwd.as_deref(), worktree.as_deref()]
+            .into_iter()
+            .flatten()
+            .find_map(|dir| super::git(dir, &["rev-parse", "--show-toplevel"]).ok())
             .map(|top| PathBuf::from(top.trim()))
             .filter(|top| top.is_absolute())
             .map(|top| sikemux_process::files::real_path(&top).unwrap_or(top));
@@ -198,7 +213,14 @@ impl Outside {
         if tops.len() >= MAX_AGENTS {
             tops.clear();
         }
-        tops.insert(agent_id.to_owned(), top.clone());
+        tops.insert(
+            agent_id.to_owned(),
+            CachedTop {
+                cwd,
+                worktree,
+                top: top.clone(),
+            },
+        );
         top
     }
 
@@ -316,7 +338,7 @@ impl Outside {
                     matches!(agent.status, AgentStatus::Working | AgentStatus::Blocked)
                         && tops
                             .get(&agent.agent_id)
-                            .is_some_and(|at| at.as_ref() == Some(&top))
+                            .is_some_and(|entry| entry.top.as_ref() == Some(&top))
                 })
             };
             let (shells, terminals) = core
@@ -345,22 +367,29 @@ impl Outside {
         paths: &[PathBuf],
     ) {
         let top = sikemux_process::files::real_path(top).unwrap_or_else(|_| top.to_owned());
-        let Some((project, seen)) = self
+        let watched = self
             .checkouts
             .locked()
             .get(&top)
-            .map(|checkout| (checkout.project.clone(), checkout.seen.clone()))
-        else {
-            return;
+            .map(|checkout| (checkout.project.clone(), checkout.seen.clone()));
+        let was_watched = watched.is_some();
+        let (project, seen) = match watched {
+            Some((project, seen)) => (project, seen),
+            None if !paths.is_empty() => (
+                core.workspaces().project_of(&top),
+                Arc::new(Mutex::new(Seen::default())),
+            ),
+            None => return,
         };
         let now = epoch_ms();
         let listed = (core.repo_above().roster_listed)(core);
         let other_working = listed.iter().any(|agent| {
             agent.agent_id != agent_id
                 && matches!(agent.status, AgentStatus::Working)
-                && self
-                    .top_of(core, &agent.agent_id)
-                    .is_some_and(|at| at == top)
+                && match self.top_of(core, &agent.agent_id) {
+                    Some(at) => at == top,
+                    None => agent.project == project,
+                }
         });
         let mut candidates: Vec<(PathBuf, Written, bool)> = seen
             .locked()
@@ -410,6 +439,16 @@ impl Outside {
                 continue;
             }
             if other_working
+                && !core
+                    .collisions()
+                    .command_named(core, &listed, &project, agent_id, &path, last)
+            {
+                continue;
+            }
+            if !was_watched
+                && !core
+                    .collisions()
+                    .ran_during(core, &project, agent_id, &path, last)
                 && !core
                     .collisions()
                     .command_named(core, &listed, &project, agent_id, &path, last)

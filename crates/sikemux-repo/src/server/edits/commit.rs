@@ -175,11 +175,19 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
     let project = PathBuf::from(&request.project);
     let core = core.clone();
     blocking(move || {
-        let agent_dir = core
-            .workspaces()
-            .agent(&agent_id)
-            .map_or_else(|| project.clone(), |agent| agent.cwd);
-        if crate::server::worktree::snapshot::find_root(&agent_dir).is_some() {
+        let agent = core.workspaces().agent(&agent_id);
+        let agent_dir = agent
+            .as_ref()
+            .map_or_else(|| project.clone(), |agent| agent.cwd.clone());
+        let workspace_root = workspace_project_root(&core, &agent_id);
+        let has_git_worktree = agent
+            .as_ref()
+            .and_then(|agent| agent.worktree.as_ref())
+            .is_some_and(|tree| {
+                !crate::server::worktree::snapshot::is_snapshot(&tree.path)
+                    && crate::server::worktree::snapshot::in_git(&tree.path)
+            });
+        if !has_git_worktree && crate::server::worktree::snapshot::find_root(&agent_dir).is_some() {
             let snap = crate::server::worktree::snapshot::commit_workspace(
                 &agent_dir,
                 &agent_id,
@@ -191,11 +199,17 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
             )?;
             return Ok(CallResult::Snapshot(snap));
         }
+        let in_or_holds_git = |dir: &Path| {
+            crate::server::worktree::snapshot::in_git(dir)
+                || crate::server::worktree::snapshot::holds_checkouts(dir)
+        };
         let (dir, named) = match checkout_for(&core, &agent_id, &project, &named) {
             Ok(found) => found,
             Err(_)
-                if !crate::server::worktree::snapshot::in_git(&agent_dir)
-                    && !crate::server::worktree::snapshot::holds_checkouts(&agent_dir) =>
+                if !has_git_worktree
+                    && !in_or_holds_git(&agent_dir)
+                    && !in_or_holds_git(&project)
+                    && !workspace_root.as_deref().is_some_and(in_or_holds_git) =>
             {
                 let snap = crate::server::worktree::snapshot::commit_workspace(
                     &agent_dir,
@@ -426,8 +440,9 @@ fn lands_from(core: &Core, agent_id: &str, project: &Path, dir: &Path) -> Result
             .agent(agent_id)
             .map_or_else(|| project.to_owned(), |agent| agent.cwd),
     };
-    let top = super::land::top(dir)?;
-    match super::land::top(&home) {
+    let real = |p: PathBuf| sikemux_process::files::real_path(&p).unwrap_or(p);
+    let top = real(super::land::top(dir)?);
+    match super::land::top(&home).map(real) {
         Ok(home) if home != top => Err(format!(
             "Nothing was committed or landed: land takes your checkout, {}, and these paths are in {}, which has no branch on record to land on. Push its own branch with push: true and no land.",
             home.display(),
@@ -522,12 +537,38 @@ fn checked_before_push(
     ))
 }
 
+fn git_worktree_of(core: &Core, agent_id: &str) -> Option<PathBuf> {
+    let tree = super::land::own_checkout(core, agent_id)?;
+    if crate::server::worktree::snapshot::is_snapshot(&tree.path) {
+        return None;
+    }
+    git(&tree.path, &["rev-parse", "--show-toplevel"])
+        .ok()
+        .map(|top| PathBuf::from(top.trim()))
+        .map(|top| sikemux_process::files::real_path(&top).unwrap_or(top))
+}
+
+fn workspace_project_root(core: &Core, agent_id: &str) -> Option<PathBuf> {
+    let from_workspace = core
+        .workspaces()
+        .agent(agent_id)
+        .and_then(|agent| core.workspaces().project_info(&agent.project))
+        .map(|project| project.path);
+    from_workspace.or_else(|| {
+        core.names()
+            .get(agent_id)
+            .map(|named| PathBuf::from(named.project))
+    })
+}
+
 /// The checkout to commit in, the one holding the `named` paths, which may lie
 /// outside the project's own, with those paths as they lie there. A relative
-/// path is looked for in the agent's own folder, then the project's, then among
-/// the files the agent changed; from a folder of repositories, one of them holds
-/// it. With no paths, the agent's own checkout, else the project's, else the one
-/// holding what the agent changed and has not committed.
+/// path is looked for in the agent's own folder (or its own git worktree when
+/// its cwd moved outside git), then the project's, then among the files the
+/// agent changed; from a folder of repositories, one of them (or its linked
+/// worktree) holds it. With no paths, the agent's own checkout, else its git
+/// worktree, else the project's, else the one holding what the agent changed
+/// and has not committed.
 pub fn checkout_for(
     core: &Core,
     agent_id: &str,
@@ -538,15 +579,28 @@ pub fn checkout_for(
         .workspaces()
         .agent(agent_id)
         .map_or_else(|| project.to_owned(), |agent| agent.cwd);
+    let worktree = git_worktree_of(core, agent_id);
+    let workspace_root =
+        workspace_project_root(core, agent_id).filter(|root| root != project && root.is_dir());
     let mut edited: Option<HashSet<String>> = None;
     let mut changed = || -> HashSet<String> {
         edited
             .get_or_insert_with(|| core.edits().paths_of(core, agent_id))
             .clone()
     };
+    let mut holding: Option<Vec<PathBuf>> = None;
     let named: Vec<String> = named
         .iter()
-        .map(|path| placed(path, &own, project, &mut changed))
+        .map(|path| {
+            placed(
+                path,
+                &own,
+                worktree.as_deref(),
+                project,
+                &mut changed,
+                &mut holding,
+            )
+        })
         .collect();
     let mut tops = BTreeSet::new();
     let mut found = Vec::with_capacity(named.len());
@@ -559,9 +613,15 @@ pub fn checkout_for(
         let (path, top) = match git(folder, &["rev-parse", "--show-toplevel"]) {
             Ok(top) => (path.clone(), top),
             Err(_) => {
-                let repo = repo_below(project, place)?
-                    .ok_or_else(|| format!("{path} is not in a git checkout"))?;
                 let inside = place.strip_prefix(project).unwrap_or(place);
+                let repo = match repo_below(project, place)? {
+                    Some(repo) => Some(repo),
+                    None => match workspace_root.as_deref() {
+                        Some(root) => repo_below(root, inside)?,
+                        None => None,
+                    },
+                }
+                .ok_or_else(|| format!("{path} is not in a git checkout"))?;
                 let top = git(&repo, &["rev-parse", "--show-toplevel"])?;
                 (repo.join(inside).to_string_lossy().into_owned(), top)
             }
@@ -572,15 +632,17 @@ pub fn checkout_for(
     }
     match tops.len() {
         0 => {
-            if let Some(folder) = [own.as_path(), project]
+            if let Some(folder) = [own.as_path()]
                 .into_iter()
+                .chain(worktree.as_deref())
+                .chain([project])
                 .find(|folder| git(folder, &["rev-parse", "--show-toplevel"]).is_ok())
             {
                 let real = sikemux_process::files::real_path(folder)
                     .unwrap_or_else(|_| folder.to_owned());
                 return Ok((real, found));
             }
-            let mut holding = uncommitted_in(&changed());
+            let mut holding = holding.unwrap_or_else(|| uncommitted_in(&changed()));
             match holding.len() {
                 1 => Ok((holding.pop().unwrap_or_default(), found)),
                 0 => Err(format!(
@@ -610,34 +672,59 @@ pub fn checkout_for(
     }
 }
 
-/// Where the relative `path` an agent in `own` named lies: in its folder, then
-/// the project's, then the one file it changed whose path ends so. Absolute
-/// paths stay as they are.
+/// Where the relative `path` an agent in `own` named lies: in its folder (or
+/// its git worktree first when `own` is outside git), then the project's, then
+/// the one file it changed whose path ends so, else the single checkout holding
+/// its uncommitted edits. Absolute paths stay as they are.
 fn placed(
     path: &str,
     own: &Path,
+    worktree: Option<&Path>,
     project: &Path,
     changed: &mut impl FnMut() -> HashSet<String>,
+    holding: &mut Option<Vec<PathBuf>>,
 ) -> String {
     let given = Path::new(path);
     if given.is_absolute() {
         return path.to_owned();
     }
-    if let Some(found) = [own, project]
+    let own_in_git = own.ancestors().any(|folder| folder.join(".git").exists());
+    let roots: [Option<&Path>; 3] = if own_in_git {
+        [Some(own), worktree, Some(project)]
+    } else {
+        [worktree, Some(own), Some(project)]
+    };
+    if let Some(found) = roots
         .into_iter()
+        .flatten()
         .map(|folder| folder.join(given))
         .find(|place| place.symlink_metadata().is_ok())
     {
         return found.to_string_lossy().into_owned();
     }
     let ending = format!("/{}", path.trim_start_matches("./").trim_end_matches('/'));
-    let changed = changed();
-    let mut ends = changed.iter().filter(|file| file.ends_with(&ending));
+    let files = changed();
+    let mut ends = files.iter().filter(|file| file.ends_with(&ending));
     if let (Some(file), None) = (ends.next(), ends.next()) {
         return file.clone();
     }
-    let in_git = own.ancestors().any(|folder| folder.join(".git").exists());
-    let folder = if in_git { own } else { project };
+    if !own_in_git && worktree.is_none() {
+        let tops = holding.get_or_insert_with(|| uncommitted_in(&files));
+        if let [top] = tops.as_slice() {
+            let candidate = top.join(given);
+            let committed = format!("HEAD:{}", given.display());
+            if candidate.symlink_metadata().is_ok()
+                || git(top, &["cat-file", "-e", &committed]).is_ok()
+            {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+    }
+    let folder = if own_in_git {
+        own
+    } else {
+        worktree.unwrap_or(project)
+    };
     folder.join(given).to_string_lossy().into_owned()
 }
 
@@ -673,8 +760,9 @@ fn uncommitted_in(files: &HashSet<String>) -> Vec<PathBuf> {
         .collect()
 }
 
-/// For a `folder` outside any repository whose repositories lie one level down:
-/// the one holding `path`, given from the folder or whole. None when none does.
+/// For a `folder` outside any repository whose repositories (and their
+/// `.worktrees/*` checkouts) lie below: the one holding `path`, given from the
+/// folder or whole. None when none does.
 pub fn repo_below(folder: &Path, path: &Path) -> Result<Option<PathBuf>, String> {
     let Some(inside) = path
         .strip_prefix(folder)
@@ -688,17 +776,36 @@ pub fn repo_below(folder: &Path, path: &Path) -> Result<Option<PathBuf>, String>
         return Ok(None);
     }
     let committed = format!("HEAD:{}", inside.display());
-    let mut holding: Vec<PathBuf> = std::fs::read_dir(folder)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|repo| repo.join(".git").exists())
-        .filter(|repo| {
-            repo.join(inside).symlink_metadata().is_ok()
-                || git(repo, &["cat-file", "-e", &committed]).is_ok()
-        })
-        .collect();
+    let mut direct: Vec<PathBuf> = Vec::new();
+    let mut trees: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let candidate = entry.path();
+        if candidate.join(".git").exists() {
+            direct.push(candidate);
+        } else if candidate
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".worktrees"))
+        {
+            for tree in std::fs::read_dir(&candidate)
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let tree = tree.path();
+                if tree.join(".git").exists() {
+                    trees.push(tree);
+                }
+            }
+        }
+    }
+    let has_path = |repo: &PathBuf| {
+        repo.join(inside).symlink_metadata().is_ok()
+            || git(repo, &["cat-file", "-e", &committed]).is_ok()
+    };
+    direct.retain(has_path);
+    trees.retain(has_path);
+    let mut holding: Vec<PathBuf> = direct.iter().chain(&trees).cloned().collect();
     holding.sort();
     if holding.len() > 1 {
         let changed: Vec<PathBuf> = holding
@@ -712,6 +819,12 @@ pub fn repo_below(folder: &Path, path: &Path) -> Result<Option<PathBuf>, String>
             .collect();
         if changed.len() == 1 {
             return Ok(changed.into_iter().next());
+        }
+        if changed.len() > 1 {
+            holding = changed;
+        } else if !direct.is_empty() {
+            direct.sort();
+            holding = direct;
         }
     }
     match holding.len() {
@@ -1044,14 +1157,30 @@ pub fn names(paths: &[String], file: &str) -> bool {
 
 /// Whether `top` is `agent_id`'s own isolated worktree with no other open agent working in it.
 fn sole_in_own_checkout(core: &Core, agent_id: &str, top: &Path) -> bool {
-    let Some(own) = super::land::own_checkout_of(core, agent_id, top) else {
-        return false;
-    };
     let top = sikemux_process::files::real_path(top).unwrap_or_else(|_| top.to_owned());
-    let own_top = super::land::top(&own.path)
-        .ok()
-        .map(|path| sikemux_process::files::real_path(&path).unwrap_or(path))
-        .unwrap_or_else(|| top.clone());
+    let own_top = match super::land::own_checkout_of(core, agent_id, &top) {
+        Some(own) => super::land::top(&own.path)
+            .ok()
+            .map(|path| sikemux_process::files::real_path(&path).unwrap_or(path))
+            .unwrap_or_else(|| top.clone()),
+        None => {
+            if super::push::is_main_checkout(&top) {
+                return false;
+            }
+            let agent_in_top = core.workspaces().agent(agent_id).is_some_and(|agent| {
+                let real = sikemux_process::files::real_path(&agent.cwd).unwrap_or(agent.cwd);
+                real.starts_with(&top)
+            }) || core.chats().get(agent_id).is_some_and(|chat| {
+                let real = sikemux_process::files::real_path(&chat.launch.cwd)
+                    .unwrap_or_else(|_| chat.launch.cwd.clone());
+                real.starts_with(&top)
+            });
+            if !agent_in_top {
+                return false;
+            }
+            top.clone()
+        }
+    };
     let inside = |path: &Path| {
         let real = sikemux_process::files::real_path(path).unwrap_or_else(|_| path.to_owned());
         real.starts_with(&own_top) || real.starts_with(&top)

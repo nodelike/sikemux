@@ -121,7 +121,20 @@ pub fn holds_checkouts(dir: &Path) -> bool {
         .into_iter()
         .flatten()
         .flatten()
-        .any(|entry| entry.path().join(".git").exists())
+        .any(|entry| {
+            let path = entry.path();
+            if path.join(".git").exists() {
+                return true;
+            }
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".worktrees"))
+                && fs::read_dir(&path)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .any(|tree| tree.path().join(".git").exists())
+        })
 }
 
 pub fn read_back(cwd: &Path) -> Option<AgentWorktree> {

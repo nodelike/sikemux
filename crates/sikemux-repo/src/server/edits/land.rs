@@ -303,7 +303,14 @@ pub fn own_checkout(core: &Core, agent_id: &str) -> Option<AgentWorktree> {
 /// [`own_checkout`], when `dir` is in it.
 pub fn own_checkout_of(core: &Core, agent_id: &str, dir: &Path) -> Option<AgentWorktree> {
     let own = own_checkout(core, agent_id)?;
-    (top(&own.path).ok()? == top(dir).ok()?).then_some(own)
+    let own_top = real_top(&own.path).ok()?;
+    let dir_top = real_top(dir).ok()?;
+    (own_top == dir_top).then_some(own)
+}
+
+fn real_top(dir: &Path) -> Result<PathBuf, String> {
+    let found = top(dir)?;
+    Ok(sikemux_process::files::real_path(&found).unwrap_or(found))
 }
 
 pub fn top(dir: &Path) -> Result<PathBuf, String> {
@@ -334,10 +341,11 @@ fn worktree_at(core: &Core, dir: &Path) -> Result<AgentWorktree, String> {
         });
         return Err(format!("{shown} is its repository's own checkout. Sync is for an agent's own checkout; Sikemux fast-forwards this one by itself every ten minutes while it is clean, on its default branch and has no commits of its own, and no process started in Sikemux runs in it.{held} To sync a worktree, name a path in it in paths."));
     }
+    let top_real = sikemux_process::files::real_path(&top).unwrap_or_else(|_| top.clone());
     let agents = core.workspaces().view().agents;
     let owner = agents.iter().find(|agent| {
         let own = agent.worktree.as_ref();
-        own.is_some_and(|tree| self::top(&tree.path).is_ok_and(|own| own == top))
+        own.is_some_and(|tree| real_top(&tree.path).is_ok_and(|own| own == top_real))
     });
     if let Some(owner) = owner {
         return Err(format!(
