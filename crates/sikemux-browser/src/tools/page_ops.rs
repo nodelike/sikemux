@@ -13,8 +13,9 @@ use super::vault::{is_vault_ref, AgentProfileInfo, ResolveVault, VaultResolved};
 use super::wait::arrived;
 use super::{
     requested_tab, AROUND_CHARS, FULL_PAGE_SHOT_TIMEOUT, LOAD_TIMEOUT, MAX_PAGE_HEIGHT,
-    MAX_READ_CHARS, MAX_SCRIPT_RESULT, NARROW_VIEWPORT, NAV_START_WAIT, NO_HELPER, SCRIPT_RAN_OUT,
-    SETTLE_FRAME_MS, SETTLE_TIMEOUT,
+    MAX_READ_CHARS, MAX_SCRIPT_RESULT, NARROW_VIEWPORT, NAV_START_WAIT, NO_HELPER,
+    SCREENSHOT_PREPARE_TIMEOUT, SCREENSHOT_WAKE_MS, SCRIPT_RAN_OUT, SETTLE_FRAME_MS,
+    SETTLE_TIMEOUT,
 };
 use crate::manager::{remove_staged_file, BrowserManager};
 use crate::native::{self, EVAL_TIMEOUT};
@@ -949,6 +950,23 @@ pub(super) async fn settle(manager: &BrowserManager, agent_id: &str, tab_id: &st
 pub(super) async fn call_page_settle(view: &Tab) {
     let expr = format!("String(await window.__sikemux.settle({SETTLE_FRAME_MS}))");
     let _ = wait_page_helper(view, &expr, SETTLE_TIMEOUT).await;
+}
+
+pub(super) async fn prepare_screenshot(view: &Tab) -> Option<String> {
+    let expr = format!("String(await window.__sikemux.prepareScreenshot({SCREENSHOT_WAKE_MS}))");
+    wait_page_helper(view, &expr, SCREENSHOT_PREPARE_TIMEOUT)
+        .await
+        .ok()
+        .flatten()
+}
+
+pub(super) fn hidden_screenshot_warning(visibility_state: Option<&str>) -> Option<String> {
+    match visibility_state {
+        Some(state) if !state.is_empty() && state != "visible" => Some(format!(
+            "tab document.visibilityState is \"{state}\"; requestAnimationFrame, CSS animations, and transitions may be paused or frozen in this screenshot"
+        )),
+        _ => None,
+    }
 }
 
 pub(super) async fn call_page_settle_tab(manager: &BrowserManager, tab_id: &str, view: &Tab) {

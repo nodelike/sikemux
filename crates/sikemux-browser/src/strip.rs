@@ -37,6 +37,8 @@ pub struct TabStrip {
     /// Tabs the agent is working in, each with the mark that put it there, so
     /// only the latest mark may take it away again.
     pub acting: HashMap<String, u64>,
+    /// Tabs kept rendering between tool calls of the same turn, keyed by mark like `acting`.
+    pub rendering: HashMap<String, u64>,
     /// Tabs that finished loading a moment ago, keyed by mark like `acting`.
     pub settling: HashMap<String, u64>,
     /// Tabs whose page was let go to free memory. Their view is built again
@@ -83,6 +85,7 @@ impl TabStrip {
         self.order.remove(index);
         self.pages.remove(id);
         self.acting.remove(id);
+        self.rendering.remove(id);
         self.settling.remove(id);
         self.unloaded.remove(id);
         self.revealing.remove(id);
@@ -117,6 +120,7 @@ impl TabStrip {
             None => self.active.clone()?,
         };
         self.acting.insert(tab.clone(), mark);
+        self.rendering.insert(tab.clone(), mark);
         self.driven.insert(tab.clone());
         Some(tab)
     }
@@ -135,6 +139,14 @@ impl TabStrip {
             return false;
         }
         self.acting.remove(tab);
+        true
+    }
+
+    pub fn release_rendering(&mut self, tab: &str, mark: u64) -> bool {
+        if self.rendering.get(tab) != Some(&mark) {
+            return false;
+        }
+        self.rendering.remove(tab);
         true
     }
 
@@ -258,6 +270,7 @@ impl TabStrip {
     pub fn awake(&self, id: &str) -> bool {
         self.pages.get(id).is_some_and(|page| page.loading)
             || self.acting.contains_key(id)
+            || self.rendering.contains_key(id)
             || self.settling.contains_key(id)
             || self.streaming.contains_key(id)
     }

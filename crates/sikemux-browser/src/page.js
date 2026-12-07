@@ -1726,6 +1726,51 @@
                 );
             });
         },
+        prepareScreenshot(waitMs = 250) {
+            const settleFrames = (count, maxMs) =>
+                new Promise((resolve) => {
+                    let done = false;
+                    const finish = () => {
+                        if (done) return;
+                        done = true;
+                        resolve(document.visibilityState);
+                    };
+                    const timer = setTimeout(finish, maxMs);
+                    const step = (remaining) => {
+                        requestAnimationFrame(() => {
+                            if (remaining <= 1) {
+                                clearTimeout(timer);
+                                finish();
+                            } else {
+                                step(remaining - 1);
+                            }
+                        });
+                    };
+                    step(count);
+                });
+            if (document.visibilityState === "visible") {
+                return settleFrames(1, 50);
+            }
+            return new Promise((resolve) => {
+                let done = false;
+                const finish = () => {
+                    if (done) return;
+                    done = true;
+                    document.removeEventListener("visibilitychange", onChange);
+                    clearTimeout(timer);
+                    if (document.visibilityState === "visible") {
+                        settleFrames(2, 100).then(resolve);
+                    } else {
+                        resolve(document.visibilityState);
+                    }
+                };
+                const onChange = () => {
+                    if (document.visibilityState === "visible") finish();
+                };
+                document.addEventListener("visibilitychange", onChange);
+                const timer = setTimeout(finish, waitMs);
+            });
+        },
         // Event-driven MutationObserver wait for text/selector/url/stable conditions.
         watch(condition, timeoutMs) {
             const started = performance.now();

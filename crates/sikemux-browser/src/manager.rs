@@ -61,6 +61,9 @@ const CLOSED_MEMORY: usize = 20;
 const GONE_MEMORY: usize = 200;
 
 const ACTING_LINGER: Duration = Duration::from_secs(3);
+/// Keeps a parked tab rendering across normal think time between tool calls
+/// without keeping idle tabs awake indefinitely if the agent moves on mid-turn.
+const RENDER_LINGER: Duration = Duration::from_secs(30);
 /// A hidden page runs no animation frames, and React reveals streamed content
 /// on one, so a parked tab stays shown this long after it finishes loading.
 const LOAD_SETTLE: Duration = Duration::from_secs(2);
@@ -1022,6 +1025,7 @@ impl BrowserManager {
                 }
             }
             let acting = source.strip.acting.remove(tab_id);
+            let rendering = source.strip.rendering.remove(tab_id);
             let settling = source.strip.settling.remove(tab_id);
             let unloaded = source.strip.unloaded.remove(tab_id);
             let revealing = source.strip.revealing.remove(tab_id);
@@ -1055,6 +1059,9 @@ impl BrowserManager {
                 .insert_tab(tab_id.to_owned(), page, activate, !activate);
             if let Some(mark) = acting {
                 target.strip.acting.insert(tab_id.to_owned(), mark);
+            }
+            if let Some(mark) = rendering {
+                target.strip.rendering.insert(tab_id.to_owned(), mark);
             }
             if let Some(mark) = settling {
                 target.strip.settling.insert(tab_id.to_owned(), mark);
@@ -1805,8 +1812,26 @@ impl BrowserManager {
     /// pinned, kept, or takeover-pinned tabs and addresses in `called`, which open asks send the
     /// person to.
     pub fn end_turn(&self, agent_id: &str, called: &[String]) {
-        if let Some(agent) = self.agents.locked().get_mut(agent_id) {
-            agent.strip.driven.clear();
+        let sleep_tabs: Vec<String> = {
+            let mut agents = self.agents.locked();
+            if let Some(agent) = agents.get_mut(agent_id) {
+                agent.strip.driven.clear();
+                agent.strip.rendering.drain().map(|(id, _)| id).collect()
+            } else {
+                Vec::new()
+            }
+        };
+        if !sleep_tabs.is_empty() {
+            let mut desks = HashSet::new();
+            for tab_id in &sleep_tabs {
+                desks.insert(
+                    self.display_desk(tab_id)
+                        .unwrap_or_else(|| agent_id.to_owned()),
+                );
+            }
+            for desk in desks {
+                self.relayout(&desk);
+            }
         }
         self.steer_page_focus(agent_id);
         let spare: Vec<String> = {
@@ -2946,7 +2971,10 @@ impl BrowserManager {
         self.sync_activity_assertion();
         self.announce();
         if woke {
-            self.relayout(agent_id);
+            let layout_desk = self
+                .display_desk(&tab)
+                .unwrap_or_else(|| agent_id.to_owned());
+            self.relayout(&layout_desk);
         } else {
             self.steer_page_focus(agent_id);
         }
@@ -2954,7 +2982,9 @@ impl BrowserManager {
     }
 
     /// The highlight lingers a moment after the last action, so a run of quick
-    /// tool calls reads as one stretch of work rather than a flicker.
+    /// tool calls reads as one stretch of work rather than a flicker. Parked tabs
+    /// stay rendering slightly longer so rAF and CSS transitions do not freeze
+    /// while the agent thinks between browser calls.
     pub fn release_acting(&self, agent_id: &str, marks: Vec<(String, u64)>) {
         if marks.is_empty() {
             return;
@@ -2965,16 +2995,56 @@ impl BrowserManager {
         let agent_id = agent_id.to_owned();
         crate::spawn(async move {
             tokio::time::sleep(ACTING_LINGER).await;
-            let mut released = false;
+            let mut released_acting = false;
+            let mut asleep_after_acting = Vec::new();
             if let Some(agent) = manager.agents.locked().get_mut(&agent_id) {
                 for (tab, mark) in &marks {
-                    released |= agent.strip.release_acting(tab, *mark);
+                    if agent.strip.release_acting(tab, *mark) {
+                        released_acting = true;
+                        if !agent.strip.awake(tab) {
+                            asleep_after_acting.push(tab.clone());
+                        }
+                    }
                 }
             }
-            if released {
+            if released_acting {
                 manager.sync_activity_assertion();
                 manager.announce();
-                manager.relayout(&agent_id);
+                if !asleep_after_acting.is_empty() {
+                    let mut desks = HashSet::new();
+                    for tab_id in &asleep_after_acting {
+                        desks.insert(
+                            manager
+                                .display_desk(tab_id)
+                                .unwrap_or_else(|| agent_id.clone()),
+                        );
+                    }
+                    for desk in desks {
+                        manager.relayout(&desk);
+                    }
+                }
+            }
+            tokio::time::sleep(RENDER_LINGER.saturating_sub(ACTING_LINGER)).await;
+            let mut slept_tabs = Vec::new();
+            if let Some(agent) = manager.agents.locked().get_mut(&agent_id) {
+                for (tab, mark) in &marks {
+                    if agent.strip.release_rendering(tab, *mark) {
+                        slept_tabs.push(tab.clone());
+                    }
+                }
+            }
+            if !slept_tabs.is_empty() {
+                let mut desks = HashSet::new();
+                for tab_id in &slept_tabs {
+                    desks.insert(
+                        manager
+                            .display_desk(tab_id)
+                            .unwrap_or_else(|| agent_id.clone()),
+                    );
+                }
+                for desk in desks {
+                    manager.relayout(&desk);
+                }
             }
         });
     }
@@ -3292,10 +3362,14 @@ mod tests {
 
         strip.mark_acting(None, 3);
         assert!(strip.awake("a"));
-        strip.release_acting("a", 3);
+        assert!(strip.release_acting("a", 3));
+        assert!(strip.awake("a"));
+        assert!(strip.release_rendering("a", 3));
+        assert!(!strip.awake("a"));
         strip.settle("a", 4);
         strip.remove("a");
         assert!(strip.settling.is_empty());
+        assert!(strip.rendering.is_empty());
     }
 
     #[test]

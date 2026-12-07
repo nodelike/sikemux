@@ -24,6 +24,8 @@ use crate::native::EVAL_TIMEOUT;
 const LOAD_TIMEOUT: Duration = Duration::from_secs(20);
 const SETTLE_FRAME_MS: u64 = 45;
 const SETTLE_TIMEOUT: Duration = Duration::from_millis(150);
+const SCREENSHOT_WAKE_MS: u64 = 250;
+const SCREENSHOT_PREPARE_TIMEOUT: Duration = Duration::from_millis(500);
 const NAV_START_WAIT: Duration = Duration::from_millis(80);
 const NO_HELPER: &str = "__SIKEMUX_NO_HELPER__";
 const DOWNLOAD_WAIT: Duration = Duration::from_secs(15);
@@ -181,6 +183,9 @@ fn is_background_call(
     }
     if params.get("background").and_then(Value::as_bool) == Some(true) {
         return true;
+    }
+    if params.get("background").and_then(Value::as_bool) == Some(false) {
+        return false;
     }
     if let Some(tab_id) = requested_tab(params) {
         if manager.active_tab_id(agent_id).as_deref() != Some(tab_id) {
@@ -511,6 +516,13 @@ async fn run(
                     .map_err(|error| error.to_string())?
             } else {
                 let tab_id = target_id.unwrap_or_default();
+                if explicit_bg == Some(false)
+                    && manager.active_tab_id(agent_id).as_deref() != Some(tab_id.as_str())
+                {
+                    manager
+                        .switch_tab(agent_id, &tab_id)
+                        .map_err(|error| error.to_string())?;
+                }
                 if let Some(dialog) = manager.dialog(&tab_id) {
                     return Err(native::dialog_blocked_error(&dialog));
                 }
@@ -1287,8 +1299,8 @@ async fn run(
                 .get("deltaY")
                 .and_then(Value::as_f64)
                 .map(|delta| delta.clamp(-20_000.0, 20_000.0));
-            let (_, view) = target_tab(manager, agent_id, req_tab)?;
-            call(
+            let (tab_id, view) = target_tab(manager, agent_id, req_tab)?;
+            let scrolled = call(
                 &view,
                 "scroll",
                 &[
@@ -1297,7 +1309,9 @@ async fn run(
                     json!(text("to")),
                 ],
             )
-            .await
+            .await?;
+            call_page_settle_tab(manager, &tab_id, &view).await;
+            Ok(scrolled)
         }
         "browser.network" => {
             let since_current = match text("since").as_deref() {
@@ -1409,6 +1423,7 @@ async fn run(
                     .map_err(|error| error.to_string())?;
                 manager.settle_viewport(agent_id, &tab_id).await?;
             }
+            let visibility_state = prepare_screenshot(&view).await;
             let annotate = params.get("annotate").and_then(Value::as_bool) == Some(true);
             let full_page = params.get("fullPage").and_then(Value::as_bool) == Some(true);
             let named = element_target(params, "index");
@@ -1490,6 +1505,9 @@ async fn run(
             }
             if let Some(fixed) = held {
                 put(&mut result, "viewport", json!(fixed));
+            }
+            if let Some(warning) = hidden_screenshot_warning(visibility_state.as_deref()) {
+                put(&mut result, "warning", json!(warning));
             }
             Ok(result)
         }

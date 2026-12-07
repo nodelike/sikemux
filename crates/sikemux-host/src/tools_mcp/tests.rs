@@ -679,6 +679,23 @@ fn an_annotated_screenshot_carries_its_numbered_elements() {
 }
 
 #[test]
+fn a_hidden_tab_screenshot_surfaces_its_warning_in_the_caption() {
+    let blocks = content_for(
+        Some("screenshot"),
+        &json!({
+            "data": "aGk=",
+            "title": "Example",
+            "url": "https://example.com",
+            "warning": "tab document.visibilityState is \"hidden\"; requestAnimationFrame, CSS animations, and transitions may be paused or frozen in this screenshot",
+        }),
+    );
+    assert_eq!(
+        field(&blocks[1], "text"),
+        "Example https://example.com\nWarning: tab document.visibilityState is \"hidden\"; requestAnimationFrame, CSS animations, and transitions may be paused or frozen in this screenshot"
+    );
+}
+
+#[test]
 fn a_host_is_answered_before_and_after_it_says_it_is_ready() {
     let manifest = Manifest::load();
     let answered = |initialized: bool, method: &str, params: Value| match route(

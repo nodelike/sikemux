@@ -576,3 +576,15 @@ fn png_dimensions_reads_ihdr_width_and_height() {
     );
     assert_eq!(png_dimensions(b"not a png image at all!!"), None);
 }
+
+#[test]
+fn hidden_screenshot_warning_only_fires_when_document_is_not_visible() {
+    assert_eq!(hidden_screenshot_warning(Some("visible")), None);
+    assert_eq!(hidden_screenshot_warning(None), None);
+    assert_eq!(hidden_screenshot_warning(Some("")), None);
+
+    let warning = hidden_screenshot_warning(Some("hidden")).expect("hidden tab warns");
+    assert!(warning.contains("hidden"), "{warning}");
+    assert!(warning.contains("requestAnimationFrame"), "{warning}");
+    assert!(warning.contains("animations"), "{warning}");
+}

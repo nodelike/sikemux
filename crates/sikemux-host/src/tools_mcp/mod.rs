@@ -1136,6 +1136,10 @@ fn content_for(kind: Option<&str>, value: &Value) -> Vec<Value> {
             if let Some(height) = value.get("cutAt").and_then(Value::as_f64) {
                 caption.push_str(&format!("\n(cut at {height}px; the page is taller)"));
             }
+            if !field("warning").is_empty() {
+                caption.push_str("\nWarning: ");
+                caption.push_str(field("warning"));
+            }
             if !field("elements").is_empty() {
                 caption.push('\n');
                 caption.push_str(field("elements"));

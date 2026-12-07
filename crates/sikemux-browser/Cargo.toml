@@ -78,6 +78,10 @@ harness = false
 name = "cross_origin_iframe_upload"
 harness = false
 
+[[test]]
+name = "hidden_tab_screenshot"
+harness = false
+
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = { version = "0.18", features = ["v3_24"] }
 raw-window-handle = "0.6"
