@@ -30,6 +30,42 @@ pub fn for_model(data: &str, mime_type: &str) -> Picture {
     })
 }
 
+const MAX_INLINE_FILE_BYTES: usize = 256 * 1024;
+
+/// Compact inline preview of a full-resolution screenshot saved on disk.
+pub fn for_model_file(bytes: &[u8], mime_type: &str) -> Option<Picture> {
+    let format = match mime_type {
+        "image/jpeg" | "image/jpg" => ImageFormat::Jpeg,
+        "image/png" => ImageFormat::Png,
+        _ => return None,
+    };
+    let picture = image::load_from_memory_with_format(bytes, format).ok()?;
+    let (width, height) = picture.dimensions();
+    let engine = base64::engine::general_purpose::STANDARD;
+    if width.max(height) <= LONGEST_SIDE && bytes.len() <= MAX_INLINE_FILE_BYTES {
+        return Some(Picture {
+            data: engine.encode(bytes),
+            mime_type: mime_type.to_owned(),
+            scale: None,
+        });
+    }
+    let resized = if width.max(height) > LONGEST_SIDE {
+        picture.resize(LONGEST_SIDE, LONGEST_SIDE, FilterType::CatmullRom)
+    } else {
+        picture
+    };
+    let small = resized.into_rgb8();
+    let mut jpeg = Vec::new();
+    JpegEncoder::new_with_quality(Cursor::new(&mut jpeg), JPEG_QUALITY)
+        .encode_image(&small)
+        .ok()?;
+    Some(Picture {
+        data: engine.encode(jpeg),
+        mime_type: "image/jpeg".to_owned(),
+        scale: (small.width() != width).then(|| f64::from(small.width()) / f64::from(width)),
+    })
+}
+
 fn shrunk(data: &str, mime_type: &str) -> Option<Picture> {
     let format = match mime_type {
         "image/jpeg" | "image/jpg" => ImageFormat::Jpeg,

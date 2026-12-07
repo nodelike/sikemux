@@ -353,6 +353,7 @@ pub fn snapshot_png(
     full_page: bool,
     height: f64,
     most: f64,
+    area: Option<(f64, f64, f64, f64)>,
     done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>,
 ) {
     let zoom = webview.zoom_level().max(0.01);
@@ -362,7 +363,13 @@ pub fn snapshot_png(
         SnapshotRegion::Visible
     };
     snapshot(webview, region, move |picture| {
-        let crop = (full_page && height > most).then_some((0.0, 0.0, f64::MAX, most * zoom));
+        let crop = if full_page {
+            (height > most).then_some((0.0, 0.0, f64::MAX, most * zoom))
+        } else {
+            area.map(|(left, top, width, height)| {
+                (left * zoom, top * zoom, width * zoom, height * zoom)
+            })
+        };
         let pixbuf = match picture
             .and_then(|(pixbuf, scale)| cropped(&pixbuf, scale, crop))
             .map(|pixbuf| pixbuf.copy())

@@ -48,7 +48,7 @@ impl BrowserManager {
                     let _ = sender.send(result);
                 }
             });
-            page::snapshot_png(webview, full_page, height, MAX_PAGE_HEIGHT, done);
+            page::snapshot_png(webview, full_page, height, MAX_PAGE_HEIGHT, None, done);
         });
         let limit = if full_page {
             FULL_PAGE_SHOT_TIMEOUT

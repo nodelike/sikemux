@@ -560,3 +560,19 @@ fn page_preview_lint_warns_when_used_declared_font_fails_or_stays_unloaded() {
         "{errored:?}"
     );
 }
+
+#[test]
+fn png_dimensions_reads_ihdr_width_and_height() {
+    let mut header = Vec::new();
+    header.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    header.extend_from_slice(&13u32.to_be_bytes());
+    header.extend_from_slice(b"IHDR");
+    header.extend_from_slice(&2400u32.to_be_bytes());
+    header.extend_from_slice(&1350u32.to_be_bytes());
+    assert_eq!(png_dimensions(&header), Some((2400, 1350)));
+    assert_eq!(
+        png_dimensions(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x09"),
+        None
+    );
+    assert_eq!(png_dimensions(b"not a png image at all!!"), None);
+}

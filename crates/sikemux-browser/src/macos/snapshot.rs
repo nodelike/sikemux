@@ -253,12 +253,14 @@ pub(crate) fn png_bytes(image: &[u8]) -> Option<Vec<u8>> {
     Some(png.to_vec())
 }
 
-/// Captures the visible viewport or the full document as a lossless PNG.
+/// Captures the visible viewport, an element `area` in CSS pixels, or the full document as a
+/// lossless PNG at native/Retina pixel resolution.
 pub fn snapshot_png(
     webview: &WKWebView,
     full_page: bool,
     height: f64,
     most: f64,
+    area: Option<(f64, f64, f64, f64)>,
     done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>,
 ) {
     let webview = webview.retain();
@@ -311,9 +313,22 @@ pub fn snapshot_png(
     }
     // SAFETY: main thread, as `mtm` proves.
     let configuration = unsafe { WKSnapshotConfiguration::new(mtm) };
+    // SAFETY: main thread, and `webview` is retained.
+    let zoom = unsafe { webview.pageZoom() }.max(0.01);
+    let width = match area {
+        Some((_, _, width, _)) => (width * zoom).max(1.0),
+        None => webview.bounds().size.width.max(1.0),
+    };
     // SAFETY: `configuration` is ours and not yet handed to WebKit.
     unsafe {
+        configuration.setSnapshotWidth(Some(&NSNumber::numberWithDouble(width)));
         configuration.setAfterScreenUpdates(true);
+        if let Some((left, top, width, height)) = area {
+            configuration.setRect(NSRect::new(
+                NSPoint::new(left * zoom, top * zoom),
+                NSSize::new(width * zoom, height * zoom),
+            ));
+        }
     }
     let done = std::sync::Mutex::new(Some(done));
     let block = RcBlock::new(move |image: *mut NSImage, error: *mut NSError| {

@@ -608,6 +608,38 @@ fn a_screenshot_comes_back_as_an_image() {
 }
 
 #[test]
+fn a_file_saved_screenshot_previews_compactly_and_reports_dimensions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let png_path = dir.path().join("card.png");
+    let img = image::RgbImage::from_pixel(1600, 900, image::Rgb([16, 16, 20]));
+    img.save_with_format(&png_path, image::ImageFormat::Png)
+        .expect("write png");
+    let bytes = std::fs::metadata(&png_path).expect("stat png").len();
+    let path_str = png_path.to_str().expect("utf-8 path");
+
+    let blocks = content_for(
+        Some("screenshot"),
+        &json!({
+            "title": "Card",
+            "url": "http://127.0.0.1:4000/card.html",
+            "path": path_str,
+            "mimeType": "image/png",
+            "width": 1600,
+            "height": 900,
+            "bytes": bytes,
+        }),
+    );
+    assert_eq!(blocks[0]["type"], json!("image"));
+    assert_eq!(blocks[0]["mimeType"], json!("image/jpeg"));
+    assert_eq!(
+        field(&blocks[1], "text"),
+        format!(
+            "Card http://127.0.0.1:4000/card.html\nsaved to {path_str} (1600x900px, {bytes} bytes)"
+        )
+    );
+}
+
+#[test]
 fn a_page_preview_comes_back_as_an_image_and_its_measurements() {
     let blocks = content_for(
         Some("image"),

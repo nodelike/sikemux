@@ -558,7 +558,10 @@ images and PDFs; never base64-chunk files through `browser_evaluate`.
 straight to `browser_click`. `fullPage: true` is cut at 14,400 pixels tall
 (`cutAt` says when). An `index`, `text` or `selector` captures one element,
 the cheapest way to check a component. `annotate: true` draws element numbers
-on the picture.
+on the picture. Pass `path` (inside the project or temp folder) to save a
+full-resolution lossless PNG at native/Retina pixel size instead of only a
+scaled inline JPEG; returns `path`, `width`, `height`, and `bytes` (also
+supported by `tab.screenshot({ path, ... })` in `browser_drive`).
 
 `browser_annotate` drawings stay until `durationMs` passes or `clear: true`,
 and show in screenshots and recordings; use captions to narrate a recording.

@@ -661,7 +661,7 @@
     },
     {
       "name": "browser_screenshot",
-      "row": {"verb": "shot", "kind": "read", "icon": "camera", "target": ["{selector}", "“{text}”", "element {index}"]},
+      "row": {"verb": "shot", "kind": "read", "icon": "camera", "target": ["{selector}", "“{text}”", "element {index}", "{path}"]},
       "method": "browser.screenshot",
       "answer": "screenshot",
       "description": "Capture the tab or the whole page.",
@@ -697,6 +697,12 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 512
+        },
+        "path": {
+          "description": "Save full-res PNG to file",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
         }
       },
       "required": []

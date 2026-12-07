@@ -1069,7 +1069,12 @@ fn invalid_with_schema(message: &str, schema: Option<&str>) -> Value {
 
 fn answer(tool: &Tool, result: Result<Value, String>) -> Value {
     match result {
-        Ok(mut value) if tool.answer.is_some() && value.get("data").is_some() => {
+        Ok(mut value)
+            if tool.answer.is_some()
+                && (value.get("data").is_some()
+                    || (tool.answer.as_deref() == Some("screenshot")
+                        && value.get("path").and_then(Value::as_str).is_some())) =>
+        {
             // Bound non-image fields alongside the image payload so large metadata never slips through.
             let data = value.as_object_mut().and_then(|m| m.remove("data"));
             let mime = value.as_object_mut().and_then(|m| m.remove("mimeType"));
@@ -1100,21 +1105,33 @@ fn content_for(kind: Option<&str>, value: &Value) -> Vec<Value> {
         return vec![text(&value.to_string())];
     }
     if kind == Some("screenshot") {
-        if let Some(data) = value.get("data").and_then(Value::as_str) {
-            let field = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or_default();
-            let mime_type = value
-                .get("mimeType")
-                .and_then(Value::as_str)
-                .unwrap_or("image/png");
-            let picture = shrink::for_model(data, mime_type);
+        let field = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or_default();
+        let mime_type = value
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .unwrap_or("image/png");
+        let saved_path = field("path");
+        let loaded = if let Some(data) = value.get("data").and_then(Value::as_str) {
+            Some((shrink::for_model(data, mime_type), true))
+        } else if !saved_path.is_empty() {
+            std::fs::read(saved_path)
+                .ok()
+                .and_then(|bytes| shrink::for_model_file(&bytes, mime_type))
+                .map(|pic| (pic, false))
+        } else {
+            None
+        };
+        if let Some((picture, show_scale)) = loaded {
             let mut caption = format!("{} {}", field("title"), field("url"))
                 .trim()
                 .to_owned();
-            if let Some(scale) = picture.scale {
-                caption.push_str(&scaled_note(scale));
+            if show_scale {
+                if let Some(scale) = picture.scale {
+                    caption.push_str(&scaled_note(scale));
+                }
             }
-            if !field("path").is_empty() {
-                caption.push_str(&format!("\nsaved to {}", field("path")));
+            if !saved_path.is_empty() {
+                append_saved_line(&mut caption, saved_path, value);
             }
             if let Some(height) = value.get("cutAt").and_then(Value::as_f64) {
                 caption.push_str(&format!("\n(cut at {height}px; the page is taller)"));
@@ -1135,6 +1152,23 @@ fn content_for(kind: Option<&str>, value: &Value) -> Vec<Value> {
         }
     }
     picture(value)
+}
+
+fn append_saved_line(caption: &mut String, path: &str, value: &Value) {
+    match (
+        value.get("width").and_then(Value::as_u64),
+        value.get("height").and_then(Value::as_u64),
+        value.get("bytes").and_then(Value::as_u64),
+    ) {
+        (Some(width), Some(height), Some(bytes)) => {
+            caption.push_str(&format!(
+                "\nsaved to {path} ({width}x{height}px, {bytes} bytes)"
+            ));
+        }
+        _ => {
+            caption.push_str(&format!("\nsaved to {path}"));
+        }
+    }
 }
 
 /// The image in an answer, with the rest of its fields beside it. An answer

@@ -1382,6 +1382,19 @@ async fn run(
             .await
         }
         "browser.screenshot" => {
+            let save_to = match params.get("path") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(given)) => {
+                    if agent_id.starts_with("remote:") {
+                        return Err(
+                            "saving a screenshot to a local path is not supported on a remote browser home"
+                                .into(),
+                        );
+                    }
+                    Some(sikemux_process::files::confine_output_path(project, given)?)
+                }
+                Some(_) => return Err("path must be a string".into()),
+            };
             let held = text("viewport")
                 .map(|name| {
                     Viewport::preset(&name)
@@ -1424,20 +1437,44 @@ async fn run(
             } else {
                 None
             };
-            let image = screenshot(&view, height, area.as_ref().map(area_rect)).await;
+            let image = if save_to.is_some() {
+                screenshot_png(&view, height, area.as_ref().map(area_rect)).await
+            } else {
+                screenshot(&view, height, area.as_ref().map(area_rect)).await
+            };
             let _ = if annotate {
                 call(&view, "showMarks", &[json!(false)]).await
             } else {
                 call(&view, "pointerVisible", &[json!(true)]).await
             };
             let page = manager.page(agent_id, &tab_id).unwrap_or_default();
-            let mut result = json!({
-                "tabId": tab_id,
-                "url": page.url,
-                "title": page.title,
-                "mimeType": "image/jpeg",
-                "data": base64::engine::general_purpose::STANDARD.encode(&image?),
-            });
+            let mut result = if let Some(dest) = save_to {
+                let bytes = image?;
+                sikemux_process::files::write_atomic(&dest, &bytes, false).map_err(|error| {
+                    format!("could not save screenshot to {}: {error}", dest.display())
+                })?;
+                let mut reply = json!({
+                    "tabId": tab_id,
+                    "url": page.url,
+                    "title": page.title,
+                    "path": dest.to_string_lossy(),
+                    "mimeType": "image/png",
+                    "bytes": bytes.len(),
+                });
+                if let Some((width, height)) = png_dimensions(&bytes) {
+                    put(&mut reply, "width", json!(width));
+                    put(&mut reply, "height", json!(height));
+                }
+                reply
+            } else {
+                json!({
+                    "tabId": tab_id,
+                    "url": page.url,
+                    "title": page.title,
+                    "mimeType": "image/jpeg",
+                    "data": base64::engine::general_purpose::STANDARD.encode(&image?),
+                })
+            };
             if let Some(elements) = marked {
                 put(&mut result, "elements", elements);
             }

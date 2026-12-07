@@ -316,15 +316,20 @@ pub fn snapshot_png(
     full_page: bool,
     height: f64,
     most: f64,
+    area: Option<(f64, f64, f64, f64)>,
     done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>,
 ) {
     if !full_page {
-        devtools(
-            page,
-            "Page.captureScreenshot",
-            &json!({ "format": "png" }),
-            move |picture| done(picture.and_then(decoded)),
-        );
+        let mut params = json!({ "format": "png" });
+        if let (Some((x, y, width, height)), Some(fields)) = (area, params.as_object_mut()) {
+            fields.insert(
+                "clip".to_owned(),
+                json!({ "x": x, "y": y, "width": width, "height": height, "scale": 1 }),
+            );
+        }
+        devtools(page, "Page.captureScreenshot", &params, move |picture| {
+            done(picture.and_then(decoded))
+        });
         return;
     }
     let page_now = page.clone();

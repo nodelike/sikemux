@@ -567,8 +567,9 @@ const DRIVE_SDK_JS: &str = r##"
                 }
                 return res;
             },
-            screenshot(opts) {
-                return callOnTab("browser.screenshot", opts || {});
+            screenshot(arg, opts) {
+                const p = typeof arg === "string" ? { path: arg, ...(opts || {}) } : { ...(arg || {}) };
+                return callOnTab("browser.screenshot", p);
             },
             console(opts) {
                 return callOnTab("browser.console", opts || {});
@@ -1188,6 +1189,10 @@ fn step_summary(method: &str, params: &Value) -> String {
             format!("{verb} dialog")
         }
         "browser.download" => format!("download {}", str_of("url").unwrap_or("asset")),
+        "browser.screenshot" => match str_of("path") {
+            Some(path) => format!("screenshot to {path}"),
+            None => "screenshot".into(),
+        },
         "browser.press" => format!("press {}", str_of("key").unwrap_or("key")),
         "browser.wait" => {
             if let Some(text) = str_of("text") {
@@ -1789,6 +1794,15 @@ mod tests {
                         "url": params.get("url").cloned().unwrap_or(Value::Null),
                         "filename": params.get("filename").cloned().unwrap_or(Value::Null),
                     })),
+                    "browser.screenshot" => Ok(json!({
+                        "tabId": params.get("tabId").and_then(Value::as_str).unwrap_or("tab-1"),
+                        "path": params.get("path").cloned().unwrap_or(Value::Null),
+                        "selector": params.get("selector").cloned().unwrap_or(Value::Null),
+                        "mimeType": "image/png",
+                        "width": 2400,
+                        "height": 1350,
+                        "bytes": 123456,
+                    })),
                     "browser.evaluate" => {
                         *self.last_eval_timeout.locked() =
                             params.get("timeoutMs").and_then(Value::as_u64);
@@ -1944,6 +1958,26 @@ mod tests {
         assert_eq!(out["result"]["dl"]["mimeType"], json!("image/jpeg"));
         assert_eq!(out["result"]["dl"]["bytes"], json!(4200));
         assert_eq!(out["result"]["dl"]["filename"], json!("photo.jpg"));
+    }
+
+    #[tokio::test]
+    async fn browser_drive_screenshot_forwards_path_shorthand_and_options() {
+        let mut backend = MockBackend::new();
+        backend.call_delay = Duration::ZERO;
+        let script = r##"
+            const tab = browser.tab("tab-1");
+            const obj = await tab.screenshot({ path: "shots/card.png", selector: "#card" });
+            const str = await tab.screenshot("shots/full.png");
+            return { obj, str };
+        "##;
+        let out = run_drive(&backend, script, Duration::from_secs(5)).await;
+        assert_eq!(out["ok"], json!(true), "unexpected output: {out}");
+        assert_eq!(out["result"]["obj"]["path"], json!("shots/card.png"));
+        assert_eq!(out["result"]["obj"]["selector"], json!("#card"));
+        assert_eq!(out["result"]["obj"]["width"], json!(2400));
+        assert_eq!(out["result"]["obj"]["height"], json!(1350));
+        assert_eq!(out["result"]["obj"]["bytes"], json!(123456));
+        assert_eq!(out["result"]["str"]["path"], json!("shots/full.png"));
     }
 
     #[tokio::test]

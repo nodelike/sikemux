@@ -1091,3 +1091,55 @@ pub(crate) async fn screenshot(
         Err(_) => Err("the screenshot took over 10 s, so the page is busy; wait for it with browser_wait and try again".into()),
     }
 }
+
+/// Lossless PNG capture of the visible viewport, an element `area`, or the whole page down to
+/// `height` at native/Retina pixel resolution.
+pub(crate) async fn screenshot_png(
+    view: &Tab,
+    height: Option<f64>,
+    area: Option<(f64, f64, f64, f64)>,
+) -> Result<Vec<u8>, String> {
+    #[cfg(target_os = "linux")]
+    use crate::linux::page;
+    #[cfg(target_os = "macos")]
+    use crate::macos as page;
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    use crate::no_engine::page;
+    #[cfg(windows)]
+    use crate::windows::page;
+
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let sender = std::sync::Mutex::new(Some(sender));
+    let full_page = height.is_some();
+    let page_height = height.unwrap_or(0.0);
+    view.run(move |webview| {
+        let done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send> = Box::new(move |result| {
+            if let Some(sender) = sender.locked().take() {
+                let _ = sender.send(result);
+            }
+        });
+        page::snapshot_png(webview, full_page, page_height, MAX_PAGE_HEIGHT, area, done);
+    });
+    let limit = if full_page {
+        FULL_PAGE_SHOT_TIMEOUT
+    } else {
+        EVAL_TIMEOUT
+    };
+    match tokio::time::timeout(limit, receiver).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err("screenshot was abandoned".into()),
+        Err(_) if full_page => Err("a whole-page screenshot took over 30 s; capture the visible part after browser_scroll, or one element by selector, instead".into()),
+        Err(_) => Err("the screenshot took over 10 s, so the page is busy; wait for it with browser_wait and try again".into()),
+    }
+}
+
+pub(crate) fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.get(0..8) != Some(b"\x89PNG\r\n\x1a\n".as_slice())
+        || bytes.get(12..16) != Some(b"IHDR".as_slice())
+    {
+        return None;
+    }
+    let width = u32::from_be_bytes(bytes.get(16..20)?.try_into().ok()?);
+    let height = u32::from_be_bytes(bytes.get(20..24)?.try_into().ok()?);
+    Some((width, height))
+}

@@ -198,7 +198,7 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
             verb: "shot",
             kind: "read",
             icon: "camera",
-            target: &["{selector}", "“{text}”", "element {index}"],
+            target: &["{selector}", "“{text}”", "element {index}", "{path}"],
             detail: &[],
             plugin: None,
         },
