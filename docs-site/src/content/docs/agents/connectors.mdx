@@ -35,6 +35,8 @@ Each Remote MCP row has an **Agent trust level**:
 | **Confirm Writes** | Reads run on a listed service; writes, destructive tools and every tool of a server you added yourself ask you first. New rows start here |
 | **Trusted** | Reads and writes run without asking; destructive tools still ask |
 
+Agents running in **YOLO** mode also run non-destructive Remote MCP write and unverified-server tools without per-call approval prompts, while keeping **Read-Only** blocks, tool definition/schema drift prompts, destructive tool prompts, outbound budget holds and external-publish confirmations.
+
 **Refresh tools** reads the server's tools again. If a tool's definition has changed since you connected, the row says **Tool definitions changed** and calls to those tools wait until you **Approve changes**. **Remove server** in the row's **⋯** menu forgets a server you added.
 
 A few connectors keep settings under **Configure** that only you change, never an agent:

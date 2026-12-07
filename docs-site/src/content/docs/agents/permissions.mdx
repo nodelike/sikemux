@@ -26,6 +26,7 @@ A running chat can switch between its modes for agents that have them, from its 
 Sikemux doesn't hold an agent's pushes, deploys, publishes or writes to websites: in YOLO or Auto they go out as the agent sends them, so pick the mode for what the agent can reach. What still waits for you:
 
 - **Changing a database's data**: an agent's connection is read-only unless you switch on **Agents may change data** for that database ([Databases](/agents/databases/)), and a database an agent proposes is added only once you say yes.
+- **Remote MCP guardrails**: in YOLO mode, non-destructive Remote MCP write tools run without per-call prompts, while **Read-Only** servers stay blocked and destructive tools, changed tool definitions (schema drift), outbound budget holds and external-publish confirmations still ask you ([Connectors](/agents/connectors/#remote-mcp)).
 - **Bringing an app to the front** with `desktop_drive`: the card asks "Allow … in …?" with **Allow once** or **Refuse**, and the agent carries on with other work meanwhile.
 - **A new device pairing** with a host that has **Require approval for new devices** on ([Phone](/getting-started/phone/)).
 - **Anything the agent asks you** with its `ask` tool, such as a secret it needs or a choice that is yours.
