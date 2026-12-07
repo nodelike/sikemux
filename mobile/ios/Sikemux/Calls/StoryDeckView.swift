@@ -83,17 +83,20 @@ struct StoryDeckView: View {
                             )
                             .padding(.horizontal, 12)
                         }
-                        StoryDeckComposerBar(
-                            core: core,
-                            call: call,
-                            draft: draft,
-                            canAnswer: canAnswer,
-                            problem: draft.sending ? nil : refused,
-                            report: { refused = $0 },
-                            onExpandedChange: { composerExpanded = $0 }
-                        )
+                        if CallWords.hasAskerAgent(call) {
+                            StoryDeckComposerBar(
+                                core: core,
+                                call: call,
+                                draft: draft,
+                                canAnswer: canAnswer,
+                                problem: draft.sending ? nil : refused,
+                                report: { refused = $0 },
+                                onExpandedChange: { composerExpanded = $0 }
+                            )
+                        }
                     }
                     .padding(.top, 6)
+                    .padding(.bottom, CallWords.hasAskerAgent(call) ? 0 : 8)
                 }
             } else {
                 if onBack != nil || availablePlaybookCore != nil {
@@ -360,7 +363,7 @@ struct StoryDeckView: View {
 
     private func whyRow(call: PersonCall, parsed: StoryDeckQuestion) -> some View {
         let preview = StoryDeckRules.whyPreview(call, parsed: parsed)
-        let isPick = parsed.inlinePick != nil || call.pick != nil
+        let isPick = call.kind != .look && (parsed.inlinePick != nil || call.pick != nil)
         let fallback =
             (call.against != nil || parsed.inlineAgainst != nil) ? "Why and against" : "Why it came up"
         return Button {

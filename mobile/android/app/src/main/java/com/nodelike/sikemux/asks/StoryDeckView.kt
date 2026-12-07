@@ -237,16 +237,18 @@ private fun StoryDeckBottomDock(
                 onCommit = { commitDeckPrimary(store, core, call, draft, canAnswer) },
             )
         }
-        StoryDeckComposer(
-            store = store,
-            core = core,
-            call = call,
-            draft = draft,
-            canAnswer = canAnswer,
-            hostFiles = hostFiles,
-            onExpandedChange = onExpandedChange,
-            modifier = Modifier.fillMaxWidth(),
-        )
+        if (CallWords.hasAskerAgent(call)) {
+            StoryDeckComposer(
+                store = store,
+                core = core,
+                call = call,
+                draft = draft,
+                canAnswer = canAnswer,
+                hostFiles = hostFiles,
+                onExpandedChange = onExpandedChange,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
     }
 }
 

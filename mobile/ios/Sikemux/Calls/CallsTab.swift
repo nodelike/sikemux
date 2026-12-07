@@ -8,18 +8,15 @@ struct AskListRow: View {
     let onOpen: () -> Void
 
     var body: some View {
-        let askerName = call.asker.name
-        let asker: String? =
-            askerName.isEmpty
-            ? nil
-            : (askerName.hasPrefix("@") ? askerName : "@\(askerName)")
+        let askerLabel = CallWords.askerLabel(call)
+        let asker: String? = askerLabel.isEmpty ? nil : askerLabel
         let subtitle = [project.isEmpty ? nil : project, asker]
             .compactMap { $0 }
             .joined(separator: " · ")
         Button(action: onOpen) {
             HStack(alignment: .center, spacing: 10) {
                 AskerMark(
-                    agentId: call.asker.agentId, provider: call.asker.cli,
+                    agentId: call.asker.agentId, provider: call.asker.cli, name: CallWords.askerName(call),
                     chief: call.asker.chief == true, asking: true
                 )
                 .frame(width: 24, height: 24)
@@ -64,7 +61,7 @@ struct SnoozedAskRow: View {
             Button(action: onOpen) {
                 HStack(spacing: 10) {
                     AskerMark(
-                        agentId: call.asker.agentId, provider: call.asker.cli,
+                        agentId: call.asker.agentId, provider: call.asker.cli, name: CallWords.askerName(call),
                         chief: call.asker.chief == true, asking: false
                     )
                     .frame(width: 20, height: 20)

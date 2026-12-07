@@ -169,13 +169,8 @@ private fun resolveChiefSubtitle(
     nowMs: Long,
 ): String? {
     if (refused != null) return refused
-    if (home == null) return null
-    val away = home.awaySince
-    return if (away == null) {
-        home.hostName
-    } else {
-        "Out of reach since ${formatClockShort(away, nowMs)}"
-    }
+    val away = home?.awaySince ?: return null
+    return "Out of reach since ${formatClockShort(away, nowMs)}"
 }
 
 private suspend fun invokeChiefCall(

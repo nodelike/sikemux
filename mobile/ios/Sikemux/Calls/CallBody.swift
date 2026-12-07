@@ -24,14 +24,16 @@ struct CallBody: View {
             HStack(spacing: 8) {
                 CallWho(core: core, call: call)
                 Spacer(minLength: 8)
-                Button {
-                    Haptics.tap()
-                    AgentChat.open(core: core, agent: CallWords.desk(call)) { failure = $0 }
-                } label: {
-                    Text(CallWords.openChat).font(Theme.ui(13.5)).foregroundStyle(palette.secondary)
-                        .frame(minHeight: 32).contentShape(Rectangle())
+                if CallWords.hasAskerAgent(call) {
+                    Button {
+                        Haptics.tap()
+                        AgentChat.open(core: core, agent: CallWords.desk(call)) { failure = $0 }
+                    } label: {
+                        Text(CallWords.openChat).font(Theme.ui(13.5)).foregroundStyle(palette.secondary)
+                            .frame(minHeight: 32).contentShape(Rectangle())
+                    }
+                    .buttonStyle(PressFade())
                 }
-                .buttonStyle(PressFade())
             }
             let asked = CallWords.questionLines(call)
             CallMarksText(
@@ -350,7 +352,11 @@ struct CallWho: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            AgentPill(agent: named(call.asker), size: 13).fixedSize()
+            if CallWords.hasAskerAgent(call) {
+                AgentPill(agent: named(call.asker), size: 13).fixedSize()
+            } else {
+                TeammatePill(name: CallWords.askerLabel(call), size: 13).fixedSize()
+            }
             Text("·").foregroundStyle(palette.inkFaint).accessibilityHidden(true)
             Text(Format.age(Format.date(millis: call.raisedAt))).foregroundStyle(palette.tertiary)
             if let about = call.about {

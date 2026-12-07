@@ -250,10 +250,27 @@ enum CallWords {
     static let openChat = String(localized: "Open chat")
     static let nextCall = String(localized: "Next ask")
     static let whyItCameUp = String(localized: "Why it came up")
+    static func hasAskerAgent(_ call: PersonCall) -> Bool {
+        !call.asker.agentId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    static func askerName(_ call: PersonCall) -> String {
+        let fromPerson = call.fromPerson?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !hasAskerAgent(call), !fromPerson.isEmpty { return fromPerson }
+        return call.asker.name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func askerLabel(_ call: PersonCall) -> String {
+        let name = askerName(call)
+        guard !name.isEmpty else { return "" }
+        if !hasAskerAgent(call) { return name }
+        return name.hasPrefix("@") ? name : "@\(name)"
+    }
+
     /// A call's page goes by its short title, or by who asks it.
     static func pageTitle(_ call: PersonCall) -> String {
         let title = call.title?.trimmingCharacters(in: .whitespaces) ?? ""
-        return title.isEmpty ? "@\(call.asker.name)" : title
+        return title.isEmpty ? askerLabel(call) : title
     }
     /// What the empty composer on a call's page says its words will be.
     static func composerHint(_ call: PersonCall, chosen: [String]) -> String {
@@ -300,9 +317,14 @@ enum CallWords {
 
     /// Subtitle for an ask's attached artifact card, naming who the work belongs to.
     static func artifactSubtitle(_ call: PersonCall) -> String {
-        let owner = (call.about ?? call.asker).name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !owner.isEmpty else { return String(localized: "In Artifacts") }
-        let handle = owner.hasPrefix("@") ? owner : "@\(owner)"
+        let owner = call.about ?? call.asker
+        if owner.agentId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let who = (call.fromPerson?.name ?? owner.name).trimmingCharacters(in: .whitespacesAndNewlines)
+            return who.isEmpty ? String(localized: "In Artifacts") : String(localized: "Shared by \(who)")
+        }
+        let name = owner.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return String(localized: "In Artifacts") }
+        let handle = name.hasPrefix("@") ? name : "@\(name)"
         return String(localized: "\(handle)'s artifact")
     }
 

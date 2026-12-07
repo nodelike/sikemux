@@ -102,8 +102,8 @@ struct CallRows: View {
 
     private func mark(_ call: PersonCall) -> some View {
         AskerMark(
-            agentId: call.asker.agentId, provider: call.asker.cli, chief: call.asker.chief == true, asking: true,
-            size: 14)
+            agentId: call.asker.agentId, provider: call.asker.cli, name: CallWords.askerName(call),
+            chief: call.asker.chief == true, asking: true, size: 14)
     }
 
     private func age(_ call: PersonCall) -> some View {

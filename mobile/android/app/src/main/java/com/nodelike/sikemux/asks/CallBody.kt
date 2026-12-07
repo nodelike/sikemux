@@ -129,16 +129,21 @@ private fun CallWho(
 ) {
     val palette = SikemuxTheme.palette
     val meta = SikemuxTheme.typography.meta
+    val hasAgent = CallWords.hasAskerAgent(call)
     Row(
         horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h),
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier.fillMaxWidth(),
     ) {
-        val askerFace = crew.named.firstOrNull { it.id == call.asker.agentId }?.face
-        AgentInlinePill(
-            agentName = call.asker.name,
-            mark = { AskerMark(call.asker, size = 14.dp, face = askerFace) },
-        )
+        if (hasAgent) {
+            val askerFace = crew.named.firstOrNull { it.id == call.asker.agentId }?.face
+            AgentInlinePill(
+                agentName = call.asker.name,
+                mark = { AskerMark(call.asker, size = 14.dp, face = askerFace) },
+            )
+        } else {
+            TeammateInlinePill(name = CallWords.askerLabel(call))
+        }
         Text(text = "·", style = meta, color = palette.tertiary)
         Text(text = formatAgeShort(call.raisedAt, nowMs), style = meta, color = palette.warn)
         call.about?.let { about ->
@@ -150,7 +155,9 @@ private fun CallWho(
             )
         }
         Spacer(modifier = Modifier.weight(1f))
-        SikemuxChip(title = CallWords.OPEN_CHAT, onClick = onOpenChat)
+        if (hasAgent) {
+            SikemuxChip(title = CallWords.OPEN_CHAT, onClick = onOpenChat)
+        }
     }
 }
 

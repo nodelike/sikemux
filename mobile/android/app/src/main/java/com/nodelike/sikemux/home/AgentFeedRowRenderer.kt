@@ -31,7 +31,6 @@ import com.nodelike.sikemux.haptics.LocalHaptics
 @Composable
 internal fun RenderFeedRow(
     row: AgentFeedRow,
-    hostCount: Int,
     names: Map<String, String>,
     teamFolded: Set<String>,
     needingAbove: Set<String>,
@@ -55,7 +54,6 @@ internal fun RenderFeedRow(
         is AgentFeedRow.TreeAgent ->
             TreeAgentFeedRow(
                 row,
-                hostCount,
                 names,
                 teamFolded,
                 needingAbove,
@@ -124,7 +122,6 @@ private fun ChiefFeedRow(
 @Composable
 private fun TreeAgentFeedRow(
     row: AgentFeedRow.TreeAgent,
-    hostCount: Int,
     names: Map<String, String>,
     teamFolded: Set<String>,
     needingAbove: Set<String>,
@@ -162,7 +159,6 @@ private fun TreeAgentFeedRow(
                             worker = entry.worker,
                             nowMs = nowMs,
                             paired = hub.device(entry.worker.hostId) != null,
-                            showHostTag = hostCount > 1,
                             onOpenChat = onOpenChat,
                             leadName = leadName,
                             projectTag = row.projectTag,

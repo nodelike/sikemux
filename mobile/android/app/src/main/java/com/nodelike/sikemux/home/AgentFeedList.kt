@@ -32,7 +32,6 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun AgentFeedList(
     treeResult: UnifiedTreeResult,
-    hostCount: Int,
     mixedProjects: Boolean,
     recentItems: List<RecentFeedItem>,
     emptyText: String,
@@ -158,7 +157,6 @@ internal fun AgentFeedList(
                 items(items = rows, key = { it.key }, contentType = { it.contentType }) { row ->
                     RenderFeedRow(
                         row = row,
-                        hostCount = hostCount,
                         names = treeResult.names,
                         teamFolded = teamFolded,
                         needingAbove = treeResult.needingAbove,

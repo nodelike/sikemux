@@ -86,7 +86,6 @@ fun UnifiedHome(
                 UnifiedAgentsPage(
                     reachState = reachState,
                     treeResult = treeResult,
-                    hostCount = hosts.size,
                     mixedProjects = selectedProject == null,
                     emptyText = emptyAgents,
                     recentItems = recentItems,
@@ -199,7 +198,6 @@ private fun retryAllHosts(
 private fun UnifiedAgentsPage(
     reachState: UnifiedReachState,
     treeResult: UnifiedTreeResult,
-    hostCount: Int,
     mixedProjects: Boolean,
     emptyText: String,
     recentItems: List<RecentFeedItem>,
@@ -245,7 +243,6 @@ private fun UnifiedAgentsPage(
         UnifiedReachState.Ready ->
             AgentFeedList(
                 treeResult = treeResult,
-                hostCount = hostCount,
                 mixedProjects = mixedProjects,
                 recentItems = recentItems,
                 emptyText = emptyText,

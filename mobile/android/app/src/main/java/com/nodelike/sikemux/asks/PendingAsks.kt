@@ -79,6 +79,7 @@ fun pendingAsks(
                     val id = call.asker.agentId
                     val face =
                         when {
+                            id.isBlank() -> null
                             id in workspaceFaces -> workspaceFaces[id]
                             id in inboxFaces -> inboxFaces[id]
                             style.on ->

@@ -164,7 +164,8 @@ internal fun StoryDeckMetaRow(
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
     val kindLabel = StoryDeckRules.kindLabel(call)
-    val askerFace = crew.named.firstOrNull { it.id == call.asker.agentId }?.face
+    val hasAgent = CallWords.hasAskerAgent(call)
+    val askerFace = if (hasAgent) crew.named.firstOrNull { it.id == call.asker.agentId }?.face else null
 
     Row(
         horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h),
@@ -176,10 +177,14 @@ internal fun StoryDeckMetaRow(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.weight(1f),
         ) {
-            AgentInlinePill(
-                agentName = call.asker.name,
-                mark = { AskerMark(call.asker, size = 14.dp, face = askerFace) },
-            )
+            if (hasAgent) {
+                AgentInlinePill(
+                    agentName = call.asker.name,
+                    mark = { AskerMark(call.asker, size = 14.dp, face = askerFace) },
+                )
+            } else {
+                TeammateInlinePill(name = CallWords.askerLabel(call))
+            }
             Text(text = formatAgeShort(call.raisedAt, nowMs), style = typography.meta, color = palette.warn)
             Text(
                 text = kindLabel,
@@ -193,7 +198,9 @@ internal fun StoryDeckMetaRow(
                         .padding(horizontal = 6.dp, vertical = 1.dp),
             )
         }
-        SikemuxChip(title = CallWords.OPEN_CHAT, onClick = onOpenChat)
+        if (hasAgent) {
+            SikemuxChip(title = CallWords.OPEN_CHAT, onClick = onOpenChat)
+        }
         if (canSnooze) {
             IconActionButton(
                 onClick = {

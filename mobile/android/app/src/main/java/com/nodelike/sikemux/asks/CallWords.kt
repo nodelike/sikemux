@@ -49,7 +49,22 @@ object CallWords {
             ?.takeIf { it.isNotEmpty() }
             ?: stripCallMarkdown(call.question)
 
-    fun pageTitle(call: PersonCall): String = call.title?.trim()?.takeIf { it.isNotEmpty() } ?: "@${call.asker.name}"
+    fun hasAskerAgent(call: PersonCall): Boolean = call.asker.agentId.isNotBlank()
+
+    fun askerName(call: PersonCall): String {
+        val fromPerson = call.fromPerson?.name?.trim().orEmpty()
+        if (!hasAskerAgent(call) && fromPerson.isNotEmpty()) return fromPerson
+        return call.asker.name.trim()
+    }
+
+    fun askerLabel(call: PersonCall): String {
+        val name = askerName(call)
+        if (name.isEmpty()) return ""
+        if (!hasAskerAgent(call)) return name
+        return if (name.startsWith("@")) name else "@$name"
+    }
+
+    fun pageTitle(call: PersonCall): String = call.title?.trim()?.takeIf { it.isNotEmpty() } ?: askerLabel(call)
 
     fun desk(call: PersonCall): String = call.shownIn?.firstOrNull() ?: call.asker.agentId
 
@@ -65,9 +80,14 @@ object CallWords {
     fun artifactTitle(page: CallPage): String = page.title.trim().ifEmpty { ARTIFACT }
 
     fun artifactSubtitle(call: PersonCall): String {
-        val owner = (call.about ?: call.asker).name.trim()
-        if (owner.isEmpty()) return IN_ARTIFACTS
-        val handle = if (owner.startsWith("@")) owner else "@$owner"
+        val owner = call.about ?: call.asker
+        if (owner.agentId.isBlank()) {
+            val who = (call.fromPerson?.name ?: owner.name).trim()
+            return if (who.isEmpty()) IN_ARTIFACTS else "Shared by $who"
+        }
+        val name = owner.name.trim()
+        if (name.isEmpty()) return IN_ARTIFACTS
+        val handle = if (name.startsWith("@")) name else "@$name"
         return "$handle's artifact"
     }
 

@@ -117,6 +117,7 @@ struct StoryDeckMetaRow: View {
 
     var body: some View {
         let kindLabel = StoryDeckRules.kindLabel(call)
+        let hasAgent = CallWords.hasAskerAgent(call)
         let asker =
             crew?.agent(call.asker.agentId)
             ?? Crew.Named(
@@ -129,9 +130,15 @@ struct StoryDeckMetaRow: View {
             )
         HStack(spacing: 6) {
             HStack(spacing: 6) {
-                AgentPill(agent: asker, size: 13)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                if hasAgent {
+                    AgentPill(agent: asker, size: 13)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                } else {
+                    TeammatePill(name: CallWords.askerLabel(call), size: 13)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
                 Text(Format.age(Format.date(millis: call.raisedAt)))
                     .font(Theme.ui(12.5))
                     .monospacedDigit()
@@ -151,21 +158,23 @@ struct StoryDeckMetaRow: View {
             }
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
-            Button(action: onOpenChat) {
-                Text(CallWords.openChat)
-                    .font(Theme.ui(12.5, .medium))
-                    .foregroundStyle(palette.secondary)
-                    .lineLimit(1)
-                    .fixedSize()
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(palette.composer))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(palette.border, lineWidth: 1)
-                    )
+            if hasAgent {
+                Button(action: onOpenChat) {
+                    Text(CallWords.openChat)
+                        .font(Theme.ui(12.5, .medium))
+                        .foregroundStyle(palette.secondary)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(palette.composer))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(palette.border, lineWidth: 1)
+                        )
+                }
+                .buttonStyle(PressFade())
             }
-            .buttonStyle(PressFade())
             if canSnooze {
                 Button {
                     Haptics.select()
@@ -220,9 +229,10 @@ struct StoryWhySheet: View {
         let callCrew = crew?.writtenBy(CallWords.desk(call))
         let parsed = StoryDeckRules.parseQuestion(call)
         let pickOption = StoryDeckRules.pickOption(call)
+        let sheetTitle = (call.kind == .look ? nil : pickOption?.label) ?? CallWords.title(call)
         let questionLines: [String] = {
             var list: [String] = []
-            if let heading = parsed.heading, !heading.isEmpty, heading != pickOption?.label {
+            if let heading = parsed.heading, !heading.isEmpty, heading != sheetTitle {
                 list.append(heading)
             }
             if let body = parsed.body, !body.isEmpty { list.append(body) }
@@ -247,7 +257,7 @@ struct StoryWhySheet: View {
         }()
 
         VStack(alignment: .leading, spacing: 12) {
-            Text(pickOption?.label ?? CallWords.title(call))
+            Text(sheetTitle)
                 .font(Theme.ui(17, .semibold))
                 .foregroundStyle(palette.ink)
             if let about = call.about {
@@ -266,7 +276,8 @@ struct StoryWhySheet: View {
                 }
             }
             if !whyLines.isEmpty {
-                Text((call.pick != nil || parsed.inlinePick != nil) ? "WHY THIS PICK" : "WHY IT CAME UP")
+                let isPick = call.kind != .look && (call.pick != nil || parsed.inlinePick != nil)
+                Text(isPick ? "WHY THIS PICK" : "WHY IT CAME UP")
                     .font(Theme.ui(11.5, .semibold))
                     .foregroundStyle(palette.live)
                 ForEach(Array(whyLines.enumerated()), id: \.offset) { _, line in

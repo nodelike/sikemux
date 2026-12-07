@@ -30,6 +30,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.nodelike.sikemux.core.CallKind
 import com.nodelike.sikemux.core.CallOption
 import com.nodelike.sikemux.core.HostFiles
 import com.nodelike.sikemux.core.Hub
@@ -261,7 +262,7 @@ private fun StoryDeckWhyRow(
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
     val preview = remember(call, parsed) { StoryDeckRules.whyPreview(call, parsed) }
-    val tag = if (parsed.inlinePick != null || call.pick != null) "PICK" else "WHY"
+    val tag = if (call.kind != CallKind.LOOK && (parsed.inlinePick != null || call.pick != null)) "PICK" else "WHY"
     val tagColor = palette.live
     Row(
         horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
