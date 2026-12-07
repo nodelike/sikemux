@@ -9,6 +9,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
@@ -61,7 +62,6 @@ fun StoryDeckView(
     modifier: Modifier = Modifier,
 ) {
     val drafts by store.drafts.collectAsStateWithLifecycle()
-    val recent by store.deck.recent.collectAsStateWithLifecycle()
     val failures by store.answerFailures.collectAsStateWithLifecycle()
     val snapshots by hub.snapshots.collectAsStateWithLifecycle()
     val bottomClearance = LocalBottomBarClearance.current
@@ -106,22 +106,16 @@ fun StoryDeckView(
                 bottom = SikemuxSpace.s1,
             )
         if (currentAsk == null) {
-            val fallbackPlaybookCore = remember(snapshots, coreScope) { resolvePlaybookCore(snapshots, coreScope) }
-            StoryDeckEmptyTopBar(
-                hasPlaybook = fallbackPlaybookCore != null && onOpenPlaybook != null,
-                onOpenPlaybook = { fallbackPlaybookCore?.let { onOpenPlaybook?.invoke(it) } },
-                onBack = onBack,
-                modifier = topBarMod,
-            )
-            if (!loaded) return@Column
-            StoryAllClearView(
-                recent = recent,
+            StoryDeckEmpty(
+                store = store,
+                snapshots = snapshots,
                 snoozed = snoozed,
-                nextDeckAtMs = store.deck.nextDeckAtMs(coreScope),
-                onUndoDecision = { record -> store.deck.undoPending(record.call.id, record.id) },
-                onOpenSnoozed = { ask -> onOpenCall(ask.core, ask.call.id) },
-                onUnsnooze = { ask -> store.snooze(ask.core, ask.call, null) },
-                modifier = Modifier.weight(1f).padding(bottom = bottomClearance),
+                loaded = loaded,
+                coreScope = coreScope,
+                onOpenCall = onOpenCall,
+                onOpenPlaybook = onOpenPlaybook,
+                onBack = onBack,
+                topBarModifier = topBarMod,
             )
             return@Column
         }
@@ -156,14 +150,7 @@ fun StoryDeckView(
             canAnswer = canAnswer,
             hostFiles = hostFiles,
             onStoryTap = { fraction ->
-                val step =
-                    when {
-                        fraction < STORY_TAP_EDGE -> -1
-                        fraction > 1f - STORY_TAP_EDGE -> 1
-                        else -> 0
-                    }
-                val target = safeIndex + step
-                if (step != 0 && target in asks.indices) {
+                storyTapTarget(fraction, safeIndex, asks.size)?.let { target ->
                     Haptics.tabSwitch()
                     currentIndex = target
                 }
@@ -322,6 +309,53 @@ private fun DeckCardHost(
             onTakeOverTab = onOpenTakeover,
         )
     }
+}
+
+@Composable
+private fun ColumnScope.StoryDeckEmpty(
+    store: CallStore,
+    snapshots: Map<String, com.nodelike.sikemux.core.HostSnapshot>,
+    snoozed: List<PendingAsk>,
+    loaded: Boolean,
+    coreScope: String?,
+    onOpenCall: (core: String, callId: String) -> Unit,
+    onOpenPlaybook: ((core: String) -> Unit)?,
+    onBack: (() -> Unit)?,
+    topBarModifier: Modifier,
+) {
+    val recent by store.deck.recent.collectAsStateWithLifecycle()
+    val bottomClearance = LocalBottomBarClearance.current
+    val playbookCore = remember(snapshots, coreScope) { resolvePlaybookCore(snapshots, coreScope) }
+    StoryDeckEmptyTopBar(
+        hasPlaybook = playbookCore != null && onOpenPlaybook != null,
+        onOpenPlaybook = { playbookCore?.let { onOpenPlaybook?.invoke(it) } },
+        onBack = onBack,
+        modifier = topBarModifier,
+    )
+    if (!loaded) return
+    StoryAllClearView(
+        recent = recent,
+        snoozed = snoozed,
+        nextDeckAtMs = store.deck.nextDeckAtMs(coreScope),
+        onUndoDecision = { record -> store.deck.undoPending(record.call.id, record.id) },
+        onOpenSnoozed = { ask -> onOpenCall(ask.core, ask.call.id) },
+        onUnsnooze = { ask -> store.snooze(ask.core, ask.call, null) },
+        modifier = Modifier.weight(1f).padding(bottom = bottomClearance),
+    )
+}
+
+private fun storyTapTarget(
+    fraction: Float,
+    index: Int,
+    count: Int,
+): Int? {
+    val target =
+        when {
+            fraction < STORY_TAP_EDGE -> index - 1
+            fraction > 1f - STORY_TAP_EDGE -> index + 1
+            else -> return null
+        }
+    return target.takeIf { it in 0 until count }
 }
 
 @Composable
