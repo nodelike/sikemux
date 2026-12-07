@@ -3267,7 +3267,7 @@ pub(super) enum RowFrame {
 
 /// A call in its asker's chat, folded to one row: who asks, the question and its age, which
 /// offers Open in Asks while hovered and opens it on the agent's desk. Inside the open calls'
-/// block it drops its own frame and leaves its bell to the block's first row.
+/// block it drops its own frame and its bell, so it lines up with the block's header.
 pub(super) fn chat_row(
     call: &PersonCall,
     agent: &str,
@@ -3309,14 +3309,7 @@ pub(super) fn chat_row(
         .text_color(t.text_tertiary)
         .group_hover(CHAT_ROW, |style| style.opacity(0.))
         .child(ui::time::age(call.raised_at));
-    let bell = match frame {
-        RowFrame::InBlock | RowFrame::LastInBlock => {
-            div().w(px(12.)).flex_none().into_any_element()
-        }
-        RowFrame::Own => ui::icon(Icon::Bell, 12.)
-            .text_color(t.warn)
-            .into_any_element(),
-    };
+    let bell = (frame == RowFrame::Own).then(|| ui::icon(Icon::Bell, 12.).text_color(t.warn));
     let headline = prose::plain_headline(call);
     let (tab_profile, tab_action) =
         match list::tab_row_controls(call, through.target, through.bench, "call-chat", t, cx) {
@@ -3350,7 +3343,7 @@ pub(super) fn chat_row(
                 .update(cx, |bench, cx| bench.open_in_asks(&id, &agent, cx))
                 .ok();
         })
-        .child(bell)
+        .children(bell)
         .child(list::asker_pill(call, through.target, through.bench, cx))
         .child(div().flex_1().min_w_0().truncate().child(headline))
         .children(tab_profile)
