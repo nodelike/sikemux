@@ -93,7 +93,6 @@ fun ArtifactComposerBar(
     item: ArtifactItem,
     desk: String?,
     onOpenChat: ((core: String, agentId: String) -> Unit)? = null,
-    onPickAskOption: ((core: String, callId: String, optionId: String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     DisposableEffect(hub, item.core) {
@@ -186,7 +185,6 @@ fun ArtifactComposerBar(
         onProblem = recordProblem,
         onSend = send,
         onOpenChat = onOpenChat,
-        onPickAskOption = onPickAskOption,
         modifier = modifier,
     )
 }
@@ -204,18 +202,11 @@ private fun ArtifactComposerContent(
     onProblem: (String) -> Unit,
     onSend: () -> Unit,
     onOpenChat: ((core: String, agentId: String) -> Unit)?,
-    onPickAskOption: ((core: String, callId: String, optionId: String) -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
     val palette = SikemuxTheme.palette
     Column(modifier = modifier.fillMaxWidth().background(palette.ground)) {
         Hairline(color = palette.border.copy(alpha = 0.7f))
-        if (target.linkedCall != null && onPickAskOption != null) {
-            ArtifactQuickPickBar(
-                call = target.linkedCall,
-                onPick = { optionId -> onPickAskOption(core, target.linkedCall.id, optionId) },
-            )
-        }
         AnimatedVisibility(visible = sentBanner != null, enter = fadeIn(), exit = fadeOut()) {
             sentBanner?.let { banner ->
                 SentConfirmationPill(

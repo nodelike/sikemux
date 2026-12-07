@@ -70,9 +70,6 @@ struct ArtifactComposerBar: View {
                 && (!draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draft.attachments.isEmpty)
             VStack(alignment: .leading, spacing: 0) {
                 Hairline(color: palette.border)
-                if let linked = target.linkedCall, !linked.options.isEmpty {
-                    quickPickBar(linked)
-                }
                 if let banner = sentBanner {
                     sentPill(banner)
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
@@ -119,35 +116,6 @@ struct ArtifactComposerBar: View {
         }
         .padding(.horizontal, 4)
         .padding(.bottom, 4)
-    }
-
-    private func quickPickBar(_ call: PersonCall) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                Text("Pick:").font(Theme.meta).foregroundStyle(palette.tertiary)
-                ForEach(call.options, id: \.id) { option in
-                    let isPick = option.id == call.pick
-                    let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    Button {
-                        Haptics.select()
-                        StoryDeckSession.shared.selectFromArtifact(core: core, callId: call.id, optionId: option.id)
-                        Router.shared.back()
-                    } label: {
-                        Text(StoryDeckRules.shortLabel(option))
-                            .font(Theme.ui(12.5, .medium))
-                            .foregroundStyle(isPick ? palette.accent : palette.ink)
-                            .lineLimit(1)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(shape.fill(isPick ? palette.accentSoft : palette.raised))
-                            .overlay(shape.strokeBorder(isPick ? palette.accent : palette.border, lineWidth: 1))
-                    }
-                    .buttonStyle(PressFade())
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-        }
     }
 
     private func recordProblem(_ message: String) {

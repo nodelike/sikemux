@@ -1432,7 +1432,6 @@ impl Workbench {
 
 impl Render for Foot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = Tokens::get(cx).clone();
         let made = self.bench.update(cx, |bench, cx| {
             let page = bench.page_on_desk(&self.agent, cx)?;
             let ask = bench.asked_about(&page, &self.agent, cx);
@@ -1445,15 +1444,11 @@ impl Render for Foot {
             };
             let owner = reply::page_owner(&page, &self.agent);
             let view = bench.reply_view(&owner, hint.into(), window, cx)?;
-            let cards = bench.calls.clone();
-            Some((owner, view, ask, cards))
+            Some((owner, view))
         });
-        let Some((owner, view, ask, cards)) = made.ok().flatten() else {
+        let Some((owner, view)) = made.ok().flatten() else {
             return div().into_any_element();
         };
-        let quick_pick = ask
-            .filter(|call| !call.options.is_empty() && call.kind != CallKind::Look)
-            .map(|call| quick_pick_bar(&call, &self.agent, &cards, &self.bench, &t, cx));
         let composer = view.into_element().isolated().into_any_element();
         let words = t!("Drop files to send with your message");
         let stack = div()
@@ -1463,8 +1458,6 @@ impl Render for Foot {
             .mx_auto()
             .flex()
             .flex_col()
-            .gap(px(6.))
-            .children(quick_pick)
             .child(div().occlude().child(composer));
         let column = takes_files(stack, &owner, words, &self.bench, cx);
         let (bench, agent) = (self.bench.clone(), self.agent.clone());
@@ -1489,98 +1482,6 @@ impl Render for Foot {
             .child(column)
             .into_any_element()
     }
-}
-
-fn quick_pick_bar(
-    call: &PersonCall,
-    agent: &str,
-    cards: &Entity<Cards>,
-    bench: &WeakEntity<Workbench>,
-    t: &Tokens,
-    cx: &App,
-) -> gpui_kit::Div {
-    let chosen = cards.read(cx).chosen(call);
-    let ground = theme::page_ground(t);
-    let base_fill = ground.blend(t.surface_composer);
-    let hover = ground.blend(t.surface_hover);
-    let selected_fill = ground.blend(Hsla {
-        a: 0.18,
-        ..t.accent
-    });
-    let ink = t.text_primary;
-    let pills = call.options.iter().enumerate().map(|(ix, opt)| {
-        let on = chosen.contains(&opt.id);
-        let picked = call.pick.as_deref() == Some(opt.id.as_str());
-        let short = short_option_label(opt);
-        let (cards, bench, call_id, opt_id, agent, label_copy) = (
-            cards.clone(),
-            bench.clone(),
-            call.id.clone(),
-            opt.id.clone(),
-            agent.to_owned(),
-            short.clone(),
-        );
-        BaseButton::new(SharedString::from(format!("foot-qp-{}-{ix}", call.id)))
-            .h(px(24.))
-            .px(px(9.))
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(5.))
-            .rounded(radius_2())
-            .border(theme::border())
-            .text_size(theme::ui_text(12.))
-            .map(|b| match on {
-                true => b
-                    .bg(selected_fill)
-                    .border_color(Hsla { a: 0.4, ..t.accent })
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(ink),
-                false => b
-                    .bg(base_fill)
-                    .border_color(t.border)
-                    .text_color(t.text_secondary)
-                    .hover(move |s| s.bg(hover).text_color(ink)),
-            })
-            .on_click(move |_, _, cx| {
-                cards.update(cx, |cards, cx| {
-                    cards.set_chosen(&call_id, opt_id.clone(), cx)
-                });
-                let _ = bench.update(cx, |bench, cx| {
-                    bench.open_in_asks(&call_id, &agent, cx);
-                    bench.notify(
-                        crate::toast::info(t!(
-                            "{label} selected · nothing sent yet",
-                            label = label_copy
-                        )),
-                        cx,
-                    );
-                });
-            })
-            .when(picked, |b| b.child(pick_mark(t)))
-            .child(short)
-            .occlude()
-    });
-    let label = div()
-        .h(px(24.))
-        .px(px(7.))
-        .flex()
-        .items_center()
-        .rounded(radius_2())
-        .bg(base_fill)
-        .border(theme::border())
-        .border_color(t.border)
-        .occlude()
-        .child(ui::caps(t!("Pick"), cx));
-    div()
-        .w_full()
-        .px(theme::SPACE_4)
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(6.))
-        .child(label)
-        .children(pills)
 }
 
 struct Answering {

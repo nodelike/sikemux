@@ -160,15 +160,6 @@ final class StoryDeckSession {
         }
     }
 
-    func selectFromArtifact(core: String, callId: String, optionId: String) {
-        guard let view = Hub.shared.live(core).view,
-            let call = (view.calls ?? []).first(where: { $0.id == callId })
-        else { return }
-        let draft = HostCalls.of(core).draft(call)
-        draft.chosen = [optionId]
-        draft.explicitChosen = [optionId]
-    }
-
     func nextDeckAtMs(core: String?) -> Int? {
         if let core {
             return Hub.shared.live(core).view?.attention?.nextDeckAt

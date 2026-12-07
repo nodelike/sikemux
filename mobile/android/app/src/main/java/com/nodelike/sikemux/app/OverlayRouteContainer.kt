@@ -197,10 +197,6 @@ internal fun OverlayRoute(
                         onBack = goBack,
                         hub = container.hub,
                         onOpenChat = { core, agentId -> container.router.push(Route.Chat(core, agentId)) },
-                        onPickAskOption = { _, callId, optionId ->
-                            container.callStore.deck.selectFromArtifact(callId, optionId)
-                            goBack()
-                        },
                     )
                 is Route.Pairing ->
                     PairingScreen(

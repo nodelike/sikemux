@@ -204,15 +204,6 @@ class StoryDeckController(
         }
     }
 
-    fun selectFromArtifact(
-        callId: String,
-        optionId: String,
-    ) {
-        store.edit(callId) {
-            it.copy(chosen = listOf(optionId), explicitChosen = listOf(optionId), problem = null)
-        }
-    }
-
     fun nextDeckAtMs(core: String?): Long? {
         val snapshots = hub.snapshots.value
         val views =
