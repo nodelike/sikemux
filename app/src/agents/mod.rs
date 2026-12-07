@@ -1126,7 +1126,7 @@ fn picker(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
             if !this.read(cx).agent_setup.knows(&place) {
                 let reading = this.clone();
                 cx.defer(move |cx| {
-                    reading.update(cx, |bench, cx| crate::agents::setup::read(bench, cx));
+                    reading.update(cx, crate::agents::setup::read);
                 });
             }
             let shown = Rc::new(std::cell::RefCell::new(Harnesses::of(this.read(cx))));
