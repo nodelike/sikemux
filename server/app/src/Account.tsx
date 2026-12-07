@@ -157,7 +157,12 @@ export function Account({
     onEvents: (events) => {
       devices.apply(events);
       signIns.apply(events);
-      if (events.some((event) => event.type === "plan.changed"))
+      if (
+        events.some(
+          (event) =>
+            event.type === "plan.changed" || event.type === "orgs.changed",
+        )
+      )
         setPlanVersion((version) => version + 1);
     },
     onResync: () => {

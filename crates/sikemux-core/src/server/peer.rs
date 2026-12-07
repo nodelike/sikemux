@@ -213,7 +213,15 @@ pub(crate) fn known_registry(core: &Core) -> Option<ShareRegistry> {
 
 pub(crate) fn note_registry(core: &Core, registry: ShareRegistry) {
     note_members(core, &registry);
-    *core.peer().registry.locked() = Some(registry);
+    let changed = {
+        let mut kept = core.peer().registry.locked();
+        let changed = kept.as_ref() != Some(&registry);
+        *kept = Some(registry);
+        changed
+    };
+    if changed {
+        core.changed(What::Read(Topic::Boards));
+    }
 }
 
 /// Wakes peer sessions waiting in backoff (e.g., after the local endpoint binds or network returns).
@@ -2836,5 +2844,101 @@ mod tests {
             }
             other => panic!("unexpected frame: {other:?}"),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn note_registry_emits_boards_topic_when_a_new_member_joins() {
+        use crate::server::serving::ServeCore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+        let bg = tokio::spawn(crate::server::changed::serve(core.clone()));
+        let (app, mut frames) = crate::server::connection::ClientConn::inside(
+            &core,
+            crate::server::access::Peer::Local,
+        );
+        core.register_client(app);
+
+        let is_boards = |raw: &[u8]| -> bool {
+            let Ok(Some(frame)) = sikemux_wire::protocol::read_frame_sync(&mut &raw[..]) else {
+                return false;
+            };
+            matches!(
+                serde_json::from_slice(&frame.payload),
+                Ok(sikemux_wire::protocol::ServerMessage::Event {
+                    event: sikemux_wire::protocol::Event::Changed { topic, .. },
+                }) if topic == Topic::Boards.to_json()
+            )
+        };
+
+        let initial = ShareRegistry {
+            orgs: vec![OrgShareList {
+                org: "org-swishx".into(),
+                members: vec![ShareMember {
+                    id: "member-kishore".into(),
+                    name: "Kishore Gunalan".into(),
+                    image_url: None,
+                    you: true,
+                }],
+                shares: vec![],
+                mine: vec![],
+                allowed_repos: None,
+                pending_repo_requests: None,
+            }],
+        };
+        note_registry(&core, initial.clone());
+
+        let mut saw_boards = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(frame)) =
+                tokio::time::timeout(Duration::from_millis(200), frames.recv()).await
+            {
+                if is_boards(&frame) {
+                    saw_boards = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_boards,
+            "initial registry load must notify Topic::Boards"
+        );
+
+        note_registry(&core, initial.clone());
+        let repeated = tokio::time::timeout(Duration::from_millis(120), frames.recv()).await;
+        assert!(
+            repeated.is_err(),
+            "unchanged registry should not emit another Topic::Boards event"
+        );
+
+        let mut with_sujal = initial;
+        with_sujal.orgs[0].members.push(ShareMember {
+            id: "member-sujal".into(),
+            name: "Sujal Rajput".into(),
+            image_url: None,
+            you: false,
+        });
+        note_registry(&core, with_sujal);
+
+        let mut saw_sujal_refresh = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(frame)) =
+                tokio::time::timeout(Duration::from_millis(200), frames.recv()).await
+            {
+                if is_boards(&frame) {
+                    saw_sujal_refresh = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_sujal_refresh,
+            "new org member in registry must notify Topic::Boards"
+        );
+        bg.abort();
     }
 }

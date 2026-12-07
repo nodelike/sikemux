@@ -243,6 +243,17 @@ describe("seat fold with pending email invites", () => {
       .where("id", "=", invite.id)
       .executeTakeFirstOrThrow();
     expect(inviteRow.accepted_by).toBe(PERSONAL);
+
+    const ownerEvents = await backlog(database.db, {
+      userId: OTHER_OWNER,
+      role: "host",
+      key: null,
+      after: 0,
+      limit: 50,
+    });
+    expect(ownerEvents).toContainEqual(
+      expect.objectContaining({ type: "orgs.changed" }),
+    );
   });
 
   it("refuses seat fold preview when the account holds no seats or invites", async () => {

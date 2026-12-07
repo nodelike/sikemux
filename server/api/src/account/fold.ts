@@ -31,7 +31,9 @@ import {
 } from "../billing/seats.ts";
 import {
   inviteTokenHash,
+  membersOf,
   normalizeSeatEmail,
+  orgsChanged,
   seatsChanged,
 } from "../orgs/shared.ts";
 import { dropUnshared } from "../orgvault/projects.ts";
@@ -611,6 +613,13 @@ async function moveSeats(
       { userId: into, type: "plan.changed" },
       { userId: into, type: "orgs.changed", subject: foldId },
     ]);
+    const otherMembers = new Set<string>();
+    for (const orgId of new Set(seats.map((seat) => seat.org_id))) {
+      for (const memberId of await membersOf(trx, orgId)) {
+        if (memberId !== from && memberId !== into) otherMembers.add(memberId);
+      }
+    }
+    if (otherMembers.size) await orgsChanged(trx, [...otherMembers]);
   }
   return { seats, blockedInvite };
 }

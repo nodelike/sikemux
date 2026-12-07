@@ -267,7 +267,10 @@ export async function admit(
     detail: { role, ...detail },
   });
   await seatsChanged(trx, [userId]);
-  await orgsChanged(trx, [userId]);
+  const others = (await membersOf(trx, org.id)).filter(
+    (memberId) => memberId !== userId,
+  );
+  if (others.length) await orgsChanged(trx, others);
   return org;
 }
 

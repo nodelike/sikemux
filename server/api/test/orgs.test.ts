@@ -212,6 +212,20 @@ describe("orgs", () => {
     expect(await planChanges()).toEqual([ADMIN, MEMBER, MEMBER, ADMIN]);
   });
 
+  it("tell existing org members when someone joins so their hosts refresh team presence", async () => {
+    const orgId = await createOrg(10);
+    await addMember(orgId, ADMIN, "admin");
+    const before = (await events(database)).length;
+
+    await addMember(orgId, MEMBER, "user");
+    const after = (await events(database))
+      .slice(before)
+      .filter((event) => event.type === "orgs.changed")
+      .map((event) => event.user_id)
+      .sort();
+    expect(after).toEqual([ADMIN, MEMBER, OWNER]);
+  });
+
   it("refuse deleting the account of an org's only owner while others are in it", async () => {
     await fullOrg();
     const token = await sessionToken(OWNER, { claims: { fva: [0, -1] } });
