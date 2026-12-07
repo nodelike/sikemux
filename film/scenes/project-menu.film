@@ -1,0 +1,20 @@
+# Right-clicking a project in the side rail: its menu, then the Move to Workspace and Open on
+# submenus.
+stage 1440 900
+window 1440 900
+signed-in
+project storefront line-shop
+chat Reiner
+title "Host chrome mockups for rails"
+host throne
+project-on throne invoice-parser https://github.com/acme/invoice-parser
+settle 6
+rclick 90,176
+settle 2
+snap project-menu
+move "Move to Workspace"
+settle 2
+snap project-menu-workspaces
+move "Open on"
+settle 2
+snap project-menu-open-on
