@@ -411,4 +411,119 @@ mod tests {
             }]
         );
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unshared_polyrepo_with_teammate_child_share_connects_presence_and_org_space() {
+        use crate::accounts::protocol::SharedProject;
+        use sikemux_calls::workspace::UpdateProjectParams;
+        use sikemux_git::remote::ChildRepo;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let parent = dir.path().join("marketingiq");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(parent.join("marketingiq-web")).unwrap();
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+        core.account().stand_in(AccountInfo {
+            name: Some("Sujal".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            orgs: vec![org("org-swishx", "SwishX")],
+        });
+        workspace::set_spaces(
+            &core,
+            SpacesParams {
+                spaces: vec![SpaceInfo {
+                    id: "space-client".into(),
+                    name: "Client".into(),
+                    icon: String::new(),
+                    browser_profile: None,
+                    org_id: None,
+                    chief: None,
+                    overlap_spaces: Vec::new(),
+                }],
+            },
+        )
+        .unwrap();
+
+        let added = workspace::add_project(&core, AddProjectParams::at(parent.clone()))
+            .await
+            .unwrap();
+        workspace::update_project(
+            &core,
+            UpdateProjectParams::space(added.id.clone(), Some("space-client".into())),
+        )
+        .unwrap();
+
+        let child_identity = "bitbucket.org/benplat/marketingiq-web".to_owned();
+        let child_key = shares::key(&child_identity);
+        shares::set_identities(
+            &core,
+            &[(
+                added.path.clone(),
+                Some(ProjectIdentities::Children(vec![ChildRepo {
+                    name: "marketingiq-web".into(),
+                    rel_path: "marketingiq-web".into(),
+                    identity: child_identity,
+                }])),
+            )],
+        );
+        core.peer().set_registry_for_test(ShareRegistry {
+            orgs: vec![OrgShareList {
+                org: "org-swishx".into(),
+                members: vec![
+                    ShareMember {
+                        id: "member-sujal".into(),
+                        name: "Sujal".into(),
+                        image_url: None,
+                        you: true,
+                        online: Some(true),
+                    },
+                    ShareMember {
+                        id: "member-kishore".into(),
+                        name: "Kishore".into(),
+                        image_url: None,
+                        you: false,
+                        online: Some(true),
+                    },
+                ],
+                shares: vec![SharedProject {
+                    project: child_key,
+                    member: "member-kishore".into(),
+                    host: "host-kishore".into(),
+                }],
+                mine: vec![],
+                allowed_repos: None,
+                pending_repo_requests: None,
+            }],
+        });
+
+        let folder = added.path.to_string_lossy().into_owned();
+        assert_eq!(
+            peer::connected_org(&core, &folder).as_deref(),
+            Some("org-swishx")
+        );
+        let presence = team_presence(
+            &core,
+            TeamPresenceParams {
+                project: Some(added.id),
+                space: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(presence.org, "org-swishx");
+        assert_eq!(presence.people.len(), 1);
+        assert_eq!(presence.people[0].person.name, "Kishore");
+        assert_eq!(presence.people[0].state, PresenceState::Active);
+
+        crate::server::org_spaces::link(&core);
+        let spaces = core.workspaces().spaces();
+        assert_eq!(spaces.len(), 1);
+        assert_eq!(spaces[0].id, "space-client");
+        assert_eq!(spaces[0].org_id.as_deref(), Some("org-swishx"));
+    }
 }

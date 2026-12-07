@@ -1047,14 +1047,32 @@ fn copies_of(core: &Core, folder: &str) -> Vec<Copy> {
 
 /// The org the project at `folder` is shared with, else one whose members share its repository.
 pub(crate) fn connected_org(core: &Core, folder: &str) -> Option<String> {
-    shares::effective_shared_org(core, folder)
-        .map(|org| org.org)
-        .or_else(|| {
-            copies_of(core, folder)
-                .into_iter()
-                .next()
-                .map(|copy| copy.org)
-        })
+    if let Some(org) = shares::effective_shared_org(core, folder) {
+        return Some(org.org);
+    }
+    if let Some(copy) = copies_of(core, folder).into_iter().next() {
+        return Some(copy.org);
+    }
+    let keys = shares::share_keys(core, Path::new(folder));
+    if keys.is_empty() {
+        return None;
+    }
+    let matched: Vec<String> = {
+        let registry = core.peer().registry.locked();
+        let registry = registry.as_ref()?;
+        registry
+            .orgs
+            .iter()
+            .filter(|list| {
+                list.shares
+                    .iter()
+                    .chain(list.mine.iter())
+                    .any(|share| keys.contains(&share.project))
+            })
+            .map(|list| list.org.clone())
+            .collect()
+    };
+    matched.into_iter().find(|org| !shares::hidden(core, org))
 }
 
 /// The teammate who owns `host` among the Team plan shares this host reads, if any.

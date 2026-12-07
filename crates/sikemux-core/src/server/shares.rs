@@ -100,22 +100,18 @@ pub(crate) struct ShareTarget {
 }
 
 /// Updates cached discovered identities for open projects, returning any renamed child
-/// repository identities and whether any discovered polyrepo structure changed.
+/// repository identities and whether any discovered project identity changed.
 pub(crate) fn set_identities(
     core: &Core,
     discovered: &[(PathBuf, Option<ProjectIdentities>)],
 ) -> (Vec<(String, String)>, bool) {
     let mut cache = core.peer().shares.identities.locked();
     let mut child_renamed = Vec::new();
-    let mut polyrepo_changed = false;
+    let mut changed = false;
     for (path, found) in discovered {
         let prev = cache.get(path).cloned();
         if prev != *found {
-            if matches!(prev, Some(ProjectIdentities::Children(_)))
-                || matches!(found, Some(ProjectIdentities::Children(_)))
-            {
-                polyrepo_changed = true;
-            }
+            changed = true;
             if let (
                 Some(ProjectIdentities::Children(old_children)),
                 Some(ProjectIdentities::Children(new_children)),
@@ -139,7 +135,7 @@ pub(crate) fn set_identities(
             }
         }
     }
-    (child_renamed, polyrepo_changed)
+    (child_renamed, changed)
 }
 
 pub(crate) fn identities_changed(core: &Core) {
@@ -148,6 +144,7 @@ pub(crate) fn identities_changed(core: &Core) {
     };
     super::peer::changed(&core);
     told(&core);
+    core.changed(What::Read(Topic::Boards));
     if core.peer().shares.has_auto_connect_prefixes() {
         let core = core.clone();
         tokio::spawn(async move {
@@ -1042,6 +1039,15 @@ pub(crate) async fn share(
     let running = core.peer().shares.running.lock().await;
     let prev_keys = share_keys(core, Path::new(&folder));
     let prev_org = shared_with(core, &folder);
+    let current_registry = match shares::read(core).await {
+        Some(existing) => Some(existing),
+        None => shares::refresh(core).await,
+    };
+    let org_rules = current_registry
+        .as_ref()
+        .and_then(|r| r.orgs.iter().find(|list| list.org == params.org))
+        .and_then(|list| list.allowed_repos.as_deref())
+        .filter(|rules| !rules.is_empty());
     let (targets, saved_children) = match &identities {
         ProjectIdentities::Single(identity) => (
             vec![ShareTarget {
@@ -1061,14 +1067,31 @@ pub(crate) async fn share(
                     .iter()
                     .filter(|child| list.iter().any(|rel| rel == &child.rel_path))
                     .collect(),
-                None => all_children.iter().collect(),
+                None => match org_rules {
+                    Some(rules) => {
+                        let allowed: Vec<&ChildRepo> = all_children
+                            .iter()
+                            .filter(|child| {
+                                rules.iter().any(|rule| {
+                                    rule_matches_identity(rule, &child.identity).is_some()
+                                })
+                            })
+                            .collect();
+                        if allowed.is_empty() {
+                            all_children.iter().collect()
+                        } else {
+                            allowed
+                        }
+                    }
+                    None => all_children.iter().collect(),
+                },
             };
             if selected.is_empty() {
                 return Err(
                     "select at least one child repository to share, or choose Stop sharing".into(),
                 );
             }
-            let saved = if selected.len() == all_children.len() {
+            let saved = if org_rules.is_none() && selected.len() == all_children.len() {
                 None
             } else {
                 Some(selected.iter().map(|c| c.rel_path.clone()).collect())
@@ -1093,16 +1116,7 @@ pub(crate) async fn share(
             "a repository in this folder is already shared with {other_org} via {other_name}; stop sharing it there first"
         ));
     }
-    let current_registry = match shares::read(core).await {
-        Some(existing) => Some(existing),
-        None => shares::refresh(core).await,
-    };
-    if let Some(rules) = current_registry
-        .as_ref()
-        .and_then(|r| r.orgs.iter().find(|list| list.org == params.org))
-        .and_then(|list| list.allowed_repos.as_deref())
-        .filter(|rules| !rules.is_empty())
-    {
+    if let Some(rules) = org_rules {
         let blocked = targets.iter().any(|target| {
             !rules
                 .iter()
@@ -2206,6 +2220,7 @@ impl DetectionContext {
                 (status, slug.into_iter().collect())
             }
             Some(ProjectIdentities::Children(children)) => {
+                let mut any_allowed = false;
                 let mut any_required = false;
                 let mut any_pending = false;
                 let mut any_no_remote = false;
@@ -2213,7 +2228,9 @@ impl DetectionContext {
                 for child in children {
                     let (status, slug) = self.identity_allow_status(org_id, &child.identity);
                     match status {
-                        RepoAllowStatus::Allowed => {}
+                        RepoAllowStatus::Allowed => {
+                            any_allowed = true;
+                        }
                         RepoAllowStatus::ApprovalRequired => {
                             any_required = true;
                             if let Some(s) = slug {
@@ -2235,7 +2252,9 @@ impl DetectionContext {
                         }
                     }
                 }
-                let status = if any_required {
+                let status = if any_allowed {
+                    RepoAllowStatus::Allowed
+                } else if any_required {
                     RepoAllowStatus::ApprovalRequired
                 } else if any_pending {
                     RepoAllowStatus::ApprovalPending
@@ -2800,5 +2819,121 @@ mod tests {
                 project: "project".into()
             }]
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mixed_polyrepo_with_allowed_and_remoteless_children_remains_connectable() {
+        use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+        use crate::server::ServerCore;
+        use sikemux_view::device::{AccountInfo, OrgRole};
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let parent = dir.path().join("marketingiq");
+        let single = dir.path().join("terraform");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(parent.join("marketingiq-web")).unwrap();
+        std::fs::create_dir_all(parent.join("pharma-video-lab")).unwrap();
+        std::fs::create_dir_all(&single).unwrap();
+
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+        let swishx = AccountOrg {
+            id: "org-swishx".into(),
+            name: "SwishX".into(),
+            role: OrgRole::User,
+            active: true,
+            preview: false,
+            hidden: false,
+            logo: None,
+        };
+        core.account().stand_in(AccountInfo {
+            name: Some("Sujal".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            orgs: vec![swishx.clone()],
+        });
+
+        let poly = crate::server::workspace::add_project(&core, AddProjectParams::at(parent))
+            .await
+            .unwrap();
+        let single_proj =
+            crate::server::workspace::add_project(&core, AddProjectParams::at(single))
+                .await
+                .unwrap();
+
+        let (_, single_changed) = set_identities(
+            &core,
+            &[(
+                single_proj.path.clone(),
+                Some(ProjectIdentities::Single(
+                    "bitbucket.org/benplat/terraform".into(),
+                )),
+            )],
+        );
+        assert!(single_changed);
+
+        let poly_identities = ProjectIdentities::Children(vec![
+            ChildRepo {
+                name: "marketingiq-web".into(),
+                rel_path: "marketingiq-web".into(),
+                identity: "bitbucket.org/benplat/marketingiq-web".into(),
+            },
+            ChildRepo {
+                name: "pharma-video-lab".into(),
+                rel_path: "pharma-video-lab".into(),
+                identity: "deadbeef0123456789abcdef0123456789abcdef".into(),
+            },
+        ]);
+        let (_, poly_changed) =
+            set_identities(&core, &[(poly.path.clone(), Some(poly_identities.clone()))]);
+        assert!(poly_changed);
+
+        let registry = ShareRegistry {
+            orgs: vec![OrgShareList {
+                org: "org-swishx".into(),
+                members: Vec::new(),
+                shares: Vec::new(),
+                mine: Vec::new(),
+                allowed_repos: Some(vec![OrgRepoRule {
+                    id: "rule-1".into(),
+                    kind: OrgRepoRuleKind::GitOrg,
+                    host: "bitbucket.org".into(),
+                    owner: "benplat".into(),
+                    repo: None,
+                    created_at: "2026-12-07T00:00:00Z".into(),
+                }]),
+                pending_repo_requests: None,
+            }],
+        };
+
+        let shown = vec![swishx];
+        let detection = DetectionContext::build(&core, Some(&registry), &shown);
+        let (status, blocked) =
+            detection.project_allow_status("org-swishx", Some(&poly_identities));
+        assert_eq!(status, RepoAllowStatus::Allowed);
+        assert!(blocked.is_empty());
+
+        let folder = poly.path.to_string_lossy().into_owned();
+        let suggestions = detection.suggestions_for_project(
+            &core,
+            &shown,
+            &folder,
+            "marketingiq",
+            Some(&poly_identities),
+            None,
+        );
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(suggestions[0].name, "marketingiq-web");
+        assert_eq!(suggestions[0].child_rel.as_deref(), Some("marketingiq-web"));
+
+        let offers = build_onboarding_offers(&core, Some(&registry), &shown, &detection);
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].repo_count, 2);
+        assert!(offers[0].repo_names.contains(&"marketingiq-web".to_owned()));
+        assert!(offers[0].repo_names.contains(&"terraform".to_owned()));
     }
 }

@@ -481,8 +481,7 @@ pub(crate) fn follow_projects(core: &Core) {
         if state_moved {
             refresh_hosts(&core, projects);
         }
-        if (paths.as_ref()).is_some_and(|paths| paths.iter().any(|path| path == watch::GIT_CONFIG))
-        {
+        if git_config_moved(paths.as_deref()) {
             refresh_identities(&core, projects.iter().map(PathBuf::from).collect());
         }
         if let Some(project) = projects.first() {
@@ -550,7 +549,7 @@ fn set_identities(
             (old != new).then_some((old, new))
         })
         .collect();
-    let (child_renamed, polyrepo_changed) = super::shares::set_identities(core, &discovered);
+    let (child_renamed, identities_changed) = super::shares::set_identities(core, &discovered);
     let mut all_renamed: Vec<(String, String)> = renamed
         .iter()
         .filter(|(old, new)| {
@@ -570,7 +569,7 @@ fn set_identities(
     core.workspaces().set_identities(identities);
     super::board::rekey(core);
     super::memory::rekey(core, &renamed);
-    if polyrepo_changed {
+    if identities_changed {
         super::shares::identities_changed(core);
     }
     if renamed.is_empty() {
@@ -614,6 +613,20 @@ fn identities_of(
         .collect()
 }
 
+/// True when a batch cannot list individual paths (such as a bulk clone rescan) or includes
+/// `.git/config` at the project root or inside an immediate child repository of a polyrepo.
+fn git_config_moved(paths: Option<&[String]>) -> bool {
+    paths.is_none_or(|paths| {
+        paths.iter().any(|path| {
+            path == watch::GIT_CONFIG
+                || path
+                    .strip_suffix(watch::GIT_CONFIG)
+                    .and_then(|prefix| prefix.strip_suffix('/'))
+                    .is_some_and(|child| !child.is_empty() && !child.contains('/'))
+        })
+    })
+}
+
 /// Works out again what the projects at `paths` are known by, as a remote added, renamed or
 /// pointed elsewhere changes it.
 fn refresh_identities(core: &Arc<Core>, paths: Vec<PathBuf>) {
@@ -626,4 +639,22 @@ fn refresh_identities(core: &Arc<Core>, paths: Vec<PathBuf>) {
             .collect();
         set_identities(&core, identities_of(paths));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::git_config_moved;
+
+    #[test]
+    fn git_config_moved_detects_root_child_and_rescan() {
+        assert!(git_config_moved(None));
+        assert!(git_config_moved(Some(&[".git/config".to_owned()])));
+        assert!(git_config_moved(Some(&[
+            "marketingiq-web/.git/config".to_owned()
+        ])));
+        assert!(!git_config_moved(Some(&[
+            "nested/deep/.git/config".to_owned()
+        ])));
+        assert!(!git_config_moved(Some(&["src/main.rs".to_owned()])));
+    }
 }

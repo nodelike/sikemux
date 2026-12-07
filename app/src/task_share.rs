@@ -249,8 +249,13 @@ pub(crate) fn button(
                 }
                 None => {
                     let unchecked_now = unchecked.borrow().clone();
-                    let default_children: Option<Vec<String>> = (!sharing.children.is_empty())
-                        .then(|| {
+                    let all_default = unchecked_now.is_empty()
+                        && sharing
+                            .children
+                            .iter()
+                            .all(|child| child.checked && child.conflict_org.is_none());
+                    let default_children: Option<Vec<String>> =
+                        (!sharing.children.is_empty() && !all_default).then(|| {
                             sharing
                                 .children
                                 .iter()
