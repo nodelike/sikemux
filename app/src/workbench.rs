@@ -185,6 +185,8 @@ pub struct Workbench {
     /// What the person has done on the cards of the calls that wait on them.
     pub calls: Entity<crate::calls::Cards>,
     _calls_go: Subscription,
+    /// Where the person's teammates stand, for the bar's faces and the rail's team row.
+    pub(crate) team: Entity<crate::team_presence::Team>,
     pub(crate) vault_cards: crate::chat::vault_cards::VaultCards,
     pub(crate) _older: Option<Task<()>>,
 }
@@ -468,6 +470,7 @@ impl Workbench {
                 bench.go_with(&go.0, cx)
             }),
             calls,
+            team: cx.new(|_| crate::team_presence::Team::default()),
             vault_cards: crate::chat::vault_cards::VaultCards::new(cx),
             _older: None,
         };
@@ -478,7 +481,13 @@ impl Workbench {
         bench.parts.stage_follows(&bench.settings, cx);
         bench.parts.bar.update(cx, |part, cx| {
             part.stores
-                .push(cx.observe(&bench.calls, |_, _, cx| cx.notify()))
+                .push(cx.observe(&bench.calls, |_, _, cx| cx.notify()));
+            part.stores
+                .push(cx.observe(&bench.team, |_, _, cx| cx.notify()))
+        });
+        bench.parts.side.update(cx, |part, cx| {
+            part.stores
+                .push(cx.observe(&bench.team, |_, _, cx| cx.notify()))
         });
         bench.keys.focus.focus(window, cx);
         bench.wait_patiently(cx);

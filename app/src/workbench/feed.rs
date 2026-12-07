@@ -398,6 +398,7 @@ impl Workbench {
                 self.feeds.this.view = Some(view);
                 if team_moved {
                     crate::settings::team_changed(self, cx);
+                    crate::team_presence::moved(self, cx);
                 }
                 self.forget_departed(cx);
                 self.show_pins(cx);
@@ -537,6 +538,7 @@ impl Workbench {
         }
         if matches!(topic, Topic::Boards | Topic::Account | Topic::Memory) {
             crate::settings::team_changed(self, cx);
+            crate::team_presence::moved(self, cx);
         }
     }
 

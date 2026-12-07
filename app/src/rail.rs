@@ -323,6 +323,7 @@ pub fn side_rail(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoEle
                         .children(hosts(bench, cx)),
                 ),
         )
+        .children(crate::team_presence::rail_row(bench, cx))
         .children(crate::updates::rail_chip(bench, cx))
         .children(add_account_bar(bench, cx))
         .child(account(bench, cx))

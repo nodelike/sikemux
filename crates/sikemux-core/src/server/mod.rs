@@ -73,6 +73,7 @@ mod handover;
 pub mod harness;
 mod hooks;
 pub(crate) mod peer_send;
+mod team_presence;
 mod teammate_asks;
 pub use sikemux_remote::server::host;
 pub mod host_stats;

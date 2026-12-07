@@ -259,3 +259,68 @@ pub struct TeamSharing {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub teammates: Vec<TeammateTrust>,
 }
+
+/// Where a teammate stands right now, in the order the window shows them: those who need the
+/// person first, away last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PresenceState {
+    /// They asked the person something that waits on an answer.
+    Asking,
+    /// One of their agents waits on them.
+    Waiting,
+    /// Their host is reachable now.
+    Active,
+    Away,
+}
+
+/// An agent a teammate has at work, as their board shares it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresenceWork {
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeammatePresence {
+    pub person: Teammate,
+    pub state: PresenceState,
+    /// What they asked, or the task their agent waits on them for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub work: Vec<PresenceWork>,
+    /// When their host was last heard from, in epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heard: Option<u64>,
+}
+
+/// The people of one org and where each stands, the person left out.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamPresence {
+    pub org: String,
+    pub org_name: String,
+    pub people: Vec<TeammatePresence>,
+}
+
+impl TeamPresence {
+    pub fn online(&self) -> usize {
+        (self.people.iter())
+            .filter(|teammate| teammate.state != PresenceState::Away)
+            .count()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamPresenceParams {
+    /// The project in front, whose shared org comes first; else the first org the account is in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}

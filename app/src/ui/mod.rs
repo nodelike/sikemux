@@ -285,7 +285,7 @@ pub fn initials(name: &str, key: &str, size: f32, cx: &App) -> Div {
 }
 
 /// A hue of its own for `key`, as a fraction of the colour wheel.
-fn hue_of(key: &str) -> f32 {
+pub(crate) fn hue_of(key: &str) -> f32 {
     let hash = key.chars().fold(0u32, |hash, character| {
         hash.wrapping_mul(31).wrapping_add(character as u32)
     });

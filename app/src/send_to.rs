@@ -250,6 +250,8 @@ pub struct SendToTeammate {
     subject: SendSubject,
     note: Entity<InputState>,
     targets: Option<Vec<SendTeammateTarget>>,
+    /// The one teammate offered, when the person picked them before the subject.
+    only: Option<String>,
     sending_member: Option<String>,
     error: Option<String>,
 }
@@ -275,6 +277,7 @@ impl Workbench {
             subject,
             note,
             targets: None,
+            only: None,
             sending_member: None,
             error: None,
         });
@@ -290,7 +293,12 @@ impl Workbench {
                     return;
                 };
                 match reply {
-                    Ok(targets) => state.targets = Some(targets),
+                    Ok(mut targets) => {
+                        if let Some(member) = &state.only {
+                            targets.retain(|target| &target.person.member == member);
+                        }
+                        state.targets = Some(targets);
+                    }
                     Err(error) => {
                         state.targets = Some(Vec::new());
                         state.error = Some(error);
@@ -300,6 +308,20 @@ impl Workbench {
             });
         })
         .detach();
+    }
+
+    /// Offers `subject` to the one teammate `member` names.
+    pub(crate) fn open_send_to_member(
+        &mut self,
+        subject: SendSubject,
+        member: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_send_to_teammate(subject, window, cx);
+        if let Some(state) = self.overlays.sending_teammate.as_mut() {
+            state.only = Some(member);
+        }
     }
 
     pub(crate) fn close_send_to_teammate(&mut self, cx: &mut Context<Self>) {

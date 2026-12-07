@@ -609,6 +609,7 @@ calls! { core, client, method, params;
         core.harness().questions.wake.now();
     },
     "sendTargets" = SendTargets: Watch => super::peer_send::send_targets(&core, params),
+    "teamPresence" = TeamPresence: Watch => super::team_presence::team_presence(&core, params),
     "forwardAskToTeammate" = ForwardAskToTeammate: Full, counted => super::peer_send::forward_ask(&core, &client.peer, params).await?,
     "reclaimForwardedAsk" = ReclaimForwardedAsk: Full, counted => super::peer_send::reclaim_ask(&core, &client.peer, params).await?,
     "sendBackForwardedAsk" = SendBackForwardedAsk: Full, counted => super::peer_send::send_back_ask(&core, &client.peer, params).await?,

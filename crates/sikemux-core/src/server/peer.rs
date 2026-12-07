@@ -206,6 +206,11 @@ pub(crate) fn changed(core: &Core) {
     core.peer().changed.send_modify(|count| *count += 1);
 }
 
+/// The orgs and shared projects the account last heard of, before the first reading none.
+pub(crate) fn known_registry(core: &Core) -> Option<ShareRegistry> {
+    core.peer().registry.locked().clone()
+}
+
 pub(crate) fn note_registry(core: &Core, registry: ShareRegistry) {
     note_members(core, &registry);
     *core.peer().registry.locked() = Some(registry);
@@ -751,11 +756,16 @@ enum Ended {
     },
 }
 
-struct ConnectedGuard(Arc<AtomicBool>);
+struct ConnectedGuard {
+    connected: Arc<AtomicBool>,
+    core: Arc<Core>,
+}
 
 impl Drop for ConnectedGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        if self.connected.swap(false, Ordering::AcqRel) {
+            self.core.changed(What::Read(Topic::Boards));
+        }
     }
 }
 
@@ -817,7 +827,10 @@ async fn read_once(
     connected: &Arc<AtomicBool>,
     asked: &mut mpsc::Receiver<Asking>,
 ) -> Ended {
-    let _guard = ConnectedGuard(connected.clone());
+    let _guard = ConnectedGuard {
+        connected: connected.clone(),
+        core: core.clone(),
+    };
     let lost = |why: &'static str| Ended::Lost { heard: false, why };
     let Some(mut ticket) = ticket(core, open).await else {
         return lost("no peer ticket");
