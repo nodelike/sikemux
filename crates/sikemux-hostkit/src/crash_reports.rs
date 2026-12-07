@@ -58,6 +58,13 @@ const STARTUP_SAMPLE_RATE: f32 = 0.1;
 const MAX_BREADCRUMBS: usize = 50;
 const BREADCRUMBS_PER_SECOND: u64 = 10;
 const MAX_BREADCRUMB_TEXT: usize = 500;
+const CRASH_AUTOPSY_PREFIX: &str = "crash-";
+const KEPT_CRASH_AUTOPSIES: usize = 10;
+const AUTOPSY_FRAMES: usize = 32;
+#[cfg(target_os = "macos")]
+const AUTOPSY_BREADCRUMBS: usize = 20;
+const APP_LOG_TAIL_LINES: usize = 25;
+const APP_LOG_TAIL_BYTES: u64 = 16 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Process {
@@ -113,12 +120,16 @@ fn start_sending_to(
         .process_name(format!("sikemux {} crash reporter", process.name()))
         .flush_timeout(CRASH_FLUSH_TIMEOUT)
         .server_stale_timeout(SERVER_STALE_TIMEOUT)
-        .before_capture(|scope, dump| {
+        .before_capture(move |scope, dump| {
             SENDING_CRASH.store(true, Ordering::SeqCst);
             send_crashed_session();
             scope.clear_attachments();
-            let stack = take_stack(dump);
-            scope.add_event_processor(move |event| Some(native_crash(event, stack.as_ref())));
+            let event_id = Uuid::new_v4();
+            let stack = take_stack(dump, process, event_id);
+            scope.add_event_processor(move |mut event| {
+                event.event_id = event_id;
+                Some(native_crash(event, stack.as_ref()))
+            });
         })
         .on_process(|command| {
             command.stdin(std::process::Stdio::null());
@@ -214,11 +225,145 @@ fn delete_left_dumps(dumps: &Path) {
     }
 }
 
-/// Reads the stack out of a dump and deletes it.
-fn take_stack(dump: &Path) -> Option<CrashStack> {
-    let memory = std::fs::read(dump);
+/// Reads the stack out of a dump, writes a local crash summary, and deletes the dump.
+fn take_stack(dump: &Path, process: Process, event_id: Uuid) -> Option<CrashStack> {
+    let stack = std::fs::read(dump)
+        .ok()
+        .and_then(|memory| crash_stacks::read(&memory));
+    write_crash_autopsy(process, event_id, stack.as_ref(), &[]);
     let _ = std::fs::remove_file(dump);
-    crash_stacks::read(&memory.ok()?)
+    stack
+}
+
+#[derive(Debug, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CrashAutopsy {
+    process: String,
+    release: String,
+    captured_at: String,
+    captured_at_ms: u64,
+    event_id: String,
+    signal: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    frames: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    breadcrumbs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    app_log_tail: Vec<String>,
+}
+
+fn write_crash_autopsy(
+    process: Process,
+    event_id: Uuid,
+    stack: Option<&CrashStack>,
+    breadcrumbs: &[String],
+) {
+    let Some(directory) = crate::hang_reports::autopsy_dir() else {
+        return;
+    };
+    let app_log = sikemux_process::paths::logs_dir().map(|dir| dir.join("app.log"));
+    write_crash_autopsy_to(
+        &directory,
+        app_log.as_deref(),
+        process,
+        event_id,
+        stack,
+        breadcrumbs,
+    );
+}
+
+fn write_crash_autopsy_to(
+    directory: &Path,
+    app_log: Option<&Path>,
+    process: Process,
+    event_id: Uuid,
+    stack: Option<&CrashStack>,
+    breadcrumbs: &[String],
+) {
+    if sikemux_process::files::private_folder(directory).is_err() {
+        return;
+    }
+    let captured_at_ms = sikemux_process::clock::epoch_ms();
+    let report = CrashAutopsy {
+        process: process.name().to_owned(),
+        release: release(env!("CARGO_PKG_VERSION")),
+        captured_at: sikemux_corekit::accounts::live::rfc3339(captured_at_ms),
+        captured_at_ms,
+        event_id: event_id.to_string(),
+        signal: stack
+            .map_or("native crash", |s| s.reason.as_str())
+            .to_owned(),
+        frames: stack
+            .map(|s| {
+                s.addresses
+                    .iter()
+                    .take(AUTOPSY_FRAMES)
+                    .map(|addr| format!("{addr:#x}"))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        breadcrumbs: breadcrumbs.to_vec(),
+        app_log_tail: app_log
+            .map(|path| read_log_tail(path, APP_LOG_TAIL_BYTES, APP_LOG_TAIL_LINES))
+            .unwrap_or_default(),
+    };
+    let file = directory.join(format!(
+        "{CRASH_AUTOPSY_PREFIX}{captured_at_ms}-{}-{}.json",
+        process.name(),
+        event_id.simple(),
+    ));
+    if let Ok(json) = serde_json::to_vec_pretty(&report) {
+        let _ = sikemux_process::files::create_private(&file)
+            .and_then(|mut written| std::io::Write::write_all(&mut written, &json));
+    }
+    prune_crash_autopsies(directory);
+}
+
+fn read_log_tail(path: &Path, max_bytes: u64, max_lines: usize) -> Vec<String> {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let len = file.metadata().map_or(0, |meta| meta.len());
+    let start = len.saturating_sub(max_bytes);
+    if start > 0 && std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut bytes = Vec::new();
+    if std::io::Read::read_to_end(&mut file, &mut bytes).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = if start > 0 {
+        text.lines().skip(1).collect()
+    } else {
+        text.lines().collect()
+    };
+    lines
+        .iter()
+        .skip(lines.len().saturating_sub(max_lines))
+        .map(|line| (*line).to_owned())
+        .collect()
+}
+
+fn prune_crash_autopsies(directory: &Path) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| is_crash_autopsy(path))
+        .collect();
+    files.sort();
+    for old in files.iter().rev().skip(KEPT_CRASH_AUTOPSIES) {
+        let _ = std::fs::remove_file(old);
+    }
+}
+
+fn is_crash_autopsy(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with(CRASH_AUTOPSY_PREFIX) && name.ends_with(".json"))
 }
 
 /// Returns once this process may send. What happened before then is never sent.
@@ -494,10 +639,23 @@ enum ScopeUpdate {
     SetTag(String, Option<String>),
 }
 
+#[cfg(target_os = "macos")]
+fn format_breadcrumb(crumb: &Breadcrumb) -> Option<String> {
+    let message = crumb.message.as_deref().unwrap_or_default().trim();
+    if message.is_empty() {
+        return None;
+    }
+    Some(match crumb.category.as_deref() {
+        Some(category) if !category.is_empty() => format!("[{category}] {message}"),
+        _ => message.to_owned(),
+    })
+}
+
 /// Event-driven macOS crash reporter server replacing `minidumper::Server::run`'s 10ms poll loop
 /// with blocking Mach port and Unix socket threads (0 wakeups while idle).
 #[cfg(target_os = "macos")]
 fn run_macos_reporter(dsn: &'static str, process: Process) -> ! {
+    use std::collections::VecDeque;
     use std::ffi::CString;
     use std::io::{Read, Write};
     use std::os::unix::ffi::OsStrExt;
@@ -537,6 +695,8 @@ fn run_macos_reporter(dsn: &'static str, process: Process) -> ! {
         std::process::exit(1);
     };
 
+    let breadcrumbs: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let mach_breadcrumbs = breadcrumbs.clone();
     let mach_socket = socket_path.clone();
     let _ = std::thread::Builder::new()
         .name("mach-crash-wait".into())
@@ -567,6 +727,9 @@ fn run_macos_reporter(dsn: &'static str, process: Process) -> ! {
                                 },
                                 stack.as_ref(),
                             );
+                            let trail: Vec<String> =
+                                mach_breadcrumbs.locked().iter().cloned().collect();
+                            write_crash_autopsy(process, event.event_id, stack.as_ref(), &trail);
                             hub.capture_event(event);
                         },
                     );
@@ -611,7 +774,16 @@ fn run_macos_reporter(dsn: &'static str, process: Process) -> ! {
                     if let Ok(update) = serde_json::from_slice::<ScopeUpdate>(&body) {
                         let hub = Hub::main();
                         match update {
-                            ScopeUpdate::AddBreadcrumb(b) => hub.add_breadcrumb(b),
+                            ScopeUpdate::AddBreadcrumb(b) => {
+                                if let Some(line) = format_breadcrumb(&b) {
+                                    let mut kept = breadcrumbs.locked();
+                                    if kept.len() == AUTOPSY_BREADCRUMBS {
+                                        kept.pop_front();
+                                    }
+                                    kept.push_back(line);
+                                }
+                                hub.add_breadcrumb(b);
+                            }
                             ScopeUpdate::SetUser(u) => {
                                 hub.configure_scope(|scope| scope.set_user(u));
                             }
@@ -1284,6 +1456,16 @@ mod tests {
             fd_parent_process();
         }
         let home = tempfile::tempdir().unwrap();
+        let log_dir = home
+            .path()
+            .join("Library/Logs")
+            .join(sikemux_process::names::APP_IDENTIFIER);
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::write(
+            log_dir.join("app.log"),
+            "{\"level\":\"uncaught\",\"at\":\"2026-12-07T10:37:09.000Z\",\"text\":\"Assertion failed: (ctx != NULL), function new_metal_context\"}\n",
+        )
+        .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
@@ -1414,6 +1596,16 @@ mod tests {
             abort_with_crash_reports();
         }
         let home = tempfile::tempdir().unwrap();
+        let log_dir = home
+            .path()
+            .join("Library/Logs")
+            .join(sikemux_process::names::APP_IDENTIFIER);
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::write(
+            log_dir.join("app.log"),
+            "{\"level\":\"uncaught\",\"at\":\"2026-12-07T10:37:09.000Z\",\"text\":\"Assertion failed: (ctx != NULL), function new_metal_context\"}\n",
+        )
+        .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let envelopes = Arc::new(Mutex::new(Vec::new()));
@@ -1498,6 +1690,68 @@ mod tests {
                 );
             }
         }
+
+        let autopsy_dir = home.path().join(".config/sikemux/autopsy.dev");
+        let autopsies: Vec<PathBuf> = std::fs::read_dir(&autopsy_dir)
+            .expect("autopsy dir created on crash")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| is_crash_autopsy(path))
+            .collect();
+        assert_eq!(
+            autopsies.len(),
+            1,
+            "expected one local crash autopsy in {autopsy_dir:?}, got {autopsies:?}"
+        );
+        let autopsy: CrashAutopsy = serde_json::from_slice(
+            &std::fs::read(&autopsies[0]).expect("read local crash autopsy"),
+        )
+        .expect("parse local crash autopsy");
+        assert_eq!(autopsy.signal, "SIGABRT");
+        assert_eq!(autopsy.release, release(env!("CARGO_PKG_VERSION")));
+        assert!(!autopsy.captured_at.is_empty());
+        assert!(!autopsy.frames.is_empty());
+        let sent_event_id = event
+            .get("event_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .replace('-', "");
+        assert_eq!(autopsy.event_id.replace('-', ""), sent_event_id);
+        assert!(
+            autopsy
+                .app_log_tail
+                .iter()
+                .any(|line| line.contains("Assertion failed: (ctx != NULL)")),
+            "local crash autopsy missing app.log tail: {autopsy:?}"
+        );
+    }
+
+    #[test]
+    fn crash_autopsies_are_bounded_and_keep_non_crash_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let panic_file = dir.path().join("panic-1-app-1.json");
+        std::fs::write(&panic_file, "{}").unwrap();
+        let log_file = dir.path().join("app.log");
+        std::fs::write(&log_file, "line-1\nline-2\n").unwrap();
+        for _ in 0..(KEPT_CRASH_AUTOPSIES + 3) {
+            write_crash_autopsy_to(
+                dir.path(),
+                Some(&log_file),
+                Process::App,
+                Uuid::new_v4(),
+                None,
+                &["[stderr] Assertion failed: test".to_owned()],
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let kept: Vec<PathBuf> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| is_crash_autopsy(path))
+            .collect();
+        assert_eq!(kept.len(), KEPT_CRASH_AUTOPSIES);
+        assert!(panic_file.exists(), "pruning must not delete panic reports");
     }
 
     fn abort_with_crash_reports() -> ! {
@@ -1552,6 +1806,16 @@ mod tests {
             _ => {}
         }
         let home = tempfile::tempdir().unwrap();
+        let log_dir = home
+            .path()
+            .join("Library/Logs")
+            .join(sikemux_process::names::APP_IDENTIFIER);
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::write(
+            log_dir.join("app.log"),
+            "{\"level\":\"uncaught\",\"at\":\"2026-12-07T10:37:09.000Z\",\"text\":\"Assertion failed: (ctx != NULL), function new_metal_context\"}\n",
+        )
+        .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let envelopes = Arc::new(Mutex::new(Vec::new()));
