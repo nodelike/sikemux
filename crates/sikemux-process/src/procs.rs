@@ -109,13 +109,110 @@ mod system {
             let arguments = procargs_into(pid, &mut buffer)
                 .and_then(|size| arguments_from_procargs(buffer.get(..size)?))
                 .unwrap_or_default();
-            let paths = [program(pid), folder(pid)]
-                .into_iter()
-                .flatten()
-                .chain(super::argument_paths(&arguments));
-            found.extend(paths.map(|path| super::Place { pid, path }));
+            if let Some(path) = program(pid) {
+                found.push(super::Place {
+                    pid,
+                    kind: super::PlaceKind::Program,
+                    path,
+                });
+            }
+            if let Some(path) = folder(pid) {
+                found.push(super::Place {
+                    pid,
+                    kind: super::PlaceKind::WorkingDir,
+                    path,
+                });
+            }
+            found.extend(super::argument_paths(&arguments).map(|path| super::Place {
+                pid,
+                kind: super::PlaceKind::Argument,
+                path,
+            }));
         }
         Some(found)
+    }
+
+    pub(super) fn open_files(pid: u32) -> Vec<std::path::PathBuf> {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(pid) = libc::c_int::try_from(pid) else {
+            return Vec::new();
+        };
+        // SAFETY: a null buffer asks only for the byte size of the fd table.
+        let bytes =
+            unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+        if bytes <= 0 {
+            return Vec::new();
+        }
+        let entry_size = size_of::<libc::proc_fdinfo>();
+        let count = (bytes as usize) / entry_size + 16;
+        let mut fds = vec![
+            libc::proc_fdinfo {
+                proc_fd: 0,
+                proc_fdtype: 0,
+            };
+            count
+        ];
+        let buf_bytes = (fds.len() * entry_size) as libc::c_int;
+        // SAFETY: `fds` is a writable buffer of `buf_bytes` bytes.
+        let written = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                fds.as_mut_ptr().cast::<c_void>(),
+                buf_bytes,
+            )
+        };
+        if written <= 0 {
+            return Vec::new();
+        }
+        const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
+        #[repr(C)]
+        struct ProcFileInfo {
+            fi_openflags: u32,
+            fi_status: u32,
+            fi_offset: libc::off_t,
+            fi_type: i32,
+            fi_guardflags: u32,
+        }
+        #[repr(C)]
+        struct VnodeFdInfoWithPath {
+            pfi: ProcFileInfo,
+            pvip: libc::vnode_info_path,
+        }
+
+        let filled = ((written as usize) / entry_size).min(fds.len());
+        let mut paths = Vec::new();
+        let vnode_size = size_of::<VnodeFdInfoWithPath>() as libc::c_int;
+        for fd in fds.iter().take(filled) {
+            if fd.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
+                continue;
+            }
+            let mut info = MaybeUninit::<VnodeFdInfoWithPath>::zeroed();
+            // SAFETY: `info` is a writable `vnode_fdinfowithpath` of `vnode_size` bytes.
+            let got = unsafe {
+                libc::proc_pidfdinfo(
+                    pid,
+                    fd.proc_fd,
+                    PROC_PIDFDVNODEPATHINFO,
+                    info.as_mut_ptr().cast::<c_void>(),
+                    vnode_size,
+                )
+            };
+            if got != vnode_size {
+                continue;
+            }
+            // SAFETY: the kernel filled the whole struct when it wrote `vnode_size` bytes.
+            let info = unsafe { info.assume_init() };
+            let path: Vec<u8> = (info.pvip.vip_path.iter().flatten())
+                .take_while(|char| **char != 0)
+                .map(|char| *char as u8)
+                .collect();
+            if !path.is_empty() {
+                paths.push(std::ffi::OsStr::from_bytes(&path).into());
+            }
+        }
+        paths
     }
 
     fn all_pids() -> Vec<u32> {
@@ -423,13 +520,38 @@ mod system {
                     .collect(),
                 Err(_) => Vec::new(),
             };
-            let paths = ["exe", "cwd"]
-                .into_iter()
-                .filter_map(|link| fs::read_link(folder.join(link)).ok())
-                .chain(super::argument_paths(&arguments));
-            found.extend(paths.map(|path| super::Place { pid, path }));
+            if let Ok(path) = fs::read_link(folder.join("exe")) {
+                found.push(super::Place {
+                    pid,
+                    kind: super::PlaceKind::Program,
+                    path,
+                });
+            }
+            if let Ok(path) = fs::read_link(folder.join("cwd")) {
+                found.push(super::Place {
+                    pid,
+                    kind: super::PlaceKind::WorkingDir,
+                    path,
+                });
+            }
+            found.extend(super::argument_paths(&arguments).map(|path| super::Place {
+                pid,
+                kind: super::PlaceKind::Argument,
+                path,
+            }));
         }
         Some(found)
+    }
+
+    pub(super) fn open_files(pid: u32) -> Vec<std::path::PathBuf> {
+        let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|entry| fs::read_link(entry.path()).ok())
+            .filter(|path| path.is_absolute())
+            .collect()
     }
 
     /// Every process's usage, from `/proc/<pid>/stat`: CPU time in clock ticks, resident
@@ -542,6 +664,10 @@ mod system {
     pub(super) fn places() -> Option<Vec<super::Place>> {
         None
     }
+
+    pub(super) fn open_files(_pid: u32) -> Vec<std::path::PathBuf> {
+        Vec::new()
+    }
 }
 
 /// When `pid` started, in the system's own terms, which tells it apart from a later process
@@ -565,17 +691,30 @@ pub fn program(pid: u32) -> Option<std::path::PathBuf> {
     system::program(pid)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaceKind {
+    Program,
+    WorkingDir,
+    Argument,
+}
+
 /// A file or folder a process runs from: its program, its working folder, or a path among its
 /// arguments.
 #[derive(Clone, Debug)]
 pub struct Place {
     pub pid: u32,
+    pub kind: PlaceKind,
     pub path: std::path::PathBuf,
 }
 
 /// Where every process this user may look at runs from, or `None` where the system cannot say.
 pub fn places() -> Option<Vec<Place>> {
     system::places()
+}
+
+/// The regular/directory file paths `pid` currently has open, when the system can report them.
+pub fn open_files(pid: u32) -> Vec<std::path::PathBuf> {
+    system::open_files(pid)
 }
 
 /// The absolute paths among `arguments`, alone or after an `=`, as in `--manifest-path=/a/b`.

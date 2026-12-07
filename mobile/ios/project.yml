@@ -2,6 +2,15 @@ name: Sikemux
 options:
   postGenCommand: >-
     echo 'Signature: 8a477f597d28d172789f06886806bc55' > Sikemux.xcodeproj/CACHEDIR.TAG
+    && mkdir -p Sikemux.xcodeproj/project.xcworkspace/xcshareddata
+    && printf '%s\n'
+    '<?xml version="1.0" encoding="UTF-8"?>'
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+    '<plist version="1.0"><dict>'
+    '<key>DerivedDataCustomLocation</key><string>build/derived</string>'
+    '<key>DerivedDataLocationStyle</key><string>WorkspaceRelativePath</string>'
+    '</dict></plist>'
+    > Sikemux.xcodeproj/project.xcworkspace/xcshareddata/WorkspaceSettings.xcsettings
   bundleIdPrefix: com.nodelike.sikemux
   deploymentTarget:
     iOS: "17.0"

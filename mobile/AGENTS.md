@@ -3,7 +3,9 @@
 The root `AGENTS.md` applies here too.
 
 - The iPhone app is native SwiftUI in `mobile/ios`. `project.yml` is its XcodeGen spec
-  (`xcodegen generate`; the `.xcodeproj` is build output), and
+  (`xcodegen generate`; the `.xcodeproj` is build output), and pass
+  `-derivedDataPath build/derived` to `xcodebuild` so DerivedData stays inside the checkout's
+  ignored `build/` folder rather than global `~/Library/Developer/Xcode/DerivedData`.
   `mobile/ios/scripts/build-core.sh` builds `crates/sikemux-mobile` into
   `build/SikemuxCore.xcframework` with its Swift bindings, made by the crate's own
   `uniffi-bindgen` bin behind its `bindgen` feature, which the phone never links. Run it
