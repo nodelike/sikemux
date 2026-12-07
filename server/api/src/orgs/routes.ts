@@ -47,7 +47,7 @@ import { domainRoutes } from "./domains.ts";
 import { auditRoutes } from "./log.ts";
 import { normalizeInviteEmail } from "./mail.ts";
 import { policyRoutes } from "./policy.ts";
-import { repoRoutes } from "./repos.ts";
+import { repoRequestRoutes, repoRoutes } from "./repos.ts";
 import { manages } from "./roles.ts";
 import {
   admit,
@@ -303,6 +303,7 @@ export function orgRoutes({
       await callProvider(c);
       return c.json(await orgBody(db, joined.org, joined.role));
     })
+    .route("/", repoRequestRoutes(db, limiter, people))
     .use(allow("session"))
     .post("/", perUser(limiter, "create-org", 10), async (c) => {
       const { userId } = c.get("identity");

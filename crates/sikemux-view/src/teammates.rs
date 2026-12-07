@@ -22,6 +22,33 @@ fn default_true() -> bool {
     true
 }
 
+fn is_allowed(status: &RepoAllowStatus) -> bool {
+    *status == RepoAllowStatus::Allowed
+}
+
+/// Whether a repository can be connected directly to an org under its Allowed Repositories rules.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RepoAllowStatus {
+    #[default]
+    Allowed,
+    ApprovalRequired,
+    ApprovalPending,
+    NoRemote,
+}
+
+/// Per-org allowlist access for an unconnected project.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectOrgAccess {
+    pub org: String,
+    pub org_name: String,
+    #[serde(default, skip_serializing_if = "is_allowed")]
+    pub status: RepoAllowStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_repos: Vec<String>,
+}
+
 /// A child repository discovered under a polyrepo project folder, with its share opt-in state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,6 +64,11 @@ pub struct SharedChildRepo {
     /// SHA-256 identity hash used to persist suggestion dismissals.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub project_key: String,
+    /// Normalized repository slug (`host/owner/repo`), when the child repo has a Git remote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "is_allowed")]
+    pub allow_status: RepoAllowStatus,
 }
 
 /// Who a project's board is shared with, and who it could be.
@@ -91,6 +123,10 @@ pub struct OrgChoice {
     pub name: String,
     /// How many people are in it, the person included.
     pub people: u32,
+    #[serde(default, skip_serializing_if = "is_allowed")]
+    pub allow_status: RepoAllowStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_repos: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,6 +282,8 @@ pub struct TeamProject {
     pub children: Vec<SharedChildRepo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asks: Option<ProjectAskSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub org_access: Vec<ProjectOrgAccess>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

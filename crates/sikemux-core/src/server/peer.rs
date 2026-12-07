@@ -2483,6 +2483,7 @@ mod tests {
                 ],
                 mine: vec![],
                 allowed_repos: None,
+                pending_repo_requests: None,
             }],
         });
 

@@ -482,6 +482,18 @@ async function mergeOrgs(
     .where("added_by", "=", sourceUserId)
     .execute();
 
+  await trx
+    .updateTable("org_repo_requests")
+    .set({ requested_by: targetUserId })
+    .where("requested_by", "=", sourceUserId)
+    .execute();
+
+  await trx
+    .updateTable("org_repo_requests")
+    .set({ decided_by: targetUserId })
+    .where("decided_by", "=", sourceUserId)
+    .execute();
+
   const orgs = await trx
     .selectFrom("org_users")
     .select("org_id")

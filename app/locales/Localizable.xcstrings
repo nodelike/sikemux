@@ -7177,6 +7177,8 @@
         }
       }
     },
+    "Add a git remote to request approval": {},
+    "Add a git remote to request approval for {org}": {},
     "Add a host to {org}'s vault": {
       "localizations": {
         "fr": {
@@ -12113,58 +12115,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Tudo respondido."
-          }
-        }
-      }
-    },
-    "All clear": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Rien en attente"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Todo despejado"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Alles erledigt"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "全部处理完毕"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "すべて完了"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "모두 처리됨"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Всё разобрано"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tudo em dia"
           }
         }
       }
@@ -19085,6 +19035,7 @@
         }
       }
     },
+    "Away, nothing shared right now": {},
     "Back": {
       "localizations": {
         "fr": {
@@ -19289,58 +19240,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Voltar ao pedido"
-          }
-        }
-      }
-    },
-    "Back to Asks": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Retour aux demandes"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Volver a Peticiones"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Zurück zu Anfragen"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "返回请求"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "依頼に戻る"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "요청으로 돌아가기"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Назад к запросам"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Voltar aos Pedidos"
           }
         }
       }
@@ -36349,6 +36248,7 @@
         }
       }
     },
+    "Could not load agents": {},
     "Could not make it a rule": {
       "localizations": {
         "fr": {
@@ -36765,6 +36665,8 @@
         }
       }
     },
+    "Could not request approval": {},
+    "Could not request approval: {error}": {},
     "Could not rerun the failed tests": {
       "localizations": {
         "fr": {
@@ -39777,58 +39679,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Decisões"
-          }
-        }
-      }
-    },
-    "Deck done": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Lot terminé"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tanda terminada"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Stapel erledigt"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "本批次已完成"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "デッキ完了"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "덱 완료"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Подборка разобрана"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Lote concluído"
           }
         }
       }
@@ -53613,6 +53463,8 @@
         }
       }
     },
+    "Found {agents} in WSL. Install a native Windows agent to continue ({free} is free with no account).": {},
+    "Found {agents} in WSL. Install a native Windows agent to continue.": {},
     "Free during preview": {
       "localizations": {
         "fr": {
@@ -77325,6 +77177,7 @@
         }
       }
     },
+    "Needs a git remote": {},
     "Needs a newer Sikemux": {
       "localizations": {
         "fr": {
@@ -79821,58 +79674,6 @@
         }
       }
     },
-    "Next deck {time}": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Prochain lot {time}"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Próxima tanda {time}"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Nächster Stapel {time}"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "下一批次 {time}"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "次のデッキ {time}"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "다음 덱 {time}"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Следующая подборка {time}"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Próximo lote {time}"
-          }
-        }
-      }
-    },
     "Next match": {
       "localizations": {
         "fr": {
@@ -80497,6 +80298,7 @@
         }
       }
     },
+    "No agent at work on a shared project": {},
     "No agent or earlier chat matches": {
       "localizations": {
         "fr": {
@@ -86165,6 +85967,7 @@
         }
       }
     },
+    "Not on {org}'s allowed list": {},
     "Not online since it was linked": {
       "localizations": {
         "fr": {
@@ -99789,6 +99592,8 @@
         }
       }
     },
+    "Pending": {},
+    "Pending approval": {},
     "People & agents": {
       "localizations": {
         "fr": {
@@ -100097,58 +99902,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Telefones e simuladores"
-          }
-        }
-      }
-    },
-    "Pick": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Choix"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Elección"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Auswahl"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "选择"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "選択"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "선택"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Выбор"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Escolha"
           }
         }
       }
@@ -112113,6 +111866,8 @@
         }
       }
     },
+    "Request": {},
+    "Request approval": {},
     "Requested access · {age}": {
       "localizations": {
         "fr": {
@@ -112165,6 +111920,8 @@
         }
       }
     },
+    "Requested approval for {name} in {org}": {},
+    "Requested approval in {org}": {},
     "Requested by {who}": {
       "localizations": {
         "fr": {
@@ -117677,58 +117434,6 @@
         }
       }
     },
-    "SEND TO": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ENVOYER À"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ENVIAR A"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "SENDEN AN"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "发送到"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "送信先"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "보낼 곳"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ОТПРАВИТЬ"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ENVIAR PARA"
-          }
-        }
-      }
-    },
     "SSH hosts": {
       "localizations": {
         "fr": {
@@ -122773,6 +122478,7 @@
         }
       }
     },
+    "Send this chat to {name}": {},
     "Send to @{name} · @Chief is told": {
       "localizations": {
         "fr": {
@@ -148305,58 +148011,6 @@
         }
       }
     },
-    "Tomorrow {time}": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Demain {time}"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Mañana a las {time}"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Morgen {time}"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "明天 {time}"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "明日 {time}"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "내일 {time}"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Завтра в {time}"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Amanhã às {time}"
-          }
-        }
-      }
-    },
     "Tool calls failed": {
       "localizations": {
         "fr": {
@@ -151369,58 +151023,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Até {time}"
-          }
-        }
-      }
-    },
-    "Until {when}": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Jusqu'à {when}"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Hasta {when}"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Bis {when}"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "直到 {when}"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{when} まで"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{when}까지"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "До {when}"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Até {when}"
           }
         }
       }
@@ -154909,6 +154511,7 @@
         }
       }
     },
+    "Waiting for an admin in {org}": {},
     "Waiting for another update": {
       "localizations": {
         "fr": {
@@ -163437,58 +163040,6 @@
         }
       }
     },
-    "Your words, no pick": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Vos mots, aucun choix"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tus palabras, sin elección"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Deine Worte, keine Auswahl"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "你自己的话，未选择"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "自分の言葉、選択なし"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "내 말, 선택 없음"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ваши слова, без выбора"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Suas palavras, sem escolha"
-          }
-        }
-      }
-    },
     "Yours": {
       "localizations": {
         "fr": {
@@ -164945,6 +164496,7 @@
         }
       }
     },
+    "asking you": {},
     "asleep": {
       "localizations": {
         "fr": {
@@ -184497,6 +184049,7 @@
         }
       }
     },
+    "waiting on you": {},
     "waits {left}": {
       "localizations": {
         "fr": {
@@ -189021,6 +188574,7 @@
         }
       }
     },
+    "{count} agents at work": {},
     "{count} agents at work stop.": {
       "localizations": {
         "fr": {
@@ -191049,6 +190603,7 @@
         }
       }
     },
+    "{count} online": {},
     "{count} orgs added to your account": {
       "localizations": {
         "fr": {
@@ -194065,110 +193620,6 @@
         }
       }
     },
-    "{decided} decided · next deck {time}": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{decided} décidé(s) · prochain lot à {time}"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{decided} decididas · próxima tanda a las {time}"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{decided} entschieden · nächster Stapel um {time}"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已决定 {decided} 项 · 下一批次 {time}"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{decided} 件決定 · 次のデッキは {time}"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{decided}건 결정 · 다음 덱 {time}"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Решено: {decided} · следующая подборка в {time}"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{decided} decididas · próximo lote às {time}"
-          }
-        }
-      }
-    },
-    "{decided} decided, {snoozed} snoozed · next deck {time}": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{decided} décidé(s), {snoozed} reporté(s) · prochain lot à {time}"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{decided} decididas, {snoozed} pospuestas · próxima tanda a las {time}"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{decided} entschieden, {snoozed} zurückgestellt · nächster Stapel um {time}"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已决定 {decided} 项，推迟 {snoozed} 项 · 下一批次 {time}"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{decided} 件決定、{snoozed} 件スヌーズ · 次のデッキは {time}"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{decided}건 결정, {snoozed}건 미룸 · 다음 덱 {time}"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Решено: {decided}, отложено: {snoozed} · следующая подборка в {time}"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{decided} decididas, {snoozed} adiadas · próximo lote às {time}"
-          }
-        }
-      }
-    },
     "{depth} + this folder": {
       "localizations": {
         "fr": {
@@ -195833,58 +195284,6 @@
         }
       }
     },
-    "{label} + note": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{label} + note"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{label} + nota"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{label} + Notiz"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{label} + 备注"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{label} + メモ"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{label} + 메모"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{label} + заметка"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{label} + nota"
-          }
-        }
-      }
-    },
     "{label} + note · sent": {
       "localizations": {
         "fr": {
@@ -196453,58 +195852,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "{label} precisa de {bin}. Instale o pacote {bin} com o gerenciador de pacotes do seu sistema para ativar ir para a definição e referências."
-          }
-        }
-      }
-    },
-    "{label} selected · nothing sent yet": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{label} sélectionné · rien d'envoyé pour l'instant"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{label} seleccionado · aún no se envió nada"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{label} ausgewählt · noch nichts gesendet"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已选择 {label} · 尚未发送"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{label} を選択 · まだ何も送信していません"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{label} 선택됨 · 아직 보낸 것 없음"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Выбрано: {label} · пока ничего не отправлено"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{label} selecionado · nada enviado ainda"
           }
         }
       }
@@ -202281,6 +201628,7 @@
         }
       }
     },
+    "{org}, {count} online": {},
     "{owner} {installed}": {
       "localizations": {
         "fr": {

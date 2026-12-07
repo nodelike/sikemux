@@ -1,4 +1,9 @@
-import type { Org, OrgRepoRule, TeamAccess } from "@sikemux/protocol";
+import type {
+  Org,
+  OrgRepoRequest,
+  OrgRepoRule,
+  TeamAccess,
+} from "@sikemux/protocol";
 import { formatDay } from "@shared/lib/format";
 import { IconHourglass, IconMore, IconPause } from "@shared/ui/Icons";
 import { useState } from "react";
@@ -29,20 +34,39 @@ function ruleSlug(rule: OrgRepoRule): string {
     : `${rule.host}/${rule.owner}`;
 }
 
+function relativeTime(iso: string): string {
+  const diffSeconds = Math.round((Date.parse(iso) - Date.now()) / 1000);
+  if (!Number.isFinite(diffSeconds)) return formatDay(iso, "short");
+  const abs = Math.abs(diffSeconds);
+  const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
+  if (abs < 60) return "just now";
+  const minutes = Math.round(diffSeconds / 60);
+  if (Math.abs(minutes) < 60) return rtf.format(minutes, "minute");
+  const hours = Math.round(diffSeconds / 3600);
+  if (Math.abs(hours) < 24) return rtf.format(hours, "hour");
+  const days = Math.round(diffSeconds / 86_400);
+  if (Math.abs(days) < 30) return rtf.format(days, "day");
+  return formatDay(iso, "short");
+}
+
 export function ReposPage({ org, team }: { org: Org; team: TeamAccess }) {
   const client = useClient();
   const say = useToast();
-  const loaded = useLoad(
-    async () =>
-      (await client("see your allowed repositories")).listOrgRepoRules(org.id),
-    org.role,
-  );
+  const loaded = useLoad(async () => {
+    const api = await client("see your allowed repositories");
+    const [ruleList, requestList] = await Promise.all([
+      api.listOrgRepoRules(org.id),
+      api.listOrgRepoRequests(org.id),
+    ]);
+    return { rules: ruleList.rules, requests: requestList.requests };
+  }, `${org.id}:${org.role}`);
   const canManage = runs(org);
   const open = canManage && changeable(org, team);
   const ended = renewable(org, team);
   const scene = orgScene(org.id);
   const mark = iconMark("git");
   const rules = loaded.data?.rules;
+  const requests = loaded.data?.requests ?? [];
 
   const changed = (text: string) => {
     say(text);
@@ -107,9 +131,25 @@ export function ReposPage({ org, team }: { org: Org; team: TeamAccess }) {
         <>
           <p className="note">
             {canManage
-              ? "Add a Git org prefix (like bitbucket.org/acme or github.com/acme) or a single repository. Members see a 1-tap connect prompt on matching local repos; source code, local paths, tasks, and encrypted org rules never leave their hosts."
-              : `Set by ${org.name}'s owners and admins. Matching local repos on your hosts appear in Settings -> Team for 1-tap connect; source code, local paths, tasks, and encrypted org rules never leave your host.`}
+              ? "Add a Git org prefix (like bitbucket.org/acme or github.com/acme) or a single repository. Once at least one rule is added, members can only connect matching repositories and can request approval for others; source code, local paths, tasks, and encrypted org rules never leave their hosts."
+              : `Set by ${org.name}'s owners and admins. Matching local repos on your hosts appear in Settings -> Team for 1-tap connect, and you can request approval for unlisted repositories. Source code, local paths, tasks, and encrypted org rules never leave your host.`}
           </p>
+          {requests.length > 0 ? (
+            <Section label="Pending approval requests" count={requests.length}>
+              <div className="m-repo-reqs">
+                {requests.map((request) => (
+                  <RepoRequestRow
+                    key={request.id}
+                    org={org}
+                    request={request}
+                    canDecide={open}
+                    canManage={canManage}
+                    onChanged={changed}
+                  />
+                ))}
+              </div>
+            </Section>
+          ) : null}
           {rules.length === 0 ? (
             <Nothing
               title={
@@ -326,5 +366,90 @@ function RemoveRepoRuleConfirm({
         for {org.name}. Repositories already connected stay connected.
       </p>
     </Confirm>
+  );
+}
+
+function RepoRequestRow({
+  org,
+  request,
+  canDecide,
+  canManage,
+  onChanged,
+}: {
+  org: Org;
+  request: OrgRepoRequest;
+  canDecide: boolean;
+  canManage: boolean;
+  onChanged: (text: string) => void;
+}) {
+  const client = useClient();
+  const action = useAction();
+  const [pendingAction, setPendingAction] = useState<"approve" | "deny">();
+  const requester = request.requestedBy ?? "A member";
+  const when = relativeTime(request.createdAt);
+
+  const decide = (kind: "approve" | "deny") => {
+    setPendingAction(kind);
+    void action.run(
+      async () => {
+        const api = await client(
+          kind === "approve"
+            ? "approve a repository request"
+            : "deny a repository request",
+        );
+        if (kind === "approve") {
+          await api.approveOrgRepoRequest(org.id, request.id);
+          onChanged(`Approved ${request.target}`);
+        } else {
+          await api.denyOrgRepoRequest(org.id, request.id);
+          onChanged(`Denied ${request.target}`);
+        }
+      },
+      (error) => {
+        setPendingAction(undefined);
+        return `${problemText(error)} Nothing changed.`;
+      },
+    );
+  };
+
+  return (
+    <div className="m-repo-req">
+      <div className="m-repo-req-row">
+        <div className="m-repo-req-main">
+          <b>{request.target}</b>
+          <small>
+            {canManage
+              ? `Requested by ${requester}, ${when}`
+              : `Requested ${when}`}
+          </small>
+        </div>
+        <div className="m-repo-req-actions">
+          {canDecide ? (
+            <>
+              <Btn
+                quiet
+                small
+                busy={action.busy && pendingAction === "deny"}
+                disabled={action.busy}
+                onClick={() => decide("deny")}
+              >
+                Deny
+              </Btn>
+              <Btn
+                small
+                busy={action.busy && pendingAction === "approve"}
+                disabled={action.busy}
+                onClick={() => decide("approve")}
+              >
+                Approve
+              </Btn>
+            </>
+          ) : (
+            <Seal tone="wait">Pending</Seal>
+          )}
+        </div>
+      </div>
+      <Problem>{action.problem}</Problem>
+    </div>
   );
 }

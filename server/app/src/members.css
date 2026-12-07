@@ -619,6 +619,54 @@ a.m-seats:hover {
   max-width: 360px;
 }
 
+.m-repo-reqs {
+  display: flex;
+  flex-direction: column;
+}
+
+.m-repo-req {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.m-repo-req-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.m-repo-req-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.m-repo-req-main b {
+  font-family: var(--mono);
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.m-repo-req-main small {
+  font-size: var(--t2);
+  color: var(--two);
+}
+
+.m-repo-req-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
 @media (max-width: 860px) {
   .tools .m-seats {
     order: 5;

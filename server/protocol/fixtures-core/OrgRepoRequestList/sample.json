@@ -1,0 +1,13 @@
+{
+  "requests": [
+    {
+      "id": "7a2b3c4d-5e6f-4708-9a0b-1c2d3e4f5a6b",
+      "target": "github.com/acme/web",
+      "status": "pending",
+      "requestedBy": "Arjun",
+      "decidedBy": null,
+      "createdAt": "2026-12-07T12:00:00Z",
+      "decidedAt": null
+    }
+  ]
+}

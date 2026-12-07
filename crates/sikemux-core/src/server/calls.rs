@@ -703,6 +703,9 @@ calls! { core, client, method, params;
     "setAutoConnectPrefix" = SetAutoConnectPrefix: Full => {
         super::shares::set_auto_connect_prefix(&core, params).await?
     },
+    "requestOrgRepoApproval" = RequestOrgRepoApproval: Full => {
+        super::shares::request_repo_approval(&core, params).await?
+    },
     "projectSharing" = ProjectSharing: Watch => super::shares::sharing(&core, &params.project).await,
     "teamSharing" = TeamSharing: Watch => super::shares::team_sharing(&core).await,
     "triage" = Triage: Full => {

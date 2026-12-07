@@ -7,8 +7,8 @@ use reqwest::{Method, StatusCode};
 use super::api::{as_host, host_request, host_send_any, Upload};
 use super::{folder, kept};
 use crate::accounts::protocol::{
-    PeerTicket, PeerTicketRequest, ShareMove, ShareRegistration, ShareRegistry, ShareRemoval,
-    ShareRename,
+    ApiError, OrgRepoRequest, OrgRepoRequestCreate, PeerTicket, PeerTicketRequest, ShareMove,
+    ShareRegistration, ShareRegistry, ShareRemoval, ShareRename,
 };
 use crate::server::remote_state::RemoteParts;
 use crate::server::{Core, CoreError, CoreResult};
@@ -89,7 +89,30 @@ async fn send(
 async fn refused(response: reqwest::Response) -> CoreError {
     let status = response.status();
     let said = response.text().await.unwrap_or_default();
+    if let Ok(parsed) = serde_json::from_str::<ApiError>(&said) {
+        return parsed.error.message.into();
+    }
     format!("the accounts server answered {status}: {said}").into()
+}
+
+/// Submits a repository address to an org's admins for allowlist approval.
+pub async fn request_repo_approval(
+    core: &Core,
+    org: &str,
+    target: &str,
+) -> CoreResult<OrgRepoRequest> {
+    let path = format!("/v1/orgs/{org}/repo-requests");
+    let body = OrgRepoRequestCreate {
+        target: target.to_owned(),
+    };
+    let response = send(core, Method::POST, &path, &body).await?;
+    if !response.status().is_success() {
+        return Err(refused(response).await);
+    }
+    response
+        .json::<OrgRepoRequest>()
+        .await
+        .map_err(|error| format!("the accounts server answer could not be read: {error}").into())
 }
 
 /// Stops sharing `project` with `org`, whether or not it was shared.

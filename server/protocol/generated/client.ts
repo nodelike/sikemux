@@ -76,6 +76,9 @@ import type {
   OrgOfferList,
   OrgPolicy,
   OrgRename,
+  OrgRepoRequest,
+  OrgRepoRequestCreate,
+  OrgRepoRequestList,
   OrgRepoRule,
   OrgRepoRuleAdd,
   OrgRepoRuleList,
@@ -484,6 +487,31 @@ export function apiClient(send: Send) {
       send<void>(
         "DELETE",
         `/v1/orgs/${encodeURIComponent(orgId)}/repos/${encodeURIComponent(ruleId)}`,
+      ),
+    /** Pending repository approval requests for an org (all pending for owners and admins, own pending for regular members). */
+    listOrgRepoRequests: (orgId: string) =>
+      send<OrgRepoRequestList>(
+        "GET",
+        `/v1/orgs/${encodeURIComponent(orgId)}/repo-requests`,
+      ),
+    /** Submit a repository for admin approval on the org's allowed list. */
+    createOrgRepoRequest: (orgId: string, body: OrgRepoRequestCreate) =>
+      send<OrgRepoRequest>(
+        "POST",
+        `/v1/orgs/${encodeURIComponent(orgId)}/repo-requests`,
+        body,
+      ),
+    /** Approve a pending repository request and add it to the org's allowed list, as an owner or an admin. */
+    approveOrgRepoRequest: (orgId: string, requestId: string) =>
+      send<OrgRepoRequest>(
+        "POST",
+        `/v1/orgs/${encodeURIComponent(orgId)}/repo-requests/${encodeURIComponent(requestId)}/approve`,
+      ),
+    /** Deny a pending repository request, as an owner or an admin. */
+    denyOrgRepoRequest: (orgId: string, requestId: string) =>
+      send<OrgRepoRequest>(
+        "POST",
+        `/v1/orgs/${encodeURIComponent(orgId)}/repo-requests/${encodeURIComponent(requestId)}/deny`,
       ),
     /** What happened in an org, as an owner or an admin. */
     listOrgAudit: (orgId: string, query: { cursor?: OrgAuditCursor } = {}) =>

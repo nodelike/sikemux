@@ -20,6 +20,7 @@ import type {
   HookHeader,
   HookMethod,
   OrgDomainJoining,
+  OrgRepoRequestStatus,
   OrgRepoRuleKind,
   OrgRuleAdding,
   OrgRole,
@@ -627,6 +628,20 @@ export interface Tables {
     repo: string | null;
     added_by: string;
     created_at: CreatedAt;
+  };
+  org_repo_requests: {
+    id: Generated<string>;
+    org_id: string;
+    requested_by: string;
+    target: string;
+    status: Generated<OrgRepoRequestStatus>;
+    decided_by: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    created_at: CreatedAt;
+    decided_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
   };
   billing_customers: {
     id: Generated<string>;

@@ -997,6 +997,24 @@ Table org_repo_rules {
   Note: '((kind = \'git_org\') AND (repo IS NULL)) OR ((kind = \'repo\') AND (repo IS NOT NULL))'
 }
 
+Table org_repo_requests {
+  id uuid [pk, default: `gen_random_uuid()`]
+  org_id uuid [not null]
+  requested_by text [not null]
+  target text [not null]
+  status text [not null, default: 'pending', note: 'status = ANY (ARRAY[\'pending\', \'approved\', \'denied\'])']
+  decided_by text
+  created_at timestamptz [not null, default: `now()`]
+  decided_at timestamptz
+
+  indexes {
+    (org_id, status, created_at, id) [name: 'org_repo_requests_org_status_idx']
+    (org_id, target) [name: 'org_repo_requests_pending_unique', unique, note: 'where (status = \'pending\')']
+  }
+
+  Note: '((status = \'pending\') AND (decided_by IS NULL) AND (decided_at IS NULL)) OR ((status <> \'pending\') AND (decided_at IS NOT NULL))'
+}
+
 Ref: devices.user_id > users.id [delete: cascade]
 Ref: update_channels.update_id > updates.id [delete: cascade]
 Ref: events.user_id > users.id [delete: cascade]
@@ -1061,3 +1079,4 @@ Ref: org_mod_documents.org_id > org_mod_counters.org_id [delete: cascade]
 Ref: org_mod_purges.org_id > org_mod_counters.org_id [delete: cascade]
 Ref: org_mod_files.org_id > org_mod_counters.org_id [delete: cascade]
 Ref: org_repo_rules.org_id > orgs.id [delete: cascade]
+Ref: org_repo_requests.org_id > orgs.id [delete: cascade]

@@ -1172,6 +1172,12 @@ pub enum OrgAuditAction {
     RepoRuleAdded,
     #[serde(rename = "repo_rule_removed")]
     RepoRuleRemoved,
+    #[serde(rename = "repo_request_created")]
+    RepoRequestCreated,
+    #[serde(rename = "repo_request_approved")]
+    RepoRequestApproved,
+    #[serde(rename = "repo_request_denied")]
+    RepoRequestDenied,
     #[serde(rename = "policy_changed")]
     PolicyChanged,
     #[serde(rename = "seat_moved")]
@@ -1567,6 +1573,52 @@ pub struct OrgRename {
     pub name: OrgName,
 }
 
+/// A member's request to add a repository to an org's allowed repositories list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgRepoRequest {
+    pub id: OrgRepoRequestId,
+    pub target: OrgRepoRuleTarget,
+    pub status: OrgRepoRequestStatus,
+    /// The name of the member who requested it, or null when unavailable.
+    pub requested_by: Option<String>,
+    /// The name of the owner or admin who decided it, or null while pending.
+    pub decided_by: Option<String>,
+    pub created_at: String,
+    pub decided_at: Option<String>,
+}
+
+/// A repository address submitted by a member for admin approval.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgRepoRequestCreate {
+    pub target: OrgRepoRuleTarget,
+}
+
+/// A repository approval request's id.
+pub type OrgRepoRequestId = String;
+
+/// Pending repository approval requests for an org, oldest first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgRepoRequestList {
+    pub requests: Vec<OrgRepoRequest>,
+}
+
+/// Whether a member's repository approval request is waiting, approved, or denied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OrgRepoRequestStatus {
+    #[serde(rename = "pending")]
+    Pending,
+    #[serde(rename = "approved")]
+    Approved,
+    #[serde(rename = "denied")]
+    Denied,
+    /// A value added after this build, which it cannot act on.
+    #[serde(other)]
+    Unknown,
+}
+
 /// An admin-approved Git org prefix or single repository for member auto-discovery.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1664,6 +1716,9 @@ pub struct OrgShareList {
     /// Admin-approved Git org prefixes and single repositories for local discovery on this host.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed_repos: Option<Vec<OrgRepoRule>>,
+    /// Normalized repository addresses this account has requested for approval in this org.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_repo_requests: Option<Vec<String>>,
 }
 
 /// A named list of an org's members. It owns nothing: it stands in wherever a list of people goes.
@@ -2095,6 +2150,9 @@ pub struct ShareRegistration {
     pub org: OrgId,
     pub project: ProjectKey,
     pub host: DeviceKey,
+    /// The normalized repository address (for example github.com/acme/web). Required when the org has allowed repository rules configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
 }
 
 /// The share registry as one host sees it: each of its account's orgs whose Team plan is paid. shares.changed and orgs.changed say when to read it again.
@@ -2612,6 +2670,11 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "OrgPlan" => through::<OrgPlan>(json),
         "OrgPolicy" => through::<OrgPolicy>(json),
         "OrgRename" => through::<OrgRename>(json),
+        "OrgRepoRequest" => through::<OrgRepoRequest>(json),
+        "OrgRepoRequestCreate" => through::<OrgRepoRequestCreate>(json),
+        "OrgRepoRequestId" => through::<OrgRepoRequestId>(json),
+        "OrgRepoRequestList" => through::<OrgRepoRequestList>(json),
+        "OrgRepoRequestStatus" => through::<OrgRepoRequestStatus>(json),
         "OrgRepoRule" => through::<OrgRepoRule>(json),
         "OrgRepoRuleAdd" => through::<OrgRepoRuleAdd>(json),
         "OrgRepoRuleId" => through::<OrgRepoRuleId>(json),

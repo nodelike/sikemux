@@ -9,9 +9,11 @@ use gpui_kit::{
     div, px, Anchor, AnyElement, App, Context, FontWeight, IntoElement, ParentElement,
     SharedString, Styled,
 };
-use sikemux_calls::board::{BoardParams, SetSharePausedParams, ShareProjectParams};
+use sikemux_calls::board::{
+    BoardParams, RequestOrgRepoApprovalParams, SetSharePausedParams, ShareProjectParams,
+};
 use sikemux_calls::call;
-use sikemux_view::teammates::{ProjectSharing, SuggestionReason, Teammate};
+use sikemux_view::teammates::{ProjectSharing, RepoAllowStatus, SuggestionReason, Teammate};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::core::Ask;
@@ -38,7 +40,29 @@ fn people(count: usize) -> String {
 /// What the button can say, longest first; with no room for the last it shows its icon alone.
 fn labels(sharing: &ProjectSharing) -> Vec<SharedString> {
     match &sharing.shared {
-        None => vec![t!("Connect to team").into(), t!("Connect").into()],
+        None => {
+            if !sharing.orgs.is_empty()
+                && sharing
+                    .orgs
+                    .iter()
+                    .all(|org| org.allow_status == RepoAllowStatus::ApprovalPending)
+            {
+                vec![t!("Pending approval").into(), t!("Pending").into()]
+            } else if !sharing.orgs.is_empty()
+                && sharing
+                    .orgs
+                    .iter()
+                    .all(|org| org.allow_status != RepoAllowStatus::Allowed)
+                && sharing
+                    .orgs
+                    .iter()
+                    .any(|org| org.allow_status == RepoAllowStatus::ApprovalRequired)
+            {
+                vec![t!("Request approval").into(), t!("Request").into()]
+            } else {
+                vec![t!("Connect to team").into(), t!("Connect").into()]
+            }
+        }
         Some(shared) if shared.paused || !shared.on => {
             vec![t!("{org} paused", org = shared.name).into()]
         }
@@ -109,6 +133,17 @@ pub(crate) fn button(
                     let _ = handle.update(cx, |bench, cx| set_paused(bench, paused, org_name, cx));
                 }
             };
+            let choose_request = |org: String, org_name: String, repo: Option<String>| {
+                let handle = handle.clone();
+                move |_: &gpui_kit::ClickEvent, _: &mut gpui_kit::Window, cx: &mut App| {
+                    let org = org.clone();
+                    let org_name = org_name.clone();
+                    let repo = repo.clone();
+                    let _ = handle.update(cx, |bench, cx| {
+                        request_approval(bench, org, org_name, repo, cx)
+                    });
+                }
+            };
             if !sharing.shareable && sharing.shared.is_none() {
                 popup = popup
                     .label(t!("Connect this board to"))
@@ -140,11 +175,35 @@ pub(crate) fn button(
                             let mut row = ui::MenuRow::new(child.name.clone());
                             if let Some(conflict) = &child.conflict_org {
                                 row = row.hint(t!("Connected to {org}", org = conflict));
+                            } else if !child.checked
+                                && child.allow_status == RepoAllowStatus::ApprovalRequired
+                            {
+                                row = row.hint(t!("Request approval")).icon(Icon::Lock);
+                            } else if !child.checked
+                                && child.allow_status == RepoAllowStatus::ApprovalPending
+                            {
+                                row = row.hint(t!("Pending approval"));
+                            } else if !child.checked
+                                && child.allow_status == RepoAllowStatus::NoRemote
+                            {
+                                row = row.hint(t!("Needs a git remote"));
                             } else if !child.checked && !child.shared_by.is_empty() {
                                 row = row.hint(teammate_hint(&child.shared_by));
                             }
                             let mut item = row.item(cx).checked(child.checked);
                             if child.conflict_org.is_some() {
+                                item = item.disabled(true);
+                            } else if !child.checked
+                                && child.allow_status == RepoAllowStatus::ApprovalRequired
+                            {
+                                item = item.on_click(choose_request(
+                                    shared.org.clone(),
+                                    shared.name.clone(),
+                                    child.repo_slug.clone(),
+                                ));
+                            } else if !child.checked
+                                && child.allow_status != RepoAllowStatus::Allowed
+                            {
                                 item = item.disabled(true);
                             } else {
                                 let mut next = checked_now.clone();
@@ -250,15 +309,35 @@ pub(crate) fn button(
                             .on_click(choose(None, None)),
                     );
                     for org in &sharing.orgs {
-                        let mut item = ui::MenuRow::new(org.name.clone())
-                            .hint(people(org.people as usize))
-                            .item(cx);
-                        if can_share_children {
-                            item = item
-                                .on_click(choose(Some(org.org.clone()), default_children.clone()));
-                        } else {
-                            item = item.disabled(true);
-                        }
+                        let item = match org.allow_status {
+                            RepoAllowStatus::Allowed => {
+                                let mut item = ui::MenuRow::new(org.name.clone())
+                                    .hint(people(org.people as usize))
+                                    .item(cx);
+                                if can_share_children {
+                                    item = item.on_click(choose(
+                                        Some(org.org.clone()),
+                                        default_children.clone(),
+                                    ));
+                                } else {
+                                    item = item.disabled(true);
+                                }
+                                item
+                            }
+                            RepoAllowStatus::ApprovalRequired => ui::MenuRow::new(org.name.clone())
+                                .hint(t!("Request approval"))
+                                .icon(Icon::Lock)
+                                .item(cx)
+                                .on_click(choose_request(org.org.clone(), org.name.clone(), None)),
+                            RepoAllowStatus::ApprovalPending => ui::MenuRow::new(org.name.clone())
+                                .hint(t!("Pending approval"))
+                                .item(cx)
+                                .disabled(true),
+                            RepoAllowStatus::NoRemote => ui::MenuRow::new(org.name.clone())
+                                .hint(t!("Needs a git remote"))
+                                .item(cx)
+                                .disabled(true),
+                        };
                         popup = popup.item(item);
                     }
                     if !sharing.children.is_empty() {
@@ -444,6 +523,52 @@ fn set_paused(bench: &mut Workbench, paused: bool, org_name: String, cx: &mut Co
             bench.parts.redraw_stage(cx);
             crate::settings::team_changed(bench, cx);
             bench.notify(toast::success(words), cx);
+        },
+        cx,
+    );
+}
+
+fn request_approval(
+    bench: &mut Workbench,
+    org: String,
+    org_name: String,
+    repo: Option<String>,
+    cx: &mut Context<Workbench>,
+) {
+    let Some(project) = bench.project() else {
+        return;
+    };
+    let project = project.path.to_string_lossy().into_owned();
+    let target = bench.target();
+    let asked =
+        target.request_typed::<call::RequestOrgRepoApproval>(RequestOrgRepoApprovalParams {
+            org,
+            project: project.clone(),
+            repo,
+        });
+    bench.report(
+        asked,
+        t!("Could not request approval"),
+        move |bench, _, cx| {
+            crate::settings::team_changed(bench, cx);
+            bench.notify(
+                toast::success(t!("Requested approval in {org}", org = org_name)),
+                cx,
+            );
+            let place = bench.place();
+            let target = bench.target();
+            let refreshed = target.request_typed::<call::ProjectSharing>(BoardParams { project });
+            cx.spawn(async move |bench, cx| {
+                if let Ok(sharing) = refreshed.await {
+                    let _ = bench.update(cx, |bench, cx| {
+                        if bench.place() == place {
+                            bench.feeds.at_mut(&place).sharing = Some(sharing);
+                            bench.parts.redraw_stage(cx);
+                        }
+                    });
+                }
+            })
+            .detach();
         },
         cx,
     );

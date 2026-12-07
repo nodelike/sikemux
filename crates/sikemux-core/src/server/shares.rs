@@ -15,9 +15,9 @@ use sikemux_process::sync::Locked;
 use sikemux_view::changed::Topic;
 use sikemux_view::device::AccountOrg;
 use sikemux_view::teammates::{
-    AutoConnectPrefix, ConnectOrgReposResult, OrgChoice, OrgOnboardingOffer, ProjectSharing,
-    ShareSuggestion, SharedChildRepo, SharedOrg, SharedWith, SuggestionReason, TeamOrg,
-    TeamProject, TeamSharing, Teammate,
+    AutoConnectPrefix, ConnectOrgReposResult, OrgChoice, OrgOnboardingOffer, ProjectOrgAccess,
+    ProjectSharing, RepoAllowStatus, ShareSuggestion, SharedChildRepo, SharedOrg, SharedWith,
+    SuggestionReason, TeamOrg, TeamProject, TeamSharing, Teammate,
 };
 
 use crate::accounts::protocol::{
@@ -1087,11 +1087,38 @@ pub(crate) async fn share(
             "a repository in this folder is already shared with {other_org} via {other_name}; stop sharing it there first"
         ));
     }
-    for project_key in &target_keys {
+    let current_registry = match shares::read(core).await {
+        Some(existing) => Some(existing),
+        None => shares::refresh(core).await,
+    };
+    if let Some(rules) = current_registry
+        .as_ref()
+        .and_then(|r| r.orgs.iter().find(|list| list.org == params.org))
+        .and_then(|list| list.allowed_repos.as_deref())
+        .filter(|rules| !rules.is_empty())
+    {
+        let blocked = targets.iter().any(|target| {
+            !rules
+                .iter()
+                .any(|rule| rule_matches_identity(rule, &target.identity).is_some())
+        });
+        if blocked {
+            let org_label = org_name(core, &params.org).unwrap_or_else(|| "this org".to_owned());
+            return Err(format!(
+                "This repository is not on {org_label}'s allowed list. Request approval from an org admin."
+            ));
+        }
+    }
+    let mut seen_keys = HashSet::new();
+    for target in &targets {
+        if !seen_keys.insert(target.key.clone()) {
+            continue;
+        }
         let registration = ShareRegistration {
             org: params.org.clone(),
-            project: project_key.clone(),
+            project: target.key.clone(),
             host: host.clone(),
+            repo: identity_repo_slug(&target.identity),
         };
         shares::register(core, &registration)
             .await
@@ -1312,6 +1339,63 @@ pub(crate) async fn set_auto_connect_prefix(
     Ok(team_sharing(core).await)
 }
 
+/// Submits one or more unallowed repositories for org admin allowlist approval.
+pub(crate) async fn request_repo_approval(
+    core: &Arc<Core>,
+    params: sikemux_calls::board::RequestOrgRepoApprovalParams,
+) -> Result<TeamSharing, String> {
+    if !active(core, &params.org) {
+        return Err("approval can only be requested for an org whose Team plan is active".into());
+    }
+    let targets: Vec<String> = if let Some(repo) = params
+        .repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|repo| !repo.is_empty())
+    {
+        vec![repo.to_owned()]
+    } else {
+        let folder = project_folder(core, &params.project)
+            .ok_or("the project folder is not open in Sikemux")?;
+        let identities = project_identities(core, Path::new(&folder))
+            .ok_or("this folder has no git repository to request approval for")?;
+        let registry = shares::read(core).await;
+        let shown = shown_orgs(core);
+        let detection = DetectionContext::build(core, registry.as_ref(), &shown);
+        let (status, blocked) = detection.project_allow_status(&params.org, Some(&identities));
+        match status {
+            RepoAllowStatus::Allowed => {
+                return Err("this repository is already allowed by the org".into());
+            }
+            RepoAllowStatus::ApprovalPending => {
+                return Ok(team_sharing(core).await);
+            }
+            RepoAllowStatus::NoRemote => {
+                return Err("add a git remote URL before requesting org approval".into());
+            }
+            RepoAllowStatus::ApprovalRequired => {
+                let pending = detection.pending_requests.get(&params.org);
+                blocked
+                    .into_iter()
+                    .filter(|slug| pending.is_none_or(|set| !set.contains(slug)))
+                    .collect()
+            }
+        }
+    };
+    if targets.is_empty() {
+        return Ok(team_sharing(core).await);
+    }
+    for target in &targets {
+        shares::request_repo_approval(core, &params.org, target)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    shares::refresh(core).await;
+    told(core);
+    core.changed(What::Read(Topic::Boards));
+    Ok(team_sharing(core).await)
+}
+
 /// Connects every non-conflicting unshared local repository (single or polyrepo child) matching
 /// `params.org`'s admin allowlist in one batch, optionally saving approved per-host auto-connect
 /// prefixes strictly bound to `(org, git_host, git_owner)`.
@@ -1384,6 +1468,11 @@ pub(crate) async fn connect_org_repos(
     })
 }
 
+fn identity_repo_slug(identity: &str) -> Option<String> {
+    let (host, owner, repo) = identity_git_repo(identity)?;
+    Some(format!("{host}/{owner}/{repo}"))
+}
+
 fn rule_matches_identity(
     rule: &OrgRepoRule,
     identity: &str,
@@ -1399,6 +1488,30 @@ fn rule_matches_identity(
         }
         OrgRepoRuleKind::Unknown => None,
     }
+}
+
+fn pending_requests_by_org(
+    registry: Option<&ShareRegistry>,
+    orgs: &[AccountOrg],
+) -> HashMap<String, HashSet<String>> {
+    let mut map: HashMap<String, HashSet<String>> = HashMap::new();
+    let Some(registry) = registry else {
+        return map;
+    };
+    for list in &registry.orgs {
+        let shown = orgs
+            .iter()
+            .any(|org| org.id == list.org && org.active && !org.hidden);
+        if !shown {
+            continue;
+        }
+        if let Some(pending) = &list.pending_repo_requests {
+            if !pending.is_empty() {
+                map.insert(list.org.clone(), pending.iter().cloned().collect());
+            }
+        }
+    }
+    map
 }
 
 fn allowed_repos_by_org(
@@ -1531,6 +1644,7 @@ async fn connect_matching_projects(
                         org: org_id.to_owned(),
                         project: project_key.clone(),
                         host: host.to_owned(),
+                        repo: identity_repo_slug(&identity),
                     };
                     shares::register(core, &registration)
                         .await
@@ -1567,7 +1681,7 @@ async fn connect_matching_projects(
                     Vec::new()
                 };
                 let mut merged = existing_selected.clone();
-                let mut new_children: Vec<(String, String)> = Vec::new();
+                let mut new_children: Vec<(String, String, String)> = Vec::new();
                 for child in &all_children {
                     if existing_selected.iter().any(|rel| rel == &child.rel_path) {
                         continue;
@@ -1611,18 +1725,23 @@ async fn connect_matching_projects(
                         continue;
                     }
                     merged.push(child.rel_path.clone());
-                    new_children.push((child.rel_path.clone(), project_key));
+                    new_children.push((
+                        child.rel_path.clone(),
+                        project_key,
+                        child.identity.clone(),
+                    ));
                 }
                 if new_children.is_empty() {
                     continue;
                 }
                 let mut folder_keys = Vec::with_capacity(new_children.len());
-                for (_, project_key) in &new_children {
+                for (_, project_key, child_identity) in &new_children {
                     if !registered_keys.contains(project_key) {
                         let registration = ShareRegistration {
                             org: org_id.to_owned(),
                             project: project_key.clone(),
                             host: host.to_owned(),
+                            repo: identity_repo_slug(child_identity),
                         };
                         shares::register(core, &registration)
                             .await
@@ -1986,6 +2105,7 @@ fn resolved_shared_org(
 struct DetectionContext {
     teammates: HashMap<(String, String), Vec<String>>,
     allowed_repos: HashMap<String, Vec<OrgRepoRule>>,
+    pending_requests: HashMap<String, HashSet<String>>,
     shared_git_orgs: HashMap<(String, String, String), String>,
     dismissed: BTreeSet<(String, String)>,
 }
@@ -1994,6 +2114,7 @@ impl DetectionContext {
     fn build(core: &Core, registry: Option<&ShareRegistry>, orgs: &[AccountOrg]) -> Self {
         let teammates = teammate_shares_by_org_key(registry, orgs);
         let allowed_repos = allowed_repos_by_org(registry, orgs);
+        let pending_requests = pending_requests_by_org(registry, orgs);
         let dismissed = core.peer().shares.dismissed_snapshot();
         let mut shared_git_orgs: HashMap<(String, String, String), String> = HashMap::new();
         let mut local_projects: Vec<_> = core
@@ -2027,8 +2148,98 @@ impl DetectionContext {
         Self {
             teammates,
             allowed_repos,
+            pending_requests,
             shared_git_orgs,
             dismissed,
+        }
+    }
+
+    fn org_has_allowlist(&self, org_id: &str) -> bool {
+        self.allowed_repos
+            .get(org_id)
+            .is_some_and(|rules| !rules.is_empty())
+    }
+
+    fn identity_allow_status(
+        &self,
+        org_id: &str,
+        identity: &str,
+    ) -> (RepoAllowStatus, Option<String>) {
+        if !self.org_has_allowlist(org_id) || self.matching_rule(org_id, identity).is_some() {
+            return (RepoAllowStatus::Allowed, None);
+        }
+        match identity_repo_slug(identity) {
+            None => (RepoAllowStatus::NoRemote, None),
+            Some(slug) => {
+                let pending = self
+                    .pending_requests
+                    .get(org_id)
+                    .is_some_and(|set| set.contains(&slug));
+                let status = if pending {
+                    RepoAllowStatus::ApprovalPending
+                } else {
+                    RepoAllowStatus::ApprovalRequired
+                };
+                (status, Some(slug))
+            }
+        }
+    }
+
+    fn project_allow_status(
+        &self,
+        org_id: &str,
+        identities: Option<&ProjectIdentities>,
+    ) -> (RepoAllowStatus, Vec<String>) {
+        if !self.org_has_allowlist(org_id) {
+            return (RepoAllowStatus::Allowed, Vec::new());
+        }
+        match identities {
+            None => (RepoAllowStatus::Allowed, Vec::new()),
+            Some(ProjectIdentities::Single(identity)) => {
+                let (status, slug) = self.identity_allow_status(org_id, identity);
+                (status, slug.into_iter().collect())
+            }
+            Some(ProjectIdentities::Children(children)) => {
+                let mut any_required = false;
+                let mut any_pending = false;
+                let mut any_no_remote = false;
+                let mut blocked = Vec::new();
+                for child in children {
+                    let (status, slug) = self.identity_allow_status(org_id, &child.identity);
+                    match status {
+                        RepoAllowStatus::Allowed => {}
+                        RepoAllowStatus::ApprovalRequired => {
+                            any_required = true;
+                            if let Some(s) = slug {
+                                if !blocked.contains(&s) {
+                                    blocked.push(s);
+                                }
+                            }
+                        }
+                        RepoAllowStatus::ApprovalPending => {
+                            any_pending = true;
+                            if let Some(s) = slug {
+                                if !blocked.contains(&s) {
+                                    blocked.push(s);
+                                }
+                            }
+                        }
+                        RepoAllowStatus::NoRemote => {
+                            any_no_remote = true;
+                        }
+                    }
+                }
+                let status = if any_required {
+                    RepoAllowStatus::ApprovalRequired
+                } else if any_pending {
+                    RepoAllowStatus::ApprovalPending
+                } else if any_no_remote {
+                    RepoAllowStatus::NoRemote
+                } else {
+                    RepoAllowStatus::Allowed
+                };
+                (status, blocked)
+            }
         }
     }
 
@@ -2065,6 +2276,9 @@ impl DetectionContext {
         identity: &str,
         project_key: &str,
     ) -> Option<SuggestionReason> {
+        if self.org_has_allowlist(org_id) && self.matching_rule(org_id, identity).is_none() {
+            return None;
+        }
         if let Some(teammates) = self
             .teammates
             .get(&(org_id.to_owned(), project_key.to_owned()))
@@ -2219,6 +2433,11 @@ fn build_children(
                 })
                 .cloned()
                 .unwrap_or_default();
+            let repo_slug = identity_repo_slug(&child.identity);
+            let allow_status = match current_org {
+                Some(org) if !checked => detection.identity_allow_status(org, &child.identity).0,
+                _ => RepoAllowStatus::Allowed,
+            };
             SharedChildRepo {
                 name: child.name.clone(),
                 rel_path: child.rel_path.clone(),
@@ -2226,6 +2445,8 @@ fn build_children(
                 conflict_org,
                 shared_by,
                 project_key: child_key,
+                repo_slug,
+                allow_status,
             }
         })
         .collect()
@@ -2319,6 +2540,20 @@ pub(crate) async fn team_sharing(core: &Arc<Core>) -> TeamSharing {
         let asks = shared
             .as_ref()
             .and_then(|_| super::teammate_asks::project_ask_summary(core, &folder));
+        let org_access = shown
+            .iter()
+            .filter(|org| org.active)
+            .map(|org| {
+                let (status, blocked_repos) =
+                    detection.project_allow_status(&org.id, identities.as_ref());
+                ProjectOrgAccess {
+                    org: org.id.clone(),
+                    org_name: org.name.clone(),
+                    status,
+                    blocked_repos,
+                }
+            })
+            .collect();
         projects.push(TeamProject {
             project: folder.clone(),
             name,
@@ -2327,6 +2562,7 @@ pub(crate) async fn team_sharing(core: &Arc<Core>) -> TeamSharing {
             shared: shared.map(|s| build_shared_with(core, registry.as_ref(), &folder, s)),
             children,
             asks,
+            org_access,
         });
     }
 
@@ -2408,10 +2644,16 @@ pub(crate) async fn sharing(core: &Arc<Core>, project_named: &str) -> ProjectSha
         }),
         orgs: (all_orgs.iter())
             .filter(|org| org.active)
-            .map(|org| OrgChoice {
-                org: org.id.clone(),
-                name: org.name.clone(),
-                people: list(&org.id).map_or(0, |list| list.members.len() as u32),
+            .map(|org| {
+                let (allow_status, blocked_repos) =
+                    detection.project_allow_status(&org.id, identities.as_ref());
+                OrgChoice {
+                    org: org.id.clone(),
+                    name: org.name.clone(),
+                    people: list(&org.id).map_or(0, |list| list.members.len() as u32),
+                    allow_status,
+                    blocked_repos,
+                }
             })
             .collect(),
         children,
@@ -2439,6 +2681,7 @@ mod tests {
                         })
                         .collect(),
                     allowed_repos: None,
+                    pending_repo_requests: None,
                 })
                 .collect(),
         }

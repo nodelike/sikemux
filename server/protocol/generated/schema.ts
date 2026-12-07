@@ -2069,6 +2069,9 @@ export const schema = {
         "domain_removed",
         "repo_rule_added",
         "repo_rule_removed",
+        "repo_request_created",
+        "repo_request_approved",
+        "repo_request_denied",
         "policy_changed",
         "seat_moved",
         "vault_created",
@@ -2630,6 +2633,69 @@ export const schema = {
       required: ["name"],
       additionalProperties: false,
     },
+    OrgRepoRequest: {
+      description:
+        "A member's request to add a repository to an org's allowed repositories list.",
+      type: "object",
+      properties: {
+        id: { $ref: "#/$defs/OrgRepoRequestId" },
+        target: { $ref: "#/$defs/OrgRepoRuleTarget" },
+        status: { $ref: "#/$defs/OrgRepoRequestStatus" },
+        requestedBy: {
+          description:
+            "The name of the member who requested it, or null when unavailable.",
+          type: ["string", "null"],
+          maxLength: 256,
+        },
+        decidedBy: {
+          description:
+            "The name of the owner or admin who decided it, or null while pending.",
+          type: ["string", "null"],
+          maxLength: 256,
+        },
+        createdAt: { type: "string", format: "date-time" },
+        decidedAt: { type: ["string", "null"], format: "date-time" },
+      },
+      required: [
+        "id",
+        "target",
+        "status",
+        "requestedBy",
+        "decidedBy",
+        "createdAt",
+        "decidedAt",
+      ],
+      additionalProperties: false,
+    },
+    OrgRepoRequestCreate: {
+      description:
+        "A repository address submitted by a member for admin approval.",
+      type: "object",
+      properties: { target: { $ref: "#/$defs/OrgRepoRuleTarget" } },
+      required: ["target"],
+      additionalProperties: false,
+    },
+    OrgRepoRequestId: {
+      description: "A repository approval request's id.",
+      type: "string",
+      pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    },
+    OrgRepoRequestList: {
+      description:
+        "Pending repository approval requests for an org, oldest first.",
+      type: "object",
+      properties: {
+        requests: { type: "array", items: { $ref: "#/$defs/OrgRepoRequest" } },
+      },
+      required: ["requests"],
+      additionalProperties: false,
+    },
+    OrgRepoRequestStatus: {
+      description:
+        "Whether a member's repository approval request is waiting, approved, or denied.",
+      type: "string",
+      enum: ["pending", "approved", "denied"],
+    },
     OrgRepoRule: {
       description:
         "An admin-approved Git org prefix or single repository for member auto-discovery.",
@@ -2731,6 +2797,12 @@ export const schema = {
             "Admin-approved Git org prefixes and single repositories for local discovery on this host.",
           type: "array",
           items: { $ref: "#/$defs/OrgRepoRule" },
+        },
+        pendingRepoRequests: {
+          description:
+            "Normalized repository addresses this account has requested for approval in this org.",
+          type: "array",
+          items: { type: "string", minLength: 1, maxLength: 512 },
         },
       },
       required: ["org", "members", "shares", "mine"],
@@ -4135,6 +4207,13 @@ export const schema = {
         org: { $ref: "#/$defs/OrgId" },
         project: { $ref: "#/$defs/ProjectKey" },
         host: { $ref: "#/$defs/DeviceKey" },
+        repo: {
+          description:
+            "The normalized repository address (for example github.com/acme/web). Required when the org has allowed repository rules configured.",
+          type: "string",
+          minLength: 1,
+          maxLength: 512,
+        },
       },
       required: ["org", "project", "host"],
       additionalProperties: false,

@@ -519,6 +519,15 @@ pub struct SetAutoConnectPrefixParams {
     pub enabled: bool,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestOrgRepoApprovalParams {
+    pub org: String,
+    pub project: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+}
+
 /// What the person changes of how a project's board runs on its own; what it leaves out
 /// stays as it is, and a null clears it.
 #[derive(Default, Serialize, Deserialize)]

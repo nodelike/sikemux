@@ -284,7 +284,8 @@ function dayName(day: number): string {
 function Glyph({ action }: { action: OrgAuditEntry["action"] }) {
   if (action.startsWith("team_")) return <IconStack size={14} />;
   if (action.startsWith("domain_")) return <IconGlobe size={14} />;
-  if (action.startsWith("repo_rule_")) return <IconGit size={14} />;
+  if (action.startsWith("repo_rule_") || action.startsWith("repo_request_"))
+    return <IconGit size={14} />;
   if (action === "policy_changed") return <IconShieldCheck size={14} />;
   if (action.startsWith("vault_")) return <IconLock size={14} />;
   if (action.startsWith("plan_") || action === "seats_changed")
@@ -429,6 +430,23 @@ function auditLine(
         "removed ",
         strong(entry.repoRule ?? "a repository"),
         " from allowed repositories",
+      ]);
+    case "repo_request_created":
+      return renderParts([
+        "requested approval for ",
+        strong(entry.repoRule ?? "a repository"),
+      ]);
+    case "repo_request_approved":
+      return renderParts([
+        "approved ",
+        strong(entry.repoRule ?? "a repository"),
+        ...(entry.about ? [" for ", strong(about)] : []),
+      ]);
+    case "repo_request_denied":
+      return renderParts([
+        "denied ",
+        strong(entry.repoRule ?? "a repository"),
+        ...(entry.about ? [" for ", strong(about)] : []),
       ]);
     case "policy_changed":
       if (entry.ruleAdding)

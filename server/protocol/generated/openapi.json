@@ -1698,6 +1698,14 @@
           "204": {
             "description": "The org's other members' hosts find it, and hear shares.changed. The account's registration of the project in any other org of its own ends in the same step."
           },
+          "403": {
+            "description": "The org has allowed repositories configured and this repository is not on its allowed list.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
           "404": {
             "description": "You are not in an org with that id whose Team plan is paid, or none of your hosts has that key.",
             "content": {
@@ -3916,6 +3924,240 @@
           },
           "404": {
             "description": "You are not in an org with that id, or your account is not one plans are open to yet. Or the org has no repository rule with that id.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/orgs/{orgId}/repo-requests": {
+      "get": {
+        "operationId": "listOrgRepoRequests",
+        "summary": "Pending repository approval requests for an org (all pending for owners and admins, own pending for regular members)",
+        "security": [{ "session": [] }, { "host": [] }],
+        "description": "The phone's or the web app's sign-in, or a request signed by a host on the account.",
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The pending repository approval requests, oldest first.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OrgRepoRequestList" }
+              }
+            }
+          },
+          "404": {
+            "description": "You are not in an org with that id, or your account is not one plans are open to yet.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "createOrgRepoRequest",
+        "summary": "Submit a repository for admin approval on the org's allowed list",
+        "security": [{ "session": [] }, { "host": [] }],
+        "description": "The phone's or the web app's sign-in, or a request signed by a host on the account.",
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/OrgRepoRequestCreate" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The pending repository approval request.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OrgRepoRequest" }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not a valid OrgRepoRequestCreate, or the target is not a repository address.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "404": {
+            "description": "You are not in an org with that id, or your account is not one plans are open to yet.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "409": {
+            "description": "The repository is already allowed by the org, already pending approval, or the org's Team plan lapsed.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/orgs/{orgId}/repo-requests/{requestId}/approve": {
+      "post": {
+        "operationId": "approveOrgRepoRequest",
+        "summary": "Approve a pending repository request and add it to the org's allowed list, as an owner or an admin",
+        "security": [{ "session": [] }],
+        "description": "Only the phone's and the web app's sign-ins.",
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "requestId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The approved repository request.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OrgRepoRequest" }
+              }
+            }
+          },
+          "403": {
+            "description": "Only the org's owners and admins may do this.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "404": {
+            "description": "You are not in an org with that id, or the org has no repository request with that id.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "409": {
+            "description": "The request was already decided, the org reached the rule limit, or its Team plan lapsed.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "default": {
+            "description": "Something went wrong.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/orgs/{orgId}/repo-requests/{requestId}/deny": {
+      "post": {
+        "operationId": "denyOrgRepoRequest",
+        "summary": "Deny a pending repository request, as an owner or an admin",
+        "security": [{ "session": [] }],
+        "description": "Only the phone's and the web app's sign-ins.",
+        "parameters": [
+          {
+            "name": "orgId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "requestId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The denied repository request.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/OrgRepoRequest" }
+              }
+            }
+          },
+          "403": {
+            "description": "Only the org's owners and admins may do this.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "404": {
+            "description": "You are not in an org with that id, or the org has no repository request with that id.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          },
+          "409": {
+            "description": "The request was already decided.",
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/ApiError" }
@@ -10229,6 +10471,9 @@
           "domain_removed",
           "repo_rule_added",
           "repo_rule_removed",
+          "repo_request_created",
+          "repo_request_approved",
+          "repo_request_denied",
           "policy_changed",
           "seat_moved",
           "vault_created",
@@ -10785,6 +11030,68 @@
         "required": ["name"],
         "additionalProperties": false
       },
+      "OrgRepoRequest": {
+        "description": "A member's request to add a repository to an org's allowed repositories list.",
+        "type": "object",
+        "properties": {
+          "id": { "$ref": "#/components/schemas/OrgRepoRequestId" },
+          "target": { "$ref": "#/components/schemas/OrgRepoRuleTarget" },
+          "status": { "$ref": "#/components/schemas/OrgRepoRequestStatus" },
+          "requestedBy": {
+            "description": "The name of the member who requested it, or null when unavailable.",
+            "type": ["string", "null"],
+            "maxLength": 256
+          },
+          "decidedBy": {
+            "description": "The name of the owner or admin who decided it, or null while pending.",
+            "type": ["string", "null"],
+            "maxLength": 256
+          },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "decidedAt": { "type": ["string", "null"], "format": "date-time" }
+        },
+        "required": [
+          "id",
+          "target",
+          "status",
+          "requestedBy",
+          "decidedBy",
+          "createdAt",
+          "decidedAt"
+        ],
+        "additionalProperties": false
+      },
+      "OrgRepoRequestCreate": {
+        "description": "A repository address submitted by a member for admin approval.",
+        "type": "object",
+        "properties": {
+          "target": { "$ref": "#/components/schemas/OrgRepoRuleTarget" }
+        },
+        "required": ["target"],
+        "additionalProperties": false
+      },
+      "OrgRepoRequestId": {
+        "description": "A repository approval request's id.",
+        "type": "string",
+        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+      },
+      "OrgRepoRequestList": {
+        "description": "Pending repository approval requests for an org, oldest first.",
+        "type": "object",
+        "properties": {
+          "requests": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/OrgRepoRequest" }
+          }
+        },
+        "required": ["requests"],
+        "additionalProperties": false
+      },
+      "OrgRepoRequestStatus": {
+        "description": "Whether a member's repository approval request is waiting, approved, or denied.",
+        "type": "string",
+        "enum": ["pending", "approved", "denied"]
+      },
       "OrgRepoRule": {
         "description": "An admin-approved Git org prefix or single repository for member auto-discovery.",
         "type": "object",
@@ -10889,6 +11196,11 @@
             "description": "Admin-approved Git org prefixes and single repositories for local discovery on this host.",
             "type": "array",
             "items": { "$ref": "#/components/schemas/OrgRepoRule" }
+          },
+          "pendingRepoRequests": {
+            "description": "Normalized repository addresses this account has requested for approval in this org.",
+            "type": "array",
+            "items": { "type": "string", "minLength": 1, "maxLength": 512 }
           }
         },
         "required": ["org", "members", "shares", "mine"],
@@ -12218,7 +12530,13 @@
         "properties": {
           "org": { "$ref": "#/components/schemas/OrgId" },
           "project": { "$ref": "#/components/schemas/ProjectKey" },
-          "host": { "$ref": "#/components/schemas/DeviceKey" }
+          "host": { "$ref": "#/components/schemas/DeviceKey" },
+          "repo": {
+            "description": "The normalized repository address (for example github.com/acme/web). Required when the org has allowed repository rules configured.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          }
         },
         "required": ["org", "project", "host"],
         "additionalProperties": false

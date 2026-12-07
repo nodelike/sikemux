@@ -13,8 +13,8 @@ use gpui_kit::{
 };
 use sikemux_calls::board::{
     BoardParams, ConnectOrgReposParams, DismissOrgOnboardingParams, DismissShareSuggestionParams,
-    SetAutoConnectPrefixParams, SetSharePausedParams, SetTeammateAskTrustParams,
-    ShareProjectParams,
+    RequestOrgRepoApprovalParams, SetAutoConnectPrefixParams, SetSharePausedParams,
+    SetTeammateAskTrustParams, ShareProjectParams,
 };
 use sikemux_calls::call;
 use sikemux_calls::params::NoParams;
@@ -23,8 +23,8 @@ use sikemux_view::calls::AnswerCallParams;
 use sikemux_view::device::OrgRole;
 use sikemux_view::teammates::{
     ApprovalEntryKind, AutoConnectPrefix, OrgOnboardingOffer, PendingOrgApproval,
-    ProjectAskSummary, ShareSuggestion, SharedChildRepo, SuggestionReason, TeamOrg, TeamProject,
-    TeamSharing, TeammateTrust, TeammateTrustState,
+    ProjectAskSummary, ProjectOrgAccess, RepoAllowStatus, ShareSuggestion, SharedChildRepo,
+    SuggestionReason, TeamOrg, TeamProject, TeamSharing, TeammateTrust, TeammateTrustState,
 };
 
 use crate::core::Target;
@@ -187,6 +187,82 @@ fn share_project(this: &Entity<Workbench>, action: ShareAction, cx: &mut App) {
                     Err(error) => {
                         bench.notify(
                             toast::error(t!("Could not update connection: {error}", error = error)),
+                            cx,
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
+    });
+}
+
+fn request_repo_approval(
+    this: &Entity<Workbench>,
+    project: String,
+    display_name: String,
+    org: String,
+    org_name: String,
+    repo: Option<String>,
+    cx: &mut App,
+) {
+    let busy_key = match &repo {
+        Some(slug) => format!("req:{org}:{project}:{slug}"),
+        None => format!("req:{org}:{project}"),
+    };
+    this.update(cx, |bench, cx| {
+        set_busy(bench, &busy_key, true, cx);
+        let target = Target::here(&bench.asks);
+        let asked =
+            target.request_typed::<call::RequestOrgRepoApproval>(RequestOrgRepoApprovalParams {
+                org,
+                project: project.clone(),
+                repo,
+            });
+        let busy_done = busy_key.clone();
+        cx.spawn(async move |bench, cx| {
+            let outcome = asked.await;
+            let _ = bench.update(cx, |bench, cx| {
+                set_busy(bench, &busy_done, false, cx);
+                match outcome {
+                    Ok(data) => {
+                        super::change_pages(bench, cx, |pages, _| {
+                            let fields = pages.team.get_or_insert_default();
+                            fields.data = Some(data);
+                            fields.stale = false;
+                        });
+                        bench.notify(
+                            toast::success(t!(
+                                "Requested approval for {name} in {org}",
+                                name = display_name,
+                                org = org_name
+                            )),
+                            cx,
+                        );
+                        if bench
+                            .project()
+                            .is_some_and(|open| open.path.to_string_lossy() == project)
+                        {
+                            let place = bench.place();
+                            let target = Target::here(&bench.asks);
+                            let asked = target
+                                .request_typed::<call::ProjectSharing>(BoardParams { project });
+                            cx.spawn(async move |bench, cx| {
+                                if let Ok(sharing) = asked.await {
+                                    let _ = bench.update(cx, |bench, cx| {
+                                        if bench.place() == place {
+                                            bench.feeds.at_mut(&place).sharing = Some(sharing);
+                                            bench.parts.redraw_stage(cx);
+                                        }
+                                    });
+                                }
+                            })
+                            .detach();
+                        }
+                    }
+                    Err(error) => {
+                        bench.notify(
+                            toast::error(t!("Could not request approval: {error}", error = error)),
                             cx,
                         );
                     }
@@ -1109,6 +1185,12 @@ fn child_rows(
                     } else {
                         (t!("Connected").to_owned(), false)
                     }
+                } else if child.allow_status == RepoAllowStatus::ApprovalRequired {
+                    (t!("Not on {org}'s allowed list", org = org.name), false)
+                } else if child.allow_status == RepoAllowStatus::ApprovalPending {
+                    (t!("Pending approval").to_owned(), false)
+                } else if child.allow_status == RepoAllowStatus::NoRemote {
+                    (t!("Add a git remote to request approval").to_owned(), false)
                 } else if let Some(found) = suggestion {
                     match &found.reason {
                         SuggestionReason::AdminApproved { .. } => {
@@ -1139,7 +1221,9 @@ fn child_rows(
             let child_name = child.name.clone();
             let checked = child.checked;
             let current_checked = checked_now.clone();
-            let disabled = project_busy || child.conflict_org.is_some() || !org.active;
+            let allow_blocked = !checked && child.allow_status != RepoAllowStatus::Allowed;
+            let disabled =
+                project_busy || child.conflict_org.is_some() || !org.active || allow_blocked;
 
             let checkbox = Checkbox::new(SharedString::from(format!(
                 "team-child-{}-{}-{}",
@@ -1179,83 +1263,148 @@ fn child_rows(
                 );
             });
 
-            let inline_actions = suggestion.map(|found| {
-                let dismiss_this = this.clone();
-                let join_this = this.clone();
-                let dismiss_org = found.org.clone();
-                let dismiss_key = found.project_key.clone();
-                let dismiss_name = found.name.clone();
-                let join_proj = project.project.clone();
-                let join_proj_name = project.name.clone();
-                let join_org = org.org.clone();
-                let join_org_name = org.name.clone();
-                let join_child_name = child.name.clone();
-                let mut next_children = checked_now.clone();
-                if !next_children.contains(&child.rel_path) {
-                    next_children.push(child.rel_path.clone());
-                }
-                let is_strong = matches!(
-                    found.reason,
-                    SuggestionReason::TeammateShared { .. }
-                        | SuggestionReason::AdminApproved { .. }
-                );
-                let dismiss_busy =
-                    busy.contains(&format!("dismiss:{}:{}", found.org, found.project_key));
-                div()
-                    .ml_auto()
-                    .flex()
-                    .items_center()
-                    .gap(SPACE_1H)
-                    .child(
-                        ui::Button::new(
-                            SharedString::from(format!(
-                                "team-child-dismiss-{}-{}",
-                                found.org, found.project_key
-                            )),
-                            t!("Not now"),
-                            ui::Variant::Ghost,
+            let approval_action = (!checked && child.conflict_org.is_none() && org.active)
+                .then(|| match child.allow_status {
+                    RepoAllowStatus::ApprovalRequired => {
+                        let req_this = this.clone();
+                        let req_proj = project.project.clone();
+                        let req_child_name = child.name.clone();
+                        let req_org = org.org.clone();
+                        let req_org_name = org.name.clone();
+                        let req_slug = child.repo_slug.clone();
+                        let req_busy = match &req_slug {
+                            Some(slug) => busy
+                                .contains(&format!("req:{}:{}:{slug}", org.org, project.project)),
+                            None => busy.contains(&format!("req:{}:{}", org.org, project.project)),
+                        };
+                        Some(
+                            div()
+                                .ml_auto()
+                                .child(
+                                    ui::Button::new(
+                                        SharedString::from(format!(
+                                            "team-child-request-{}-{}-{}",
+                                            org.org, project.project, child.rel_path
+                                        )),
+                                        t!("Request approval"),
+                                        ui::Variant::Outline,
+                                    )
+                                    .icon(Icon::Lock)
+                                    .disabled(req_busy || project_busy)
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            request_repo_approval(
+                                                &req_this,
+                                                req_proj.clone(),
+                                                req_child_name.clone(),
+                                                req_org.clone(),
+                                                req_org_name.clone(),
+                                                req_slug.clone(),
+                                                cx,
+                                            );
+                                        },
+                                    ),
+                                )
+                                .into_any_element(),
                         )
-                        .disabled(dismiss_busy || project_busy)
-                        .on_click(move |_, _, cx| {
-                            dismiss_suggestion(
-                                &dismiss_this,
-                                dismiss_org.clone(),
-                                dismiss_key.clone(),
-                                dismiss_name.clone(),
-                                cx,
-                            );
-                        }),
-                    )
-                    .child(
-                        ui::Button::new(
-                            SharedString::from(format!(
-                                "team-child-join-{}-{}",
-                                found.org, found.project_key
-                            )),
-                            t!("Connect"),
-                            if is_strong {
-                                ui::Variant::Primary
-                            } else {
-                                ui::Variant::Outline
-                            },
+                    }
+                    RepoAllowStatus::ApprovalPending => Some(
+                        div()
+                            .ml_auto()
+                            .flex()
+                            .items_center()
+                            .gap(SPACE_1H)
+                            .text_size(theme::ui_text(TEXT_2XS_H))
+                            .text_color(t.warn)
+                            .child(ui::dot(ui::Tone::Pending, cx))
+                            .child(t!("Pending approval"))
+                            .into_any_element(),
+                    ),
+                    _ => None,
+                })
+                .flatten();
+
+            let inline_actions = if approval_action.is_some() {
+                None
+            } else {
+                suggestion.map(|found| {
+                    let dismiss_this = this.clone();
+                    let join_this = this.clone();
+                    let dismiss_org = found.org.clone();
+                    let dismiss_key = found.project_key.clone();
+                    let dismiss_name = found.name.clone();
+                    let join_proj = project.project.clone();
+                    let join_proj_name = project.name.clone();
+                    let join_org = org.org.clone();
+                    let join_org_name = org.name.clone();
+                    let join_child_name = child.name.clone();
+                    let mut next_children = checked_now.clone();
+                    if !next_children.contains(&child.rel_path) {
+                        next_children.push(child.rel_path.clone());
+                    }
+                    let is_strong = matches!(
+                        found.reason,
+                        SuggestionReason::TeammateShared { .. }
+                            | SuggestionReason::AdminApproved { .. }
+                    );
+                    let dismiss_busy =
+                        busy.contains(&format!("dismiss:{}:{}", found.org, found.project_key));
+                    div()
+                        .ml_auto()
+                        .flex()
+                        .items_center()
+                        .gap(SPACE_1H)
+                        .child(
+                            ui::Button::new(
+                                SharedString::from(format!(
+                                    "team-child-dismiss-{}-{}",
+                                    found.org, found.project_key
+                                )),
+                                t!("Not now"),
+                                ui::Variant::Ghost,
+                            )
+                            .disabled(dismiss_busy || project_busy)
+                            .on_click(move |_, _, cx| {
+                                dismiss_suggestion(
+                                    &dismiss_this,
+                                    dismiss_org.clone(),
+                                    dismiss_key.clone(),
+                                    dismiss_name.clone(),
+                                    cx,
+                                );
+                            }),
                         )
-                        .disabled(project_busy || !org.active)
-                        .on_click(move |_, _, cx| {
-                            share_project(
-                                &join_this,
-                                ShareAction {
-                                    project: join_proj.clone(),
-                                    name: join_proj_name.clone(),
-                                    org: join_org.clone(),
-                                    org_name: join_org_name.clone(),
-                                    children: Some(next_children.clone()),
-                                    joined_label: Some(join_child_name.clone()),
+                        .child(
+                            ui::Button::new(
+                                SharedString::from(format!(
+                                    "team-child-join-{}-{}",
+                                    found.org, found.project_key
+                                )),
+                                t!("Connect"),
+                                if is_strong {
+                                    ui::Variant::Primary
+                                } else {
+                                    ui::Variant::Outline
                                 },
-                                cx,
-                            );
-                        }),
-                    )
-            });
+                            )
+                            .disabled(project_busy || !org.active)
+                            .on_click(move |_, _, cx| {
+                                share_project(
+                                    &join_this,
+                                    ShareAction {
+                                        project: join_proj.clone(),
+                                        name: join_proj_name.clone(),
+                                        org: join_org.clone(),
+                                        org_name: join_org_name.clone(),
+                                        children: Some(next_children.clone()),
+                                        joined_label: Some(join_child_name.clone()),
+                                    },
+                                    cx,
+                                );
+                            }),
+                        )
+                })
+            };
 
             div()
                 .flex()
@@ -1285,6 +1434,7 @@ fn child_rows(
                         })
                         .child(hint_text),
                 )
+                .children(approval_action)
                 .children(inline_actions)
         }))
         .into_any_element()
@@ -2026,6 +2176,11 @@ fn only_you_section(
             .text_color(t.text_tertiary)
             .into_any_element();
 
+            let access_for = |org_id: &str| -> Option<&ProjectOrgAccess> {
+                project.org_access.iter().find(|entry| entry.org == org_id)
+            };
+
+            let mut subtitle = repo_kind_label(project);
             let control: AnyElement = match (project.shareable, active_orgs) {
                 (false, _) | (true, []) => ui::Button::new(
                     SharedString::from(format!("team-only-share-{}", project.project)),
@@ -2036,98 +2191,224 @@ fn only_you_section(
                 .disabled(true)
                 .into_any_element(),
                 (true, [org]) => {
-                    let share_this = this.clone();
-                    let proj = project.project.clone();
-                    let name = project.name.clone();
-                    let org_id = org.org.clone();
-                    let org_name = org.name.clone();
-                    ui::Button::new(
-                        SharedString::from(format!("team-only-share-{}", project.project)),
-                        t!("Connect"),
-                        ui::Variant::Outline,
-                    )
-                    .icon(Icon::Share)
-                    .disabled(share_busy)
-                    .on_click(move |_, _, cx| {
-                        share_project(
-                            &share_this,
-                            ShareAction {
-                                project: proj.clone(),
-                                name: name.clone(),
-                                org: org_id.clone(),
-                                org_name: org_name.clone(),
-                                children: None,
-                                joined_label: None,
-                            },
-                            cx,
-                        );
-                    })
-                    .into_any_element()
+                    let status = access_for(&org.org)
+                        .map(|entry| entry.status)
+                        .unwrap_or(RepoAllowStatus::Allowed);
+                    match status {
+                        RepoAllowStatus::Allowed => {
+                            let share_this = this.clone();
+                            let proj = project.project.clone();
+                            let name = project.name.clone();
+                            let org_id = org.org.clone();
+                            let org_name = org.name.clone();
+                            ui::Button::new(
+                                SharedString::from(format!("team-only-share-{}", project.project)),
+                                t!("Connect"),
+                                ui::Variant::Outline,
+                            )
+                            .icon(Icon::Share)
+                            .disabled(share_busy)
+                            .on_click(move |_, _, cx| {
+                                share_project(
+                                    &share_this,
+                                    ShareAction {
+                                        project: proj.clone(),
+                                        name: name.clone(),
+                                        org: org_id.clone(),
+                                        org_name: org_name.clone(),
+                                        children: None,
+                                        joined_label: None,
+                                    },
+                                    cx,
+                                );
+                            })
+                            .into_any_element()
+                        }
+                        RepoAllowStatus::ApprovalRequired => {
+                            subtitle = t!("Not on {org}'s allowed list", org = org.name);
+                            let req_this = this.clone();
+                            let proj = project.project.clone();
+                            let name = project.name.clone();
+                            let org_id = org.org.clone();
+                            let org_name = org.name.clone();
+                            let req_busy =
+                                busy.contains(&format!("req:{}:{}", org.org, project.project));
+                            ui::Button::new(
+                                SharedString::from(format!(
+                                    "team-only-request-{}",
+                                    project.project
+                                )),
+                                t!("Request approval"),
+                                ui::Variant::Outline,
+                            )
+                            .icon(Icon::Lock)
+                            .disabled(req_busy || share_busy)
+                            .on_click(move |_, _, cx| {
+                                request_repo_approval(
+                                    &req_this,
+                                    proj.clone(),
+                                    name.clone(),
+                                    org_id.clone(),
+                                    org_name.clone(),
+                                    None,
+                                    cx,
+                                );
+                            })
+                            .into_any_element()
+                        }
+                        RepoAllowStatus::ApprovalPending => {
+                            subtitle = t!("Waiting for an admin in {org}", org = org.name);
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(SPACE_1H)
+                                .text_size(theme::ui_text(TEXT_2XS_H))
+                                .text_color(t.warn)
+                                .child(ui::dot(ui::Tone::Pending, cx))
+                                .child(t!("Pending approval"))
+                                .into_any_element()
+                        }
+                        RepoAllowStatus::NoRemote => {
+                            subtitle = t!(
+                                "Add a git remote to request approval for {org}",
+                                org = org.name
+                            );
+                            ui::Button::new(
+                                SharedString::from(format!("team-only-share-{}", project.project)),
+                                t!("Connect"),
+                                ui::Variant::Outline,
+                            )
+                            .icon(Icon::Share)
+                            .disabled(true)
+                            .into_any_element()
+                        }
+                    }
                 }
                 (true, many) => {
-                    let share_this = this.clone();
-                    let proj = project.project.clone();
-                    let name = project.name.clone();
-                    let org_choices: Vec<(String, String, u32)> = many
+                    let org_choices: Vec<(String, String, u32, RepoAllowStatus)> = many
                         .iter()
-                        .map(|org| (org.org.clone(), org.name.clone(), org.people))
+                        .map(|org| {
+                            let status = access_for(&org.org)
+                                .map(|entry| entry.status)
+                                .unwrap_or(RepoAllowStatus::Allowed);
+                            (org.org.clone(), org.name.clone(), org.people, status)
+                        })
                         .collect();
-                    let trigger = ui::Button::new(
-                        SharedString::from(format!("team-only-share-menu-{}", project.project)),
-                        t!("Connect"),
-                        ui::Variant::Outline,
-                    )
-                    .icon(Icon::Share)
-                    .trail(ui::icon(Icon::ChevronDown, 12.))
-                    .disabled(share_busy);
-                    ui::menu_button(
-                        SharedString::from(format!("team-only-menu-{}", project.project)),
-                        Anchor::BottomRight,
-                        trigger,
-                        move |mut popup, _, cx| {
-                            popup = popup.label(t!("Connect to")).item(
-                                MenuRow::new(t!("Only you"))
-                                    .item(cx)
-                                    .checked(true)
-                                    .disabled(true),
-                            );
-                            for (org_id, org_name, people) in &org_choices {
-                                let share_this = share_this.clone();
-                                let proj = proj.clone();
-                                let name = name.clone();
-                                let org_id = org_id.clone();
-                                let org_name = org_name.clone();
-                                let mut row = MenuRow::new(org_name.clone());
-                                let count = people_label(*people);
-                                if !count.is_empty() {
-                                    row = row.hint(count);
+                    let any_allowed = org_choices
+                        .iter()
+                        .any(|(_, _, _, status)| *status == RepoAllowStatus::Allowed);
+                    let all_pending = org_choices
+                        .iter()
+                        .all(|(_, _, _, status)| *status == RepoAllowStatus::ApprovalPending);
+                    if all_pending {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(SPACE_1H)
+                            .text_size(theme::ui_text(TEXT_2XS_H))
+                            .text_color(t.warn)
+                            .child(ui::dot(ui::Tone::Pending, cx))
+                            .child(t!("Pending approval"))
+                            .into_any_element()
+                    } else {
+                        let share_this = this.clone();
+                        let proj = project.project.clone();
+                        let name = project.name.clone();
+                        let trigger = ui::Button::new(
+                            SharedString::from(format!("team-only-share-menu-{}", project.project)),
+                            if any_allowed {
+                                t!("Connect")
+                            } else {
+                                t!("Request approval")
+                            },
+                            ui::Variant::Outline,
+                        )
+                        .icon(if any_allowed { Icon::Share } else { Icon::Lock })
+                        .trail(ui::icon(Icon::ChevronDown, 12.))
+                        .disabled(share_busy);
+                        ui::menu_button(
+                            SharedString::from(format!("team-only-menu-{}", project.project)),
+                            Anchor::BottomRight,
+                            trigger,
+                            move |mut popup, _, cx| {
+                                popup = popup.label(t!("Connect to")).item(
+                                    MenuRow::new(t!("Only you"))
+                                        .item(cx)
+                                        .checked(true)
+                                        .disabled(true),
+                                );
+                                for (org_id, org_name, people, status) in &org_choices {
+                                    let share_this = share_this.clone();
+                                    let proj = proj.clone();
+                                    let name = name.clone();
+                                    let org_id = org_id.clone();
+                                    let org_name = org_name.clone();
+                                    match status {
+                                        RepoAllowStatus::Allowed => {
+                                            let mut row = MenuRow::new(org_name.clone());
+                                            let count = people_label(*people);
+                                            if !count.is_empty() {
+                                                row = row.hint(count);
+                                            }
+                                            popup = popup.item(row.item(cx).on_click(
+                                                move |_, _, cx| {
+                                                    share_project(
+                                                        &share_this,
+                                                        ShareAction {
+                                                            project: proj.clone(),
+                                                            name: name.clone(),
+                                                            org: org_id.clone(),
+                                                            org_name: org_name.clone(),
+                                                            children: None,
+                                                            joined_label: None,
+                                                        },
+                                                        cx,
+                                                    );
+                                                },
+                                            ));
+                                        }
+                                        RepoAllowStatus::ApprovalRequired => {
+                                            let row = MenuRow::new(org_name.clone())
+                                                .hint(t!("Request approval"))
+                                                .icon(Icon::Lock);
+                                            popup = popup.item(row.item(cx).on_click(
+                                                move |_, _, cx| {
+                                                    request_repo_approval(
+                                                        &share_this,
+                                                        proj.clone(),
+                                                        name.clone(),
+                                                        org_id.clone(),
+                                                        org_name.clone(),
+                                                        None,
+                                                        cx,
+                                                    );
+                                                },
+                                            ));
+                                        }
+                                        RepoAllowStatus::ApprovalPending => {
+                                            let row = MenuRow::new(org_name.clone())
+                                                .hint(t!("Pending approval"));
+                                            popup = popup.item(row.item(cx).disabled(true));
+                                        }
+                                        RepoAllowStatus::NoRemote => {
+                                            let row = MenuRow::new(org_name.clone())
+                                                .hint(t!("Needs a git remote"));
+                                            popup = popup.item(row.item(cx).disabled(true));
+                                        }
+                                    }
                                 }
-                                popup = popup.item(row.item(cx).on_click(move |_, _, cx| {
-                                    share_project(
-                                        &share_this,
-                                        ShareAction {
-                                            project: proj.clone(),
-                                            name: name.clone(),
-                                            org: org_id.clone(),
-                                            org_name: org_name.clone(),
-                                            children: None,
-                                            joined_label: None,
-                                        },
-                                        cx,
-                                    );
-                                }));
-                            }
-                            popup
-                        },
-                    )
-                    .into_any_element()
+                                popup
+                            },
+                        )
+                        .into_any_element()
+                    }
                 }
             };
 
             rows::row_with(
                 Some(mark),
                 project.name.clone(),
-                Some(repo_kind_label(project).into()),
+                Some(subtitle.into()),
                 control,
                 cx,
             )

@@ -1132,6 +1132,9 @@ export type OrgAuditAction =
   | "domain_removed"
   | "repo_rule_added"
   | "repo_rule_removed"
+  | "repo_request_created"
+  | "repo_request_approved"
+  | "repo_request_denied"
   | "policy_changed"
   | "seat_moved"
   | "vault_created"
@@ -1166,6 +1169,9 @@ export const orgAuditActionValues: readonly OrgAuditAction[] = [
   "domain_removed",
   "repo_rule_added",
   "repo_rule_removed",
+  "repo_request_created",
+  "repo_request_approved",
+  "repo_request_denied",
   "policy_changed",
   "seat_moved",
   "vault_created",
@@ -1448,6 +1454,40 @@ export interface OrgRename {
   name: OrgName;
 }
 
+/** A member's request to add a repository to an org's allowed repositories list. */
+export interface OrgRepoRequest {
+  id: OrgRepoRequestId;
+  target: OrgRepoRuleTarget;
+  status: OrgRepoRequestStatus;
+  /** The name of the member who requested it, or null when unavailable. */
+  requestedBy: string | null;
+  /** The name of the owner or admin who decided it, or null while pending. */
+  decidedBy: string | null;
+  createdAt: string;
+  decidedAt: string | null;
+}
+
+/** A repository address submitted by a member for admin approval. */
+export interface OrgRepoRequestCreate {
+  target: OrgRepoRuleTarget;
+}
+
+/** A repository approval request's id. */
+export type OrgRepoRequestId = string;
+
+/** Pending repository approval requests for an org, oldest first. */
+export interface OrgRepoRequestList {
+  requests: OrgRepoRequest[];
+}
+
+/** Whether a member's repository approval request is waiting, approved, or denied. */
+export type OrgRepoRequestStatus = "pending" | "approved" | "denied";
+export const orgRepoRequestStatusValues: readonly OrgRepoRequestStatus[] = [
+  "pending",
+  "approved",
+  "denied",
+];
+
 /** An admin-approved Git org prefix or single repository for member auto-discovery. */
 export interface OrgRepoRule {
   id: OrgRepoRuleId;
@@ -1512,6 +1552,8 @@ export interface OrgShareList {
   mine: SharedProject[];
   /** Admin-approved Git org prefixes and single repositories for local discovery on this host. */
   allowedRepos?: OrgRepoRule[];
+  /** Normalized repository addresses this account has requested for approval in this org. */
+  pendingRepoRequests?: string[];
 }
 
 /** A named list of an org's members. It owns nothing: it stands in wherever a list of people goes. */
@@ -2256,6 +2298,8 @@ export interface ShareRegistration {
   org: OrgId;
   project: ProjectKey;
   host: DeviceKey;
+  /** The normalized repository address (for example github.com/acme/web). Required when the org has allowed repository rules configured. */
+  repo?: string;
 }
 
 /** The share registry as one host sees it: each of its account's orgs whose Team plan is paid. shares.changed and orgs.changed say when to read it again. */
@@ -2906,6 +2950,11 @@ export interface Definitions {
   OrgPlan: OrgPlan;
   OrgPolicy: OrgPolicy;
   OrgRename: OrgRename;
+  OrgRepoRequest: OrgRepoRequest;
+  OrgRepoRequestCreate: OrgRepoRequestCreate;
+  OrgRepoRequestId: OrgRepoRequestId;
+  OrgRepoRequestList: OrgRepoRequestList;
+  OrgRepoRequestStatus: OrgRepoRequestStatus;
   OrgRepoRule: OrgRepoRule;
   OrgRepoRuleAdd: OrgRepoRuleAdd;
   OrgRepoRuleId: OrgRepoRuleId;
