@@ -15,6 +15,7 @@ pub enum Page {
     Vault,
     #[default]
     General,
+    Workspaces,
     Browser,
     Appearance,
     Keyboard,
@@ -32,7 +33,7 @@ use Page::*;
 /// The pages in the list on the left, under their groups. Account, Usage and About
 /// close it, outside any group.
 pub const GROUPS: [(&str, &[Page]); 3] = [
-    (n!("App"), &[General, Appearance, Keyboard]),
+    (n!("App"), &[General, Workspaces, Appearance, Keyboard]),
     (n!("Agents"), &[Agents, Models, Skills]),
     (n!("Access"), &[Connectors, Browser, Vault, Developer]),
 ];
@@ -114,6 +115,11 @@ impl Page {
                 n!("General"),
                 n!("How Sikemux behaves on this host."),
                 Icon::Settings,
+            ),
+            Workspaces => (
+                n!("Workspaces"),
+                n!("Group projects by org and browser profile."),
+                Icon::Stack,
             ),
             Browser => (
                 n!("Browser"),
@@ -262,6 +268,7 @@ fn entries() -> impl Iterator<Item = &'static Entry> {
         pages::team::ENTRIES,
         pages::vault::ENTRIES,
         pages::general::ENTRIES,
+        pages::workspaces::ENTRIES,
         pages::browser_profiles::ENTRIES,
         pages::keybindings::ENTRIES,
         pages::general::NOTIFICATIONS,

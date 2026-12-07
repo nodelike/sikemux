@@ -29,6 +29,7 @@ use crate::workbench::{Strip, Workbench};
 
 mod index;
 mod pages;
+pub use pages::workspaces::{add as add_workspace, show as show_workspace};
 pub(crate) use pages::{account_dialog, session_sent};
 pub(crate) mod rows;
 

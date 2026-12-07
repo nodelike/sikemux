@@ -1329,7 +1329,10 @@ impl Workbench {
                 ));
             }
             Err(error) => {
-                let note = toast::error(t!("Space Playbook did not open: {error}", error = error));
+                let note = toast::error(t!(
+                    "Workspace Playbook did not open: {error}",
+                    error = error
+                ));
                 let _ = bench.update(cx, |bench, cx| bench.notify(note, cx));
             }
         })

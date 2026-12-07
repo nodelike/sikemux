@@ -462,7 +462,7 @@ fn workspace_menu(
     let view = bench.this_view();
     let unchosen = view.map_or_else(
         || t!("No Workspace").into(),
-        |view| crate::space_editor::unchosen_label(&view.workspace, folded.here()),
+        |view| crate::spaces::unchosen_label(&view.workspace, folded.here()),
     );
     let orgs = account_orgs(bench);
     let spaces: Vec<SpaceRow> = view.map_or(Vec::new(), |view| {
@@ -530,7 +530,7 @@ fn workspace_menu(
                     .icon(Icon::Plus)
                     .item(cx)
                     .on_click(move |_, _, cx| {
-                        let _ = this.update(cx, |bench, cx| bench.new_space(Some(id.clone()), cx));
+                        let _ = this.update(cx, |bench, cx| bench.new_space_for(id.clone(), cx));
                     }),
             );
         }

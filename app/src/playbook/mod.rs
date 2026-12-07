@@ -566,7 +566,7 @@ impl SpaceOffer {
                 chosen: 0,
             };
         };
-        let unchosen = crate::space_editor::unchosen_label(workspace, project.into_iter());
+        let unchosen = crate::spaces::unchosen_label(workspace, project.into_iter());
         let chosen = project
             .filter(|project| !project.space_followed)
             .and_then(|project| project.space.as_ref())

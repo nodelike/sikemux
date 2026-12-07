@@ -242,11 +242,6 @@ pub fn side_rail(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoEle
     keyed_rail(rail, Rail::Side, bench, cx)
         .child(masthead(bench, cx))
         .child(host_band(bench, cx))
-        .child(crate::space_editor::anchor(
-            bench,
-            bench.rail_width(Rail::Side) - 20.,
-            cx,
-        ))
         .child(crate::track::workspaces(bench, projects_page, cx))
         .children(crate::team_presence::rail_row(bench, cx))
         .children(crate::updates::rail_chip(bench, cx))

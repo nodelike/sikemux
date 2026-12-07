@@ -2289,6 +2289,58 @@
         }
       }
     },
+    "1 project": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 projet"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 proyecto"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 Projekt"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 个项目"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 件のプロジェクト"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "프로젝트 1개"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 проект"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 projeto"
+          }
+        }
+      }
+    },
     "1 project automation active": {
       "localizations": {
         "fr": {
@@ -11749,6 +11801,58 @@
           "stringUnit": {
             "state": "translated",
             "value": "Os agentes fazem passos seguros sozinhos e perguntam sobre os arriscados."
+          }
+        }
+      }
+    },
+    "Agents here may read these workspaces": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Les agents d'ici peuvent lire ces espaces de travail"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Los agentes de aquí pueden leer estos espacios de trabajo"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agenten hier dürfen diese Workspaces lesen"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此处的智能体可以读取这些工作区"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ここのエージェントはこれらのワークスペースを読めます"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "여기의 에이전트가 이 워크스페이스를 읽을 수 있습니다"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Агенты здесь могут читать эти рабочие пространства"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Os agentes daqui podem ler estes espaços de trabalho"
           }
         }
       }
@@ -21633,58 +21737,6 @@
         }
       }
     },
-    "Browser Profile": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Profil de navigateur"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Perfil del navegador"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Browserprofil"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "浏览器配置文件"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ブラウザプロファイル"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "브라우저 프로필"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Профиль браузера"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Perfil do navegador"
-          }
-        }
-      }
-    },
     "Browser back": {
       "localizations": {
         "fr": {
@@ -23605,58 +23657,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Trocar companheiro…"
-          }
-        }
-      }
-    },
-    "Change Icon…": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Changer l'icône…"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Cambiar icono…"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Symbol ändern …"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "更改图标…"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "アイコンを変更…"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "아이콘 변경…"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Сменить значок…"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Alterar ícone…"
           }
         }
       }
@@ -40561,58 +40561,6 @@
         }
       }
     },
-    "Delete Workspace…": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Supprimer l’espace de travail…"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Eliminar espacio de trabajo…"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Arbeitsbereich löschen…"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "删除工作区…"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ワークスペースを削除…"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "워크스페이스 삭제…"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Удалить рабочее пространство…"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Excluir espaço de trabalho…"
-          }
-        }
-      }
-    },
     "Delete account": {
       "localizations": {
         "fr": {
@@ -41029,54 +40977,54 @@
         }
       }
     },
-    "Delete {name}": {
+    "Delete workspace": {
       "localizations": {
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Supprimer {name}"
+            "value": "Supprimer l'espace de travail"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Eliminar {name}"
+            "value": "Eliminar espacio de trabajo"
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "{name} löschen"
+            "value": "Workspace löschen"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "删除 {name}"
+            "value": "删除工作区"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "{name} を削除"
+            "value": "ワークスペースを削除"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "{name} 삭제"
+            "value": "워크스페이스 삭제"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Удалить {name}"
+            "value": "Удалить рабочее пространство"
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Excluir {name}"
+            "value": "Excluir espaço de trabalho"
           }
         }
       }
@@ -41133,6 +41081,58 @@
         }
       }
     },
+    "Delete {name}? Its projects stay open under All workspaces.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Supprimer {name} ? Ses projets restent ouverts dans Tous les espaces de travail."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "¿Eliminar {name}? Sus proyectos siguen abiertos en Todos los espacios de trabajo."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "{name} löschen? Seine Projekte bleiben unter Alle Workspaces offen."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除 {name}？其项目仍在“所有工作区”下保持打开。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "{name} を削除しますか？プロジェクトは「すべてのワークスペース」で開いたままです。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "{name}을(를) 삭제할까요? 프로젝트는 모든 워크스페이스 아래에 열린 채로 남습니다."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Удалить {name}? Его проекты останутся открытыми во «Всех рабочих пространствах»."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Excluir {name}? Os projetos continuam abertos em Todos os espaços de trabalho."
+          }
+        }
+      }
+    },
     "Delete {title}?": {
       "localizations": {
         "fr": {
@@ -41181,58 +41181,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Excluir {title}?"
-          }
-        }
-      }
-    },
-    "Delete “{name}”?": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Supprimer « {name} » ?"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "¿Eliminar “{name}”?"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "„{name}“ löschen?"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "删除“{name}”？"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "「{name}」を削除しますか？"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "“{name}”을(를) 삭제하시겠습니까?"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Удалить «{name}»?"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Excluir “{name}”?"
           }
         }
       }
@@ -44769,6 +44717,58 @@
           "stringUnit": {
             "state": "translated",
             "value": "Rascunho"
+          }
+        }
+      }
+    },
+    "Drag a row by its grip to reorder. Click it to edit.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Faites glisser une ligne par sa poignée pour la déplacer. Cliquez pour la modifier."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Arrastra una fila por su asa para reordenar. Haz clic para editarla."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zum Sortieren eine Zeile am Griff ziehen. Zum Bearbeiten anklicken."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拖动行的抓手以重新排序。点击行进行编辑。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "グリップをドラッグして並べ替え、クリックして編集します。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "손잡이를 끌어 순서를 바꾸고, 클릭해 편집하세요."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Перетащите строку за ручку, чтобы изменить порядок. Нажмите, чтобы изменить."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Arraste uma linha pela alça para reordenar. Clique para editar."
           }
         }
       }
@@ -53093,54 +53093,54 @@
         }
       }
     },
-    "Follow space": {
+    "Follow workspace": {
       "localizations": {
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Suivre le Space"
+            "value": "Suivre l'espace de travail"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Seguir el espacio"
+            "value": "Seguir el espacio de trabajo"
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Space folgen"
+            "value": "Workspace folgen"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "跟随空间"
+            "value": "跟随工作区"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "スペースに従う"
+            "value": "ワークスペースに従う"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "스페이스 따르기"
+            "value": "워크스페이스 따르기"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Как в пространстве"
+            "value": "Как в рабочем пространстве"
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Seguir o espaço"
+            "value": "Seguir o espaço de trabalho"
           }
         }
       }
@@ -56785,6 +56785,58 @@
         }
       }
     },
+    "Group projects by org and browser profile.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Regroupez les projets par organisation et profil de navigateur."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agrupa proyectos por organización y perfil de navegador."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Projekte nach Organisation und Browserprofil gruppieren."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "按组织和浏览器配置文件分组项目。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "組織とブラウザープロファイルでプロジェクトをまとめます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "조직과 브라우저 프로필별로 프로젝트를 묶습니다."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Группируйте проекты по организации и профилю браузера."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agrupe projetos por organização e perfil de navegador."
+          }
+        }
+      }
+    },
     "Grow the active pane downward": {
       "localizations": {
         "fr": {
@@ -60317,6 +60369,58 @@
           "stringUnit": {
             "state": "translated",
             "value": "Endereço IP e porta"
+          }
+        }
+      }
+    },
+    "Icon": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Icône"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Icono"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Symbol"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "图标"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アイコン"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "아이콘"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Значок"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ícone"
           }
         }
       }
@@ -65729,54 +65833,54 @@
         }
       }
     },
-    "Its projects stay open and show under All.": {
+    "Its projects join this org's team": {
       "localizations": {
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ses projets restent ouverts et s'affichent sous Tout."
+            "value": "Ses projets rejoignent l'équipe de cette organisation"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sus proyectos siguen abiertos y aparecen en Todo."
+            "value": "Sus proyectos se unen al equipo de esta organización"
           }
         },
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Seine Projekte bleiben offen und erscheinen unter „Alle“."
+            "value": "Seine Projekte gehören zum Team dieser Organisation"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "其项目保持打开，并显示在“全部”下。"
+            "value": "其项目加入该组织的团队"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "プロジェクトは開いたままで、「すべて」の下に表示されます。"
+            "value": "プロジェクトはこの組織のチームに加わります"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "프로젝트는 열린 상태로 모두 아래에 표시됩니다."
+            "value": "프로젝트가 이 조직의 팀에 합류합니다"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Его проекты остаются открытыми и показываются в разделе «Все»."
+            "value": "Его проекты входят в команду этой организации"
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Os projetos continuam abertos e aparecem em Todos."
+            "value": "Os projetos entram na equipe desta organização"
           }
         }
       }
@@ -78157,58 +78261,6 @@
         }
       }
     },
-    "New": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Nouveau"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Nuevo"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Neu"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "新建"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "新規"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "새로 만들기"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Новый"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Novo"
-          }
-        }
-      }
-    },
     "New File": {
       "localizations": {
         "fr": {
@@ -79973,6 +80025,58 @@
           "stringUnit": {
             "state": "translated",
             "value": "Novas versões"
+          }
+        }
+      }
+    },
+    "New workspace": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nouvel espace de travail"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nuevo espacio de trabajo"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Neuer Workspace"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建工作区"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新しいワークスペース"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "새 워크스페이스"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Новое рабочее пространство"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Novo espaço de trabalho"
           }
         }
       }
@@ -82733,58 +82837,6 @@
         }
       }
     },
-    "No icon": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Aucune icône"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Sin icono"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Kein Symbol"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无图标"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "アイコンなし"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "아이콘 없음"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Без значка"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Sem ícone"
-          }
-        }
-      }
-    },
     "No implementation found": {
       "localizations": {
         "fr": {
@@ -83509,6 +83561,58 @@
           "stringUnit": {
             "state": "translated",
             "value": "Nenhuma outra aba para fechar"
+          }
+        }
+      }
+    },
+    "No other workspace without an org to read.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aucun autre espace de travail sans organisation à lire."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No hay otro espacio de trabajo sin organización que leer."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kein anderer Workspace ohne Organisation zum Lesen."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有其他未关联组织的工作区可读取。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "読めるのは組織に属さない他のワークスペースだけで、今はありません。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "읽을 수 있는, 조직이 없는 다른 워크스페이스가 없습니다."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Нет других рабочих пространств без организации для чтения."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nenhum outro espaço de trabalho sem organização para ler."
           }
         }
       }
@@ -85329,6 +85433,58 @@
           "stringUnit": {
             "state": "translated",
             "value": "Nenhum caminho até {name} é conhecido"
+          }
+        }
+      }
+    },
+    "No workspaces yet. New workspace groups projects under an org and a browser profile.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aucun espace de travail. Nouvel espace de travail regroupe des projets sous une organisation et un profil de navigateur."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aún no hay espacios de trabajo. Nuevo espacio de trabajo agrupa proyectos bajo una organización y un perfil de navegador."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Noch keine Workspaces. Neuer Workspace gruppiert Projekte unter einer Organisation und einem Browserprofil."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "还没有工作区。新建工作区可按组织和浏览器配置文件分组项目。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ワークスペースはまだありません。新しいワークスペースで、組織とブラウザープロファイルごとにプロジェクトをまとめられます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "아직 워크스페이스가 없습니다. 새 워크스페이스로 조직과 브라우저 프로필별로 프로젝트를 묶으세요."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Рабочих пространств пока нет. Новое рабочее пространство объединяет проекты под организацией и профилем браузера."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ainda não há espaços de trabalho. Novo espaço de trabalho agrupa projetos sob uma organização e um perfil de navegador."
           }
         }
       }
@@ -97189,58 +97345,6 @@
         }
       }
     },
-    "Org-bound spaces cannot be shared via overlap.": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Les Spaces liés à une organisation ne peuvent pas être partagés par chevauchement."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Los espacios vinculados a una organización no se pueden compartir mediante superposición."
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "An eine Organisation gebundene Spaces lassen sich nicht per Überlappung teilen."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "绑定到组织的空间无法通过重叠共享。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "組織に紐づいたスペースはオーバーラップで共有できません。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "조직에 연결된 스페이스는 오버랩으로 공유할 수 없습니다."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Пространства, привязанные к организации, нельзя делить через перекрытие."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Espaços vinculados a uma organização não podem ser compartilhados por sobreposição."
-          }
-        }
-      }
-    },
     "Organization": {
       "localizations": {
         "fr": {
@@ -107017,58 +107121,6 @@
         }
       }
     },
-    "Read-only Overlap": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Chevauchement en lecture seule"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Superposición de solo lectura"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Schreibgeschützte Überlappung"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "只读重叠"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "読み取り専用オーバーラップ"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "읽기 전용 오버랩"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Перекрытие только для чтения"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Sobreposição somente leitura"
-          }
-        }
-      }
-    },
     "Read-only link copied": {
       "localizations": {
         "fr": {
@@ -107117,6 +107169,58 @@
           "stringUnit": {
             "state": "translated",
             "value": "Link somente leitura copiado"
+          }
+        }
+      }
+    },
+    "Read-only overlap": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chevauchement en lecture seule"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Superposición de solo lectura"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Schreibgeschützte Überlappung"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只读重叠"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "読み取り専用の重なり"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "읽기 전용 겹침"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Пересечение только для чтения"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sobreposição somente leitura"
           }
         }
       }
@@ -110085,58 +110189,6 @@
         }
       }
     },
-    "Remove Icon": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Retirer l'icône"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Quitar icono"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Symbol entfernen"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "移除图标"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "アイコンを削除"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "아이콘 제거"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Удалить значок"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Remover ícone"
-          }
-        }
-      }
-    },
     "Remove baton": {
       "localizations": {
         "fr": {
@@ -111953,58 +112005,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Renomear aba"
-          }
-        }
-      }
-    },
-    "Rename workspace": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Renommer l’espace de travail"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Renombrar espacio de trabajo"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Arbeitsbereich umbenennen"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "重命名工作区"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ワークスペース名を変更"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "워크스페이스 이름 변경"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Переименовать рабочее пространство"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Renomear espaço de trabalho"
           }
         }
       }
@@ -134469,110 +134469,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Espaço"
-          }
-        }
-      }
-    },
-    "Space Playbook did not open: {error}": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Le Playbook du Space ne s'est pas ouvert : {error}"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "El Playbook del espacio no se abrió: {error}"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Space-Playbook wurde nicht geöffnet: {error}"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "空间 Playbook 未打开：{error}"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "スペースの Playbook を開けませんでした：{error}"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "스페이스 Playbook을 열지 못함: {error}"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Playbook пространства не открылся: {error}"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "O Playbook do espaço não abriu: {error}"
-          }
-        }
-      }
-    },
-    "Space {space} linked to {org}": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Space {space} lié à {org}"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Espacio {space} vinculado a {org}"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Space {space} mit {org} verknüpft"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "空间 {space} 已关联到 {org}"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "スペース {space} を {org} にリンクしました"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "스페이스 {space}을(를) {org}에 연결함"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Пространство {space} связано с {org}"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Espaço {space} vinculado a {org}"
           }
         }
       }
@@ -161513,6 +161409,318 @@
         }
       }
     },
+    "Workspace Playbook did not open: {error}": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Le Playbook de l'espace de travail ne s'est pas ouvert : {error}"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "El Playbook del espacio de trabajo no se abrió: {error}"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Workspace-Playbook wurde nicht geöffnet: {error}"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工作区 Playbook 未打开：{error}"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ワークスペースの Playbook を開けませんでした: {error}"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "워크스페이스 Playbook을 열지 못했습니다: {error}"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Playbook рабочего пространства не открылся: {error}"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O Playbook do espaço de trabalho não abriu: {error}"
+          }
+        }
+      }
+    },
+    "Workspace Settings…": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Réglages de l'espace de travail…"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ajustes del espacio de trabajo…"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Workspace-Einstellungen…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工作区设置…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ワークスペースの設定…"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "워크스페이스 설정…"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Настройки рабочего пространства…"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ajustes do espaço de trabalho…"
+          }
+        }
+      }
+    },
+    "Workspace name": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nom de l'espace de travail"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nombre del espacio de trabajo"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Workspace-Name"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工作区名称"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ワークスペース名"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "워크스페이스 이름"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Название рабочего пространства"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nome do espaço de trabalho"
+          }
+        }
+      }
+    },
+    "Workspace {name} deleted": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Espace de travail {name} supprimé"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Espacio de trabajo {name} eliminado"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Workspace {name} gelöscht"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已删除工作区 {name}"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ワークスペース {name} を削除しました"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "워크스페이스 {name} 삭제됨"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Рабочее пространство {name} удалено"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Espaço de trabalho {name} excluído"
+          }
+        }
+      }
+    },
+    "Workspace {name} deleted, profile {profile} kept": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Espace de travail {name} supprimé, profil {profile} conservé"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Espacio de trabajo {name} eliminado, perfil {profile} conservado"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Workspace {name} gelöscht, Profil {profile} behalten"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已删除工作区 {name}，保留配置文件 {profile}"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ワークスペース {name} を削除し、プロファイル {profile} は残しました"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "워크스페이스 {name} 삭제됨, 프로필 {profile} 유지"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Рабочее пространство {name} удалено, профиль {profile} сохранён"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Espaço de trabalho {name} excluído, perfil {profile} mantido"
+          }
+        }
+      }
+    },
+    "Workspace {space} linked to {org}": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Espace de travail {space} lié à {org}"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Espacio de trabajo {space} vinculado a {org}"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Workspace {space} mit {org} verknüpft"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工作区 {space} 已关联到 {org}"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ワークスペース {space} を {org} にリンクしました"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "워크스페이스 {space}을(를) {org}에 연결함"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Рабочее пространство {space} связано с {org}"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Espaço de trabalho {space} vinculado a {org}"
+          }
+        }
+      }
+    },
     "Workspaces": {
       "localizations": {
         "fr": {
@@ -161561,6 +161769,58 @@
           "stringUnit": {
             "state": "translated",
             "value": "Espaços de trabalho"
+          }
+        }
+      }
+    },
+    "Workspaces linked to an org cannot be shared via overlap.": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Les espaces de travail liés à une organisation ne peuvent pas être partagés par chevauchement."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Los espacios de trabajo vinculados a una organización no se pueden compartir por superposición."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mit einer Organisation verknüpfte Workspaces können nicht per Überlappung geteilt werden."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关联到组织的工作区无法通过重叠共享。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "組織にリンクされたワークスペースは重なりで共有できません。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "조직에 연결된 워크스페이스는 겹침으로 공유할 수 없습니다."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Рабочие пространства, связанные с организацией, нельзя открыть через пересечение."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Espaços de trabalho vinculados a uma organização não podem ser compartilhados por sobreposição."
           }
         }
       }
@@ -192657,6 +192917,58 @@
           "stringUnit": {
             "state": "translated",
             "value": "{count} automações do projeto ativas"
+          }
+        }
+      }
+    },
+    "{count} projects": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "{count} projets"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "{count} proyectos"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "{count} Projekte"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "{count} 个项目"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "{count} 件のプロジェクト"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "프로젝트 {count}개"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Проектов: {count}"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "{count} projetos"
           }
         }
       }

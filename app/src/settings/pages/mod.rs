@@ -28,6 +28,7 @@ pub(super) mod team;
 mod theme_file;
 pub(super) mod vault;
 mod week_card;
+pub(crate) mod workspaces;
 
 /// What the pages keep while settings are open: what the core last answered
 /// for them, and the fields being typed in.
@@ -45,6 +46,7 @@ pub struct State {
     pub settled: Option<settled::Fields>,
     pub team: Option<team::Fields>,
     pub vault: Option<vault::Fields>,
+    pub workspaces: workspaces::Fields,
     /// The vault tab a search found before the vault page was first made.
     pub vault_section: Option<&'static str>,
     /// The command a search found, which the shortcuts page opens filtered to.
@@ -144,6 +146,10 @@ pub fn prepare(bench: &Workbench, page: Page, window: &Window, cx: &mut Context<
             };
             [bp].into()
         }
+        Page::Workspaces => [
+            workspaces::stale(&pages.workspaces, bench).then_some(workspaces::make_names as Make)
+        ]
+        .into(),
         Page::Keyboard => [
             missing(pages.keybindings.is_some(), keybindings::make),
             missing(pages.actions.is_some(), actions::make),
@@ -203,6 +209,7 @@ pub fn render(
         (Page::Vault, None) => vault::render(bench, pages, &lit, this, cx),
         (Page::General, None) => general::render(bench, pages, &lit, this, cx),
         (Page::Browser, None) => browser_profiles::render(bench, pages, &lit, this, cx),
+        (Page::Workspaces, None) => workspaces::render(bench, pages, &lit, this, cx),
         (Page::Keyboard, None) => keybindings::render(bench, pages, &lit, this, cx),
         (Page::Appearance, None) => appearance::render(bench, pages, &lit, this, window, cx),
         (Page::Agents | Page::Skills | Page::Models, None) => {
@@ -229,6 +236,7 @@ pub(super) fn header_action(
 ) -> Option<AnyElement> {
     match (page, sub) {
         (Page::Browser, None) => Some(browser_profiles::header_action(bench, this, cx)),
+        (Page::Workspaces, None) => Some(workspaces::header_action(this)),
         (Page::Models, Some(Sub::AddModels)) => Some(agents::add_models_action(this)),
         _ => None,
     }

@@ -728,9 +728,9 @@ impl Workbench {
                             )
                         }
                         (false, Some(profile)) => {
-                            format!("Space {} → {}", space_name, profile.name)
+                            format!("Workspace {} → {}", space_name, profile.name)
                         }
-                        (_, None) => format!("Space {} follows the global default", space_name),
+                        (_, None) => format!("Workspace {} follows the global default", space_name),
                     });
                 let _ = bench.update(cx, |bench, cx| bench.notify(toast::success(message), cx));
             }
@@ -1031,7 +1031,7 @@ pub fn profile_picker_menu(
                 .item(
                     flat_follow_item(
                         "bp-pick-follow-space",
-                        t!("Follow space"),
+                        t!("Follow workspace"),
                         inherited_name,
                         chosen,
                     )
@@ -1432,7 +1432,7 @@ fn trigger_labels(bench: &Workbench, mode: &PickerMode) -> (SharedString, Option
                 (profile.name.into(), None)
             } else {
                 (
-                    t!("Follow space").into(),
+                    t!("Follow workspace").into(),
                     Some(format!("· {inherited_name}").into()),
                 )
             }

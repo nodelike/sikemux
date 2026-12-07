@@ -78,7 +78,7 @@ mod sim;
 mod skeleton;
 mod skills_added;
 mod snapshot;
-mod space_editor;
+mod spaces;
 pub mod star;
 mod stash;
 mod swipe;

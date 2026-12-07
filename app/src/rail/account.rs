@@ -109,8 +109,11 @@ pub(super) fn account(bench: &Workbench, cx: &mut Context<Workbench>) -> impl In
     let sign_out = act(|bench, _, _| bench.sign_out());
     let sign_in = act(|bench, _, cx| bench.sign_in(cx));
     let join_org = act(|bench, _, cx| bench.prompt_join_org(cx));
-    let new_workspace = act(|bench, _, cx| bench.new_space(None, cx));
-    let edit_workspaces = act(|bench, _, cx| bench.open_space_editor(cx));
+    let new_workspace = act(crate::settings::add_workspace);
+    let edit_workspaces = act(|bench, window, cx| {
+        let space = bench.space.clone();
+        crate::settings::show_workspace(bench, space, window, cx)
+    });
     let bench_entity = cx.weak_entity();
     let picked = shown.clone();
     let menu_width = px(bench.rail_width(Rail::Side)) - SPACE_2H * 2. - px(2.);
