@@ -116,6 +116,14 @@ pub fn in_git(dir: &Path) -> bool {
         .is_ok()
 }
 
+pub fn holds_checkouts(dir: &Path) -> bool {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| entry.path().join(".git").exists())
+}
+
 pub fn read_back(cwd: &Path) -> Option<AgentWorktree> {
     let root = find_root(cwd)?;
     let meta = load_meta(&root).ok()?;
@@ -203,7 +211,7 @@ fn scan_tree(root: &Path) -> Result<BTreeMap<String, String>, String> {
                 continue;
             }
             if meta.is_dir() {
-                if SKIP_DIRS.contains(&name.as_ref()) {
+                if SKIP_DIRS.contains(&name.as_ref()) || path.join(".git").exists() {
                     continue;
                 }
                 stack.push(path);
@@ -652,4 +660,38 @@ fn append_history(backups_root: &Path, entry: &HistoryEntry) -> Result<(), Strin
     let line = serde_json::to_string(entry)
         .map_err(|error| format!("could not encode snapshot history: {error}"))?;
     writeln!(file, "{line}").map_err(|error| format!("could not write snapshot history: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder_holding_a_repo_with_a_big_ignored_build() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("web");
+        fs::create_dir_all(repo.join(".next")).unwrap();
+        Git::quick(&repo).trimmed(&["init", "-q"]).unwrap();
+        fs::write(repo.join(".gitignore"), ".next\n").unwrap();
+        fs::File::create(repo.join(".next/cache.bin"))
+            .unwrap()
+            .set_len(MAX_TOTAL_BYTES + 1)
+            .unwrap();
+        fs::write(root.path().join("notes.md"), "notes\n").unwrap();
+        root
+    }
+
+    #[test]
+    fn a_folder_holding_git_checkouts_is_not_taken_for_a_plain_folder() {
+        let root = folder_holding_a_repo_with_a_big_ignored_build();
+        assert!(!in_git(root.path()));
+        assert!(holds_checkouts(root.path()));
+        assert!(!holds_checkouts(&root.path().join("web/.next")));
+    }
+
+    #[test]
+    fn a_snapshot_leaves_out_the_git_checkouts_inside_it() {
+        let root = folder_holding_a_repo_with_a_big_ignored_build();
+        let files = scan_tree(root.path()).unwrap();
+        assert_eq!(files.keys().collect::<Vec<_>>(), ["notes.md"]);
+    }
 }
