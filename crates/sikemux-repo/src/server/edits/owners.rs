@@ -132,7 +132,8 @@ pub struct Diff {
     pub base: Option<String>,
     pub changed: HashMap<String, Vec<Hunk>>,
     pub untracked: HashSet<String>,
-    /// Authors whose recorded edits to a path lost exact line tracking due to an unrecorded change.
+    /// Authors whose recorded edits to a path lost exact line tracking due to an unrecorded change,
+    /// leaving out those who last edited it before it was last committed.
     pub uncertain: HashMap<String, Vec<usize>>,
     /// What the working tree changed beyond the index, read only for staged.
     unstaged: HashMap<String, Vec<Hunk>>,
@@ -409,7 +410,9 @@ fn record_over_traced(
                 continue;
             };
             let mut replay = Replay::default();
+            let mut last_edit: HashMap<usize, u64> = HashMap::new();
             for (author, edit) in edits {
+                last_edit.insert(author, edit.at);
                 replay.apply(edit, author);
             }
             if let Some(expected) = replay.total {
@@ -449,6 +452,16 @@ fn record_over_traced(
                     notes: Vec::new(),
                 });
             }
+            if let Some(committed) = (!replay.uncertain.is_empty())
+                .then(|| last_committed(top, diff.base.as_deref(), path))
+                .flatten()
+            {
+                replay.uncertain.retain(|author| {
+                    last_edit
+                        .get(author)
+                        .is_some_and(|at| *at / 1000 >= committed)
+                });
+            }
             if !replay.uncertain.is_empty() {
                 uncertain.insert(path.clone(), replay.uncertain.into_iter().collect());
             }
@@ -466,6 +479,16 @@ fn record_over_traced(
         }
     }
     (owners, uncertain)
+}
+
+/// When `path` was last committed up to `base`, in seconds since the epoch.
+fn last_committed(top: &Path, base: Option<&str>, path: &str) -> Option<u64> {
+    let spec = format!(":(top,literal){path}");
+    git(top, &["log", "-1", "--format=%ct", base?, "--", &spec])
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// Who wrote each line `commit` changed in `dir`, from `wrote`: each agent's name
