@@ -23,7 +23,9 @@ const NOT_WORK: [&str; 24] = [
     "just",
 ];
 
-/// The verb of the work a yes-or-no question offers, such as `commit` in "Want me to commit it?".
+const LEAD_FILLERS: [&str; 4] = ["go ahead and ", "just ", "also ", "quickly "];
+
+/// The work clause a yes-or-no question offers, such as `commit it?` in "Want me to commit it?".
 pub(super) fn offered_work(sentence: &str) -> Option<String> {
     if sentences_of(sentence)
         .last()
@@ -33,12 +35,24 @@ pub(super) fn offered_work(sentence: &str) -> Option<String> {
     }
     let lower = sentence.to_lowercase();
     let asked = after_lead_in(&lower);
-    let work = (OFFERS.iter())
+    let (explicit_offer, mut work) = match OFFERS
+        .iter()
         .find_map(|opening| asked.strip_prefix(opening))
-        .unwrap_or(asked);
+    {
+        Some(rest) => (true, rest.trim_start()),
+        None => (false, asked),
+    };
+    if explicit_offer {
+        while let Some(rest) = LEAD_FILLERS
+            .iter()
+            .find_map(|filler| work.strip_prefix(filler))
+        {
+            work = rest.trim_start();
+        }
+    }
     let verb = work.split_whitespace().next()?;
     let verb = verb.trim_matches(|c: char| !c.is_alphabetic());
-    (verb.len() >= 3 && !NOT_WORK.contains(&verb)).then(|| verb.to_owned())
+    (verb.len() >= 3 && !NOT_WORK.contains(&verb)).then(|| work.to_owned())
 }
 
 /// What one paragraph or list item of a reply asks the person.

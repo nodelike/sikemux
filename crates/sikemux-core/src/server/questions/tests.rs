@@ -1179,3 +1179,41 @@ async fn ask_strips_redundant_option_prefixes_and_keeps_pick_matching() {
         .expect("edited call shown");
     assert_eq!(edited.pick.as_deref(), Some("2"));
 }
+
+#[tokio::test]
+async fn read_only_audit_offer_does_not_nudge_unrelated_grok_rule() {
+    use crate::server::{memory, Core, ServerCore};
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let project = "/tmp/giorno-rule-nudge-regression";
+
+    let grok_rule = "Use a new Grok chat (Expert or Auto, signed in, own tab in the Sikemux browser) for questions that need many live sources. Fetch a known doc page directly. Use the Grok bot only when Grok chat's limit has run out.";
+    let commit_rule = "Commit all dirty or pending work, then push local commits and fix any pre-push hook failures.";
+    memory::keep_persons_rule(&core, project, grok_rule.to_owned()).unwrap();
+    memory::keep_persons_rule(&core, project, commit_rule.to_owned()).unwrap();
+
+    let giorno_reply = "The safe part with near-zero runtime risk is strictly the mechanical stuff.\n\nWant me to run a quick read-only audit on Track 1 (`idb`, `FluidAudio`, dead files/examples, and safe test cuts) and give you the exact zero-risk list before we touch a single file?";
+    let matched_giorno: Vec<String> = super::reply::asked_in(giorno_reply)
+        .into_iter()
+        .filter(|ask| ask.polar)
+        .filter_map(|offer| {
+            let work = super::reply::offered_work(&offer.text)?;
+            memory::rule_about(&core, project, &work)
+        })
+        .collect();
+    assert!(
+        matched_giorno.is_empty(),
+        "read-only audit offer must not match Grok rule, got: {matched_giorno:?}"
+    );
+
+    let commit_reply = "All checks are green.\n\nWant me to go ahead and commit and push?";
+    let matched_commit: Vec<String> = super::reply::asked_in(commit_reply)
+        .into_iter()
+        .filter(|ask| ask.polar)
+        .filter_map(|offer| {
+            let work = super::reply::offered_work(&offer.text)?;
+            memory::rule_about(&core, project, &work)
+        })
+        .collect();
+    assert_eq!(matched_commit, vec![commit_rule.to_owned()]);
+}

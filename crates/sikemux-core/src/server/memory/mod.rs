@@ -45,6 +45,7 @@ mod check;
 pub(crate) mod index;
 pub(crate) mod moving;
 mod now_check;
+mod offer_match;
 mod org;
 mod personal_sync;
 mod promote;
@@ -2112,16 +2113,14 @@ pub(crate) struct StaleKnowledge {
     pub agent: Option<String>,
 }
 
-/// The first rule that applies to `project` and names `word`, in its own words.
-pub(crate) fn rule_about(core: &Core, project: &str, word: &str) -> Option<String> {
-    let names = |rule: &&MemoryRule| {
-        (rule.text.to_lowercase().split(|c: char| !c.is_alphabetic())).any(|said| said == word)
-    };
+/// The active binding rule that applies to `project` and covers an offered work clause.
+pub(crate) fn rule_about(core: &Core, project: &str, work: &str) -> Option<String> {
     let state = core.memory().state.locked();
-    let rule = state
+    let candidates = state
         .applying(project)
-        .find_map(|held| held.rules.iter().find(names).map(|rule| rule.text.clone()));
-    rule
+        .enumerate()
+        .flat_map(|(rank, held)| held.rules.iter().map(move |rule| (rank, rule)));
+    offer_match::best_matching_rule(candidates, work)
 }
 
 pub(crate) fn stale(core: &Core) -> Vec<StaleKnowledge> {
