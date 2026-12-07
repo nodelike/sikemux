@@ -2276,6 +2276,7 @@ fn agent_row(
     .when(away, Row::quiet)
     .on_click(cx.listener({
         let id = id.clone();
+        let agent_place = agent.place.clone();
         move |bench, event: &ClickEvent, window, cx| {
             if in_rail
                 && bench
@@ -2294,8 +2295,8 @@ fn agent_row(
                 crate::keymap::counted("chat.openWorker", cx);
             }
             match in_rail {
-                true => bench.open_found_agent(&id, cx),
-                false => bench.open_agent(&id, cx),
+                true => bench.open_found_agent_at(&id, agent_place.clone(), cx),
+                false => bench.open_agent_at(&id, agent_place.clone(), cx),
             }
         }
     }))
@@ -2552,6 +2553,7 @@ fn chief_row(
         let copy = (project.copies.iter()).find(|copy| copy.host == home.host)?;
         Some((home.host.clone(), copy.project.clone()))
     });
+    let chief_place = chief.map(|chief| chief.place.clone());
     Row::new(
         surface.id(format!("chief-{}", project.id)),
         rows::CHIEF.to_owned(),
@@ -2568,7 +2570,13 @@ fn chief_row(
     .when_some(away, |row, away| row.subtitle(away))
     .on_click(
         cx.listener(move |bench, _, _, cx| match (&id, &home_project) {
-            (Some(id), _) => bench.open_agent(id, cx),
+            (Some(id), _) => {
+                let place = chief_place
+                    .clone()
+                    .or_else(|| home_project.as_ref().map(|(host, _)| bench.place_of(host)))
+                    .unwrap_or_else(|| bench.place());
+                bench.open_agent_at(id, place, cx);
+            }
             (None, Some((host, project))) => {
                 let on = Target::new(&bench.asks, bench.place_of(host));
                 bench.open_chief_on(on, project, cx);

@@ -674,6 +674,17 @@ fn bring_back_latest(layout: &mut Layout) {
 }
 
 fn edit<T>(core: &Core, change: impl FnOnce(&mut Layout) -> CoreResult<T>) -> CoreResult<T> {
+    let answer = edit_silent(core, change)?;
+    notify_changed(core);
+    Ok(answer)
+}
+
+fn notify_changed(core: &Core) {
+    core.changed(What::ViewNow);
+    core.spares().front_changed();
+}
+
+fn edit_silent<T>(core: &Core, change: impl FnOnce(&mut Layout) -> CoreResult<T>) -> CoreResult<T> {
     let workspace = core.workspace_view();
     let sessions = core.session_infos();
     let device = asker();
@@ -705,8 +716,6 @@ fn edit<T>(core: &Core, change: impl FnOnce(&mut Layout) -> CoreResult<T>) -> Co
         core.layouts().kept.save_soon(&*kept);
         answer
     };
-    core.changed(What::ViewNow);
-    core.spares().front_changed();
     Ok(answer)
 }
 
@@ -933,13 +942,13 @@ pub(crate) fn close_tabs(core: &Arc<Core>, params: TabsParams) -> CoreResult<()>
 /// A tab already gone, such as one closed twice before the window heard of the first, is
 /// closed already, so closing it does nothing.
 fn close(core: &Arc<Core>, at: &At, tabs: &[String]) -> CoreResult<()> {
-    let (agents, terminals) = edit(core, |layout| {
+    let (changed, agents, terminals) = edit_silent(core, |layout| {
         let Ok(strip) = strip_at(layout, at) else {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((false, Vec::new(), Vec::new()));
         };
         let closing = |tab: &Tab| tabs.contains(&tab.id);
         if !strip.tabs.iter().any(closing) {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((false, Vec::new(), Vec::new()));
         }
         let front = in_front(layout, at);
         let strip = strip_at(layout, at)?;
@@ -971,13 +980,18 @@ fn close(core: &Arc<Core>, at: &At, tabs: &[String]) -> CoreResult<()> {
             }
         }
         terminals.retain(|target| !terminal_shown(layout, target));
-        Ok((agents, terminals))
+        Ok((true, agents, terminals))
     })?;
     stop_shells(core, &terminals);
-    if !agents.is_empty() {
-        super::workspace::close(core, &agents)?;
+    let result = if !agents.is_empty() {
+        super::workspace::close(core, &agents)
+    } else {
+        Ok(())
+    };
+    if changed {
+        notify_changed(core);
     }
-    Ok(())
+    result
 }
 
 /// Keeps a tab opened to look at, so the next one opens beside it.
@@ -1424,7 +1438,7 @@ fn first_view_id(pane: &Pane) -> String {
 /// Closes one view of a tab; a tab left with nothing closes as `closeTab` does.
 /// An agent shown in it closes with it. A view already gone is closed already.
 pub(crate) fn close_pane(core: &Arc<Core>, params: PaneParams) -> CoreResult<()> {
-    let closed = edit(core, |layout| {
+    let closed = edit_silent(core, |layout| {
         let Some(tab) = strip_at(layout, &params.at)
             .ok()
             .and_then(|strip| tab_in(strip, &params.tab).ok())
@@ -1456,10 +1470,13 @@ pub(crate) fn close_pane(core: &Arc<Core>, params: PaneParams) -> CoreResult<()>
             stop_shells(core, &terminals);
             let mut agents = Vec::new();
             targets_in(&view, PaneKind::Agent, &mut agents);
-            if !agents.is_empty() {
-                super::workspace::close(core, &agents)?;
-            }
-            Ok(())
+            let result = if !agents.is_empty() {
+                super::workspace::close(core, &agents)
+            } else {
+                Ok(())
+            };
+            notify_changed(core);
+            result
         }
     }
 }
@@ -1512,4 +1529,112 @@ pub(crate) fn resize_split(core: &Core, params: ResizeSplit) -> CoreResult<()> {
         *sizes = shares(&params.sizes);
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::workspace::new_agent;
+    use crate::server::{BuildIdentity, ServerCore};
+    use sikemux_wire::protocol::PermissionMode;
+
+    async fn core_with_empty_chat() -> (tempfile::TempDir, Arc<Core>, String, String, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let project_dir = dir.path().join("sikemux");
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+        let core = Core::new(BuildIdentity::default(), Some(dir.path())).expect("core");
+        let project = crate::server::workspace::add_project(
+            &core,
+            crate::server::workspace::AddProjectParams::at(project_dir.clone()),
+        )
+        .await
+        .expect("project");
+        let agent = new_agent(
+            "agent-hyuga".to_owned(),
+            "claude".to_owned(),
+            project.id.clone(),
+            project_dir,
+            PermissionMode::WorkspaceWrite,
+        );
+        core.workspaces().put_agent(agent).expect("agent");
+        let tab_id = open_tab(
+            &core,
+            OpenTab::new(At::project(&project.id), PaneKind::Agent, "agent-hyuga"),
+        )
+        .expect("open tab");
+        (dir, core, project.id, "agent-hyuga".to_owned(), tab_id)
+    }
+
+    #[tokio::test]
+    async fn closing_empty_local_chat_tab_removes_tab_and_agent_without_resurrection() {
+        let (_dir, core, project_id, agent_id, tab_id) = core_with_empty_chat().await;
+        close_tabs(
+            &core,
+            TabsParams {
+                at: At::project(&project_id),
+                tabs: vec![tab_id],
+            },
+        )
+        .expect("close tab");
+        assert!(core.workspaces().agent(&agent_id).is_none());
+        let after = view(&core, &core.workspace_view(), &core.session_infos(), None);
+        assert!(
+            after
+                .projects
+                .get(&project_id)
+                .is_none_or(|strip| strip.tabs.is_empty()),
+            "empty chat tab must not be resurrected after closing"
+        );
+    }
+
+    #[tokio::test]
+    async fn closing_empty_chat_agent_from_rail_removes_agent_and_tab() {
+        let (_dir, core, project_id, agent_id, _) = core_with_empty_chat().await;
+        crate::server::workspace::close_agents(
+            &core,
+            sikemux_calls::workspace::CloseAgentsParams {
+                agent_ids: vec![agent_id.clone()],
+            },
+        )
+        .expect("close agent");
+        assert!(core.workspaces().agent(&agent_id).is_none());
+        let after = view(&core, &core.workspace_view(), &core.session_infos(), None);
+        assert!(
+            after
+                .projects
+                .get(&project_id)
+                .is_none_or(|strip| strip.tabs.is_empty()),
+            "closing an empty agent must remove its tab too"
+        );
+    }
+
+    #[tokio::test]
+    async fn closing_empty_chat_tab_from_remote_device_removes_tab_and_agent() {
+        let (_dir, core, project_id, agent_id, tab_id) = core_with_empty_chat().await;
+        asked_by(Some("sanctum-app".to_owned()), async {
+            close_tabs(
+                &core,
+                TabsParams {
+                    at: At::project(&project_id),
+                    tabs: vec![tab_id],
+                },
+            )
+            .expect("remote close tab");
+        })
+        .await;
+        assert!(core.workspaces().agent(&agent_id).is_none());
+        let after = view(
+            &core,
+            &core.workspace_view(),
+            &core.session_infos(),
+            Some("sanctum-app"),
+        );
+        assert!(
+            after
+                .projects
+                .get(&project_id)
+                .is_none_or(|strip| strip.tabs.is_empty()),
+            "remote close of empty chat tab must leave no resurrected tab"
+        );
+    }
 }

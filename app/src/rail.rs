@@ -504,27 +504,7 @@ fn hosts(bench: &Workbench, cx: &mut Context<Workbench>) -> Vec<AnyElement> {
             let updates = view
                 .and_then(crate::hosts::host_updates)
                 .filter(|_| connected);
-            let detail = match reach {
-                _ if linked && bench.feeds.unavailable.is_some() => {
-                    Some(t!("needs the signed app").to_owned())
-                }
-                HostReach::Away if linked => Some(t!("out of reach").to_owned()),
-                HostReach::Connecting if linked => Some(t!("connecting").to_owned()),
-                _ if agents > 0 => Some(match agents {
-                    1 => t!("1 agent").to_owned(),
-                    count => t!("{count} agents", count = count),
-                }),
-                _ => None,
-            };
-            let found = match host.found {
-                Some(HostFound::SignedOut) => Some(t!("not signed in").to_owned()),
-                Some(HostFound::Other) => Some(t!("on another account").to_owned()),
-                Some(HostFound::Stopped) => Some(t!("stopped").to_owned()),
-                Some(HostFound::Outdated) => Some(t!("older release").to_owned()),
-                _ => (host.unanswered.as_ref()).map(|unanswered| {
-                    crate::hosts::install_pane::unanswered_detail(unanswered).to_owned()
-                }),
-            };
+            let detail = host_row_detail(host, reach, agents, bench.feeds.unavailable.is_some());
             let tip = match (
                 host.setup.as_ref().and_then(|setup| setup.problem.as_ref()),
                 &host.unanswered,
@@ -535,15 +515,6 @@ fn hosts(bench: &Workbench, cx: &mut Context<Workbench>) -> Vec<AnyElement> {
                     crate::hosts::install_pane::unanswered_says(unanswered, alias),
                 ),
                 _ => None,
-            };
-            let setup = host.setup.as_ref();
-            let detail = match setup.map(|setup| (setup.work, setup.problem.as_deref())) {
-                Some((_, Some(problem))) => Some(t!("not set up: {problem}", problem = problem)),
-                Some((SetUp::Install, None)) => Some(t!("installing").to_owned()),
-                Some((SetUp::Update, None)) => Some(t!("updating").to_owned()),
-                Some((SetUp::Start, None)) => Some(t!("starting").to_owned()),
-                Some((SetUp::SignIn, None)) => Some(t!("signing in").to_owned()),
-                None => found.or(detail),
             };
             let alias = host.ssh.clone().filter(|_| !linked);
             let front = host.ssh.is_some() && bench.strip() == host.ssh.clone().map(Strip::Host);
@@ -649,6 +620,43 @@ fn hosts(bench: &Workbench, cx: &mut Context<Workbench>) -> Vec<AnyElement> {
             )
         })
         .collect()
+}
+
+fn host_row_detail(
+    host: &HostRow,
+    reach: HostReach,
+    agents: usize,
+    hosts_unavailable: bool,
+) -> Option<String> {
+    let linked = host.id.is_some();
+    let detail = match reach {
+        _ if linked && hosts_unavailable => Some(t!("needs the signed app").to_owned()),
+        HostReach::Away if linked => Some(t!("out of reach").to_owned()),
+        HostReach::Connecting if linked => Some(t!("connecting").to_owned()),
+        _ if agents > 0 => Some(match agents {
+            1 => t!("1 agent").to_owned(),
+            count => t!("{count} agents", count = count),
+        }),
+        _ => None,
+    };
+    let found = match host.found {
+        Some(HostFound::SignedOut) => Some(t!("not signed in").to_owned()),
+        Some(HostFound::Other) => Some(t!("on another account").to_owned()),
+        Some(HostFound::Stopped) => Some(t!("stopped").to_owned()),
+        Some(HostFound::Outdated) => Some(t!("older release").to_owned()),
+        _ if !linked => (host.unanswered.as_ref())
+            .map(|unanswered| crate::hosts::install_pane::unanswered_detail(unanswered).to_owned()),
+        _ => None,
+    };
+    let setup = host.setup.as_ref();
+    match setup.map(|setup| (setup.work, setup.problem.as_deref())) {
+        Some((_, Some(problem))) => Some(t!("not set up: {problem}", problem = problem)),
+        Some((SetUp::Install, None)) => Some(t!("installing").to_owned()),
+        Some((SetUp::Update, None)) => Some(t!("updating").to_owned()),
+        Some((SetUp::Start, None)) => Some(t!("starting").to_owned()),
+        Some((SetUp::SignIn, None)) => Some(t!("signing in").to_owned()),
+        None => found.or(detail),
+    }
 }
 
 /// The item that sets Sikemux up on an SSH host, installing, updating, starting or signing it
@@ -2795,5 +2803,61 @@ impl Workbench {
             Edge::Left => zone.left_0(),
             Edge::Right => zone.right_0(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sikemux_calls::hosts::Unanswered;
+    use sikemux_view::device::HostKind;
+
+    fn host_row(id: Option<&str>, ssh: Option<&str>, reach: HostReach) -> HostRow {
+        HostRow {
+            id: id.map(str::to_owned),
+            name: "sanctum".to_owned(),
+            platform: Some("macos".to_owned()),
+            kind: HostKind::Laptop,
+            reach,
+            ssh: ssh.map(str::to_owned),
+            setup: None,
+            found: None,
+            unanswered: None,
+            set_up: None,
+        }
+    }
+
+    #[test]
+    fn linked_host_keeps_out_of_reach_when_ssh_probe_cannot_check() {
+        let mut row = host_row(Some("sanctum-key"), Some("sanctum"), HostReach::Away);
+        row.unanswered = Some(Unanswered::Unreachable {
+            detail: "Connection refused".to_owned(),
+        });
+        assert_eq!(
+            host_row_detail(&row, HostReach::Away, 0, false).as_deref(),
+            Some("out of reach")
+        );
+    }
+
+    #[test]
+    fn linked_host_shows_concrete_found_state_over_out_of_reach() {
+        let mut row = host_row(Some("sanctum-key"), Some("sanctum"), HostReach::Away);
+        row.found = Some(HostFound::Stopped);
+        assert_eq!(
+            host_row_detail(&row, HostReach::Away, 0, false).as_deref(),
+            Some("stopped")
+        );
+    }
+
+    #[test]
+    fn unlinked_ssh_host_shows_cant_check_when_probe_fails() {
+        let mut row = host_row(None, Some("devbox"), HostReach::Away);
+        row.unanswered = Some(Unanswered::Unreachable {
+            detail: "Connection refused".to_owned(),
+        });
+        assert_eq!(
+            host_row_detail(&row, HostReach::Away, 0, false).as_deref(),
+            Some("can't check")
+        );
     }
 }

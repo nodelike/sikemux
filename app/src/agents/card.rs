@@ -87,12 +87,15 @@ impl Workbench {
     }
 
     pub fn close_card(&mut self, cx: &mut Context<Self>) {
+        let shown = self.agent_card.agent.is_some();
         let held = self.agent_card.held;
         self.agent_card = Card {
             held,
             ..Card::default()
         };
-        self.parts.redraw(&self.parts.agents, cx);
+        if shown {
+            self.parts.redraw(&self.parts.agents, cx);
+        }
     }
 
     /// The agents list scrolled: any card closes, and none opens until the pointer moves.

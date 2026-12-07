@@ -390,10 +390,25 @@ impl Workbench {
 
     /// Opens the agent `id`'s chat, and when a search found it by its words, its find on them.
     pub fn open_found_agent(&mut self, id: &str, cx: &mut Context<Self>) {
+        let place = self
+            .found_host(id)
+            .map(|host| self.place_of(host))
+            .or_else(|| self.agent_by_id(id).map(|row| row.place))
+            .or_else(|| self.worker_row(id).map(|row| row.place))
+            .unwrap_or(crate::hosts::Place::This);
+        self.open_found_agent_at(id, place, cx);
+    }
+
+    pub fn open_found_agent_at(
+        &mut self,
+        id: &str,
+        place: crate::hosts::Place,
+        cx: &mut Context<Self>,
+    ) {
         let found = (self.chat_of(id)).and_then(|chat| self.found_words(&chat.id));
         let on = match self.found_host(id) {
             Some(host) => Target::new(&self.asks, self.place_of(host)),
-            None => Target::here(&self.asks),
+            None => Target::new(&self.asks, place),
         };
         self.open_agent_from(id, on, cx);
         if let Some(found) = found {

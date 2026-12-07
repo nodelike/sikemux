@@ -2,6 +2,7 @@
 //! device gains a method here without its native code changing, so one a
 //! released app calls is never removed or renamed.
 
+use crate::server::changed::{ChangedCore, What};
 use crate::server::device_view::DeviceViewCore;
 use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
@@ -307,8 +308,14 @@ calls! { core, client, method, params;
     "updateAgent" = UpdateAgent: Owner => workspace::update_agent(&core, params)?,
     "moveAgentToProject" = MoveAgentToProject: Owner, counted => super::move_agent::move_agent(&core, params).await?,
     "moveAgentToFolder" = MoveAgentToFolder: Owner => super::move_agent::move_to_folder(&core, params).await?,
-    "closeAgents" = CloseAgents: Owner => workspace::close_agents(&core, params)?,
-    "closeChat" = CloseChat: Full => workspace::close_agent(&core, params.agent_id)?,
+    "closeAgents" = CloseAgents: Owner => {
+        workspace::close_agents(&core, params)?;
+        core.changed(What::ViewNow);
+    },
+    "closeChat" = CloseChat: Full => {
+        workspace::close_agent(&core, params.agent_id)?;
+        core.changed(What::ViewNow);
+    },
     "createAgentWorktree" = CreateAgentWorktree: Owner, counted => {
         super::worktree::agent::for_agent(&core, params).await?
     },

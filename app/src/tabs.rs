@@ -1221,6 +1221,10 @@ impl Workbench {
     }
 
     pub fn close_tabs(&self, strip: &Strip, tabs: &[String]) {
+        self.close_tabs_on(&self.target(), strip, tabs);
+    }
+
+    pub(crate) fn close_tabs_on(&self, target: &Target, strip: &Strip, tabs: &[String]) {
         let tabs: Vec<String> = (tabs.iter())
             .filter(|tab| !self.closing(tab))
             .cloned()
@@ -1232,7 +1236,7 @@ impl Workbench {
         self.closing_tabs
             .borrow_mut()
             .extend(tabs.iter().map(|tab| (tab.clone(), asked)));
-        self.target().call_typed::<call::CloseTabs>(TabsParams {
+        target.call_typed::<call::CloseTabs>(TabsParams {
             at: strip.at(),
             tabs,
         });

@@ -130,9 +130,15 @@ impl Workbench {
             .chain(std::iter::once(Place::This))
             .chain((self.feeds.hosts()).map(|(host, _)| Place::Account(host.clone())));
         places.find_map(|place| {
-            rows_of(self.view_at(&place)?)
+            let feed = self.feeds.at(&place)?;
+            let mut row = rows_of(feed.view.as_ref()?)
                 .find(|row| row.agent_id == id)
-                .and_then(|row| agent_row(row, &place))
+                .and_then(|row| agent_row(row, &place))?;
+            if !self.feeds.reaches(&place) {
+                row.reachable = false;
+                row.last_heard = feed.away_since;
+            }
+            Some(row)
         })
     }
 
@@ -160,12 +166,24 @@ impl Workbench {
 
     /// The agents of the project `project` of the host at `place`, as its core orders them.
     pub fn agents_at(&self, place: &Place, project: &str) -> Vec<AgentRow> {
-        let Some(view) = self.view_at(place) else {
+        let Some(feed) = self.feeds.at(place) else {
             return Vec::new();
         };
+        let Some(view) = feed.view.as_ref() else {
+            return Vec::new();
+        };
+        let reachable = self.feeds.reaches(place);
+        let away_since = (!reachable).then_some(feed.away_since).flatten();
         rows_of(view)
             .filter(|row| row.project.as_deref() == Some(project))
-            .filter_map(|row| agent_row(row, place))
+            .filter_map(|row| {
+                let mut row = agent_row(row, place)?;
+                if !reachable {
+                    row.reachable = false;
+                    row.last_heard = away_since;
+                }
+                Some(row)
+            })
             .collect()
     }
 

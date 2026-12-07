@@ -198,9 +198,10 @@ impl Workbench {
             false => crate::editor::files_of(&place, &tab.pane),
         };
         let tab_id = tab.id.clone();
+        let target_core = self.target();
         let close = move |bench: &mut Workbench| match split {
-            true => bench.close_pane(&bench.target(), &strip, &tab_id, &pane),
-            false => bench.close_tabs(&strip, std::slice::from_ref(&tab_id)),
+            true => bench.close_pane(&target_core, &strip, &tab_id, &pane),
+            false => bench.close_tabs_on(&target_core, &strip, std::slice::from_ref(&tab_id)),
         };
         if kind == PaneKind::Agent {
             let title = t!(
@@ -209,11 +210,11 @@ impl Workbench {
                     .saved_title(&target)
                     .unwrap_or_else(|| t!("the agent").to_owned())
             );
+            let workers_target = self.target();
             return self.ask_to_stop(vec![target], title, cx, move |bench, workers| {
                 close(bench);
                 if !workers.is_empty() {
-                    bench
-                        .target()
+                    workers_target
                         .call_typed::<call::CloseAgents>(CloseAgentsParams { agent_ids: workers });
                 }
             });
@@ -222,7 +223,7 @@ impl Workbench {
     }
 
     fn saved_title(&self, agent: &str) -> Option<String> {
-        self.this_view()?
+        self.shown()?
             .workspace
             .agents
             .iter()

@@ -341,10 +341,30 @@ impl Hosts {
     pub(crate) fn retry_now(&self) {
         let mut state = self.state.locked();
         for down in state.down.values_mut() {
+            if down.last != Some(DialFailure::NotLinked) {
+                down.retry_at = 0;
+                down.failures = 0;
+            }
+        }
+        state.held.clear();
+        drop(state);
+        self.wake.now();
+    }
+
+    /// Retries `host` immediately if it is currently away in backoff.
+    pub(crate) fn retry_host_now(&self, host: &str) {
+        let mut state = self.state.locked();
+        if state.connections.contains_key(host) || state.dialing.contains(host) {
+            return;
+        }
+        if let Some(down) = state.down.get_mut(host) {
+            if down.last == Some(DialFailure::NotLinked) {
+                return;
+            }
             down.retry_at = 0;
             down.failures = 0;
         }
-        state.held.clear();
+        state.held.retain(|(held, _), _| held != host);
         drop(state);
         self.wake.now();
     }
@@ -612,6 +632,56 @@ impl DialFailure {
     }
 }
 
+const LAN_PROBE_WAIT: Duration = Duration::from_millis(120);
+
+/// A paired device just connected over `CORE_ALPN`: if it belongs to a linked host whose
+/// `LINK_ALPN` connection is sitting in away backoff, wake and redial that host right away.
+pub(crate) fn device_connected(core: &Core, device_id: &str) {
+    let links = core.remote().links();
+    if links.is_empty() {
+        return;
+    }
+    let name = core.remote().device_name(device_id);
+    let platform = core.remote().device_platform(device_id);
+    let hosts = linked_hosts_for_device(&links, name.as_deref(), platform.as_deref());
+    for host in hosts {
+        core.hosts().retry_host_now(&host);
+    }
+}
+
+fn linked_hosts_for_device(
+    links: &[StoredLink],
+    device_name: Option<&str>,
+    platform: Option<&str>,
+) -> Vec<String> {
+    if let Some(device_name) = device_name {
+        let matched: Vec<String> = links
+            .iter()
+            .filter(|link| {
+                !link.name.is_empty()
+                    && device_name
+                        .rsplit_once(" on ")
+                        .is_some_and(|(_, host)| host.eq_ignore_ascii_case(&link.name))
+            })
+            .map(|link| link.id.clone())
+            .collect();
+        if !matched.is_empty() {
+            return matched;
+        }
+    }
+    let desktop = platform.is_some_and(|platform| {
+        matches!(
+            platform.to_ascii_lowercase().as_str(),
+            "macos" | "linux" | "windows"
+        )
+    });
+    if desktop {
+        links.iter().map(|link| link.id.clone()).collect()
+    } else {
+        Vec::new()
+    }
+}
+
 async fn dial(core: &Core, id: &str, addresses: &[String]) -> Result<Connection, DialError> {
     let failed = |failure, message: String| DialError { failure, message };
     let endpoint = core.remote().endpoint().ok_or_else(|| {
@@ -620,8 +690,14 @@ async fn dial(core: &Core, id: &str, addresses: &[String]) -> Result<Connection,
             "remote access is off on this host, so it reaches no other host".into(),
         )
     })?;
-    let addr =
+    let mut addr =
         addr_of(core, id, addresses).map_err(|message| failed(DialFailure::Other, message))?;
+    if addr.relay_urls().next().is_some() {
+        let discovered = sikemux_client::lan::probe(addr.id, LAN_PROBE_WAIT).await;
+        for ip in discovered {
+            addr = addr.with_ip_addr(ip);
+        }
+    }
     match tokio::time::timeout(DIAL_WAIT, endpoint.connect(addr, LINK_ALPN)).await {
         Ok(Ok(connection)) => Ok(connection),
         Ok(Err(error)) => Err(failed(DialFailure::of(&error), error.to_string())),
@@ -1244,5 +1320,81 @@ impl crate::server::part::Part for Hosts {
             on_wake(core, |core| &core.hosts().rows, route::tell_rows_soon),
             tokio::spawn(machine::refresh_loop(core.clone())),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn link(id: &str, name: &str) -> StoredLink {
+        StoredLink {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            platform: "macos".to_owned(),
+            kind: None,
+            addresses: Vec::new(),
+            linked_at: 0,
+            last_seen: None,
+        }
+    }
+
+    #[test]
+    fn device_connected_matches_host_app_by_name_and_ignores_unrelated_phone() {
+        let links = vec![link("sanctum-key", "sanctum"), link("nexus-key", "nexus")];
+        assert_eq!(
+            linked_hosts_for_device(&links, Some("Sikemux on sanctum"), Some("macos")),
+            vec!["sanctum-key"]
+        );
+        assert_eq!(
+            linked_hosts_for_device(&links, Some("Kishore's iPhone"), Some("ios")),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            linked_hosts_for_device(&links, Some("Sikemux"), Some("macos")),
+            vec!["sanctum-key", "nexus-key"]
+        );
+    }
+
+    #[test]
+    fn retry_host_now_clears_away_backoff_but_keeps_not_linked() {
+        let hosts = Hosts::new(None);
+        {
+            let mut state = hosts.state.locked();
+            state.down.insert(
+                "sanctum".to_owned(),
+                Down {
+                    since: 100,
+                    retry_at: u64::MAX,
+                    failures: 7,
+                    flap_until: None,
+                    last: Some(DialFailure::NoAnswer),
+                    told: true,
+                },
+            );
+            state.down.insert(
+                "unlinked".to_owned(),
+                Down {
+                    since: 100,
+                    retry_at: u64::MAX,
+                    failures: 3,
+                    flap_until: None,
+                    last: Some(DialFailure::NotLinked),
+                    told: false,
+                },
+            );
+        }
+
+        hosts.retry_host_now("sanctum");
+        hosts.retry_host_now("unlinked");
+
+        let state = hosts.state.locked();
+        let sanctum = state.down.get("sanctum").expect("sanctum down entry");
+        assert_eq!(sanctum.retry_at, 0);
+        assert_eq!(sanctum.failures, 0);
+
+        let unlinked = state.down.get("unlinked").expect("unlinked down entry");
+        assert_eq!(unlinked.retry_at, u64::MAX);
+        assert_eq!(unlinked.failures, 3);
     }
 }

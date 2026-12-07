@@ -51,17 +51,28 @@ impl Workbench {
             [one] => t!("Close {name}?", name = self.label_of(one, false)),
             _ => t!("Close {count} agents?", count = agents.len()),
         };
+        let target = self.target();
         self.ask_to_stop(agents.clone(), title, cx, move |bench, workers| {
-            let agent_ids = agents.iter().chain(&workers).cloned().collect();
-            bench
-                .target()
-                .call_typed::<call::CloseAgents>(CloseAgentsParams { agent_ids });
+            let agent_ids: Vec<String> = agents.iter().chain(&workers).cloned().collect();
+            if let Some(layout) = bench.view_at(target.place()).map(|view| &view.layout) {
+                let asked = std::time::Instant::now();
+                let mut closing = bench.closing_tabs.borrow_mut();
+                for tab in layout.projects.values().flat_map(|strip| &strip.tabs) {
+                    if crate::panes::views(&tab.pane)
+                        .any(|view| view.kind == PaneKind::Agent && agent_ids.contains(view.target))
+                    {
+                        closing.insert(tab.id.clone(), asked);
+                    }
+                }
+            }
+            target.call_typed::<call::CloseAgents>(CloseAgentsParams { agent_ids });
         });
     }
 
     /// Closes tabs of `strip`, asking first about the agents and unsaved files in them.
     pub fn close_tabs_asking(&mut self, strip: Strip, tabs: Vec<String>, cx: &mut Context<Self>) {
         let place = self.place();
+        let target = self.target();
         let (mut agents, mut files) = (Vec::new(), Vec::new());
         for tab in self
             .tabs(&strip)
@@ -81,12 +92,11 @@ impl Workbench {
             (count, _) => t!("Close {count} tabs?", count = count),
         };
         let close = move |bench: &mut Workbench, cx: &mut Context<Workbench>| {
-            let (strip, tabs) = (strip.clone(), tabs.clone());
+            let (strip, tabs, target) = (strip.clone(), tabs.clone(), target.clone());
             bench.ask_to_stop(agents.clone(), title.clone(), cx, move |bench, workers| {
-                bench.close_tabs(&strip, &tabs);
+                bench.close_tabs_on(&target, &strip, &tabs);
                 if !workers.is_empty() {
-                    bench
-                        .target()
+                    target
                         .call_typed::<call::CloseAgents>(CloseAgentsParams { agent_ids: workers });
                 }
             });

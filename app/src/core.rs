@@ -1596,6 +1596,11 @@ async fn run(
                                     for (&key, watch) in watches.here.iter().filter(|(key, _)| again.contains(key)) {
                                         read(&client, key, watch, (&current, &failed), &updates);
                                     }
+                                    if let Some(linked) = linked.clone() {
+                                        tokio::spawn(async move {
+                                            linked.network_changed().await;
+                                        });
+                                    }
                                 }
                                 let _ = updates.send(Update::Network(change));
                             }

@@ -16,7 +16,7 @@ use sikemux_client::join::{JoinHello, JoinReply};
 use sikemux_client::remote::{PublicKey, SecretKey};
 use sikemux_wire::accounts::protocol::{JoinTicket, Relay};
 use sikemux_wire::protocol::{CallId, Event, StreamId, WindowCall};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
 
 /// How long a request waits for a host that is reconnecting.
@@ -65,6 +65,7 @@ pub struct Linked {
 struct Host {
     name: String,
     client: watch::Receiver<Option<Arc<CoreClient>>>,
+    retry: Arc<Notify>,
     task: JoinHandle<()>,
 }
 
@@ -129,8 +130,23 @@ impl Linked {
                 continue;
             };
             let (send, client) = watch::channel(None);
-            let task = tokio::spawn(stay_connected(self.clone(), id.clone(), key, send));
-            hosts.insert(id, Host { name, client, task });
+            let retry = Arc::new(Notify::new());
+            let task = tokio::spawn(stay_connected(
+                self.clone(),
+                id.clone(),
+                key,
+                send,
+                retry.clone(),
+            ));
+            hosts.insert(
+                id,
+                Host {
+                    name,
+                    client,
+                    retry,
+                    task,
+                },
+            );
         }
         Ok(())
     }
@@ -143,17 +159,33 @@ impl Linked {
             .collect()
     }
 
+    /// Tells the underlying endpoint the network changed and wakes every disconnected host's
+    /// reconnect loop immediately.
+    pub async fn network_changed(&self) {
+        self.device.network_changed().await;
+        let retries: Vec<Arc<Notify>> = lock(&self.hosts)
+            .values()
+            .map(|host| host.retry.clone())
+            .collect();
+        for retry in retries {
+            retry.notify_one();
+        }
+    }
+
     /// The connection to `host`, waiting a while for one that is reconnecting.
     pub async fn client(&self, host: &str) -> Result<Arc<CoreClient>, ClientError> {
-        let (name, mut client) = lock(&self.hosts)
+        let (name, mut client, retry) = lock(&self.hosts)
             .get(host)
-            .map(|host| (host.name.clone(), host.client.clone()))
+            .map(|host| (host.name.clone(), host.client.clone(), host.retry.clone()))
             .ok_or_else(|| ClientError::Core("that host is not linked with this one".into()))?;
         let name = match name.is_empty() {
             true => "that host".to_owned(),
             false => name,
         };
         let unreached = || ClientError::Core(format!("{name} is not reachable now"));
+        if client.borrow().is_none() {
+            retry.notify_one();
+        }
         let reached = tokio::time::timeout(REACH, client.wait_for(Option::is_some)).await;
         match reached {
             Ok(Ok(client)) => client.clone().ok_or_else(unreached),
@@ -223,6 +255,7 @@ async fn stay_connected(
     host: String,
     key: PublicKey,
     client: watch::Sender<Option<Arc<CoreClient>>>,
+    retry: Arc<Notify>,
 ) {
     let mut wait = FIRST_RETRY;
     loop {
@@ -257,8 +290,18 @@ async fn stay_connected(
             }
             Err(_) => {}
         }
-        tokio::time::sleep(wait).await;
-        wait = (wait * 2).min(LAST_RETRY);
+        wait = if wait_or_retry(wait, &retry).await {
+            FIRST_RETRY
+        } else {
+            (wait * 2).min(LAST_RETRY)
+        };
+    }
+}
+
+async fn wait_or_retry(wait: Duration, retry: &Notify) -> bool {
+    tokio::select! {
+        () = tokio::time::sleep(wait) => false,
+        () = retry.notified() => true,
     }
 }
 
@@ -327,4 +370,23 @@ fn kit_addresses(_: &str) -> Vec<std::net::SocketAddr> {
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn retry_signal_wakes_backoff_sleep_immediately() {
+        let retry = Arc::new(Notify::new());
+        let wake = retry.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            wake.notify_one();
+        });
+        let started = std::time::Instant::now();
+        let woken = wait_or_retry(LAST_RETRY, &retry).await;
+        assert!(woken);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
 }

@@ -606,8 +606,11 @@ impl Workbench {
         };
         let launcher = self.new_chat_launcher(launcher);
         self.watched.strip = front.clone();
-        if let Some((_, Strip::Project(project))) = front {
-            if self.tabs(&Strip::Project(project.clone())).is_empty() {
+        if let Some((place, Strip::Project(project))) = front {
+            let has_elsewhere = self
+                .folded_of(&place, &project)
+                .is_some_and(|folded| !self.agents_of_folded(&folded).is_empty());
+            if !has_elsewhere && self.tabs(&Strip::Project(project.clone())).is_empty() {
                 self.target().start_chat(launcher, project, None, None);
             }
         }

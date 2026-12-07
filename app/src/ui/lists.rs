@@ -766,6 +766,9 @@ pub fn close_button(
                 ..t.danger
             })
         })
+        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation()
+        })
         .on_click(move |event, window, cx| {
             cx.stop_propagation();
             on_click(event, window, cx)

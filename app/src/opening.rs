@@ -1096,6 +1096,7 @@ impl Workbench {
         let taken = target.request_typed::<call::ResumeSession>(asked);
         cx.spawn(async move |bench, cx| match taken.await {
             Ok(taken) => {
+                bring_place_forward(&target);
                 target.call_typed::<call::OpenTab>(OpenTab::new(
                     At::project(&taken.project),
                     PaneKind::Agent,
@@ -1118,6 +1119,13 @@ impl Workbench {
         self.open_agent_from(id, Target::here(&self.asks), cx);
     }
 
+    /// Brings the tab of the agent `id` known to live at `place` to the front, switching to that
+    /// host when needed and showing feedback if that host is out of reach.
+    pub fn open_agent_at(&mut self, id: &str, place: Place, cx: &mut Context<Self>) {
+        let from = Target::new(&self.asks, place);
+        self.open_agent_from(id, from, cx);
+    }
+
     /// As [`Self::open_agent`], for an agent named by a record of the core `from`, which opens
     /// its chat again when it has closed.
     pub fn open_agent_from(&mut self, id: &str, from: Target, cx: &mut Context<Self>) {
@@ -1137,9 +1145,56 @@ impl Workbench {
         from: Target,
         cx: &mut Context<Self>,
     ) -> Task<Option<String>> {
-        match self.bring_open_agent(id) {
-            true => Task::ready(Some(id.to_owned())),
-            false => Self::reopen_agent(id, from, cx),
+        match self.plan_open_agent(id, from.place()) {
+            OpenAgentPlan::InFront { project } => {
+                let strip = Strip::Project(project.clone());
+                let shown = (self.tabs(&strip).iter())
+                    .find(|tab| shows(tab, PaneKind::Agent).is_some_and(|shown| shown == id))
+                    .map(|tab| tab.id.clone());
+                match shown {
+                    Some(shown) => {
+                        self.activate_project(&project);
+                        self.activate_tab(&strip, &shown);
+                    }
+                    None => {
+                        self.open_in_front(OpenTab::new(At::project(&project), PaneKind::Agent, id))
+                    }
+                }
+                Task::ready(Some(id.to_owned()))
+            }
+            OpenAgentPlan::OnThis { project } => {
+                self.open_here(OpenTab::new(At::project(&project), PaneKind::Agent, id));
+                Task::ready(Some(id.to_owned()))
+            }
+            OpenAgentPlan::OnHost {
+                host,
+                project,
+                reached,
+            } => {
+                let target = Target::new(&self.asks, Place::Account(host.clone()));
+                let tab = OpenTab::new(At::project(&project), PaneKind::Agent, id);
+                if reached {
+                    bring_place_forward(&target);
+                    target.call_typed::<call::OpenTab>(tab);
+                    return Task::ready(Some(id.to_owned()));
+                }
+                let id = id.to_owned();
+                let opened = target.request_typed::<call::OpenTab>(tab);
+                cx.spawn(async move |bench, cx| match opened.await {
+                    Ok(_) => {
+                        bring_place_forward(&target);
+                        Some(id)
+                    }
+                    Err(error) => {
+                        let note = toast::error(error);
+                        let _ = bench.update(cx, |bench, cx| bench.notify(note, cx));
+                        None
+                    }
+                })
+            }
+            OpenAgentPlan::Reopen { place } => {
+                Self::reopen_agent(id, Target::new(&self.asks, place), cx)
+            }
         }
     }
 
@@ -1151,6 +1206,7 @@ impl Workbench {
         });
         cx.spawn(async move |bench, cx| match taken.await {
             Ok(taken) => {
+                bring_place_forward(&on);
                 on.call_typed::<call::OpenTab>(OpenTab::new(
                     At::project(&taken.project),
                     PaneKind::Agent,
@@ -1191,6 +1247,7 @@ impl Workbench {
         );
         cx.spawn(async move |bench, cx| match opening.await {
             Ok(opened) => {
+                bring_place_forward(&target);
                 target.call_typed::<call::OpenTab>(OpenTab::new(
                     At::project(&opened.project),
                     PaneKind::Agent,
@@ -1215,6 +1272,7 @@ impl Workbench {
         );
         cx.spawn(async move |bench, cx| match ensuring.await {
             Ok(home) => {
+                bring_place_forward(&target);
                 target.call_typed::<call::OpenTab>(OpenTab::new(
                     At::project(&home.project),
                     PaneKind::ProjectSettings,
@@ -1251,6 +1309,7 @@ impl Workbench {
         let project = project.to_owned();
         cx.spawn(async move |bench, cx| match opening.await {
             Ok(opened) => {
+                bring_place_forward(&target);
                 target.call_typed::<call::OpenTab>(OpenTab::new(
                     At::project(&project),
                     PaneKind::Agent,
@@ -1265,48 +1324,363 @@ impl Workbench {
         .detach();
     }
 
-    /// Brings the tab of the open agent `id` forward, and says whether any view lists it.
-    fn bring_open_agent(&mut self, id: &str) -> bool {
-        let project_on = |view: &DeviceView| {
-            view.workspace
+    fn plan_open_agent(&self, id: &str, fallback_place: &Place) -> OpenAgentPlan {
+        let hosts: Vec<(&str, bool, Option<&DeviceView>)> = self
+            .feeds
+            .hosts()
+            .map(|(host, feed)| (host.as_str(), feed.reached, feed.view.as_ref()))
+            .collect();
+        let own_key = self.remote.as_ref().map(|remote| remote.core_id.as_str());
+        resolve_open_agent(
+            id,
+            self.shown(),
+            self.this_view(),
+            &hosts,
+            own_key,
+            fallback_place,
+        )
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum OpenAgentPlan {
+    InFront {
+        project: String,
+    },
+    OnThis {
+        project: String,
+    },
+    OnHost {
+        host: String,
+        project: String,
+        reached: bool,
+    },
+    Reopen {
+        place: Place,
+    },
+}
+
+fn bring_place_forward(target: &Target) {
+    if let Place::Account(host) = target.place() {
+        Target::here(target.asks()).call_typed::<call::ChooseHost>(HostParams {
+            host: format!("host:{host}"),
+        });
+    }
+}
+
+fn agent_project_in(view: &DeviceView, id: &str) -> Option<String> {
+    view.workspace
+        .agents
+        .iter()
+        .find(|agent| agent.id == id)
+        .map(|agent| agent.project.clone())
+        .or_else(|| {
+            view.inbox
                 .agents
                 .iter()
-                .find(|agent| agent.id == id)
-                .map(|agent| agent.project.clone())
+                .find(|agent| agent.agent_id == id)
+                .and_then(|agent| agent.project.clone())
+        })
+}
+
+fn resolve_open_agent(
+    id: &str,
+    shown: Option<&DeviceView>,
+    this_view: Option<&DeviceView>,
+    hosts: &[(&str, bool, Option<&DeviceView>)],
+    own_key: Option<&str>,
+    fallback_place: &Place,
+) -> OpenAgentPlan {
+    if let Some(project) = shown.and_then(|view| agent_project_in(view, id)) {
+        return OpenAgentPlan::InFront { project };
+    }
+    if let Some(project) = this_view.and_then(|view| agent_project_in(view, id)) {
+        return OpenAgentPlan::OnThis { project };
+    }
+    if let Some((host, reached, project)) = hosts.iter().find_map(|(host, reached, view)| {
+        Some((
+            (*host).to_owned(),
+            *reached,
+            agent_project_in((*view)?, id)?,
+        ))
+    }) {
+        return OpenAgentPlan::OnHost {
+            host,
+            project,
+            reached,
         };
-        let tab = |project: String| OpenTab::new(At::project(&project), PaneKind::Agent, id);
-        let Some(project) = self.shown().and_then(project_on) else {
-            // Opening a tab on a host's layout brings that host forward there.
-            if let Some(project) = self.this_view().and_then(project_on) {
-                self.open_here(tab(project));
-                return true;
+    }
+    let remote_worker = this_view
+        .into_iter()
+        .chain(hosts.iter().filter_map(|(_, _, view)| *view))
+        .flat_map(|view| &view.inbox.remote_agents)
+        .find(|worker| worker.shown.agent_id == id);
+    if let Some(worker) = remote_worker {
+        if let Some(project) = worker.shown.project.as_deref() {
+            if own_key.is_some_and(|key| key == worker.host_id) {
+                let local_project = this_view
+                    .and_then(|view| {
+                        view.workspace.projects.iter().find(|held| {
+                            held.id == project || held.path.to_string_lossy() == project
+                        })
+                    })
+                    .map(|held| held.id.clone())
+                    .unwrap_or_else(|| project.to_owned());
+                return OpenAgentPlan::OnThis {
+                    project: local_project,
+                };
             }
-            if let Some((host, project)) = self
-                .feeds
-                .hosts()
-                .filter(|(_, feed)| feed.reached)
-                .find_map(|(host, feed)| Some((host.clone(), project_on(feed.view.as_ref()?)?)))
-            {
-                Target::here(&self.asks).call_typed::<call::ChooseHost>(HostParams {
-                    host: format!("host:{host}"),
-                });
-                Target::new(&self.asks, Place::Account(host))
-                    .call_typed::<call::OpenTab>(tab(project));
-                return true;
-            }
-            return false;
-        };
-        let strip = Strip::Project(project.clone());
-        let shown = (self.tabs(&strip).iter())
-            .find(|tab| shows(tab, PaneKind::Agent).is_some_and(|shown| shown == id))
-            .map(|tab| tab.id.clone());
-        match shown {
-            Some(shown) => {
-                self.activate_project(&project);
-                self.activate_tab(&strip, &shown);
-            }
-            None => self.open_in_front(tab(project)),
+            let host = worker.host_id.clone();
+            let reached = hosts
+                .iter()
+                .find(|(key, _, _)| *key == host)
+                .is_some_and(|(_, reached, _)| *reached);
+            let resolved_project = this_view
+                .and_then(|view| {
+                    view.workspace
+                        .projects
+                        .iter()
+                        .flat_map(|held| &held.copies)
+                        .chain(
+                            view.workspace
+                                .elsewhere
+                                .iter()
+                                .flat_map(|held| &held.copies),
+                        )
+                        .find(|copy| {
+                            copy.host == host
+                                && (copy.project == project
+                                    || copy.path.to_string_lossy() == project)
+                        })
+                        .map(|copy| copy.project.clone())
+                })
+                .unwrap_or_else(|| project.to_owned());
+            return OpenAgentPlan::OnHost {
+                host,
+                project: resolved_project,
+                reached,
+            };
         }
-        true
+        return OpenAgentPlan::Reopen {
+            place: match own_key {
+                Some(key) if key == worker.host_id => Place::This,
+                _ => Place::Account(worker.host_id.clone()),
+            },
+        };
+    }
+    OpenAgentPlan::Reopen {
+        place: fallback_place.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sikemux_view::inbox::RemoteAgent;
+    use sikemux_view::workspace::{ProjectCopy, ProjectInfo, WorkspaceAgent};
+
+    fn empty_view() -> DeviceView {
+        DeviceView {
+            workspace: Default::default(),
+            sessions: Vec::new(),
+            chats: Vec::new(),
+            attentions: Vec::new(),
+            recent: Vec::new(),
+            inbox: Default::default(),
+            calls: Vec::new(),
+            now: Vec::new(),
+            pins: Vec::new(),
+            layout: Default::default(),
+            account: None,
+            face_style: Default::default(),
+            load: None,
+            alerts: Vec::new(),
+            updates: None,
+            chief_targets: Vec::new(),
+            host_kind: Default::default(),
+            attention: None,
+        }
+    }
+
+    fn workspace_agent(id: &str, project: &str) -> WorkspaceAgent {
+        WorkspaceAgent {
+            id: id.to_owned(),
+            provider: "claude".to_owned(),
+            name: None,
+            project: project.to_owned(),
+            cwd: PathBuf::from("/tmp/sikemux"),
+            title: "Test".to_owned(),
+            renamed: false,
+            titled: false,
+            lead: None,
+            side_of: None,
+            resume_id: None,
+            permission_mode: sikemux_wire::protocol::PermissionMode::default(),
+            profile_id: None,
+            model: None,
+            model_provider: None,
+            effort: None,
+            tags: Vec::new(),
+            keep_alive: false,
+            asleep: false,
+            worktree: None,
+            buddy: None,
+            face: None,
+            pty_id: None,
+            terminal: false,
+            created_at: 1,
+        }
+    }
+
+    fn project_with_copy(id: &str, host: &str, remote_project: &str) -> ProjectInfo {
+        let mut project: ProjectInfo = serde_json::from_value(json!({
+            "id": id,
+            "name": "sikemux",
+            "path": "/Users/kishore/sikemux",
+            "createdAt": 1,
+        }))
+        .expect("project info");
+        project.copies.push(ProjectCopy {
+            host: host.to_owned(),
+            host_name: "throne".to_owned(),
+            project: remote_project.to_owned(),
+            name: "sikemux".to_owned(),
+            path: PathBuf::from("/Users/nodelike/proj/pers/sikemux"),
+            git: None,
+            away: false,
+        });
+        project
+    }
+
+    #[test]
+    fn clicking_remote_session_on_reachable_linked_host_switches_to_that_host() {
+        let mut sanctum = empty_view();
+        sanctum
+            .workspace
+            .agents
+            .push(workspace_agent("agent-hyuga", "sanctum-sikemux"));
+
+        let mut throne = empty_view();
+        throne
+            .workspace
+            .agents
+            .push(workspace_agent("agent-mineta", "throne-sikemux"));
+
+        let hosts = [("throne", true, Some(&throne))];
+        let plan = resolve_open_agent(
+            "agent-mineta",
+            Some(&sanctum),
+            Some(&sanctum),
+            &hosts,
+            Some("sanctum"),
+            &Place::Account("throne".to_owned()),
+        );
+        assert_eq!(
+            plan,
+            OpenAgentPlan::OnHost {
+                host: "throne".to_owned(),
+                project: "throne-sikemux".to_owned(),
+                reached: true,
+            }
+        );
+    }
+
+    #[test]
+    fn clicking_cached_remote_session_when_host_unreachable_does_not_reopen_locally() {
+        let sanctum = empty_view();
+        let mut throne = empty_view();
+        throne
+            .workspace
+            .agents
+            .push(workspace_agent("agent-chief", "throne-sikemux"));
+
+        let hosts = [("throne", false, Some(&throne))];
+        let plan = resolve_open_agent(
+            "agent-chief",
+            Some(&sanctum),
+            Some(&sanctum),
+            &hosts,
+            Some("sanctum"),
+            &Place::This,
+        );
+        assert_eq!(
+            plan,
+            OpenAgentPlan::OnHost {
+                host: "throne".to_owned(),
+                project: "throne-sikemux".to_owned(),
+                reached: false,
+            }
+        );
+    }
+
+    #[test]
+    fn clicking_remote_worker_only_in_inbox_remote_agents_resolves_to_host_copy_project() {
+        let mut sanctum = empty_view();
+        sanctum.workspace.projects.push(project_with_copy(
+            "sanctum-sikemux",
+            "throne",
+            "throne-sikemux",
+        ));
+        let worker: RemoteAgent = serde_json::from_value(json!({
+            "agentId": "agent-fuu",
+            "name": "Fuu",
+            "cli": "claude",
+            "title": "Fuu work",
+            "status": "working",
+            "group": "working",
+            "label": "Working",
+            "unread": false,
+            "subagents": 0,
+            "tasks": 0,
+            "busy": true,
+            "failed": false,
+            "background": false,
+            "activeAt": null,
+            "project": "/Users/nodelike/proj/pers/sikemux",
+            "lead": "agent-chief",
+            "host": "throne",
+            "hostId": "throne",
+            "reachable": true,
+        }))
+        .expect("remote worker");
+        sanctum.inbox.remote_agents.push(worker);
+
+        let hosts = [("throne", true, None)];
+        let plan = resolve_open_agent(
+            "agent-fuu",
+            Some(&sanctum),
+            Some(&sanctum),
+            &hosts,
+            Some("sanctum"),
+            &Place::Account("throne".to_owned()),
+        );
+        assert_eq!(
+            plan,
+            OpenAgentPlan::OnHost {
+                host: "throne".to_owned(),
+                project: "throne-sikemux".to_owned(),
+                reached: true,
+            }
+        );
+    }
+
+    #[test]
+    fn closed_remote_agent_reopens_on_its_own_host_not_locally() {
+        let sanctum = empty_view();
+        let hosts = [("throne", true, None)];
+        let plan = resolve_open_agent(
+            "agent-old",
+            Some(&sanctum),
+            Some(&sanctum),
+            &hosts,
+            Some("sanctum"),
+            &Place::Account("throne".to_owned()),
+        );
+        assert_eq!(
+            plan,
+            OpenAgentPlan::Reopen {
+                place: Place::Account("throne".to_owned()),
+            }
+        );
     }
 }

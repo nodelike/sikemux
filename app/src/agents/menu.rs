@@ -71,7 +71,7 @@ pub struct AgentMenu {
 
 impl AgentMenu {
     pub fn new(bench: &Workbench, agent_id: &str, cx: &Context<Workbench>) -> Option<Self> {
-        let workspace = &bench.this_view()?.workspace;
+        let workspace = &bench.shown()?.workspace;
         let agent = workspace
             .agents
             .iter()
@@ -134,7 +134,7 @@ impl AgentMenu {
             title: agent.title.clone(),
             own_tags: agent.tags.clone(),
             asleep: agent.asleep,
-            place: Place::This,
+            place: bench.place(),
             record: Some(agent),
             elsewhere: None,
         })

@@ -383,6 +383,7 @@ pub(super) fn remote_above() -> RemoteAbove {
             core.hosts().retry_now();
             super::peer::wake(core);
         },
+        hosts_device_connected: hosts::device_connected,
         page_shares_retry_now: harness::pages::network_back,
         page_shares_signed_in: harness::pages::signed_in,
         hosts_wake: |core| {
