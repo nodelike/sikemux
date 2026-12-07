@@ -142,21 +142,21 @@ if (!composerRowBlock) {
   }
 }
 
-const deskPath = join(root, "app/src/desk.rs");
+const deskPath = join(root, "app/src/desk/render.rs");
 const deskSrc = readFileSync(deskPath, "utf8");
 const pagesDeskBlock = extractBraceBlock(deskSrc, /\bfn\s+pages_desk\b/);
 if (!pagesDeskBlock) {
-  dockFailures.push("app/src/desk.rs: missing `fn pages_desk` block");
+  dockFailures.push("app/src/desk/render.rs: missing `fn pages_desk` block");
 } else {
   const footIdx = pagesDeskBlock.indexOf(".children(foot)");
   const bodyChildIdx = pagesDeskBlock.indexOf(".child(body)");
   if (footIdx === -1) {
     dockFailures.push(
-      "app/src/desk.rs (pages_desk): missing `.children(foot)` in artifact body",
+      "app/src/desk/render.rs (pages_desk): missing `.children(foot)` in artifact body",
     );
   } else if (bodyChildIdx !== -1 && footIdx > bodyChildIdx) {
     dockFailures.push(
-      "app/src/desk.rs (pages_desk): `.children(foot)` must float inside `body`, not as a sibling footer below `.child(body)`",
+      "app/src/desk/render.rs (pages_desk): `.children(foot)` must float inside `body`, not as a sibling footer below `.child(body)`",
     );
   }
 }
