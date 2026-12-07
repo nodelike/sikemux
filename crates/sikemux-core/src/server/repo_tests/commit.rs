@@ -505,6 +505,100 @@ async fn a_shared_checkout_still_leaves_unattributed_hunks_and_protects_other_ag
     assert_eq!(left[0]["path"], "StoryDeckHero.kt");
 }
 
+/// stray changes main.go, which is committed when `committed`, then a change no tool reported
+/// loses the record's place in the file before lead-web replaces two old lines beside it. What
+/// lead-web's commit of main.go answered, and main.go as committed.
+async fn lead_commits_beside_a_lost_place(committed: bool) -> (Result<Value, String>, String) {
+    let repos = TwoRepos::new().await;
+    let web = repos.folder.join("web");
+    let main = web.join("main.go");
+    let base = "a\nb\nold1\nold2\nc\n";
+    std::fs::write(&main, base).unwrap();
+    git_in(&web, &["add", "main.go"]);
+    git_in(&web, &["commit", "-qm", "seed main"]);
+
+    let project = repos.core.workspaces().view().projects[0].id.clone();
+    for id in ["lead-web", "stray"] {
+        let in_web = serde_json::json!({
+            "id": id, "title": "claude", "provider": "claude",
+            "project": project, "cwd": web, "permissionMode": "bypass",
+        });
+        repos
+            .core
+            .workspaces()
+            .put_agent_draft(serde_json::from_value(in_web).unwrap())
+            .unwrap();
+    }
+    let open = HashSet::from(["lead-web".to_owned(), "stray".to_owned()]);
+    for id in ["lead-web", "stray"] {
+        repos.core.names().give(
+            Starting {
+                agent_id: id,
+                project: repos.folder.to_string_lossy().into_owned(),
+                provider: None,
+                resume_id: None,
+            },
+            open.clone(),
+        );
+    }
+
+    let stray_done = "A\nb\nold1\nold2\nc\n";
+    std::fs::write(&main, stray_done).unwrap();
+    repos
+        .core
+        .edits()
+        .record_formatted(&repos.core, &web, "stray", &main, base, stray_done);
+    if committed {
+        let later = format!("{} +0000", sikemux_process::clock::epoch_ms() / 1000 + 60);
+        let made = sikemux_process::user_environment::command("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["commit", "-qam", "stray's change"])
+            .env("GIT_COMMITTER_DATE", later)
+            .current_dir(&web)
+            .status()
+            .unwrap();
+        assert!(made.success());
+    }
+
+    let unrecorded = "A\nb\nnote\nold1\nold2\nc\n";
+    std::fs::write(&main, unrecorded).unwrap();
+    let lead_done = "A\nb\nnote\nnew\nc\n";
+    std::fs::write(&main, lead_done).unwrap();
+    repos.core.edits().record_formatted(
+        &repos.core,
+        &web,
+        "lead-web",
+        &main,
+        unrecorded,
+        lead_done,
+    );
+
+    let answer = repos
+        .git_commit_by(
+            "lead-web",
+            serde_json::json!({ "message": "lead's hunk", "paths": ["main.go"] }),
+        )
+        .await;
+    (answer, git_in(&web, &["show", "HEAD:main.go"]))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_whose_lines_were_committed_does_not_hold_back_a_hunk_it_never_touched() {
+    let (answer, head) = lead_commits_beside_a_lost_place(true).await;
+    answer.unwrap();
+    assert_eq!(head, "A\nb\nnote\nnew\nc");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_whose_lines_are_uncommitted_still_holds_back_a_hunk_it_may_be_in() {
+    let (answer, head) = lead_commits_beside_a_lost_place(false).await;
+    assert!(
+        answer.as_ref().is_err_and(|why| why.contains("(stray)")),
+        "{answer:?}"
+    );
+    assert_eq!(head, "a\nb\nold1\nold2\nc");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_own_worktree_shared_with_a_helper_does_not_auto_take_unattributed_hunks() {
     let repos = TwoRepos::new().await;
