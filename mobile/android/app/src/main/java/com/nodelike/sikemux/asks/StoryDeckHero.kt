@@ -259,11 +259,6 @@ private fun HighStakesHeroCard(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            Text(
-                text = "Hold to confirm",
-                style = typography.mono(10.5f),
-                color = tint,
-            )
         }
         Text(
             text = summary,
