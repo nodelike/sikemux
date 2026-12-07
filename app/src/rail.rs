@@ -3,7 +3,7 @@ mod hosts;
 mod projects;
 mod spaces;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
@@ -135,6 +135,7 @@ impl Rails {
             spaces: crate::track::Slide::default(),
             host_filter: false,
             host_band: Default::default(),
+            project_menu: Default::default(),
             keyed,
         }
     }
@@ -224,6 +225,8 @@ pub struct Rails {
     /// The side rail lists only the chosen host's projects, rather than every host's.
     pub(crate) host_filter: bool,
     pub(crate) host_band: hosts::HostBand,
+    /// The project whose right-click menu is open, so its row's tooltip stays off the menu.
+    pub(crate) project_menu: Rc<RefCell<Option<String>>>,
 }
 
 pub const SIDE_RAIL: RailWidth = RailWidth {

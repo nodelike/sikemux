@@ -1041,11 +1041,21 @@ impl Workbench {
     /// Starts a chat in `project` with the agent the rail starts with, or offers every agent when
     /// none is installed.
     pub fn start_chat_in(&mut self, project: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_chat_on(self.place(), project, window, cx)
+    }
+
+    /// As [`Self::start_chat_in`], in the project `project` of the host at `place`.
+    pub fn start_chat_on(
+        &mut self,
+        place: Place,
+        project: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match self.launcher() {
             Some(launcher) => {
                 let launcher = self.new_chat_launcher(launcher);
-                self.target()
-                    .open_new_chat(launcher, project.to_owned(), None)
+                Target::new(&self.asks, place).open_new_chat(launcher, project.to_owned(), None)
             }
             None => self.toggle_agent_palette(window, cx),
         }

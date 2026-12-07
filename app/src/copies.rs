@@ -4,6 +4,7 @@
 use crate::ui::Clicks;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::prelude::FluentBuilder;
@@ -459,6 +460,8 @@ fn copy_of(copy: &sikemux_view::workspace::ProjectCopy) -> HostCopy {
     }
 }
 
+pub type MenuItems = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+
 /// What the copy switch offers: each copy, the one in front ticked, then a copy on each host
 /// without one.
 pub fn copy_menu(
@@ -466,10 +469,22 @@ pub fn copy_menu(
     folded: &Folded,
     cx: &Context<Workbench>,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    let open_on = open_on_menu(bench, folded, cx);
+    let copy_to = (!bench.copy_targets(folded).is_empty())
+        .then(|| copy_to_menu(bench, folded, CopyRows::Verb, cx));
+    move |popup, window, cx| {
+        let popup = open_on(popup, window, cx);
+        match &copy_to {
+            Some(copy_to) => copy_to(popup.separator(), window, cx),
+            None => popup,
+        }
+    }
+}
+
+/// Each copy of `folded`, by its host, the one in front ticked; choosing one brings it in front.
+pub fn open_on_menu(bench: &Workbench, folded: &Folded, cx: &Context<Workbench>) -> MenuItems {
     let this = cx.weak_entity();
     let front = bench.front_copy(folded).cloned();
-    let targets = bench.copy_targets(folded);
-    let leaves = bench.rails.copy_leaves_uncommitted;
     let kinds: Vec<sikemux_view::device::HostKind> = folded
         .copies
         .iter()
@@ -477,7 +492,7 @@ pub fn copy_menu(
         .collect();
     let folded = folded.clone();
     let t = Tokens::get(cx).clone();
-    move |mut popup, _, cx| {
+    Rc::new(move |mut popup, _, cx| {
         for (copy, &kind) in folded.copies.iter().zip(&kinds) {
             let (this, chosen, identity) = (this.clone(), copy.clone(), folded.identity.clone());
             let git = copy.git.as_ref();
@@ -511,17 +526,55 @@ pub fn copy_menu(
                     }),
             );
         }
-        if targets.is_empty() {
-            return popup;
-        }
-        popup = popup.separator();
-        for (key, label, reached) in &targets {
-            let (this, from, identity) = (this.clone(), front.clone(), folded.identity.clone());
-            let (key, label) = (key.clone(), label.clone());
+        popup
+    })
+}
+
+/// How [`copy_to_menu`] names a host it offers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CopyRows {
+    /// `Copy to <host>`, among other kinds of rows.
+    Verb,
+    /// The host's name and glyph alone, in a menu of only hosts to copy to.
+    Host,
+}
+
+/// A copy of `folded` on each host without one, those in reach first, then whether the copy
+/// brings the uncommitted changes.
+pub fn copy_to_menu(
+    bench: &Workbench,
+    folded: &Folded,
+    rows: CopyRows,
+    cx: &Context<Workbench>,
+) -> MenuItems {
+    let this = cx.weak_entity();
+    let front = bench.front_copy(folded).cloned();
+    let mut targets: Vec<_> = (bench.copy_targets(folded).into_iter())
+        .map(|(key, label, reached)| {
+            let kind = bench.host_kind_at(&bench.place_of(&key));
+            (key, label, reached, kind)
+        })
+        .collect();
+    targets.sort_by_key(|(_, _, reached, _)| !reached);
+    let leaves = bench.rails.copy_leaves_uncommitted;
+    let identity = folded.identity.clone();
+    let t = Tokens::get(cx).clone();
+    Rc::new(move |mut popup, _, cx| {
+        for (key, label, reached, kind) in &targets {
+            let (this, from, identity) = (this.clone(), front.clone(), identity.clone());
+            let (key, label, reached, kind) = (key.clone(), label.clone(), *reached, *kind);
+            let row = match rows {
+                CopyRows::Verb => {
+                    ui::MenuRow::new(t!("Copy to {label}", label = label)).icon(Icon::Copy)
+                }
+                CopyRows::Host => {
+                    let ink = if reached { t.host } else { t.text_tertiary };
+                    ui::MenuRow::new(label.clone())
+                        .mark(move || ui::icon(crate::hosts::host_icon(kind), 13.).text_color(ink))
+                }
+            };
             popup = popup.item(
-                ui::MenuRow::new(t!("Copy to {label}", label = label))
-                    .icon(Icon::Copy)
-                    .when(!reached, |row| row.hint(t!("out of reach")))
+                row.when(!reached, |row| row.hint(t!("out of reach")))
                     .item(cx)
                     .disabled(!reached)
                     .on_click(move |_, _, cx| {
@@ -544,6 +597,7 @@ pub fn copy_menu(
         let this = this.clone();
         popup.separator().item(
             ui::MenuRow::new(t!("Bring uncommitted changes"))
+                .icon(Icon::Git)
                 .item(cx)
                 .checked(!leaves)
                 .on_click(move |_, _, cx| {
@@ -556,7 +610,7 @@ pub fn copy_menu(
                     });
                 }),
         )
-    }
+    })
 }
 
 /// `on <host> ▾`, which opens the copy switch of `folded`.

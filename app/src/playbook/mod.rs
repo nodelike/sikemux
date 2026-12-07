@@ -561,7 +561,7 @@ impl SpaceOffer {
         let project = bench.project_at(folder);
         let Some(workspace) = bench.shown().map(|view| &view.workspace) else {
             return Self {
-                labels: vec![t!("No Space").into()],
+                labels: vec![t!("No Workspace").into()],
                 spaces: Vec::new(),
                 chosen: 0,
             };

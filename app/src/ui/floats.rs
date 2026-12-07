@@ -103,6 +103,12 @@ impl<T: Selectable + IntoElement + 'static> DropdownMenu for MenuTrigger<T> {}
 /// The side padding and height Kit gives a menu row.
 const ROW_PADDING: gpui_kit::Pixels = px(8.);
 const ROW_HEIGHT: f32 = 26.;
+/// Kit's icon column, in rems: a small icon and the gap after it. A mark sits in that slot.
+const ICON_SLOT: f32 = 0.875;
+const ICON_GAP: f32 = 0.5;
+const QUIET_DANGER: &str = "menu-quiet-danger";
+
+type Mark = Rc<dyn Fn(&App) -> AnyElement>;
 
 /// A menu row with what Kit's own rows lack: a mark in its own colours where the icon goes,
 /// words at its end, and the danger colour for a choice that deletes or discards. A row can
@@ -110,12 +116,13 @@ const ROW_HEIGHT: f32 = 26.;
 pub struct MenuRow {
     label: SharedString,
     icon: Option<Icon>,
-    mark: Option<Rc<dyn Fn() -> AnyElement>>,
+    mark: Option<Mark>,
     title: Option<Rc<dyn Fn() -> AnyElement>>,
     about: Option<SharedString>,
     tiled: bool,
     hint: Option<SharedString>,
     danger: bool,
+    quiet_danger: bool,
     chosen: bool,
 }
 
@@ -136,6 +143,7 @@ impl MenuRow {
             tiled: false,
             hint: None,
             danger: false,
+            quiet_danger: false,
             chosen: false,
         }
     }
@@ -146,7 +154,16 @@ impl MenuRow {
     }
 
     pub fn mark<E: IntoElement>(mut self, mark: impl Fn() -> E + 'static) -> Self {
-        self.mark = Some(Rc::new(move || mark().into_any_element()));
+        self.mark = Some(Rc::new(move |_| mark().into_any_element()));
+        self
+    }
+
+    /// An org's logo where the icon goes.
+    pub fn org_mark(mut self, name: impl Into<SharedString>, id: impl Into<SharedString>) -> Self {
+        let (name, id) = (name.into(), id.into());
+        self.mark = Some(Rc::new(move |cx| {
+            super::org_mark(&name, &id, 14., cx).into_any_element()
+        }));
         self
     }
 
@@ -178,6 +195,13 @@ impl MenuRow {
         self
     }
 
+    /// Plain ink at rest and the danger colour under the pointer, for a choice that asks
+    /// before it removes anything.
+    pub fn quiet_danger(mut self) -> Self {
+        self.quiet_danger = true;
+        self
+    }
+
     /// Ticked, with the chosen surface across the whole row, for the choice in force.
     pub fn chosen(mut self, chosen: bool) -> Self {
         self.chosen = chosen;
@@ -189,24 +213,29 @@ impl MenuRow {
         let ink = self
             .danger
             .then(|| crate::theme::mix(t.danger, t.text_secondary, 0.85));
-        let icon = self.icon.map(|glyph| {
-            let icon = gpui_kit::component::Icon::from(glyph);
-            match ink {
-                Some(ink) => icon.text_color(ink),
-                None => icon,
-            }
-        });
         if self.tiled || self.about.is_some() || self.title.is_some() {
             return self.described();
         }
-        let has_icon = self.icon.is_some();
         let Self {
             label,
-            mark,
+            mut icon,
+            mut mark,
             hint,
             chosen,
+            quiet_danger,
             ..
         } = self;
+        let danger = t.danger;
+        if quiet_danger {
+            if let Some(glyph) = icon.take() {
+                mark = Some(Rc::new(move |_| {
+                    super::icon(glyph, 14.)
+                        .group_hover(QUIET_DANGER, move |icon| icon.text_color(danger))
+                        .into_any_element()
+                }));
+            }
+        }
+        let has_icon = icon.is_some() || mark.is_some();
         let item = if mark.is_none() && hint.is_none() && ink.is_none() && !chosen {
             PopupMenuItem::new(label)
         } else {
@@ -216,20 +245,22 @@ impl MenuRow {
                 // Kit lays a row out as its padding, the icon and a gap, this element, then the
                 // tick and its margin; the chosen ground reaches across all of them.
                 let rem = window.rem_size();
-                let before = ROW_PADDING + if has_icon { rem } else { px(0.) };
+                let gutter = rem * (ICON_SLOT + ICON_GAP);
+                let before = ROW_PADDING + if has_icon { gutter } else { px(0.) };
                 let after = ROW_PADDING + rem * 1.5;
                 let ground = t.surface_chosen;
                 div()
                     .id(ElementId::Name(label.clone()))
                     .aria_label(label.clone())
                     .test_support()
+                    .relative()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .items_center()
                     .gap(SPACE_2)
                     .when(chosen, |row| {
-                        row.relative().h(px(crate::theme::dense(ROW_HEIGHT))).child(
+                        row.h(px(crate::theme::dense(ROW_HEIGHT))).child(
                             div()
                                 .absolute()
                                 .top_0()
@@ -240,13 +271,40 @@ impl MenuRow {
                                 .bg(ground),
                         )
                     })
-                    .children(mark.as_ref().map(|mark| mark()))
+                    .when(quiet_danger, |row| {
+                        row.group(QUIET_DANGER)
+                            .h(px(crate::theme::dense(ROW_HEIGHT)))
+                            .ml(-before)
+                            .pl(before)
+                            .mr(-ROW_PADDING)
+                            .pr(ROW_PADDING)
+                    })
+                    .children(mark.as_ref().map(|mark| {
+                        let slot = div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .w(rem * ICON_SLOT)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(mark(cx));
+                        match quiet_danger {
+                            true => slot.left(ROW_PADDING),
+                            false => slot.left(-gutter),
+                        }
+                    }))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
                             .when_some(ink, |label, ink| label.text_color(ink))
+                            .when(quiet_danger, |label| {
+                                label.group_hover(QUIET_DANGER, move |label| {
+                                    label.text_color(danger)
+                                })
+                            })
                             .child(label.clone()),
                     )
                     .children(hint.clone().map(|hint| {
@@ -257,9 +315,16 @@ impl MenuRow {
                     }))
             })
         };
-        let item = match icon {
-            Some(icon) => item.icon(icon),
-            None => item,
+        let item = match (icon, has_icon) {
+            (Some(glyph), _) => {
+                let glyph = gpui_kit::component::Icon::from(glyph);
+                item.icon(match ink {
+                    Some(ink) => glyph.text_color(ink),
+                    None => glyph,
+                })
+            }
+            (None, true) => item.icon(gpui_kit::component::Icon::empty()),
+            (None, false) => item,
         };
         if chosen {
             item.checked(true)
@@ -338,7 +403,7 @@ impl MenuRow {
                     )
                 })
                 .children(lead)
-                .children(mark.as_ref().map(|mark| mark()))
+                .children(mark.as_ref().map(|mark| mark(cx)))
                 .child(
                     div()
                         .flex_1()

@@ -389,7 +389,7 @@ pub fn anchor(bench: &Workbench, width: f32, cx: &mut Context<Workbench>) -> imp
 }
 
 /// What having no space of its own means for a project whose copies on one host are `copies`:
-/// its parent's space where it follows one, so nobody is offered a No Space that does nothing.
+/// its parent's space where it follows one, so nobody is offered a No Workspace that does nothing.
 pub fn unchosen_label<'a>(
     workspace: &Workspace,
     mut copies: impl Iterator<Item = &'a ProjectInfo>,
@@ -406,7 +406,7 @@ pub fn unchosen_label<'a>(
                 space = space.name
             ))
         });
-    followed.unwrap_or_else(|| t!("No Space").into()).into()
+    followed.unwrap_or_else(|| t!("No Workspace").into()).into()
 }
 
 impl Workbench {

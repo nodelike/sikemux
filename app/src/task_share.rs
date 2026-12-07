@@ -16,7 +16,8 @@ use sikemux_calls::call;
 use sikemux_view::teammates::{ProjectSharing, RepoAllowStatus, SuggestionReason, Teammate};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::core::Ask;
+use crate::core::{Ask, Target};
+use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::theme::{self, Tokens};
 use crate::toast;
@@ -469,8 +470,21 @@ fn share(
         return;
     };
     let project = project.path.to_string_lossy().into_owned();
+    share_project(bench, bench.place(), project, org, children, cx);
+}
+
+/// Connects the board of the project in `project`, on the host at `place`, to `org`, or to
+/// nobody else when `org` is none.
+pub(crate) fn share_project(
+    bench: &mut Workbench,
+    place: Place,
+    project: String,
+    org: Option<String>,
+    children: Option<Vec<String>>,
+    cx: &mut Context<Workbench>,
+) {
     let shared = org.is_some();
-    let target = bench.target();
+    let target = Target::new(&bench.asks, place.clone());
     let asked: std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<ProjectSharing, String>>>,
     > = match org {
@@ -487,12 +501,11 @@ fn share(
         asked,
         t!("The board's connection did not change"),
         move |bench, sharing, cx| {
-            let place = bench.place();
             let words = match (shared, &sharing.shared) {
                 (true, Some(with)) => t!("Connected to {org}", org = with.name),
                 _ => t!("Only you see this board").to_owned(),
             };
-            bench.feeds.at_mut(&place).sharing = Some(sharing);
+            keep_sharing(bench, &place, sharing);
             bench.parts.redraw_stage(cx);
             crate::settings::team_changed(bench, cx);
             bench.notify(toast::success(words), cx);
@@ -506,20 +519,31 @@ fn set_paused(bench: &mut Workbench, paused: bool, org_name: String, cx: &mut Co
         return;
     };
     let project = project.path.to_string_lossy().into_owned();
-    let target = bench.target();
+    pause_project(bench, bench.place(), project, paused, org_name, cx);
+}
+
+/// Pauses or resumes sharing the board of the project in `project`, on the host at `place`.
+pub(crate) fn pause_project(
+    bench: &mut Workbench,
+    place: Place,
+    project: String,
+    paused: bool,
+    org_name: String,
+    cx: &mut Context<Workbench>,
+) {
+    let target = Target::new(&bench.asks, place.clone());
     let asked = target
         .request_typed::<call::SetProjectSharePaused>(SetSharePausedParams { project, paused });
     bench.report(
         asked,
         t!("The board's connection did not change"),
         move |bench, sharing, cx| {
-            let place = bench.place();
             let words = if paused {
                 t!("{org} paused", org = org_name)
             } else {
                 t!("{org} reads this board again", org = org_name)
             };
-            bench.feeds.at_mut(&place).sharing = Some(sharing);
+            keep_sharing(bench, &place, sharing);
             bench.parts.redraw_stage(cx);
             crate::settings::team_changed(bench, cx);
             bench.notify(toast::success(words), cx);
@@ -572,4 +596,15 @@ fn request_approval(
         },
         cx,
     );
+}
+
+/// Keeps what the core says of a project's sharing while the Share button shows that project.
+fn keep_sharing(bench: &mut Workbench, place: &Place, sharing: ProjectSharing) {
+    let shown = &mut bench.feeds.at_mut(place).sharing;
+    if shown
+        .as_ref()
+        .is_none_or(|shown| shown.project == sharing.project)
+    {
+        *shown = Some(sharing);
+    }
 }

@@ -64,11 +64,13 @@ fn shown_org(core: &Core, org: String) -> SharedOrg {
             org,
             name: known.name,
             logo: known.logo,
+            paused: false,
         },
         None => SharedOrg {
             org,
             name: String::new(),
             logo: None,
+            paused: false,
         },
     }
 }
@@ -322,7 +324,10 @@ pub(crate) fn project_org(core: &Core, path: &Path) -> Option<String> {
 /// The org the project's board is shared with, as both the rail and the Share control show it.
 pub(crate) fn shared_org(core: &Core, folder: &str) -> Option<SharedOrg> {
     let org = effective_shared_with(core, folder).filter(|org| !hidden(core, org))?;
-    Some(shown_org(core, org))
+    Some(SharedOrg {
+        paused: paused(core, folder),
+        ..shown_org(core, org)
+    })
 }
 
 /// The org `folder` is shared with directly, or through an open parent polyrepo sharing one of its

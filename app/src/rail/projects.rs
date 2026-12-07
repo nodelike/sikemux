@@ -2,28 +2,32 @@
 
 use std::rc::Rc;
 
-use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenu};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, App, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, px, AnyElement, App, ClickEvent, ClipboardItem, Context, DismissEvent, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
+    Styled, Window,
 };
 use sikemux_calls::call;
 use sikemux_calls::workspace::UpdateProjectParams;
+use sikemux_view::device::AccountOrg;
 use sikemux_view::layout::PaneKind;
 use sikemux_view::prefs::{PreferenceChange, ProjectSort};
-use sikemux_view::workspace::ProjectStanding;
+use sikemux_view::workspace::{ProjectInfo, ProjectStanding};
 use sikemux_wire::protocol::{AgentGroup, AgentStatus};
 
 use super::hosts::project_glyph;
 use super::Rail;
 use crate::agents::rows::AgentRow;
-use crate::copies::Folded;
+use crate::copies::{CopyRows, Folded, HostCopy};
+use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::theme::{
     radius_1, radius_2, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, TEXT_3XS, TEXT_SM, TEXT_XS,
     TEXT_XS_H,
 };
+use crate::toast;
 use crate::ui::{self, Clicks, IconButton, Row};
 use crate::workbench::{Strip, Workbench};
 use crate::{keymap, tabs};
@@ -150,7 +154,6 @@ pub(super) fn project_tree(
             .is_some_and(|copy| bench.strip() == Some(Strip::Project(copy.project.clone())));
     let agents = bench.agents_of_folded(folded);
     let key = folded.key();
-    let menu = project_menu(bench, folded, cx);
     let front = bench.front_copy(folded).cloned();
     let closing = (front.clone())
         .filter(|copy| {
@@ -162,6 +165,30 @@ pub(super) fn project_tree(
             let project = bench.project_on(&copy.place, &copy.project)?.clone();
             Some((copy.place, project))
         });
+    let menu = project_menu(bench, folded, closing.clone(), cx);
+    let menu_open = bench.rails.project_menu.clone();
+    let menu = {
+        let (menu_open, key, bench) = (menu_open.clone(), key.clone(), cx.weak_entity());
+        move |popup, window: &mut Window, cx: &mut Context<PopupMenu>| {
+            let set_open = {
+                let (menu_open, key, bench) = (menu_open.clone(), key.clone(), bench.clone());
+                move |open: bool, cx: &mut Context<PopupMenu>| {
+                    let mut shown = menu_open.borrow_mut();
+                    match open {
+                        true => *shown = Some(key.clone()),
+                        false if shown.as_ref() == Some(&key) => *shown = None,
+                        false => return,
+                    }
+                    drop(shown);
+                    bench.update(cx, |_, cx| cx.notify()).ok();
+                }
+            };
+            set_open(true, cx);
+            cx.subscribe_self(move |_, _: &DismissEvent, cx| set_open(false, cx))
+                .detach();
+            menu(popup, window, cx)
+        }
+    };
     let close = closing.map(|(place, project)| {
         ui::hover_actions(PROJECT_ROW)
             .top_0()
@@ -215,7 +242,7 @@ pub(super) fn project_tree(
     .chosen(active)
     .padding_right(4.)
     .when(close.is_some(), |row| row.hover_padding(PROJECT_ROW, 28.))
-    .tip(held_tip)
+    .tip(held_tip.filter(|_| menu_open.borrow().as_ref() != Some(&key)))
     .on_click(go)
     .children(faces(&agents, faces_budget, cx))
     .children(copy_note)
@@ -265,72 +292,200 @@ fn lit_surface(bench: &Workbench) -> Option<PaneKind> {
 /// The hover group of a project's row, whose × shows on hover.
 const PROJECT_ROW: &str = "project-row";
 
-/// What right-clicking a project offers: the settings of the copy the person works on, its
-/// copies and a copy on each host without one, and the space the rail lists this host's copy
-/// under.
+use crate::copies::MenuItems;
+
+type BenchWork = Rc<dyn Fn(&mut Workbench, &mut Window, &mut Context<Workbench>)>;
+
+/// A workspace the project can be listed under: its id, name, icon, and the org it belongs to.
+struct SpaceRow {
+    id: String,
+    name: String,
+    glyph: Option<Icon>,
+    org: Option<(String, String)>,
+}
+
+/// What right-clicking a project offers: starting work in it and finding it on disk, then where
+/// it is listed, kept and shared, then closing it.
 fn project_menu(
     bench: &Workbench,
     folded: &Folded,
+    closing: Option<(Place, ProjectInfo)>,
     cx: &Context<Workbench>,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
-    let bench_entity = cx.weak_entity();
+    let this = cx.weak_entity();
     let front = bench.front_copy(folded).cloned();
-    let own = (folded.own.as_ref()).map(|own| own.id.clone());
-    let clones: Vec<String> = folded.here().map(|project| project.id.clone()).collect();
     let identity = folded.identity.clone();
+    let path = match &front {
+        Some(front) if front.place == Place::This => Some(front.path.clone()),
+        _ => folded.own.as_ref().map(|own| own.path.clone()),
+    };
+    let workspaces = workspace_menu(bench, folded, cx);
+    let open_on = (folded.copies.len() > 1).then(|| crate::copies::open_on_menu(bench, folded, cx));
+    let copy_to = (front.is_some() && !bench.copy_targets(folded).is_empty())
+        .then(|| crate::copies::copy_to_menu(bench, folded, CopyRows::Host, cx));
+    let team = team_menu(bench, front.as_ref(), cx);
+    move |mut popup, window, cx| {
+        let act = |work: BenchWork| {
+            let this = this.clone();
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |bench, cx| work(bench, window, cx));
+            }
+        };
+        let mut group = false;
+        if let Some(front) = &front {
+            let start = |front: &HostCopy| {
+                let (front, identity) = (front.clone(), identity.clone());
+                move |bench: &mut Workbench, cx: &mut Context<Workbench>| {
+                    bench.go_to_copy(&front, identity.as_deref(), cx);
+                    (front.place.clone(), front.project.clone())
+                }
+            };
+            let chat = start(front);
+            let terminal = start(front);
+            let home = front.clone();
+            popup = popup
+                .item(
+                    ui::MenuRow::new(t!("New chat"))
+                        .icon(Icon::Plus)
+                        .item(cx)
+                        .on_click(act(Rc::new(move |bench, window, cx| {
+                            let (place, project) = chat(bench, cx);
+                            bench.start_chat_on(place, &project, window, cx)
+                        }))),
+                )
+                .item(
+                    ui::MenuRow::new(t!("New terminal"))
+                        .icon(Icon::Terminal)
+                        .item(cx)
+                        .on_click(act(Rc::new(move |bench, _, cx| {
+                            let (place, project) = terminal(bench, cx);
+                            bench.new_terminal_in(place, project, cx)
+                        }))),
+                )
+                .item(
+                    ui::MenuRow::new(t!("Project Home"))
+                        .icon(Icon::Home)
+                        .item(cx)
+                        .on_click(act(Rc::new(move |bench, _, _| {
+                            bench.open_copy_settings(&home)
+                        }))),
+                );
+            group = true;
+        }
+        if let Some(path) = &path {
+            let (shown, copied) = (path.clone(), path.to_string_lossy().into_owned());
+            popup = popup
+                .item(
+                    ui::MenuRow::new(crate::i18n::tr(ui::REVEAL))
+                        .icon(Icon::Folder)
+                        .item(cx)
+                        .on_click(move |_, _, cx| cx.reveal_path(&shown)),
+                )
+                .item(
+                    ui::MenuRow::new(t!("Copy path"))
+                        .icon(Icon::Copy)
+                        .item(cx)
+                        .on_click(act(Rc::new(move |bench, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+                            bench.notify(toast::success(t!("Path copied")), cx)
+                        }))),
+                );
+            group = true;
+        }
+        let submenus = [
+            workspaces
+                .clone()
+                .map(|items| (Icon::Move, t!("Move to Workspace"), items)),
+            open_on
+                .clone()
+                .map(|items| (Icon::Swap, t!("Open on"), items)),
+            copy_to
+                .clone()
+                .map(|items| (Icon::Laptop, t!("Copy to host"), items)),
+        ];
+        let organize = submenus.iter().any(Option::is_some) || team.is_some();
+        if group && organize {
+            popup = popup.separator();
+        }
+        for (icon, label, items) in submenus.into_iter().flatten() {
+            popup = popup.submenu_with_icon(
+                Some(icon.into()),
+                label,
+                window,
+                cx,
+                ui::menu(move |popup, window, cx| items(popup, window, cx)),
+            );
+        }
+        if let Some(team) = &team {
+            popup = team(popup, window, cx);
+        }
+        group |= organize;
+        if let Some((place, project)) = &closing {
+            let (place, project) = (place.clone(), project.clone());
+            if group {
+                popup = popup.separator();
+            }
+            popup = popup.item(
+                ui::MenuRow::new(t!("Close project"))
+                    .icon(Icon::Close)
+                    .quiet_danger()
+                    .item(cx)
+                    .on_click(act(Rc::new(move |bench, _, cx| {
+                        bench.close_project(place.clone(), project.clone(), cx)
+                    }))),
+            );
+        }
+        popup
+    }
+}
+
+/// The workspaces the rail can list `folded` under, the one it is listed under ticked, then a
+/// new workspace and none.
+fn workspace_menu(
+    bench: &Workbench,
+    folded: &Folded,
+    cx: &Context<Workbench>,
+) -> Option<MenuItems> {
+    let own = (folded.own.as_ref()).map(|own| own.id.clone());
+    let identity = folded.identity.clone();
+    if own.is_none() && identity.is_none() {
+        return None;
+    }
+    let this = cx.weak_entity();
+    let clones: Vec<String> = folded.here().map(|project| project.id.clone()).collect();
     let chosen = (bench.space_of(folded))
         .filter(|_| {
             folded.own.is_none()
                 || (folded.here()).any(|project| project.space.is_some() && !project.space_followed)
         })
         .map(str::to_owned);
-    let unchosen = bench.this_view().map_or_else(
-        || t!("No Space").into(),
+    let view = bench.this_view();
+    let unchosen = view.map_or_else(
+        || t!("No Workspace").into(),
         |view| crate::space_editor::unchosen_label(&view.workspace, folded.here()),
     );
-    let copies = crate::copies::copy_menu(bench, folded, cx);
-    let spaces: Vec<(String, String, Option<Icon>)> =
-        bench.this_view().map_or(Vec::new(), |view| {
-            view.workspace
-                .spaces
-                .iter()
-                .map(|space| {
-                    (
-                        space.id.clone(),
-                        space.name.clone(),
-                        Icon::named(&space.icon),
-                    )
-                })
-                .collect()
-        });
-    move |popup, window, cx| {
-        let act = |work: Rc<dyn Fn(&mut Workbench)>| {
-            let bench = bench_entity.clone();
-            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                let _ = bench.update(cx, |bench, _| work(bench));
-            }
-        };
-        let mut popup = match &front {
-            Some(front) => {
-                let front = front.clone();
-                popup.item(
-                    PopupMenuItem::new(t!("Project Home"))
-                        .icon(Icon::Home)
-                        .on_click(act(Rc::new(move |bench: &mut Workbench| {
-                            bench.open_copy_settings(&front)
-                        }))),
-                )
-            }
-            None => popup,
-        };
-        popup = copies(popup.separator(), window, cx);
-        if own.is_none() && identity.is_none() {
-            return popup;
-        }
+    let orgs = account_orgs(bench);
+    let spaces: Vec<SpaceRow> = view.map_or(Vec::new(), |view| {
+        (view.workspace.spaces.iter())
+            .map(|space| {
+                let org = (space.org_id.as_ref())
+                    .and_then(|id| orgs.iter().find(|org| org.id == *id))
+                    .map(|org| (org.name.clone(), org.id.clone()));
+                SpaceRow {
+                    id: space.id.clone(),
+                    name: space.name.clone(),
+                    glyph: Icon::named(&space.icon),
+                    org,
+                }
+            })
+            .collect()
+    });
+    Some(Rc::new(move |mut popup, _, cx| {
         let move_to = |space: Option<String>| {
-            let (own, identity, clones) = (own.clone(), identity.clone(), clones.clone());
-            act(Rc::new(move |bench: &mut Workbench| {
-                match (&own, &identity) {
+            let (this, own, identity, clones) =
+                (this.clone(), own.clone(), identity.clone(), clones.clone());
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |bench, _| match (&own, &identity) {
                     (Some(_), _) => {
                         for id in &clones {
                             crate::core::Target::here(&bench.asks)
@@ -342,39 +497,154 @@ fn project_menu(
                     }
                     (None, Some(identity)) => bench.set_elsewhere_space(identity, space.clone()),
                     (None, None) => {}
-                }
-            }))
-        };
-        popup = popup.separator();
-        for (space, name, glyph) in &spaces {
-            let mut item = PopupMenuItem::new(name.clone())
-                .checked(chosen.as_ref() == Some(space))
-                .on_click(move_to(Some(space.clone())));
-            if let Some(glyph) = glyph {
-                item = item.icon(*glyph);
+                });
             }
-            popup = popup.item(item);
-        }
-        if let Some(id) = &own {
-            let new_space = {
-                let (bench, id) = (bench_entity.clone(), id.clone());
-                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                    let _ = bench.update(cx, |bench, cx| bench.new_space(Some(id.clone()), cx));
+        };
+        for SpaceRow {
+            id: space,
+            name,
+            glyph,
+            org,
+        } in &spaces
+        {
+            let row = match (org, glyph) {
+                (Some((org, id)), _) => {
+                    ui::MenuRow::new(name.clone()).org_mark(org.clone(), id.clone())
                 }
+                (None, Some(glyph)) => ui::MenuRow::new(name.clone()).icon(*glyph),
+                (None, None) => ui::MenuRow::new(name.clone()).icon(Icon::Briefcase),
             };
             popup = popup.item(
-                PopupMenuItem::new(t!("New Workspace…"))
-                    .icon(Icon::Plus)
-                    .on_click(new_space),
+                row.item(cx)
+                    .checked(chosen.as_ref() == Some(space))
+                    .on_click(move_to(Some(space.clone()))),
             );
         }
-        popup.separator().item(
-            PopupMenuItem::new(unchosen.clone())
-                .icon(Icon::Move)
+        if !spaces.is_empty() {
+            popup = popup.separator();
+        }
+        if let Some(id) = &own {
+            let (this, id) = (this.clone(), id.clone());
+            popup = popup.item(
+                ui::MenuRow::new(t!("New Workspace…"))
+                    .icon(Icon::Plus)
+                    .item(cx)
+                    .on_click(move |_, _, cx| {
+                        let _ = this.update(cx, |bench, cx| bench.new_space(Some(id.clone()), cx));
+                    }),
+            );
+        }
+        popup.item(
+            ui::MenuRow::new(unchosen.clone())
+                .icon(Icon::CircleSlash)
+                .item(cx)
                 .checked(chosen.is_none())
                 .on_click(move_to(None)),
         )
+    }))
+}
+
+/// The orgs this host shows that the account holds a seat in.
+fn account_orgs(bench: &Workbench) -> Vec<AccountOrg> {
+    (bench.this_view())
+        .and_then(|view| view.account.as_deref())
+        .map_or(Vec::new(), |account| {
+            (account.orgs.iter())
+                .filter(|org| !org.hidden)
+                .cloned()
+                .collect()
+        })
+}
+
+/// Who sees the board of the copy in front: `Connected to <org> ›` with Pause and Disconnect
+/// while an org does, else `Connect to <org>` for each org whose Team plan is paid.
+fn team_menu(
+    bench: &Workbench,
+    front: Option<&HostCopy>,
+    cx: &Context<Workbench>,
+) -> Option<MenuItems> {
+    let front = front?;
+    let project = bench.project_on(&front.place, &front.project)?;
+    let (place, folder) = (
+        front.place.clone(),
+        project.path.to_string_lossy().into_owned(),
+    );
+    let this = cx.weak_entity();
+    let shared = (project.shared.clone()).filter(|shared| !shared.name.is_empty());
+    let orgs: Vec<AccountOrg> = account_orgs(bench)
+        .into_iter()
+        .filter(|org| org.active)
+        .collect();
+    if shared.is_none() && orgs.is_empty() {
+        return None;
     }
+    let share = {
+        let (this, place, folder) = (this.clone(), place.clone(), folder.clone());
+        move |org: Option<String>| {
+            let (this, place, folder) = (this.clone(), place.clone(), folder.clone());
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                let (place, folder, org) = (place.clone(), folder.clone(), org.clone());
+                let _ = this.update(cx, |bench, cx| {
+                    crate::task_share::share_project(bench, place, folder, org, None, cx)
+                });
+            }
+        }
+    };
+    let pause = {
+        let (this, place, folder) = (this.clone(), place.clone(), folder.clone());
+        move |paused: bool, org: String| {
+            let (this, place, folder) = (this.clone(), place.clone(), folder.clone());
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                let (place, folder, org) = (place.clone(), folder.clone(), org.clone());
+                let _ = this.update(cx, |bench, cx| {
+                    crate::task_share::pause_project(bench, place, folder, paused, org, cx)
+                });
+            }
+        }
+    };
+    Some(Rc::new(move |mut popup, window, cx| match &shared {
+        Some(shared) => {
+            let (share, pause, shared) = (share.clone(), pause.clone(), shared.clone());
+            popup.submenu_with_icon(
+                Some(Icon::Users.into()),
+                t!("Connected to {org}", org = shared.name),
+                window,
+                cx,
+                ui::menu(move |popup, _, cx| {
+                    popup
+                        .item(
+                            ui::MenuRow::new(match shared.paused {
+                                true => t!("Resume"),
+                                false => t!("Pause"),
+                            })
+                            .icon(match shared.paused {
+                                true => Icon::Resume,
+                                false => Icon::Pause,
+                            })
+                            .item(cx)
+                            .on_click(pause(!shared.paused, shared.name.clone())),
+                        )
+                        .item(
+                            ui::MenuRow::new(t!("Disconnect"))
+                                .icon(Icon::Unlink)
+                                .item(cx)
+                                .on_click(share(None)),
+                        )
+                }),
+            )
+        }
+        None => {
+            for org in &orgs {
+                popup = popup.item(
+                    ui::MenuRow::new(t!("Connect to {org}", org = org.name))
+                        .org_mark(org.name.clone(), org.id.clone())
+                        .item(cx)
+                        .on_click(share(Some(org.id.clone()))),
+                );
+            }
+            popup
+        }
+    }))
 }
 
 const FACE_SIZE: f32 = 20.;
