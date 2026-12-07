@@ -401,6 +401,8 @@ impl Workbench {
                 if team_moved {
                     crate::settings::team_changed(self, cx);
                     crate::team_presence::moved(self, cx);
+                } else {
+                    crate::team_presence::front_moved(self, cx);
                 }
                 self.forget_departed(cx);
                 self.show_pins(cx);

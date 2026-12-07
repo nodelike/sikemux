@@ -34,6 +34,7 @@ pub struct Team {
     shown: Option<TeamPresence>,
     online: Vec<OrgOnline>,
     opened: Option<String>,
+    front: TeamPresenceParams,
     asking: bool,
     again: bool,
 }
@@ -62,6 +63,13 @@ pub(crate) fn moved(bench: &Workbench, cx: &mut App) {
     );
 }
 
+/// Asks again when the project or workspace in front is no longer the one last asked about.
+pub(crate) fn front_moved(bench: &Workbench, cx: &mut App) {
+    if bench.team.read(cx).front != front(bench) {
+        moved(bench, cx);
+    }
+}
+
 /// What the window has in front, whose org's people the bar shows.
 fn front(bench: &Workbench) -> TeamPresenceParams {
     TeamPresenceParams {
@@ -72,6 +80,7 @@ fn front(bench: &Workbench) -> TeamPresenceParams {
 
 fn refresh(team: Entity<Team>, target: Target, front: TeamPresenceParams, cx: &mut App) {
     let busy = team.update(cx, |team, _| {
+        team.front = front.clone();
         team.again = team.asking;
         std::mem::replace(&mut team.asking, true)
     });
@@ -101,9 +110,9 @@ fn ask(team: Entity<Team>, target: Target, front: TeamPresenceParams, cx: &mut A
                 }
             }
             team.asking = std::mem::take(&mut team.again);
-            team.asking
+            team.asking.then(|| team.front.clone())
         });
-        if again {
+        if let Some(front) = again {
             cx.update(|cx| ask(team, target, front, cx));
         }
     })
