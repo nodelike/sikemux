@@ -349,6 +349,20 @@ impl Edits {
         before: &str,
         after: &str,
     ) {
+        self.record_formatted_at(core, top, agent_id, path, before, after, epoch_ms());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_formatted_at(
+        &self,
+        core: &Core,
+        top: &Path,
+        agent_id: &str,
+        path: &Path,
+        before: &str,
+        after: &str,
+        at: u64,
+    ) {
         let top = sikemux_process::files::real_path(top).unwrap_or_else(|_| top.to_owned());
         let path = sikemux_process::files::real_path(path).unwrap_or_else(|_| path.to_owned());
         let abs = path.to_string_lossy().into_owned();
@@ -366,7 +380,7 @@ impl Edits {
                 None => (String::new(), None, String::new(), None),
             };
             let edit = Edit {
-                at: epoch_ms(),
+                at,
                 agent_id: agent_id.to_owned(),
                 shared: Vec::new(),
                 name: named.map(|named| named.name),
