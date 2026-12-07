@@ -83,6 +83,10 @@
         "you": {
           "description": "Whether this is the account asking.",
           "type": "boolean"
+        },
+        "online": {
+          "description": "Whether this member currently has a live host connected.",
+          "type": "boolean"
         }
       },
       "required": ["id", "name", "imageUrl", "you"],

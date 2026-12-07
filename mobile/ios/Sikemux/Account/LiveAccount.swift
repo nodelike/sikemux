@@ -160,7 +160,7 @@ final class LiveAccount {
             byeAfter = TimeInterval(bye.reconnectAfterMs) / 1000
         case .revoked(let revoked):
             end(revoked.reason)
-        case .pushed, .unknown:
+        case .pushed, .presence, .unknown:
             break
         }
     }

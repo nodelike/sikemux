@@ -65,6 +65,7 @@ pub trait Account: Send + Sync + 'static {
     /// knows the key at all.
     fn removed(&self, reason: Option<RevokeReason>);
     fn pushed(&self, push: Push, result: PushResult);
+    fn presence(&self, _org: String, _member: String, _online: bool) {}
 }
 
 /// A notification for one of the account's phones, sealed by the host.
@@ -462,6 +463,10 @@ async fn session<A: Account>(
                 if let Some(push) = outbox.answered(pushed.r#ref) {
                     account.pushed(push, pushed.result);
                 }
+                true
+            }
+            LiveServerMessage::Presence(update) => {
+                account.presence(update.org, update.member, update.online);
                 true
             }
             LiveServerMessage::Revoked(revoked) => {

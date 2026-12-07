@@ -81,7 +81,8 @@ pub(crate) fn team_presence(core: &Core, params: TeamPresenceParams) -> Option<T
         .filter(|member| !member.you && seen.insert(member.id.clone()))
         .map(|member| {
             let id = &member.id;
-            let reachable = online.contains(&(org.clone(), id.clone()));
+            let p2p_online = online.contains(&(org.clone(), id.clone()));
+            let reachable = p2p_online || member.online.unwrap_or(false);
             let (state, about) = if let Some(question) = asking.remove(id) {
                 (PresenceState::Asking, question)
             } else if let Some(ask) = forwarded.remove(id) {
@@ -100,7 +101,7 @@ pub(crate) fn team_presence(core: &Core, params: TeamPresenceParams) -> Option<T
                 },
                 state,
                 about: about.or_else(|| waits_on.remove(id)),
-                work: if reachable {
+                work: if p2p_online {
                     work.remove(id).unwrap_or_default()
                 } else {
                     Vec::new()
@@ -156,15 +157,17 @@ pub(crate) fn online(core: &Core) -> Vec<OrgOnline> {
     (registry.orgs.iter())
         .filter(|list| !shares::hidden(core, &list.org) && shares::active(core, &list.org))
         .map(|list| {
-            let members: HashSet<&str> = (list.members.iter())
-                .filter(|member| !member.you)
-                .map(|member| member.id.as_str())
-                .collect();
+            let mut seen = HashSet::new();
+            let count = (list.members.iter())
+                .filter(|member| !member.you && seen.insert(member.id.as_str()))
+                .filter(|member| {
+                    member.online.unwrap_or(false)
+                        || online.contains(&(list.org.clone(), member.id.clone()))
+                })
+                .count();
             OrgOnline {
                 org: list.org.clone(),
-                online: (online.iter())
-                    .filter(|(org, member)| *org == list.org && members.contains(member.as_str()))
-                    .count(),
+                online: count,
             }
         })
         .collect()
@@ -208,12 +211,14 @@ mod tests {
                     name: "Me".into(),
                     image_url: None,
                     you: true,
+                    online: None,
                 },
                 ShareMember {
                     id: format!("member-{teammate}"),
                     name: teammate.into(),
                     image_url: None,
                     you: false,
+                    online: None,
                 },
             ],
             shares: vec![],
@@ -305,5 +310,105 @@ mod tests {
             Some("org-swishx")
         );
         assert_eq!(shown(&core, None, None), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn live_host_presence_marks_teammate_active_without_shared_repos_and_flips_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+        core.account().stand_in(AccountInfo {
+            name: Some("Me".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            orgs: vec![org("org-swishx", "SwishX")],
+        });
+        workspace::set_spaces(
+            &core,
+            SpacesParams {
+                spaces: vec![SpaceInfo {
+                    id: "space-work".into(),
+                    name: "Work".into(),
+                    icon: String::new(),
+                    browser_profile: None,
+                    org_id: Some("org-swishx".into()),
+                    chief: None,
+                    overlap_spaces: Vec::new(),
+                }],
+            },
+        )
+        .unwrap();
+
+        let legacy_member: ShareMember = serde_json::from_str(
+            r#"{"id":"member-Sujal","name":"Sujal","imageUrl":null,"you":false}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_member.online, None);
+
+        let params = TeamPresenceParams {
+            project: None,
+            space: Some("space-work".into()),
+        };
+
+        core.peer().set_registry_for_test(ShareRegistry {
+            orgs: vec![OrgShareList {
+                org: "org-swishx".into(),
+                members: vec![
+                    ShareMember {
+                        id: "member-me".into(),
+                        name: "Me".into(),
+                        image_url: None,
+                        you: true,
+                        online: Some(true),
+                    },
+                    legacy_member,
+                ],
+                shares: vec![],
+                mine: vec![],
+                allowed_repos: None,
+                pending_repo_requests: None,
+            }],
+        });
+
+        let initial = team_presence(&core, params.clone()).unwrap();
+        assert_eq!(initial.people.len(), 1);
+        assert_eq!(initial.people[0].state, PresenceState::Away);
+        assert!(initial.people[0].work.is_empty());
+        assert_eq!(
+            online(&core),
+            vec![OrgOnline {
+                org: "org-swishx".into(),
+                online: 0
+            }]
+        );
+
+        peer::note_member_online(&core, "org-swishx".into(), "member-Sujal".into(), true);
+        let active = team_presence(&core, params.clone()).unwrap();
+        assert_eq!(active.people[0].state, PresenceState::Active);
+        assert!(active.people[0].work.is_empty());
+        assert_eq!(
+            online(&core),
+            vec![OrgOnline {
+                org: "org-swishx".into(),
+                online: 1
+            }]
+        );
+
+        peer::note_member_online(&core, "org-swishx".into(), "member-Sujal".into(), false);
+        let away = team_presence(&core, params).unwrap();
+        assert_eq!(away.people[0].state, PresenceState::Away);
+        assert!(away.people[0].work.is_empty());
+        assert_eq!(
+            online(&core),
+            vec![OrgOnline {
+                org: "org-swishx".into(),
+                online: 0
+            }]
+        );
     }
 }

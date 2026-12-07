@@ -1471,6 +1471,18 @@ export const schema = {
       required: ["type"],
       additionalProperties: false,
     },
+    LivePresence: {
+      description: "Hosts only: an org teammate's live host presence changed.",
+      type: "object",
+      properties: {
+        type: { const: "presence" },
+        org: { $ref: "#/$defs/OrgId" },
+        member: { $ref: "#/$defs/OrgMemberId" },
+        online: { type: "boolean" },
+      },
+      required: ["type", "org", "member", "online"],
+      additionalProperties: false,
+    },
     LivePush: {
       description:
         "Hosts only: deliver a notification to one of the account's phones. The blob is sealed on the host with a key only that phone has, and the server passes it on unread. The server answers with pushed.",
@@ -1604,6 +1616,7 @@ export const schema = {
         { $ref: "#/$defs/LivePing" },
         { $ref: "#/$defs/LiveBye" },
         { $ref: "#/$defs/LivePushed" },
+        { $ref: "#/$defs/LivePresence" },
       ],
       discriminator: { propertyName: "type" },
     },
@@ -4084,6 +4097,11 @@ export const schema = {
         imageUrl: { type: ["string", "null"], format: "uri", maxLength: 2048 },
         you: {
           description: "Whether this is the account asking.",
+          type: "boolean",
+        },
+        online: {
+          description:
+            "Whether this member currently has a live host connected.",
           type: "boolean",
         },
       },

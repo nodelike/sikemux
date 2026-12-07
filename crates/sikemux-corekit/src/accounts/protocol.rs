@@ -895,6 +895,15 @@ pub struct LivePing {}
 #[serde(rename_all = "camelCase")]
 pub struct LivePong {}
 
+/// Hosts only: an org teammate's live host presence changed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LivePresence {
+    pub org: OrgId,
+    pub member: OrgMemberId,
+    pub online: bool,
+}
+
 /// Hosts only: deliver a notification to one of the account's phones. The blob is sealed on the host with a key only that phone has, and the server passes it on unread. The server answers with pushed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -986,6 +995,8 @@ pub enum LiveServerMessage {
     Bye(LiveBye),
     #[serde(rename = "pushed")]
     Pushed(LivePushed),
+    #[serde(rename = "presence")]
+    Presence(LivePresence),
     /// A message added after this build, which it cannot act on.
     #[serde(other)]
     Unknown,
@@ -2132,6 +2143,9 @@ pub struct ShareMember {
     pub image_url: Option<String>,
     /// Whether this is the account asking.
     pub you: bool,
+    /// Whether this member currently has a live host connected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub online: Option<bool>,
 }
 
 /// Moves the account's registration of `project` with the org to `host`, the project's home. Refused when the account no longer shares `project` with the org, so a move never brings back a share the person ended.
@@ -2612,6 +2626,7 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "LiveLeave" => through::<LiveDeviceMessage>(json),
         "LivePing" => through::<LiveServerMessage>(json),
         "LivePong" => through::<LiveDeviceMessage>(json),
+        "LivePresence" => through::<LiveServerMessage>(json),
         "LivePush" => through::<LiveDeviceMessage>(json),
         "LivePushed" => through::<LiveServerMessage>(json),
         "LiveReady" => through::<LiveServerMessage>(json),

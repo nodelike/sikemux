@@ -224,6 +224,29 @@ pub(crate) fn note_registry(core: &Core, registry: ShareRegistry) {
     }
 }
 
+pub(crate) fn note_member_online(core: &Core, org: String, member: String, online: bool) {
+    let changed = {
+        let mut kept = core.peer().registry.locked();
+        let Some(registry) = kept.as_mut() else {
+            return;
+        };
+        let Some(entry) = registry
+            .orgs
+            .iter_mut()
+            .find(|list| list.org == org)
+            .and_then(|list| list.members.iter_mut().find(|one| one.id == member))
+        else {
+            return;
+        };
+        let prev = entry.online.unwrap_or(false);
+        entry.online = Some(online);
+        prev != online
+    };
+    if changed {
+        core.changed(What::Read(Topic::Boards));
+    }
+}
+
 /// Wakes peer sessions waiting in backoff (e.g., after the local endpoint binds or network returns).
 pub(crate) fn wake(core: &Core) {
     core.peer().wake.send_modify(|count| *count += 1);
@@ -2479,12 +2502,14 @@ mod tests {
                         name: "Kishore Gunalan".into(),
                         image_url: None,
                         you: true,
+                        online: None,
                     },
                     ShareMember {
                         id: "member-vikas".into(),
                         name: "Vikas Goyal".into(),
                         image_url: None,
                         you: false,
+                        online: None,
                     },
                 ],
                 shares: vec![
@@ -2893,6 +2918,7 @@ mod tests {
                     name: "Kishore Gunalan".into(),
                     image_url: None,
                     you: true,
+                    online: None,
                 }],
                 shares: vec![],
                 mine: vec![],
@@ -2932,6 +2958,7 @@ mod tests {
             name: "Sujal Rajput".into(),
             image_url: None,
             you: false,
+            online: None,
         });
         note_registry(&core, with_sujal);
 

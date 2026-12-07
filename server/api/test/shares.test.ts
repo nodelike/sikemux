@@ -16,6 +16,7 @@ import {
 } from "./accounts.ts";
 import { teamPlan } from "./billing.ts";
 import { FakeClerk } from "./clerk.ts";
+import { clientPeer, hostPeer, runApi, webPeer } from "./live.ts";
 import { body, joinSigner, testApp } from "./support.ts";
 import { sessionToken } from "./tokens.ts";
 
@@ -543,5 +544,80 @@ describe("org repo allowlist enforcement and approval queue", () => {
     expect(actions).toContain("repo_request_created");
     expect(actions).toContain("repo_request_approved");
     expect(actions).toContain("repo_request_denied");
+  });
+});
+
+describe("live host presence on org members", () => {
+  it("reports online for a live host with zero shared repos, pushes updates, and flips away on disconnect", async () => {
+    const running = await runApi(database);
+    const prevApp = app;
+    app = running.app;
+    try {
+      const orgId = await org(true);
+      const arjun = await registered(app, ARJUN, "host");
+      const mei = await registered(app, MEI, "host");
+      const meiPhone = await registered(app, MEI, "client");
+      const { id: meiMemberId } = await database.db
+        .selectFrom("org_users")
+        .select("id")
+        .where("org_id", "=", orgId)
+        .where("user_id", "=", MEI)
+        .executeTakeFirstOrThrow();
+
+      const meiOnline = async () => {
+        const registry = await body(
+          await signed(arjun, "/v1/account/shares"),
+          "ShareRegistry",
+        );
+        expect(registry.orgs[0]?.shares).toEqual([]);
+        return registry.orgs[0]?.members.find(
+          (member) => member.id === meiMemberId,
+        )?.online;
+      };
+
+      expect(await meiOnline()).toBe(false);
+
+      const arjunLive = await hostPeer(running.url, arjun);
+      await arjunLive.until("ready");
+
+      const phoneLive = await clientPeer(running.url, meiPhone, MEI);
+      await phoneLive.until("ready");
+      const webLive = await webPeer(running.url, MEI);
+      await webLive.until("ready");
+      expect(await meiOnline()).toBe(false);
+      expect(await arjunLive.quiet(100)).toEqual([]);
+
+      const meiLive = await hostPeer(running.url, mei);
+      await meiLive.until("ready");
+      expect(await arjunLive.until("presence")).toEqual({
+        type: "presence",
+        org: orgId,
+        member: meiMemberId,
+        online: true,
+      });
+      expect(await meiOnline()).toBe(true);
+
+      meiLive.close();
+      await meiLive.closed;
+      expect(await arjunLive.until("presence")).toEqual({
+        type: "presence",
+        org: orgId,
+        member: meiMemberId,
+        online: false,
+      });
+      expect(await meiOnline()).toBe(false);
+
+      expect(
+        (await events(database)).filter((row) => row.type === "shares.changed"),
+      ).toEqual([]);
+
+      arjunLive.close();
+      phoneLive.close();
+      webLive.close();
+      await Promise.all([arjunLive.closed, phoneLive.closed, webLive.closed]);
+    } finally {
+      app = prevApp;
+      await running.stop();
+    }
   });
 });

@@ -257,6 +257,12 @@ impl live::Account for HostAccount {
             }
         }
     }
+
+    fn presence(&self, org: String, member: String, online: bool) {
+        if let Some(core) = self.0.upgrade() {
+            (core.remote_above().presence_heard)(&core, org, member, online);
+        }
+    }
 }
 
 /// The host as it was under its retired key, connecting only to leave.

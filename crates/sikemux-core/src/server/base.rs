@@ -409,6 +409,7 @@ pub(super) fn remote_above() -> RemoteAbove {
             mods::heard(core, events);
         },
         shares_heard: shares::heard,
+        presence_heard: super::peer::note_member_online,
         account_catch_up: |core| {
             stash::catch_up(core);
             mods::catch_up(core);

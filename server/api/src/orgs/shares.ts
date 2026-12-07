@@ -103,7 +103,11 @@ export function shareRoutes({
   limiter,
   clerk,
   join: signer,
-}: Pick<Services, "database" | "verifier" | "limiter" | "clerk" | "join">) {
+  presence,
+}: Pick<
+  Services,
+  "database" | "verifier" | "limiter" | "clerk" | "join" | "presence"
+>) {
   const names = async (c: Context<AuthEnv>, members: MemberRow[]) => {
     const people = new Map<
       string,
@@ -220,6 +224,7 @@ export function shareRoutes({
                 id: member.id,
                 ...nameOf(member),
                 you: mine.has(member.id),
+                online: presence.hasHost(member.user_id),
               })),
             shares: here.filter((share) => !mine.has(share.member)),
             mine: here.filter((share) => mine.has(share.member)),

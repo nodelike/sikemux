@@ -84,6 +84,8 @@ pub struct RemoteAbove {
     pub account_heard: fn(&Arc<Core>, &[AccountEvent]),
     /// The account's share registry or orgs were read again, with the registry if it answered.
     pub shares_heard: fn(&Arc<Core>, Option<ShareRegistry>),
+    /// An org teammate's live host presence changed on `/v1/live`.
+    pub presence_heard: fn(&Core, String, String, bool),
     /// The live connection is up again: the stash and the mods read what the account kept while
     /// this host was away.
     pub account_catch_up: fn(&Arc<Core>),

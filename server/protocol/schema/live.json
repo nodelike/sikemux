@@ -279,6 +279,18 @@
       "required": ["type", "ref", "result"],
       "additionalProperties": false
     },
+    "LivePresence": {
+      "description": "Hosts only: an org teammate's live host presence changed.",
+      "type": "object",
+      "properties": {
+        "type": { "const": "presence" },
+        "org": { "$ref": "orgs.json#/$defs/OrgId" },
+        "member": { "$ref": "orgs.json#/$defs/OrgMemberId" },
+        "online": { "type": "boolean" }
+      },
+      "required": ["type", "org", "member", "online"],
+      "additionalProperties": false
+    },
     "LiveCloseCode": {
       "description": "Why the server closed a live connection, as the WebSocket close code.",
       "type": "integer",
@@ -341,7 +353,8 @@
         { "$ref": "#/$defs/LiveRevoked" },
         { "$ref": "#/$defs/LivePing" },
         { "$ref": "#/$defs/LiveBye" },
-        { "$ref": "#/$defs/LivePushed" }
+        { "$ref": "#/$defs/LivePushed" },
+        { "$ref": "#/$defs/LivePresence" }
       ],
       "discriminator": { "propertyName": "type" }
     },

@@ -825,6 +825,14 @@ export interface LivePong {
   type: "pong";
 }
 
+/** Hosts only: an org teammate's live host presence changed. */
+export interface LivePresence {
+  type: "presence";
+  org: OrgId;
+  member: OrgMemberId;
+  online: boolean;
+}
+
 /** Hosts only: deliver a notification to one of the account's phones. The blob is sealed on the host with a key only that phone has, and the server passes it on unread. The server answers with pushed. */
 export interface LivePush {
   type: "push";
@@ -887,7 +895,8 @@ export type LiveServerMessage =
   | LiveRevoked
   | LivePing
   | LiveBye
-  | LivePushed;
+  | LivePushed
+  | LivePresence;
 
 /** What the Mac's browser sign-in handed back to it. The API trades the code at Clerk itself and keeps none of the tokens, so the Mac never holds one. */
 export interface MacSignIn {
@@ -2224,6 +2233,8 @@ export interface ShareMember {
   imageUrl: string | null;
   /** Whether this is the account asking. */
   you: boolean;
+  /** Whether this member currently has a live host connected. */
+  online?: boolean;
 }
 
 /** Moves the account's registration of `project` with the org to `host`, the project's home. Refused when the account no longer shares `project` with the org, so a move never brings back a share the person ended. */
@@ -2874,6 +2885,7 @@ export interface Definitions {
   LiveLeave: LiveLeave;
   LivePing: LivePing;
   LivePong: LivePong;
+  LivePresence: LivePresence;
   LivePush: LivePush;
   LivePushed: LivePushed;
   LiveReady: LiveReady;

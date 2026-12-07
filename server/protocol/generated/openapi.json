@@ -9865,6 +9865,18 @@
         "required": ["type"],
         "additionalProperties": false
       },
+      "LivePresence": {
+        "description": "Hosts only: an org teammate's live host presence changed.",
+        "type": "object",
+        "properties": {
+          "type": { "const": "presence" },
+          "org": { "$ref": "#/components/schemas/OrgId" },
+          "member": { "$ref": "#/components/schemas/OrgMemberId" },
+          "online": { "type": "boolean" }
+        },
+        "required": ["type", "org", "member", "online"],
+        "additionalProperties": false
+      },
       "LivePush": {
         "description": "Hosts only: deliver a notification to one of the account's phones. The blob is sealed on the host with a key only that phone has, and the server passes it on unread. The server answers with pushed.",
         "type": "object",
@@ -9986,7 +9998,8 @@
           { "$ref": "#/components/schemas/LiveRevoked" },
           { "$ref": "#/components/schemas/LivePing" },
           { "$ref": "#/components/schemas/LiveBye" },
-          { "$ref": "#/components/schemas/LivePushed" }
+          { "$ref": "#/components/schemas/LivePushed" },
+          { "$ref": "#/components/schemas/LivePresence" }
         ],
         "discriminator": { "propertyName": "type" }
       },
@@ -12416,6 +12429,10 @@
           },
           "you": {
             "description": "Whether this is the account asking.",
+            "type": "boolean"
+          },
+          "online": {
+            "description": "Whether this member currently has a live host connected.",
             "type": "boolean"
           }
         },

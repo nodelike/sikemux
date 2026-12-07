@@ -1,6 +1,7 @@
 import type {
   LiveDeviceMessage,
   LiveHello,
+  LivePresence,
   LivePush,
   LiveServerMessage,
   RevokeReason,
@@ -231,6 +232,7 @@ export class LiveSocket extends ChallengedSocket<
     }
     const member: Member = {
       userId: who.userId,
+      role: who.role,
       deviceKey: keyOf(who),
       wake: () => this.wake(who),
       replaced: () =>
@@ -238,6 +240,17 @@ export class LiveSocket extends ChallengedSocket<
           LiveCloseCode.replaced,
           "a newer connection for this device",
         ),
+      ...(who.role === "host"
+        ? {
+            notifyPresence: (message: LivePresence) => {
+              if (
+                this.phase === "open" &&
+                this.ws.bufferedAmount <= this.context.options.pauseBytes
+              )
+                this.send(message);
+            },
+          }
+        : {}),
     };
     if (!this.context.hub.admit(member)) {
       this.close(
