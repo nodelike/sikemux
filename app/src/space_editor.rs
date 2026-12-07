@@ -422,7 +422,7 @@ impl Workbench {
     /// project `into` it when one asked.
     pub fn new_space(&mut self, into: Option<String>, cx: &mut Context<Self>) {
         self.prompt(
-            t!("Create space"),
+            t!("Create workspace"),
             "",
             move |bench, name, _, cx| {
                 let name: String = name.trim().chars().take(MAX_SPACE_NAME).collect();
@@ -479,7 +479,7 @@ impl Workbench {
             .map(|space| space.name.clone())
             .unwrap_or_default();
         self.prompt(
-            t!("Rename space"),
+            t!("Rename workspace"),
             current,
             move |bench, name, _, _| bench.name_space(&id, &name),
             cx,
@@ -627,9 +627,9 @@ impl Workbench {
         );
     }
 
-    /// Shows one space's projects, or every project, and leaves a project the space hides
+    /// Shows one workspace's projects, or every project, and leaves a project it hides
     /// for the first one it shows.
-    pub fn show_space(&mut self, space: Option<String>, cx: &mut Context<Self>) {
+    pub(crate) fn set_space(&mut self, space: Option<String>) {
         self.space = space;
         let shown = |project: &ProjectInfo| {
             self.space.is_none() || project.space.as_ref() == self.space.as_ref()
@@ -639,6 +639,5 @@ impl Workbench {
                 self.activate_project(&first.id);
             }
         }
-        self.parts.redraw(&self.parts.side, cx);
     }
 }

@@ -1,13 +1,15 @@
 //! Host rows, host status indicators, and host context menus in the side rail.
 
+use gpui_kit::TestSupportExt as _;
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button as KitButton, ButtonVariants};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, Anchor, AnyElement, App, Context, InteractiveElement, IntoElement, ParentElement,
-    SharedString, Styled, WeakEntity, Window,
+    div, px, Anchor, AnyElement, App, Context, DismissEvent, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
 };
 use sikemux_calls::hosts::{Found as HostFound, HostRow, Reach as HostReach};
 use sikemux_view::host_stats::AlertLevel;
@@ -17,18 +19,10 @@ use crate::hosts::install_pane::{SetUp, Words};
 use crate::hosts::HostChoice;
 use crate::icons::Icon;
 use crate::keymap;
-use crate::theme::{radius_2, Tokens};
-use crate::ui::{self, Row, Tone};
+use crate::theme::{radius_2, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, TEXT_XS};
+use crate::ui::{self, Clicks, Row, Tone};
 use crate::workbench::actions as wb_actions;
-use crate::workbench::{Strip, Workbench};
-
-/// The Hosts header's gauge, naming its shortcut.
-pub(super) fn hosts_overview(cx: &App) -> String {
-    match keymap::hint(wb_actions::FocusHosts::ID, cx) {
-        Some(keys) => t!("Hosts overview — {keys}", keys = keys),
-        None => t!("Hosts overview").to_owned(),
-    }
-}
+use crate::workbench::Workbench;
 
 /// "Host details" at the top of a host's menu, opening the Hosts page on `host`.
 fn details_item(bench: WeakEntity<Workbench>, host: String) -> PopupMenuItem {
@@ -56,52 +50,6 @@ pub(crate) fn host_glyph(
     cx: &App,
 ) -> gpui_kit::Svg {
     crate::hosts::host_glyph(size, kind, linked, cx)
-}
-
-pub(super) fn this_host(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
-    let t = Tokens::get(cx).clone();
-    let agents = bench
-        .this_view()
-        .map_or(0, |view| view.workspace.agents.len());
-    let alert = bench.host_alert(None, true).cloned();
-    let alert = alert.as_ref();
-    let row = Row::new("this-host", t!("This host"))
-        .mark(
-            16.,
-            ui::icon(
-                crate::hosts::host_icon(bench.this_host_kind()),
-                crate::theme::ROW_GLYPH,
-            )
-            .text_color(t.text_secondary)
-            .group_hover(ui::ROW, move |style| style.text_color(t.text_primary)),
-        )
-        .quiet()
-        .chosen(
-            !bench.settings.read(cx).is_open()
-                && bench.chosen_host() == crate::hosts::HostChoice::This,
-        )
-        .on_click(
-            cx.listener(|bench, _, _, cx| bench.choose_host(crate::hosts::HostChoice::This, cx)),
-        )
-        .when(agents > 0, |row| {
-            row.detail(match agents {
-                1 => t!("1 agent").to_owned(),
-                agents => t!("{count} agents", count = agents),
-            })
-        })
-        .status(Some(ui::dot(
-            match alert.map(|alert| alert.level) {
-                Some(AlertLevel::Danger) => Tone::Failed,
-                _ => Tone::Ok,
-            },
-            cx,
-        )));
-    with_menu(
-        "this-host-menu".into(),
-        this_host_menu(cx.weak_entity(), bench.feeds.this.approval, true),
-        row,
-        cx,
-    )
 }
 
 /// What this host's menu offers, on its row and on its page.
@@ -187,141 +135,387 @@ fn approval_item(
         })
 }
 
-/// The account's other hosts, then the SSH hosts a terminal is open to.
-pub(super) fn hosts(bench: &Workbench, cx: &mut Context<Workbench>) -> Vec<AnyElement> {
-    (bench.reads.hosts.iter())
-        .map(|host| {
-            let name = host.name.clone();
-            let linked = host.id.is_some();
-            let reach = crate::hosts::reach(bench, host);
-            let tone = match reach {
-                HostReach::Connected => Tone::Ok,
-                HostReach::Connecting => Tone::Pending,
-                HostReach::Failed => Tone::Failed,
-                HostReach::Away => Tone::Idle,
-            };
-            let view = (host.id.as_ref()).and_then(|id| bench.feeds.host(id)?.view.as_ref());
-            let agents = view.map_or(0, |view| view.workspace.agents.len());
-            let connected = reach == HostReach::Connected;
-            let updates = view
-                .and_then(crate::hosts::host_updates)
-                .filter(|_| connected);
-            let detail = host_row_detail(host, reach, agents, bench.feeds.unavailable.is_some());
-            let tip = match (
-                host.setup.as_ref().and_then(|setup| setup.problem.as_ref()),
-                &host.unanswered,
-                &host.ssh,
-            ) {
-                (Some(problem), _, _) => Some(t!("Not set up: {problem}", problem = problem)),
-                (None, Some(unanswered), Some(alias)) => Some(
-                    crate::hosts::install_pane::unanswered_says(unanswered, alias),
-                ),
-                _ => None,
-            };
-            let alias = host.ssh.clone().filter(|_| !linked);
-            let front = host.ssh.is_some() && bench.strip() == host.ssh.clone().map(Strip::Host);
-            let key = host.id.clone();
-            let chosen = !bench.settings.read(cx).is_open()
-                && (front
-                    || key.as_ref().is_some_and(|key| {
-                        bench.chosen_host() == crate::hosts::HostChoice::Account(key.clone())
-                    }));
-            let row_key = (host.id.clone())
-                .or_else(|| host.ssh.as_ref().map(|alias| format!("ssh:{alias}")))
-                .unwrap_or_else(|| name.to_string());
-            let row = Row::new(SharedString::from(format!("host-{row_key}")), name)
-                .chosen(chosen)
-                .when_some(alias.clone(), |row, alias| {
-                    row.on_click(cx.listener(move |bench, _, _, cx| {
-                        bench.choose_host(crate::hosts::HostChoice::Ssh(alias.clone()), cx)
-                    }))
-                })
-                .when_some(key, |row, key| {
-                    row.on_click(cx.listener(move |bench, _, _, cx| {
-                        bench.choose_host(crate::hosts::HostChoice::Account(key.clone()), cx)
-                    }))
-                })
-                .mark(
-                    16.,
-                    host_glyph(
-                        crate::theme::ROW_GLYPH,
-                        host.id
-                            .as_deref()
-                            .map_or(host.kind, |key| bench.host_kind_by_key(key)),
-                        linked,
-                        cx,
-                    ),
-                )
-                .quiet()
-                .when_some(
-                    {
-                        let parts: Vec<String> = [
-                            detail,
-                            updates.as_ref().and_then(crate::hosts::updates_label),
-                        ]
+type PillMenu = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+
+/// One pill of the host band: every host when `choice` is none, else that host.
+struct Pill {
+    key: String,
+    choice: Option<HostChoice>,
+    label: SharedString,
+    glyph: Option<AnyElement>,
+    /// The corner dot over the glyph, while the host is not plainly there.
+    dot: Option<Tone>,
+    tip: Option<String>,
+    menu: Option<PillMenu>,
+}
+
+/// The band under the masthead: every host as a pill, lighting the one the rail shows.
+pub(super) fn host_band(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let t = Tokens::get(cx).clone();
+    let shown = bench.rails.host_filter.then(|| bench.chosen_host());
+    let pills: Vec<Pill> = [all_pill(), this_host_pill(bench, cx)]
+        .into_iter()
+        .chain(
+            bench
+                .reads
+                .hosts
+                .iter()
+                .map(|host| host_pill(bench, host, cx)),
+        )
+        .collect();
+    let lit = pills
+        .iter()
+        .position(|pill| pill.choice == shown)
+        .unwrap_or(0);
+    let band = &bench.rails.host_band;
+    let scroll = &band.scroll;
+    if band.brought_into_view.replace(Some(lit)) != Some(lit) {
+        scroll.scroll_to_item(lit);
+    }
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .h(px(38.))
+        .pl(SPACE_2H)
+        .pr(SPACE_1H)
+        .gap(SPACE_1)
+        .border_b(crate::theme::border())
+        .border_color(t.border)
+        .child(
+            div()
+                .id("host-band")
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .gap(SPACE_1)
+                .overflow_x_scroll()
+                .track_scroll(scroll)
+                .children(
+                    pills
                         .into_iter()
-                        .flatten()
-                        .collect();
-                        (!parts.is_empty()).then(|| parts.join(" · "))
-                    },
-                    |row, detail| row.detail(detail),
-                )
-                .when_some(tip, |row, tip| row.detail_tip(tip));
-            let alert = (host.id.as_deref())
-                .and_then(|key| bench.host_alert(Some(key), connected))
-                .cloned();
-            let tone = match alert.as_ref().map(|alert| alert.level) {
-                Some(AlertLevel::Danger) => Tone::Failed,
-                _ => tone,
+                        .enumerate()
+                        .map(|(at, pill)| draw_pill(pill, at == lit, &band.menu_open, &t, cx)),
+                ),
+        )
+        .child(add_host_button(cx.weak_entity()))
+}
+
+fn all_pill() -> Pill {
+    Pill {
+        key: "all".into(),
+        choice: None,
+        label: t!("All").into(),
+        glyph: None,
+        dot: None,
+        tip: Some(t!("Every host's projects").into()),
+        menu: None,
+    }
+}
+
+fn this_host_pill(bench: &Workbench, cx: &mut Context<Workbench>) -> Pill {
+    let t = Tokens::get(cx);
+    let danger = bench
+        .host_alert(None, true)
+        .is_some_and(|alert| alert.level == AlertLevel::Danger);
+    Pill {
+        key: "this".into(),
+        choice: Some(HostChoice::This),
+        label: t!("This host").into(),
+        glyph: Some(
+            ui::icon(crate::hosts::host_icon(bench.this_host_kind()), 13.)
+                .text_color(t.text_secondary)
+                .into_any_element(),
+        ),
+        dot: danger.then_some(Tone::Failed),
+        tip: None,
+        menu: Some(Rc::new(this_host_menu(
+            cx.weak_entity(),
+            bench.feeds.this.approval,
+            true,
+        ))),
+    }
+}
+
+/// An account host's pill, or an SSH host's.
+fn host_pill(bench: &Workbench, host: &HostRow, cx: &mut Context<Workbench>) -> Pill {
+    let linked = host.id.is_some();
+    let reach = crate::hosts::reach(bench, host);
+    let connected = reach == HostReach::Connected;
+    let view = (host.id.as_ref()).and_then(|id| bench.feeds.host(id)?.view.as_ref());
+    let agents = view.map_or(0, |view| view.workspace.agents.len());
+    let updates = view
+        .and_then(crate::hosts::host_updates)
+        .filter(|_| connected);
+    let problem = host.setup.as_ref().and_then(|setup| setup.problem.as_ref());
+    let danger = (host.id.as_deref())
+        .and_then(|key| bench.host_alert(Some(key), connected))
+        .is_some_and(|alert| alert.level == AlertLevel::Danger);
+    let attention = matches!(
+        host.found,
+        Some(HostFound::SignedOut | HostFound::Other | HostFound::Stopped | HostFound::Outdated)
+    );
+    let dot = match reach {
+        _ if danger || problem.is_some() => Some(Tone::Failed),
+        HostReach::Failed => Some(Tone::Failed),
+        HostReach::Connecting => Some(Tone::Pending),
+        _ if attention => Some(Tone::Pending),
+        HostReach::Away if linked || host.unanswered.is_some() => Some(Tone::Idle),
+        _ => None,
+    };
+    let detail = host_row_detail(host, reach, agents, bench.feeds.unavailable.is_some());
+    let said = match (problem, &host.unanswered, &host.ssh) {
+        (Some(problem), _, _) => Some(t!("Not set up: {problem}", problem = problem)),
+        (None, Some(unanswered), Some(alias)) => Some(crate::hosts::install_pane::unanswered_says(
+            unanswered, alias,
+        )),
+        _ => None,
+    };
+    let tip: Vec<String> = [
+        Some(host.name.to_string()),
+        detail,
+        updates.as_ref().and_then(crate::hosts::updates_label),
+        said,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let key = (host.id.clone())
+        .or_else(|| host.ssh.as_ref().map(|alias| format!("ssh:{alias}")))
+        .unwrap_or_else(|| host.name.to_string());
+    let choice = match (&host.id, &host.ssh) {
+        (Some(id), _) => Some(HostChoice::Account(id.clone())),
+        (None, Some(alias)) => Some(HostChoice::Ssh(alias.clone())),
+        (None, None) => None,
+    };
+    let kind = (host.id.as_deref()).map_or(host.kind, |key| bench.host_kind_by_key(key));
+    let menu: Option<PillMenu> = match account_host_menu(bench, host, true, cx) {
+        Some(menu) => Some(Rc::new(menu)),
+        None => ssh_host_menu(bench, host, cx),
+    };
+    Pill {
+        key,
+        choice,
+        label: host.name.clone().into(),
+        glyph: Some(host_glyph(13., kind, linked, cx).into_any_element()),
+        dot,
+        tip: Some(tip.join(" · ")),
+        menu,
+    }
+}
+
+/// What an SSH host without Sikemux offers: a terminal, setting it up, and its config.
+fn ssh_host_menu(
+    bench: &Workbench,
+    host: &HostRow,
+    cx: &mut Context<Workbench>,
+) -> Option<PillMenu> {
+    let alias = host.ssh.clone()?;
+    let set_up_item = set_up_offer(bench, host);
+    let dismiss_item = dismiss_offer(host);
+    let bench_entity = cx.weak_entity();
+    Some(Rc::new(
+        move |popup: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+            let (bench, alias) = (bench_entity.clone(), alias.clone());
+            let edited = (bench.clone(), alias.clone());
+            let popup = popup.item(
+                PopupMenuItem::new(t!("New SSH terminal"))
+                    .icon(Icon::Terminal)
+                    .on_click(move |_, _, cx| {
+                        let _ = bench.update(cx, |bench, cx| bench.open_ssh_terminal(&alias, cx));
+                    }),
+            );
+            let popup = match set_up_item(bench_entity.clone(), true) {
+                Some(item) => popup.item(item),
+                None => popup,
             };
-            let row = row.status(Some(ui::dot(tone, cx)));
-            let bench_entity = cx.weak_entity();
-            let menu_id = SharedString::from(format!("host-menu-{row_key}"));
-            if let Some(menu) = account_host_menu(bench, host, true, cx) {
-                return with_menu(menu_id, menu, row, cx);
-            }
-            let Some(alias) = alias else {
-                return row.into_any_element();
+            let popup = match dismiss_item(bench_entity.clone()) {
+                Some(item) => popup.item(item),
+                None => popup,
             };
-            let set_up_item = set_up_offer(bench, host);
-            let dismiss_item = dismiss_offer(host);
-            with_menu(
-                menu_id,
-                move |popup, _, _| {
-                    let (bench, alias) = (bench_entity.clone(), alias.clone());
-                    let edited = (bench.clone(), alias.clone());
-                    let popup = popup.item(
-                        PopupMenuItem::new(t!("New SSH terminal"))
-                            .icon(Icon::Terminal)
-                            .on_click(move |_, _, cx| {
-                                let _ = bench
-                                    .update(cx, |bench, cx| bench.open_ssh_terminal(&alias, cx));
-                            }),
-                    );
-                    let popup = match set_up_item(bench_entity.clone(), true) {
-                        Some(item) => popup.item(item),
-                        None => popup,
-                    };
-                    let popup = match dismiss_item(bench_entity.clone()) {
-                        Some(item) => popup.item(item),
-                        None => popup,
-                    };
-                    popup.separator().item(
-                        PopupMenuItem::new(t!("Edit in ~/.ssh/config"))
-                            .icon(Icon::Pencil)
-                            .on_click(move |_, _, cx| {
-                                let (bench, alias) = &edited;
-                                let _ = bench.update(cx, |bench, cx| {
-                                    bench.edit_ssh_config(Some(alias.clone()), cx)
-                                });
-                            }),
-                    )
-                },
-                row,
-                cx,
+            popup.separator().item(
+                PopupMenuItem::new(t!("Edit in ~/.ssh/config"))
+                    .icon(Icon::Pencil)
+                    .on_click(move |_, _, cx| {
+                        let (bench, alias) = &edited;
+                        let _ = bench.update(cx, |bench, cx| {
+                            bench.edit_ssh_config(Some(alias.clone()), cx)
+                        });
+                    }),
             )
+        },
+    ))
+}
+
+/// The host band's scroll, the pill it last brought into view, and whether a pill's menu is
+/// open, so that pill's tooltip stays off the menu.
+#[derive(Default)]
+pub(crate) struct HostBand {
+    scroll: gpui_kit::ScrollHandle,
+    brought_into_view: Cell<Option<usize>>,
+    menu_open: Rc<Cell<bool>>,
+}
+
+/// The hover group of a host pill, whose ⋯ shows on hover.
+const PILL: &str = "host-pill";
+
+fn draw_pill(
+    pill: Pill,
+    lit: bool,
+    menu_open: &Rc<Cell<bool>>,
+    t: &Tokens,
+    cx: &mut Context<Workbench>,
+) -> AnyElement {
+    let id = format!("host-pill-{}", pill.key);
+    let choice = pill.choice.clone();
+    let (rest, hovered) = match lit {
+        true => (t.surface_chosen, t.surface_chosen),
+        false => (gpui_kit::transparent_black(), t.surface_hover),
+    };
+    let text = t.text_primary;
+    let glyph = pill.glyph.map(|glyph| {
+        div()
+            .relative()
+            .flex_none()
+            .flex()
+            .child(glyph)
+            .children(pill.dot.map(|tone| corner_dot(tone, t)))
+    });
+    let body = div()
+        .id(SharedString::from(id.clone()))
+        .aria_label(pill.label.clone())
+        .test_support()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .h(px(24.))
+        .px(SPACE_2)
+        .rounded(radius_2())
+        .text_size(crate::theme::ui_text(TEXT_XS))
+        .whitespace_nowrap()
+        .bg(rest)
+        .text_color(if lit {
+            t.text_primary
+        } else {
+            t.text_secondary
         })
-        .collect()
+        .hover(move |style| style.bg(hovered).text_color(text))
+        .children(glyph)
+        .child(div().max_w(px(120.)).truncate().child(pill.label))
+        .when_some(pill.tip.filter(|_| !menu_open.get()), |body, tip| {
+            body.tooltip(ui::tooltip(tip))
+        })
+        .clicks(cx.listener(move |bench, _, _, cx| bench.show_host(choice.clone(), cx)));
+    let Some(menu) = pill.menu else {
+        return body.into_any_element();
+    };
+    let menu: PillMenu = {
+        let menu_open = menu_open.clone();
+        let bench = cx.weak_entity();
+        Rc::new(move |popup, window, cx| {
+            let set_open = {
+                let (menu_open, bench) = (menu_open.clone(), bench.clone());
+                move |open: bool, cx: &mut Context<PopupMenu>| {
+                    menu_open.set(open);
+                    bench.update(cx, |_, cx| cx.notify()).ok();
+                }
+            };
+            set_open(true, cx);
+            cx.subscribe_self(move |_, _: &DismissEvent, cx| set_open(false, cx))
+                .detach();
+            menu(popup, window, cx)
+        })
+    };
+    let more = menu.clone();
+    div()
+        .id(SharedString::from(format!("{id}-menu")))
+        .flex_none()
+        .relative()
+        .group(PILL)
+        .context_menu(ui::menu(move |popup, window, cx| menu(popup, window, cx)))
+        .child(body)
+        .child(
+            ui::hover_actions(PILL)
+                .top_0()
+                .bottom_0()
+                .right(px(2.))
+                .child(
+                    KitButton::new(SharedString::from(format!("{id}-more")))
+                        .ghost()
+                        .compact()
+                        .rounded(radius_2())
+                        .bg(hovered)
+                        .child(ui::icon(Icon::More, 12.).text_color(t.text_secondary))
+                        .dropdown_menu_with_anchor(
+                            Anchor::TopLeft,
+                            ui::menu(move |popup, window, cx| more(popup, window, cx)),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+/// The small dot on a host's glyph, rimmed in the rail's colour so it reads apart from it.
+fn corner_dot(tone: Tone, t: &Tokens) -> gpui_kit::Div {
+    let color = match tone {
+        Tone::Ok => t.live,
+        Tone::Pending => t.warn,
+        Tone::Idle => t.text_tertiary,
+        Tone::Failed => t.danger,
+    };
+    div()
+        .absolute()
+        .right(px(-2.))
+        .bottom(px(-1.))
+        .size(px(6.))
+        .rounded_full()
+        .bg(color)
+        .border(px(1.))
+        .border_color(t.surface)
+}
+
+/// The band's `+`: finding a host, editing ~/.ssh/config, and every host's overview.
+fn add_host_button(bench: WeakEntity<Workbench>) -> impl IntoElement {
+    ui::menu_button(
+        "host-actions",
+        Anchor::TopRight,
+        crate::ui::IconButton::new("host-actions-button", Icon::Plus, t!("Hosts")).small(),
+        move |popup, _, cx| {
+            let bench = bench.clone();
+            let find = keymap::hint(wb_actions::OpenHost::ID, cx);
+            let overview = keymap::hint(wb_actions::FocusHosts::ID, cx);
+            popup
+                .item(
+                    ui::MenuRow::new(t!("Find a host"))
+                        .icon(Icon::Plus)
+                        .when_some(find, |row, keys| row.hint(keys))
+                        .item(cx)
+                        .on_click(|_, window, cx| {
+                            keymap::dispatch(wb_actions::OpenHost::ID, window, cx)
+                        }),
+                )
+                .item(
+                    ui::MenuRow::new(t!("Edit ~/.ssh/config"))
+                        .icon(Icon::Pencil)
+                        .item(cx)
+                        .on_click(move |_, _, cx| {
+                            let _ = bench.update(cx, |bench, cx| bench.edit_ssh_config(None, cx));
+                        }),
+                )
+                .item(
+                    ui::MenuRow::new(t!("Hosts overview").to_owned())
+                        .icon(Icon::Gauge)
+                        .when_some(overview, |row, keys| row.hint(keys))
+                        .item(cx)
+                        .on_click(|_, window, cx| {
+                            keymap::dispatch(wb_actions::FocusHosts::ID, window, cx)
+                        }),
+                )
+        },
+    )
 }
 
 pub(super) fn host_row_detail(

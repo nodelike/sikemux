@@ -598,6 +598,7 @@ impl Workbench {
         if let Some(project) = key.strip_prefix(PROJECT) {
             let opens_on_chat = self.opens_on_chat(project);
             self.activate_project(project);
+            self.follow_space_of(project, cx);
             if then == ThenPicked::StartChat && !opens_on_chat {
                 self.start_chat_in(project, window, cx);
             }

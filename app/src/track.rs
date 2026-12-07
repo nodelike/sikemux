@@ -361,6 +361,50 @@ impl Workbench {
         self.parts.redraw(&self.parts.agents, cx);
     }
 
+    /// Follows a scroll over the side rail; true when it took it as a swipe between workspaces.
+    fn swipe_spaces(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) -> bool {
+        let order = self.workspace_order();
+        let front = self.shown_space();
+        let around = Around::in_order(&order, &front);
+        match self.rails.spaces.scroll(event, &front, &around) {
+            Scrolled::Ignored => return false,
+            Scrolled::Glided => return true,
+            Scrolled::Moved => {}
+            Scrolled::Landed((shown, from, speed, _, target)) => {
+                if let Some(target) = target {
+                    self.set_space(target);
+                }
+                let moved = self.rails.spaces.travel(shown, from, Some(speed));
+                settle_part(
+                    self,
+                    moved,
+                    |bench: &mut Self| &mut bench.rails.spaces,
+                    crate::workbench::PartSet::SIDE,
+                    cx,
+                );
+            }
+        }
+        self.parts.redraw(&self.parts.side, cx);
+        true
+    }
+
+    /// Shows another workspace's projects, springing over to it.
+    pub fn show_space(&mut self, space: Option<String>, cx: &mut Context<Self>) {
+        let was = self.shown_space();
+        self.set_space(space);
+        let order = self.workspace_order();
+        if let Some(moved) = self.rails.spaces.turn(was, self.shown_space(), &order) {
+            settle_part(
+                self,
+                moved,
+                |bench: &mut Self| &mut bench.rails.spaces,
+                crate::workbench::PartSet::SIDE,
+                cx,
+            );
+        }
+        self.parts.redraw(&self.parts.side, cx);
+    }
+
     /// Pans one tab over when the tab in front changed some other way than a swipe.
     pub(crate) fn front_moved(&mut self, cx: &mut Context<Self>) {
         let now = self.current_visit();
@@ -512,6 +556,39 @@ pub fn rail(
         Between::Seam(crate::theme::Tokens::get(cx).border),
         move |event, cx| {
             this.update(cx, |bench, cx| bench.swipe_rail(event, cx))
+                .unwrap_or(false)
+        },
+    )
+    .flex_1()
+    .min_h_0()
+    .w_full()
+    .into_any_element()
+}
+
+/// The side rail's workspaces: the one shown, with the one beside it while they move.
+pub fn workspaces(
+    bench: &Workbench,
+    page: impl Fn(&Workbench, Option<String>, bool, &mut Context<Workbench>) -> AnyElement,
+    cx: &mut Context<Workbench>,
+) -> AnyElement {
+    let order = bench.workspace_order();
+    let front = bench.shown_space();
+    let around = Around::in_order(&order, &front);
+    let (shown, start, motion) = bench.rails.spaces.shown(front, || around);
+    let cards = shown
+        .into_iter()
+        .map(|(shown, place)| (page(bench, shown, place == 0, cx), place))
+        .collect();
+    let this = cx.entity().downgrade();
+    row(
+        "space-track",
+        &bench.rails.spaces.handle,
+        cards,
+        start,
+        motion,
+        Between::Seam(crate::theme::Tokens::get(cx).border),
+        move |event, cx| {
+            this.update(cx, |bench, cx| bench.swipe_spaces(event, cx))
                 .unwrap_or(false)
         },
     )

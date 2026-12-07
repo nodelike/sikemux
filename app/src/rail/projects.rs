@@ -363,7 +363,7 @@ fn project_menu(
                 }
             };
             popup = popup.item(
-                PopupMenuItem::new(t!("New Space…"))
+                PopupMenuItem::new(t!("New Workspace…"))
                     .icon(Icon::Plus)
                     .on_click(new_space),
             );

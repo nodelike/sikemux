@@ -1,11 +1,12 @@
-//! Side rail account footer, org switcher menu, and sign-in card.
+//! Side rail footer: the workspace and account switcher, and the sign-in card.
 
+use gpui_kit::TestSupportExt as _;
 use std::rc::Rc;
 
-use gpui_kit::component::menu::PopupMenuItem;
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, Anchor, AnyElement, App, ClickEvent, Context, Div, FontWeight, InteractiveElement,
+    div, px, Anchor, AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement,
     IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use sikemux_view::device::{AccountInfo, AccountOrg};
@@ -14,9 +15,9 @@ use super::Rail;
 use crate::icons::Icon;
 use crate::keymap;
 use crate::theme::{
-    radius_3, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, TEXT_2XS, TEXT_3XS, TEXT_SM, TEXT_XS,
+    radius_3, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, TEXT_2XS, TEXT_SM, TEXT_XS,
 };
-use crate::ui::{self, Clicks, IconButton, Row, Tone};
+use crate::ui::{self, Clicks, IconButton, Row};
 use crate::workbench::actions;
 use crate::workbench::Workbench;
 
@@ -29,16 +30,41 @@ pub(super) fn account(bench: &Workbench, cx: &mut Context<Workbench>) -> impl In
             .child(settings_button())
             .into_any_element();
     };
-    let Some(account) = view.account.as_deref() else {
-        return foot(&t).child(sign_in(bench, cx)).into_any_element();
+    let account = view.account.as_deref();
+    if account.is_none() && bench.signing_in {
+        return foot(&t).child(signing_in(cx)).into_any_element();
+    }
+    let orgs: Vec<AccountOrg> = sikemux_corekit::accounts::shown_orgs(account)
+        .cloned()
+        .collect();
+    let workspaces = workspaces(bench, &orgs);
+    let shown = bench.shown_space();
+    let front = workspaces.iter().find(|workspace| workspace.id == shown);
+    let mark = match front.map(|workspace| &workspace.mark) {
+        Some(WorkspaceMark::Org { name, id }) => ui::org_mark(name, id, 20., cx).into_any_element(),
+        Some(WorkspaceMark::Icon(Some(icon))) if shown.is_some() => ui::icon(*icon, 16.)
+            .text_color(t.text_secondary)
+            .into_any_element(),
+        _ => match account {
+            Some(account) => avatar(bench, account, 20., &t).into_any_element(),
+            None => ui::icon(Icon::Stack, 16.)
+                .text_color(t.text_secondary)
+                .into_any_element(),
+        },
     };
-    let who = account
-        .name
-        .clone()
-        .unwrap_or_else(|| t!("Signed in").into());
-    let row = Row::new("account", who)
-        .mark(24., avatar(bench, account, 24., &t))
-        .centered();
+    let name = front.map_or_else(
+        || t!("All workspaces").into(),
+        |workspace| workspace.name.clone(),
+    );
+    let row = Row::new("account", name.clone())
+        .mark(20., mark)
+        .centered()
+        .child(
+            div()
+                .ml_auto()
+                .flex_none()
+                .child(ui::icon(Icon::ChevronDown, 12.).text_color(t.text_tertiary)),
+        );
     use crate::settings::Page;
     let settings_keys = keymap::hint(actions::ToggleSettings::ID, cx);
     let act = |act: fn(&mut Workbench, &mut Window, &mut Context<Workbench>)| {
@@ -79,11 +105,14 @@ pub(super) fn account(bench: &Workbench, cx: &mut Context<Workbench>) -> impl In
             }),
         ),
     ];
+    let signed_in = account.is_some();
     let sign_out = act(|bench, _, _| bench.sign_out());
+    let sign_in = act(|bench, _, cx| bench.sign_in(cx));
     let join_org = act(|bench, _, cx| bench.prompt_join_org(cx));
-    let orgs: Vec<AccountOrg> = sikemux_corekit::accounts::shown_orgs(Some(account))
-        .cloned()
-        .collect();
+    let new_workspace = act(|bench, _, cx| bench.new_space(None, cx));
+    let edit_workspaces = act(|bench, _, cx| bench.open_space_editor(cx));
+    let bench_entity = cx.weak_entity();
+    let picked = shown.clone();
     let menu_width = px(bench.rail_width(Rail::Side)) - SPACE_2H * 2. - px(2.);
     let menu = ui::menu_button(
         "account-menu",
@@ -91,106 +120,172 @@ pub(super) fn account(bench: &Workbench, cx: &mut Context<Workbench>) -> impl In
         row,
         move |mut popup, _, _| {
             popup = popup.min_w(menu_width).max_w(menu_width);
-            if !orgs.is_empty() {
-                let orgs = orgs.clone();
-                popup = popup.item(
-                    PopupMenuItem::element(move |_, cx| orgs_menu_block(&orgs, cx)).disabled(true),
-                );
+            popup = popup.label(t!("Workspaces").to_uppercase());
+            for (at, workspace) in workspaces.iter().cloned().enumerate() {
+                let (bench, id) = (bench_entity.clone(), workspace.id.clone());
+                let chosen = workspace.id == picked;
+                popup = popup.item(workspace_item(workspace, at, chosen).on_click(
+                    move |_, _, cx| {
+                        let _ = bench.update(cx, |bench, cx| bench.show_space(id.clone(), cx));
+                    },
+                ));
             }
-            let join_org = join_org.clone();
+            let (join_org, made, edited) = (
+                join_org.clone(),
+                new_workspace.clone(),
+                edit_workspaces.clone(),
+            );
             popup = popup
                 .item(
-                    join_org_item().on_click(move |event, window, cx| join_org(event, window, cx)),
+                    account_item(n!("New Workspace…"), Icon::Plus, None)
+                        .on_click(move |event, window, cx| made(event, window, cx)),
+                )
+                .when(signed_in, |popup| {
+                    popup.item(
+                        join_org_item()
+                            .on_click(move |event, window, cx| join_org(event, window, cx)),
+                    )
+                })
+                .item(
+                    account_item(n!("Edit Workspaces…"), Icon::Wrench, None)
+                        .on_click(move |event, window, cx| edited(event, window, cx)),
                 )
                 .separator();
             for (label, icon, trailing, act) in items.iter().cloned() {
+                if !signed_in && label == n!("Manage account") {
+                    continue;
+                }
                 popup = popup.item(
                     account_item(label, icon, trailing)
                         .on_click(move |event, window, cx| act(event, window, cx)),
                 );
             }
-            let sign_out = sign_out.clone();
-            popup.separator().item(
-                account_item(n!("Sign out"), Icon::LogOut, None)
+            let (sign_out, sign_in) = (sign_out.clone(), sign_in.clone());
+            popup.separator().item(match signed_in {
+                true => account_item(n!("Sign out"), Icon::LogOut, None)
                     .on_click(move |event, window, cx| sign_out(event, window, cx)),
-            )
+                false => account_item(n!("Sign in"), Icon::LogIn, None)
+                    .on_click(move |event, window, cx| sign_in(event, window, cx)),
+            })
         },
     );
-    foot(&t)
-        .child(div().flex_1().min_w_0().child(menu))
-        .into_any_element()
+    let right_click = shown
+        .as_deref()
+        .and_then(|space| super::workspace_menu(bench, space, cx));
+    let switcher = div()
+        .id("workspace-foot")
+        .aria_label(name)
+        .test_support()
+        .flex_1()
+        .min_w_0()
+        .child(menu);
+    let switcher = match right_click {
+        Some(right_click) => switcher
+            .context_menu(ui::menu(right_click))
+            .into_any_element(),
+        None => switcher.into_any_element(),
+    };
+    foot(&t).child(switcher).into_any_element()
 }
 
-fn orgs_menu_block(orgs: &[AccountOrg], cx: &App) -> Div {
-    let t = Tokens::get(cx);
-    let active = orgs.iter().filter(|org| org.active).count();
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(SPACE_1)
-        .pt(px(2.))
-        .pb(px(4.))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .pb(px(2.))
-                .child(
-                    div()
-                        .text_size(crate::theme::ui_text(TEXT_3XS))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.text_tertiary)
-                        .child(t!("Orgs").to_uppercase()),
-                )
-                .when(active > 0, |header| {
-                    header.child(
-                        div()
-                            .text_size(crate::theme::ui_text(TEXT_3XS))
-                            .text_color(t.text_tertiary)
-                            .child(t!("{count} active", count = active)),
-                    )
-                }),
-        )
-        .children(orgs.iter().map(|org| {
-            let status = if org.active {
-                ui::dot(Tone::Ok, cx).into_any_element()
-            } else {
-                ui::plan_lapsed_mark(10., cx).into_any_element()
-            };
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .gap(SPACE_2)
-                .py(px(3.))
-                .child(ui::org_mark(&org.name, &org.id, 18., cx))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(crate::theme::ui_text(TEXT_SM))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.text_primary)
-                        .child(org.name.clone()),
-                )
-                .child(
+/// How a workspace is drawn in the switcher: its org's logo, or its own icon.
+#[derive(Clone)]
+enum WorkspaceMark {
+    Org { name: String, id: String },
+    Icon(Option<Icon>),
+}
+
+/// One page of the side rail's workspaces, as the switcher lists it.
+#[derive(Clone)]
+struct Workspace {
+    id: Option<String>,
+    name: SharedString,
+    mark: WorkspaceMark,
+    /// Its org's plan has lapsed.
+    lapsed: bool,
+}
+
+fn workspaces(bench: &Workbench, orgs: &[AccountOrg]) -> Vec<Workspace> {
+    let spaces = bench
+        .this_view()
+        .map_or(&[][..], |view| view.workspace.spaces.as_slice());
+    let all = Workspace {
+        id: None,
+        name: t!("All workspaces").into(),
+        mark: WorkspaceMark::Icon(Some(Icon::Stack)),
+        lapsed: false,
+    };
+    let spaces = spaces.iter().map(|space| {
+        let org = (space.org_id.as_ref()).and_then(|id| orgs.iter().find(|org| org.id == *id));
+        Workspace {
+            id: Some(space.id.clone()),
+            name: space.name.clone().into(),
+            mark: match org {
+                Some(org) => WorkspaceMark::Org {
+                    name: org.name.clone(),
+                    id: org.id.clone(),
+                },
+                None => WorkspaceMark::Icon(Icon::named(&space.icon)),
+            },
+            lapsed: org.is_some_and(|org| !org.active),
+        }
+    });
+    std::iter::once(all).chain(spaces).collect()
+}
+
+/// A workspace in the switcher: its mark, its name, its shortcut, and a tick on the one shown.
+fn workspace_item(workspace: Workspace, at: usize, chosen: bool) -> PopupMenuItem {
+    PopupMenuItem::element(move |_, cx| {
+        let t = Tokens::get(cx);
+        let keys = (at < 9)
+            .then(|| keymap::hint_named(&format!("space.goto{}", at + 1), cx))
+            .flatten();
+        let mark = match &workspace.mark {
+            WorkspaceMark::Org { name, id } => ui::org_mark(name, id, 16., cx).into_any_element(),
+            WorkspaceMark::Icon(icon) => ui::icon(icon.unwrap_or(Icon::Folder), 14.)
+                .text_color(t.text_secondary)
+                .into_any_element(),
+        };
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(SPACE_2H)
+            .py(SPACE_1H)
+            .text_size(crate::theme::ui_text(TEXT_SM))
+            .text_color(t.text_primary)
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(16.))
+                    .flex()
+                    .justify_center()
+                    .child(mark),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(workspace.name.clone()),
+            )
+            .when(workspace.lapsed, |row| {
+                row.child(ui::plan_lapsed_mark(10., cx))
+            })
+            .when_some(keys, |row, keys| {
+                row.child(
                     div()
                         .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(SPACE_1H)
-                        .child(status)
-                        .child(
-                            div()
-                                .text_size(crate::theme::ui_text(TEXT_2XS))
-                                .text_color(t.text_tertiary)
-                                .child(ui::org_role_name(org.role)),
-                        ),
+                        .text_size(crate::theme::ui_text(TEXT_2XS))
+                        .text_color(t.text_tertiary)
+                        .child(keys),
                 )
-        }))
+            })
+            .when(chosen, |row| {
+                row.child(ui::icon(Icon::Check, 12.).text_color(t.text_secondary))
+            })
+    })
 }
 
 fn join_org_item() -> PopupMenuItem {
@@ -419,26 +514,22 @@ pub(super) fn initials(name: Option<&str>, email: Option<&str>) -> String {
     }
 }
 
-/// The account row while no one is signed in: it signs in, and its gear opens Settings.
-fn sign_in(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
+/// The account row while the browser finishes signing in: it cancels, and its gear opens
+/// Settings.
+fn signing_in(cx: &mut Context<Workbench>) -> impl IntoElement {
     let t = Tokens::get(cx);
     let mark = face(24., t).child(ui::icon(Icon::LogIn, 13.).text_color(t.accent));
-    let row = match bench.signing_in {
-        true => Row::new("account", t!("Finish signing in in your browser"))
-            .detail(t!("Cancel"))
-            .on_click(cx.listener(|bench, _, _, cx| {
-                bench.cancel_sign_in();
-                bench.redraw(
-                    crate::workbench::PartSet::SIDE
-                        | crate::workbench::PartSet::STAGE
-                        | crate::workbench::PartSet::SHELL,
-                    cx,
-                );
-            })),
-        false => Row::new("account", t!("Sign in")).on_click(cx.listener(|bench, _, _, cx| {
-            bench.sign_in(cx);
-        })),
-    };
+    let row = Row::new("account", t!("Finish signing in in your browser"))
+        .detail(t!("Cancel"))
+        .on_click(cx.listener(|bench, _, _, cx| {
+            bench.cancel_sign_in();
+            bench.redraw(
+                crate::workbench::PartSet::SIDE
+                    | crate::workbench::PartSet::STAGE
+                    | crate::workbench::PartSet::SHELL,
+                cx,
+            );
+        }));
     div().flex_1().min_w_0().child(
         row.mark(24., mark)
             .centered()

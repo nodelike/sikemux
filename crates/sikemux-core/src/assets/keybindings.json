@@ -409,6 +409,78 @@
         "other": "Ctrl+Digit9"
     },
     {
+        "id": "space.goto1",
+        "label": "Workspace 1",
+        "detail": "Show workspace 1 in the side rail",
+        "category": "Navigation",
+        "mac": "Ctrl+Digit1",
+        "other": "Ctrl+Shift+Digit1"
+    },
+    {
+        "id": "space.goto2",
+        "label": "Workspace 2",
+        "detail": "Show workspace 2 in the side rail",
+        "category": "Navigation",
+        "mac": "Ctrl+Digit2",
+        "other": "Ctrl+Shift+Digit2"
+    },
+    {
+        "id": "space.goto3",
+        "label": "Workspace 3",
+        "detail": "Show workspace 3 in the side rail",
+        "category": "Navigation",
+        "mac": "Ctrl+Digit3",
+        "other": "Ctrl+Shift+Digit3"
+    },
+    {
+        "id": "space.goto4",
+        "label": "Workspace 4",
+        "detail": "Show workspace 4 in the side rail",
+        "category": "Navigation",
+        "mac": "Ctrl+Digit4",
+        "other": "Ctrl+Shift+Digit4"
+    },
+    {
+        "id": "space.goto5",
+        "label": "Workspace 5",
+        "detail": "Show workspace 5 in the side rail",
+        "category": "Navigation",
+        "mac": "Ctrl+Digit5",
+        "other": "Ctrl+Shift+Digit5"
+    },
+    {
+        "id": "space.goto6",
+        "label": "Workspace 6",
+        "detail": "Show workspace 6 in the side rail",
+        "category": "Navigation",
+        "mac": "Ctrl+Digit6",
+        "other": "Ctrl+Shift+Digit6"
+    },
+    {
+        "id": "space.goto7",
+        "label": "Workspace 7",
+        "detail": "Show workspace 7 in the side rail",
+        "category": "Navigation",
+        "mac": "Ctrl+Digit7",
+        "other": "Ctrl+Shift+Digit7"
+    },
+    {
+        "id": "space.goto8",
+        "label": "Workspace 8",
+        "detail": "Show workspace 8 in the side rail",
+        "category": "Navigation",
+        "mac": "Ctrl+Digit8",
+        "other": "Ctrl+Shift+Digit8"
+    },
+    {
+        "id": "space.goto9",
+        "label": "Workspace 9",
+        "detail": "Show workspace 9 in the side rail",
+        "category": "Navigation",
+        "mac": "Ctrl+Digit9",
+        "other": "Ctrl+Shift+Digit9"
+    },
+    {
         "id": "session.lastUsed",
         "label": "Switch to last-used session",
         "detail": "Toggle back to the session you used immediately before this one",

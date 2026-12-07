@@ -18,11 +18,13 @@ use sikemux_view::prefs::{PreferenceChange, Preferences, ProjectSort, TabRailPag
 
 pub(crate) use account::avatar;
 use account::{account, add_account_bar};
+use hosts::host_band;
 pub(crate) use hosts::{account_host_menu, project_glyph, this_host_menu, with_menu};
-use hosts::{hosts, hosts_overview, this_host};
 use projects::{actions, masthead, project_sort, project_tree};
-use spaces::{space_chief_row, space_switch};
+use spaces::space_chief_row;
+pub(crate) use spaces::workspace_menu;
 
+use crate::hosts::HostChoice;
 use crate::icons::Icon;
 use crate::theme::{SPACE_0, SPACE_2H, SPACE_4};
 use crate::ui::keyed::{self, KeyedRows};
@@ -130,6 +132,9 @@ impl Rails {
             glide: Default::default(),
             frame: Rc::default(),
             slide: crate::track::Slide::default(),
+            spaces: crate::track::Slide::default(),
+            host_filter: false,
+            host_band: Default::default(),
             keyed,
         }
     }
@@ -214,6 +219,11 @@ pub struct Rails {
     pub(crate) slide: crate::track::Slide<TabRailPage>,
     /// The side rail's rows and the tab rail's, as the keys walk them.
     pub(crate) keyed: [crate::ui::keyed::KeyedRows; 2],
+    /// The side rail's workspaces while they move between one another.
+    pub(crate) spaces: crate::track::Slide<Option<String>>,
+    /// The side rail lists only the chosen host's projects, rather than every host's.
+    pub(crate) host_filter: bool,
+    pub(crate) host_band: hosts::HostBand,
 }
 
 pub const SIDE_RAIL: RailWidth = RailWidth {
@@ -223,14 +233,41 @@ pub const SIDE_RAIL: RailWidth = RailWidth {
 };
 
 pub fn side_rail(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
-    let space = bench.space();
-    let has_spaces = bench
-        .this_view()
-        .is_some_and(|view| !view.workspace.spaces.is_empty());
+    let rail = ui::panel(cx)
+        .w(px(bench.rail_width(Rail::Side)))
+        .flex_none();
+    keyed_rail(rail, Rail::Side, bench, cx)
+        .child(masthead(bench, cx))
+        .child(host_band(bench, cx))
+        .child(crate::space_editor::anchor(
+            bench,
+            bench.rail_width(Rail::Side) - 20.,
+            cx,
+        ))
+        .child(crate::track::workspaces(bench, projects_page, cx))
+        .children(crate::team_presence::rail_row(bench, cx))
+        .children(crate::updates::rail_chip(bench, cx))
+        .children(add_account_bar(bench, cx))
+        .children(pager_dots(bench, cx))
+        .child(account(bench, cx))
+}
+
+/// One workspace's page of the side rail: its @Chief, then its projects on the host shown.
+fn projects_page(
+    bench: &Workbench,
+    space: Option<String>,
+    front: bool,
+    cx: &mut Context<Workbench>,
+) -> gpui_kit::AnyElement {
+    let space = (bench.this_view()).and_then(|view| {
+        (view.workspace.spaces.iter()).find(|known| Some(&known.id) == space.as_ref())
+    });
+    let host = bench.rails.host_filter.then(|| bench.chosen_host());
     let listed = bench.folded();
     let shown: Vec<_> = (listed.iter())
         .filter(|folded| space.is_none_or(|space| bench.space_of(folded) == Some(&space.id)))
         .filter(|folded| !bench.left_off_rail(folded))
+        .filter(|folded| host.as_ref().is_none_or(|host| on_host(folded, host)))
         .collect();
     let projects: Vec<_> = (shown.iter())
         .map(|folded| {
@@ -241,92 +278,165 @@ pub fn side_rail(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoEle
             project_tree(bench, folded, named_alike, cx).into_any_element()
         })
         .collect();
-    let space_entry = space.map(|active_space| space_chief_row(bench, active_space, cx));
     let empty = match space {
         Some(space) => t!("no projects in {space}", space = space.name),
         None => t!("no projects").to_owned(),
     };
-    let rail = ui::panel(cx)
-        .w(px(bench.rail_width(Rail::Side)))
-        .flex_none();
-    keyed_rail(rail, Rail::Side, bench, cx)
-        .child(masthead(bench, cx))
+    let page = div()
+        .id(SharedString::from(format!(
+            "side-rail-scroll-{}",
+            space.map_or("all", |space| space.id.as_str())
+        )))
+        .size_full()
+        .pt(SPACE_2H)
+        .px(SPACE_2H)
+        .pb(SPACE_4)
+        .overflow_y_scroll()
+        .when(front, |page| {
+            page.track_scroll(&bench.rails.keyed(Rail::Side).scroll)
+        })
         .child(
-            div()
-                .id("side-rail-scroll")
-                .flex_1()
-                .min_h_0()
-                .pt(SPACE_2H)
-                .px(SPACE_2H)
-                .pb(SPACE_4)
-                .track_scroll(&bench.rails.keyed(Rail::Side).scroll)
-                .overflow_y_scroll()
-                .child(
-                    Group::new(t!("Projects"), empty)
-                        .first()
-                        .actions(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(SPACE_0)
-                                .children((listed.len() > 1).then(|| project_sort(bench, cx)))
-                                .child(actions(
-                                    keymap::hint(wb_actions::OpenProject::ID, cx),
-                                    [IconButton::new(
-                                        "add-project",
-                                        Icon::Plus,
-                                        t!("Open project"),
-                                    )
-                                    .on_click(
-                                        |_, window, cx| {
-                                            keymap::dispatch(
-                                                wb_actions::OpenProject::ID,
-                                                window,
-                                                cx,
-                                            )
-                                        },
-                                    )],
-                                    cx,
-                                )),
-                        )
-                        .toolbar((!listed.is_empty() || has_spaces).then(|| {
-                            div()
-                                .flex()
-                                .flex_col()
-                                .child(space_switch(bench, cx))
-                                .children(space_entry)
-                                .into_any_element()
-                        }))
-                        .children(projects),
-                )
-                .child(
-                    Group::new(t!("Hosts"), t!("no hosts"))
-                        .actions(actions(
-                            keymap::hint(wb_actions::OpenHost::ID, cx),
+            Group::new(t!("Projects"), empty)
+                .first()
+                .actions(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(SPACE_0)
+                        .children((listed.len() > 1).then(|| project_sort(bench, cx)))
+                        .child(actions(
+                            keymap::hint(wb_actions::OpenProject::ID, cx),
                             [
-                                IconButton::new("hosts-overview", Icon::Gauge, hosts_overview(cx))
+                                IconButton::new("add-project", Icon::Plus, t!("Open project"))
                                     .on_click(|_, window, cx| {
-                                        keymap::dispatch(wb_actions::FocusHosts::ID, window, cx)
-                                    }),
-                                IconButton::new("edit-ssh", Icon::Pencil, t!("Edit ~/.ssh/config"))
-                                    .on_click(cx.listener(|bench, _, _, cx| {
-                                        bench.edit_ssh_config(None, cx)
-                                    })),
-                                IconButton::new("add-host", Icon::Plus, t!("Find a host"))
-                                    .on_click(|_, window, cx| {
-                                        keymap::dispatch(wb_actions::OpenHost::ID, window, cx)
+                                        keymap::dispatch(wb_actions::OpenProject::ID, window, cx)
                                     }),
                             ],
                             cx,
-                        ))
-                        .child(this_host(bench, cx))
-                        .children(hosts(bench, cx)),
-                ),
-        )
-        .children(crate::team_presence::rail_row(bench, cx))
-        .children(crate::updates::rail_chip(bench, cx))
-        .children(add_account_bar(bench, cx))
-        .child(account(bench, cx))
+                        )),
+                )
+                .toolbar(space.map(|space| space_chief_row(bench, space, cx)))
+                .children(projects),
+        );
+    page.into_any_element()
+}
+
+/// Whether the project has a copy on `host`.
+fn on_host(folded: &crate::copies::Folded, host: &HostChoice) -> bool {
+    folded.copies.iter().any(|copy| copy.choice() == *host)
+}
+
+/// One dot per workspace over the footer, lighting the one shown; none with a single workspace.
+fn pager_dots(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<impl IntoElement> {
+    let order = bench.workspace_order();
+    if order.len() < 2 {
+        return None;
+    }
+    let t = crate::theme::Tokens::get(cx).clone();
+    let shown = bench.shown_space();
+    let names = bench.workspace_names();
+    Some(
+        div()
+            .flex_none()
+            .h(px(16.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(6.))
+            .children(order.into_iter().zip(names).map(|(space, name)| {
+                let lit = space == shown;
+                let dot = div().size(px(6.)).rounded_full().bg(if lit {
+                    t.text_primary
+                } else {
+                    t.border_strong
+                });
+                div()
+                    .id(SharedString::from(format!(
+                        "workspace-dot-{}",
+                        space.as_deref().unwrap_or("all")
+                    )))
+                    .p(px(2.))
+                    .tooltip(ui::tooltip(name))
+                    .clicks(cx.listener(move |bench, _, _, cx| bench.show_space(space.clone(), cx)))
+                    .child(dot)
+            })),
+    )
+}
+
+impl Workbench {
+    /// The workspaces the side rail pages through: every project first, then each workspace.
+    pub(crate) fn workspace_order(&self) -> Vec<Option<String>> {
+        let spaces = self
+            .this_view()
+            .map_or(&[][..], |view| view.workspace.spaces.as_slice());
+        std::iter::once(None)
+            .chain(spaces.iter().map(|space| Some(space.id.clone())))
+            .collect()
+    }
+
+    /// What each page of [`Self::workspace_order`] is called.
+    pub(crate) fn workspace_names(&self) -> Vec<SharedString> {
+        let spaces = self
+            .this_view()
+            .map_or(&[][..], |view| view.workspace.spaces.as_slice());
+        std::iter::once(t!("All workspaces").into())
+            .chain(spaces.iter().map(|space| space.name.clone().into()))
+            .collect()
+    }
+
+    /// Shows the workspace at `at` in [`Self::workspace_order`], when there is one.
+    pub(crate) fn go_to_space(&mut self, at: usize, cx: &mut Context<Self>) {
+        if let Some(space) = self.workspace_order().get(at).cloned() {
+            self.show_space(space, cx);
+        }
+    }
+
+    /// Brings the side rail over to `project`'s workspace when the one shown hides it.
+    pub(crate) fn follow_space_of(&mut self, project: &str, cx: &mut Context<Self>) {
+        let Some(shown) = self.shown_space() else {
+            return;
+        };
+        let space = (self.projects().iter())
+            .find(|known| known.id == project)
+            .and_then(|known| known.space.clone());
+        if space.as_ref() != Some(&shown) {
+            self.show_space(space, cx);
+        }
+    }
+
+    /// The workspace in front, while it still exists.
+    pub(crate) fn shown_space(&self) -> Option<String> {
+        self.space().map(|space| space.id.clone())
+    }
+
+    /// Shows the projects on `host` alone, or every host's with none, opening one there when
+    /// the project in front has no copy on it.
+    pub(crate) fn show_host(&mut self, host: Option<HostChoice>, cx: &mut Context<Self>) {
+        self.rails.host_filter = host.is_some();
+        let Some(host) = host else {
+            self.parts.redraw(&self.parts.side, cx);
+            return;
+        };
+        let space = self.shown_space();
+        let shown = |bench: &Self, folded: &crate::copies::Folded| {
+            space.is_none() || bench.space_of(folded) == space.as_deref()
+        };
+        let landing = match self.folded_in_front() {
+            Some(front) if on_host(&front, &host) => Some(front),
+            _ => (self.folded().into_iter())
+                .filter(|folded| shown(self, folded) && !self.left_off_rail(folded))
+                .find(|folded| on_host(folded, &host)),
+        };
+        let copy = landing.as_ref().and_then(|folded| {
+            let copy = folded.copies.iter().find(|copy| copy.choice() == host)?;
+            Some((copy.clone(), folded.identity.clone()))
+        });
+        match copy {
+            Some((copy, identity)) => self.go_to_copy(&copy, identity.as_deref(), cx),
+            None => self.choose_host(host, cx),
+        }
+        self.parts.redraw(&self.parts.side, cx);
+    }
 }
 
 /// `rail` taking the keys, whose arrows walk the rows it lists.
