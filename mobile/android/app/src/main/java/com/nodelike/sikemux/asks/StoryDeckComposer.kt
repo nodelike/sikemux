@@ -229,7 +229,7 @@ private fun dispatchDeckSend(
             val summary = "Picked: $chosenLabel"
             composerDraft.clear()
             focus.clear()
-            if (StoryDeckRules.canSwipeApprove(call)) {
+            if (StoryDeckRules.answersWithUndo(call)) {
                 store.deck.commitWithUndo(core, call, params, summary, files)
             } else {
                 store.deck.recordImmediateDecision(core, call, summary)

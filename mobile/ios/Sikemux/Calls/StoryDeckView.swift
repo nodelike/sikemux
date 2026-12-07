@@ -17,8 +17,6 @@ struct StoryDeckView: View {
 
     @State private var currentIndex = 0
     @State private var jumpedToInitial = false
-    @State private var skippedIds: [String] = []
-    @State private var dragX: CGFloat = 0
     @State private var whyOpen = false
     @State private var snoozeOpen = false
     @State private var takeoverOpen = false
@@ -27,14 +25,9 @@ struct StoryDeckView: View {
     @State private var refused: String?
     @State private var failure: Failure?
 
-    private var ordered: [StoryDeckItem] {
-        let skipped = Set(skippedIds)
-        return items.filter { !skipped.contains($0.id) } + items.filter { skipped.contains($0.id) }
-    }
-
     private var currentItem: StoryDeckItem? {
-        guard !ordered.isEmpty else { return nil }
-        return ordered[min(max(0, currentIndex), ordered.count - 1)]
+        guard !items.isEmpty else { return nil }
+        return items[min(max(0, currentIndex), items.count - 1)]
     }
 
     private var availablePlaybookCore: String? {
@@ -55,13 +48,12 @@ struct StoryDeckView: View {
                 let draft = calls.draft(call)
                 let watchOnly = Hub.shared.device(core)?.access == .watch
                 let canAnswer = !watchOnly && Hub.shared.live(core).isOpen
-                let swipeRightAllowed = StoryDeckRules.canSwipeApprove(call) && canAnswer && !draft.sending
                 let primaryLabel = StoryDeckRules.primaryActionLabel(call, explicitChoice: draft.explicitChosen)
                 let hasPrimary = call.kind == .look || call.kind == .do || !call.options.isEmpty
 
                 StoryDeckProgressBar(
-                    total: ordered.count,
-                    currentIndex: min(currentIndex, max(0, ordered.count - 1)),
+                    total: items.count,
+                    currentIndex: min(currentIndex, max(0, items.count - 1)),
                     hasPlaybook: availablePlaybookCore != nil,
                     onBack: onBack,
                     onOpenPlaybook: { playbookCore = availablePlaybookCore }
@@ -71,43 +63,11 @@ struct StoryDeckView: View {
                 .padding(.top, 2)
                 .padding(.bottom, 4)
 
-                cardBody(
-                    core: core,
-                    call: call,
-                    draft: draft,
-                    canAnswer: canAnswer,
-                    swipeRightAllowed: swipeRightAllowed
-                )
-                .offset(x: dragX)
-                .rotationEffect(.degrees(Double(dragX) / 42.0))
-                .gesture(
-                    DragGesture(minimumDistance: 20)
-                        .onChanged { value in
-                            guard abs(value.translation.width) > abs(value.translation.height) else { return }
-                            if onBack != nil && value.startLocation.x < 24 && value.translation.width > 0 {
-                                dragX = 0
-                                return
-                            }
-                            let raw = value.translation.width
-                            dragX = (raw > 0 && !swipeRightAllowed) ? min(72, raw * 0.25) : min(260, max(-260, raw))
-                        }
-                        .onEnded { value in
-                            if let onBack,
-                                value.startLocation.x < 24,
-                                value.translation.width > 72,
-                                abs(value.translation.width) > abs(value.translation.height)
-                            {
-                                Haptics.tap()
-                                dragX = 0
-                                onBack()
-                                return
-                            }
-                            handleSwipeEnd(item: item, draft: draft, swipeRightAllowed: swipeRightAllowed)
-                        }
-                )
-                .task(id: "\(item.id)|\(Hub.shared.live(core).isOpen)") {
-                    await calls.see(call)
-                }
+                cardBody(core: core, call: call, draft: draft, canAnswer: canAnswer)
+                    .simultaneousGesture(edgeSwipeBack)
+                    .task(id: "\(item.id)|\(Hub.shared.live(core).isOpen)") {
+                        await calls.see(call)
+                    }
 
                 if !watchOnly {
                     VStack(spacing: 8) {
@@ -158,26 +118,14 @@ struct StoryDeckView: View {
                     )
                     .padding(.horizontal, 16)
                 }
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 20)
-                        .onEnded { value in
-                            if let onBack,
-                                value.startLocation.x < 24,
-                                value.translation.width > 72,
-                                abs(value.translation.width) > abs(value.translation.height)
-                            {
-                                Haptics.tap()
-                                onBack()
-                            }
-                        }
-                )
+                .simultaneousGesture(edgeSwipeBack)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
-        .onChange(of: ordered.map(\.id), initial: true) { _, _ in
+        .onChange(of: items.map(\.id), initial: true) { _, _ in
             guard !jumpedToInitial, let initialCallId else { return }
-            if let found = ordered.firstIndex(where: { $0.call.id == initialCallId }) {
+            if let found = items.firstIndex(where: { $0.call.id == initialCallId }) {
                 currentIndex = found
                 jumpedToInitial = true
             }
@@ -236,28 +184,39 @@ struct StoryDeckView: View {
         .failureAlert($failure)
     }
 
+    private var edgeSwipeBack: some Gesture {
+        DragGesture(minimumDistance: 20)
+            .onEnded { value in
+                if let onBack,
+                    value.startLocation.x < 24,
+                    value.translation.width > 72,
+                    abs(value.translation.width) > abs(value.translation.height)
+                {
+                    Haptics.tap()
+                    onBack()
+                }
+            }
+    }
+
+    /// Like a story: a tap on the card's left third goes back an ask, on its right third goes on to the next.
+    private func storyTap(at x: CGFloat, width: CGFloat) {
+        let step = x < width * 0.3 ? -1 : x > width * 0.7 ? 1 : 0
+        let target = currentIndex + step
+        guard step != 0, items.indices.contains(target) else { return }
+        Haptics.tap()
+        withAnimation(.easeOut(duration: 0.18)) { currentIndex = target }
+    }
+
     private func cardBody(
         core: String,
         call: PersonCall,
         draft: CallDraft,
-        canAnswer: Bool,
-        swipeRightAllowed: Bool
+        canAnswer: Bool
     ) -> some View {
-        let shape = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
-        let borderTint: Color =
-            if dragX > 36 && swipeRightAllowed {
-                palette.live
-            } else if dragX > 36 {
-                palette.warn
-            } else if dragX < -36 {
-                palette.accent
-            } else {
-                .clear
-            }
         let parsed = StoryDeckRules.parseQuestion(call)
         let callCrew = crew?.writtenBy(CallWords.desk(call))
 
-        return ZStack(alignment: .top) {
+        return GeometryReader { geo in
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 10) {
                     StoryDeckMetaRow(
@@ -293,34 +252,13 @@ struct StoryDeckView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 4)
+                .frame(minHeight: geo.size.height, alignment: .top)
+                .contentShape(Rectangle())
+                .onTapGesture { location in storyTap(at: location.x, width: geo.size.width) }
                 .tapPutsKeyboardAway()
             }
             .scrollDismissesKeyboard(.interactively)
-
-            if abs(dragX) > 42 {
-                let text = dragX > 0 ? (swipeRightAllowed ? "Approve" : "Hold to approve") : "Later"
-                let tint = dragX > 0 ? (swipeRightAllowed ? palette.live : palette.warn) : palette.accent
-                HStack {
-                    if dragX < 0 { Spacer() }
-                    Text(text)
-                        .font(Theme.ui(13, .semibold))
-                        .foregroundStyle(tint)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(palette.ground.opacity(0.92))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(tint, lineWidth: 1)
-                        )
-                    if dragX > 0 { Spacer() }
-                }
-                .padding(16)
-            }
         }
-        .overlay(shape.strokeBorder(borderTint, lineWidth: borderTint == .clear ? 0 : 1))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
@@ -451,31 +389,6 @@ struct StoryDeckView: View {
         .buttonStyle(PressFade())
     }
 
-    private func handleSwipeEnd(item: StoryDeckItem, draft: CallDraft, swipeRightAllowed: Bool) {
-        if dragX > 110 && swipeRightAllowed {
-            withAnimation(.easeOut(duration: 0.16)) { dragX = 420 }
-            commitPrimary(core: item.core, call: item.call, draft: draft, useUndo: true)
-            dragX = 0
-        } else if dragX > 44 && !swipeRightAllowed {
-            Haptics.failure()
-            AwayNote.shown.offer(AwayNote(text: StoryDeckRules.swipeNeverApproves))
-            withAnimation(.spring(duration: 0.28)) { dragX = 0 }
-        } else if dragX < -110 {
-            Haptics.tap()
-            if ordered.count > 1 {
-                skippedIds.removeAll { $0 == item.id }
-                skippedIds.append(item.id)
-                currentIndex = 0
-                AwayNote.shown.offer(AwayNote(text: String(localized: "Moved to end of deck")))
-            } else {
-                snoozeOpen = true
-            }
-            withAnimation(.easeOut(duration: 0.16)) { dragX = 0 }
-        } else {
-            withAnimation(.spring(duration: 0.25)) { dragX = 0 }
-        }
-    }
-
     private func commitPrimary(
         core: String,
         call: PersonCall,
@@ -498,7 +411,7 @@ struct StoryDeckView: View {
         } else {
             return
         }
-        let shouldUndo = useUndo ?? StoryDeckRules.canSwipeApprove(call)
+        let shouldUndo = useUndo ?? StoryDeckRules.answersWithUndo(call)
         if shouldUndo {
             StoryDeckSession.shared.commitWithUndo(
                 core: core,

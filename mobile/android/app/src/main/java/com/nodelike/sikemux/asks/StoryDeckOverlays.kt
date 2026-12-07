@@ -1,6 +1,5 @@
 package com.nodelike.sikemux.asks
 
-import androidx.compose.animation.core.Animatable
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.platform.LocalUriHandler
 import com.nodelike.sikemux.browser.BrowserTakeoverSheet
@@ -8,10 +7,6 @@ import com.nodelike.sikemux.core.AnswerCallParams
 import com.nodelike.sikemux.core.CallKind
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.PersonCall
-import com.nodelike.sikemux.design.SikemuxMotion
-import com.nodelike.sikemux.haptics.Haptics
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.launch
 
 @Composable
 internal fun StoryDeckOverlays(
@@ -81,40 +76,6 @@ internal fun StoryDeckOverlays(
     }
 }
 
-internal fun settleDeckSwipe(
-    scope: CoroutineScope,
-    dragOffsetX: Animatable<Float, *>,
-    reduced: Boolean,
-    swipeAllowedRight: Boolean,
-    hasMoreCards: Boolean,
-    onApprove: () -> Unit,
-    onRejectSwipe: () -> Unit,
-    onSkip: () -> Unit,
-    onSnooze: () -> Unit,
-) {
-    val dx = dragOffsetX.value
-    scope.launch {
-        when {
-            dx > SWIPE_COMMIT_PX && swipeAllowedRight -> {
-                dragOffsetX.animateTo(900f, SikemuxMotion.snappy(reduced))
-                onApprove()
-                dragOffsetX.snapTo(0f)
-            }
-            dx > SWIPE_REJECT_PX && !swipeAllowedRight -> {
-                onRejectSwipe()
-                dragOffsetX.animateTo(0f, SikemuxMotion.snappy(reduced))
-            }
-            dx < -SWIPE_COMMIT_PX -> {
-                Haptics.tabSwitch()
-                dragOffsetX.animateTo(-900f, SikemuxMotion.snappy(reduced))
-                if (hasMoreCards) onSkip() else onSnooze()
-                dragOffsetX.snapTo(0f)
-            }
-            else -> dragOffsetX.animateTo(0f, SikemuxMotion.snappy(reduced))
-        }
-    }
-}
-
 internal fun commitDeckPrimary(
     store: CallStore,
     core: String,
@@ -122,7 +83,7 @@ internal fun commitDeckPrimary(
     draft: CallDraft,
     canAnswer: Boolean,
     optionOverride: String? = null,
-    useUndo: Boolean = StoryDeckRules.canSwipeApprove(call),
+    useUndo: Boolean = StoryDeckRules.answersWithUndo(call),
 ) {
     if (!canAnswer || draft.sending) return
     val option =
@@ -148,6 +109,3 @@ internal fun commitDeckPrimary(
         store.answer(core, call, params, draft.attachments)
     }
 }
-
-private const val SWIPE_COMMIT_PX = 160f
-private const val SWIPE_REJECT_PX = 56f

@@ -3,9 +3,9 @@ package com.nodelike.sikemux.asks
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -17,11 +17,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -39,7 +42,6 @@ import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.Haptics
-import kotlin.math.abs
 
 @Composable
 internal fun StoryDeckCardBody(
@@ -51,8 +53,7 @@ internal fun StoryDeckCardBody(
     nowMs: Long,
     canAnswer: Boolean,
     hostFiles: HostFiles?,
-    swipeOffset: Float,
-    swipeAllowedRight: Boolean,
+    onStoryTap: (fraction: Float) -> Unit,
     onSelectOption: (String) -> Unit,
     onOpenWhy: () -> Unit,
     onOpenSnooze: () -> Unit,
@@ -63,22 +64,17 @@ internal fun StoryDeckCardBody(
     onTakeOverTab: () -> Unit,
 ) {
     val parsed = remember(call) { StoryDeckRules.parseQuestion(call) }
-    val dragBorder = swipeBorderTint(swipeOffset, swipeAllowedRight)
-    val shape = RoundedCornerShape(SikemuxRadius.card)
-    val dragChrome =
-        if (dragBorder != Color.Transparent) {
-            Modifier.clip(shape).border(1.dp, dragBorder, shape)
-        } else {
-            Modifier
-        }
+    val storyTap by rememberUpdatedState(onStoryTap)
 
-    Box(modifier = Modifier.fillMaxSize().then(dragChrome)) {
+    Box(modifier = Modifier.fillMaxSize()) {
         Column(
             verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s2h),
             modifier =
                 Modifier
                     .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
+                    .pointerInput(Unit) {
+                        detectTapGestures { offset -> storyTap(offset.x / size.width) }
+                    }.verticalScroll(rememberScrollState())
                     .padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s1),
         ) {
             StoryDeckMetaRow(
@@ -124,7 +120,6 @@ internal fun StoryDeckCardBody(
                 )
             }
         }
-        SwipeStampOverlay(swipeOffset = swipeOffset, swipeAllowedRight = swipeAllowedRight)
     }
 }
 
@@ -297,53 +292,5 @@ private fun StoryDeckWhyRow(
             modifier = Modifier.weight(1f),
         )
         BrandMark(vector = PhoneIcons.Chevron, size = 12.dp, tint = palette.tertiary)
-    }
-}
-
-@Composable
-private fun BoxScope.SwipeStampOverlay(
-    swipeOffset: Float,
-    swipeAllowedRight: Boolean,
-) {
-    if (abs(swipeOffset) <= 48f) return
-    val palette = SikemuxTheme.palette
-    val stampText =
-        when {
-            swipeOffset > 0f && swipeAllowedRight -> "Approve"
-            swipeOffset > 0f -> "Tap to approve"
-            else -> "Later"
-        }
-    val stampColor =
-        when {
-            swipeOffset > 0f && swipeAllowedRight -> palette.live
-            swipeOffset > 0f -> palette.warn
-            else -> palette.accent
-        }
-    Text(
-        text = stampText,
-        style = SikemuxTheme.typography.ui(13f, FontWeight.SemiBold),
-        color = stampColor,
-        modifier =
-            Modifier
-                .align(if (swipeOffset > 0f) Alignment.TopStart else Alignment.TopEnd)
-                .padding(SikemuxSpace.s4)
-                .clip(RoundedCornerShape(SikemuxRadius.chip))
-                .background(palette.ground.copy(alpha = 0.92f))
-                .border(1.dp, stampColor, RoundedCornerShape(SikemuxRadius.chip))
-                .padding(horizontal = SikemuxSpace.s2h, vertical = SikemuxSpace.s1),
-    )
-}
-
-@Composable
-private fun swipeBorderTint(
-    swipeOffset: Float,
-    swipeAllowedRight: Boolean,
-): Color {
-    val palette = SikemuxTheme.palette
-    return when {
-        swipeOffset > 40f && swipeAllowedRight -> palette.live
-        swipeOffset > 40f && !swipeAllowedRight -> palette.warn
-        swipeOffset < -40f -> palette.accent
-        else -> Color.Transparent
     }
 }

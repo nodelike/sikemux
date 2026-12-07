@@ -1,9 +1,13 @@
 package com.nodelike.sikemux.asks
 
-import androidx.compose.animation.core.Animatable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
@@ -23,11 +27,8 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nodelike.sikemux.core.CallKind
@@ -35,14 +36,11 @@ import com.nodelike.sikemux.core.HostFiles
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.design.LocalAnimationsActive
 import com.nodelike.sikemux.design.LocalBottomBarClearance
-import com.nodelike.sikemux.design.SikemuxMotion
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.Haptics
 import com.nodelike.sikemux.home.AwayNoteBanner
-import com.nodelike.sikemux.home.AwayNoteState
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 @Composable
 fun StoryDeckView(
@@ -70,25 +68,19 @@ fun StoryDeckView(
     val nowMs = rememberDeckClock()
 
     var currentIndex by remember(initialCallId) { mutableIntStateOf(0) }
-    var skippedKeys by remember { mutableStateOf<List<String>>(emptyList()) }
     var whyOpen by remember { mutableStateOf(false) }
     var snoozeOpen by remember { mutableStateOf(false) }
     var takeoverOpen by remember { mutableStateOf(false) }
     var composerExpanded by remember { mutableStateOf(false) }
 
-    val orderedAsks =
-        remember(asks, skippedKeys) {
-            val skipped = skippedKeys.toSet()
-            asks.filterNot { it.key in skipped } + asks.filter { it.key in skipped }
-        }
-    LaunchedEffect(initialCallId, orderedAsks) {
+    LaunchedEffect(initialCallId, asks) {
         if (initialCallId != null) {
-            val found = orderedAsks.indexOfFirst { it.call.id == initialCallId }
+            val found = asks.indexOfFirst { it.call.id == initialCallId }
             if (found >= 0) currentIndex = found
         }
     }
-    val safeIndex = if (orderedAsks.isEmpty()) 0 else currentIndex.coerceIn(0, orderedAsks.lastIndex)
-    val currentAsk = orderedAsks.getOrNull(safeIndex)
+    val safeIndex = if (asks.isEmpty()) 0 else currentIndex.coerceIn(0, asks.lastIndex)
+    val currentAsk = asks.getOrNull(safeIndex)
     val secret = currentAsk?.call?.secret == true
 
     DisposableEffect(secret) {
@@ -143,7 +135,7 @@ fun StoryDeckView(
         val playbookCore = remember(snapshots, core) { resolvePlaybookCore(snapshots, core) }
 
         StoryDeckProgressBar(
-            total = orderedAsks.size,
+            total = asks.size,
             currentIndex = safeIndex,
             hasPlaybook = playbookCore != null && onOpenPlaybook != null,
             onOpenPlaybook = { playbookCore?.let { onOpenPlaybook?.invoke(it) } },
@@ -154,21 +146,27 @@ fun StoryDeckView(
             ReplyFailureBanner(problem = problem, onDismiss = { store.clearFailure(core, call.id) })
         }
 
-        SwipeableDeckCardHost(
+        DeckCardHost(
             hub = hub,
             store = store,
             ask = currentAsk,
-            draft = draft,
+            drafts = drafts,
             crew = crew,
             nowMs = nowMs,
             canAnswer = canAnswer,
-            hasMoreCards = orderedAsks.size > 1,
             hostFiles = hostFiles,
-            onSkipCard = {
-                val rest = skippedKeys.filterNot { it == currentAsk.key }
-                skippedKeys = rest + currentAsk.key
-                currentIndex = 0
-                store.note.show(AwayNoteState(text = "Moved to end of deck"))
+            onStoryTap = { fraction ->
+                val step =
+                    when {
+                        fraction < STORY_TAP_EDGE -> -1
+                        fraction > 1f - STORY_TAP_EDGE -> 1
+                        else -> 0
+                    }
+                val target = safeIndex + step
+                if (step != 0 && target in asks.indices) {
+                    Haptics.tabSwitch()
+                    currentIndex = target
+                }
             },
             onOpenWhy = { whyOpen = true },
             onOpenSnooze = { snoozeOpen = true },
@@ -266,17 +264,16 @@ private fun StoryDeckBottomDock(
 }
 
 @Composable
-private fun SwipeableDeckCardHost(
+private fun DeckCardHost(
     hub: Hub,
     store: CallStore,
     ask: PendingAsk,
-    draft: CallDraft,
+    drafts: Map<String, CallDraft>,
     crew: AskCrew,
     nowMs: Long,
     canAnswer: Boolean,
-    hasMoreCards: Boolean,
     hostFiles: HostFiles?,
-    onSkipCard: () -> Unit,
+    onStoryTap: (fraction: Float) -> Unit,
     onOpenWhy: () -> Unit,
     onOpenSnooze: () -> Unit,
     onOpenTakeover: () -> Unit,
@@ -284,61 +281,34 @@ private fun SwipeableDeckCardHost(
     onOpenArtifact: (core: String, pageId: String, title: String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val call = ask.call
-    val core = ask.core
     val reduced = SikemuxTheme.reducedMotion
-    val scope = rememberCoroutineScope()
     val uriHandler = LocalUriHandler.current
-    val dragOffsetX = remember(call.id) { Animatable(0f) }
-    val swipeAllowedRight = StoryDeckRules.canSwipeApprove(call) && canAnswer && !draft.sending
 
-    Box(
-        modifier =
-            modifier
-                .graphicsLayer {
-                    translationX = dragOffsetX.value
-                    rotationZ = (dragOffsetX.value / 42f).coerceIn(-6f, 6f)
-                }.pointerInput(call.id, canAnswer, swipeAllowedRight, hasMoreCards) {
-                    detectHorizontalDragGestures(
-                        onDragEnd = {
-                            settleDeckSwipe(
-                                scope = scope,
-                                dragOffsetX = dragOffsetX,
-                                reduced = reduced,
-                                swipeAllowedRight = swipeAllowedRight,
-                                hasMoreCards = hasMoreCards,
-                                onApprove = { commitDeckPrimary(store, core, call, draft, canAnswer, useUndo = true) },
-                                onRejectSwipe = {
-                                    Haptics.errorReject()
-                                    store.note.show(AwayNoteState(text = StoryDeckRules.SWIPE_NEVER_APPROVES))
-                                },
-                                onSkip = onSkipCard,
-                                onSnooze = onOpenSnooze,
-                            )
-                        },
-                        onDragCancel = {
-                            scope.launch { dragOffsetX.animateTo(0f, SikemuxMotion.snappy(reduced)) }
-                        },
-                        onHorizontalDrag = { _, dragAmount ->
-                            scope.launch {
-                                val factor = if (dragAmount > 0f && !swipeAllowedRight) 0.25f else 1f
-                                dragOffsetX.snapTo((dragOffsetX.value + dragAmount * factor).coerceIn(-360f, 360f))
-                            }
-                        },
-                    )
-                },
-    ) {
+    AnimatedContent(
+        targetState = ask,
+        contentKey = { it.key },
+        transitionSpec = {
+            if (reduced) {
+                EnterTransition.None togetherWith ExitTransition.None
+            } else {
+                fadeIn(tween(STORY_FADE_IN_MS)) togetherWith fadeOut(tween(STORY_FADE_OUT_MS))
+            }
+        },
+        label = "storyDeckCard",
+        modifier = modifier,
+    ) { shown ->
+        val call = shown.call
+        val core = shown.core
         StoryDeckCardBody(
             hub = hub,
             core = core,
             call = call,
-            draft = draft,
+            draft = drafts[call.id] ?: CallDraft(),
             crew = crew,
             nowMs = nowMs,
             canAnswer = canAnswer,
             hostFiles = hostFiles,
-            swipeOffset = dragOffsetX.value,
-            swipeAllowedRight = swipeAllowedRight,
+            onStoryTap = onStoryTap,
             onSelectOption = { optionId ->
                 Haptics.select()
                 store.edit(call.id) { it.chooseExplicit(optionId, call) }
@@ -377,3 +347,6 @@ private fun resolvePlaybookCore(
         ?: snapshots.entries.firstOrNull { it.value.view?.attention != null }?.key
 
 private const val AGE_TICK_MS = 60_000L
+private const val STORY_TAP_EDGE = 0.3f
+private const val STORY_FADE_IN_MS = 180
+private const val STORY_FADE_OUT_MS = 120

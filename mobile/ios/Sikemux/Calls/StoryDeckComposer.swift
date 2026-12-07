@@ -212,7 +212,7 @@ struct StoryDeckComposerBar: View {
             composerDraft.clear()
             focus.clear()
             draft.typed = ""
-            if StoryDeckRules.canSwipeApprove(call) {
+            if StoryDeckRules.answersWithUndo(call) {
                 StoryDeckSession.shared.commitWithUndo(
                     core: core,
                     call: call,

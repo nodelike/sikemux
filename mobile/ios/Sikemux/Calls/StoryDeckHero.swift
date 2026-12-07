@@ -120,7 +120,6 @@ struct StoryDeckHero: View {
             call.brief?.cannotUndo.nonEmpty
             ?? call.brief?.shows.nonEmpty
             ?? call.action?.nonEmpty
-            ?? String(localized: "Swipe right never approves this ask.")
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 IconView(icon: call.kind == .access ? Icons.lock : Icons.shield, size: 15)
@@ -131,10 +130,12 @@ struct StoryDeckHero: View {
                     .lineLimit(1)
                 Spacer(minLength: 4)
             }
-            Text(summary)
-                .font(Theme.ui(13))
-                .foregroundStyle(palette.secondary)
-                .lineLimit(3)
+            if let summary {
+                Text(summary)
+                    .font(Theme.ui(13))
+                    .foregroundStyle(palette.secondary)
+                    .lineLimit(3)
+            }
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)

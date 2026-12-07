@@ -37,12 +37,11 @@ data class StoryDeckQuestion(
 
 object StoryDeckRules {
     const val UNDO_WINDOW_MS = 3_000L
-    const val SWIPE_NEVER_APPROVES = "A swipe never approves this one."
 
     fun isHighStakes(call: PersonCall): Boolean =
         call.kind == CallKind.MONEY || call.kind == CallKind.ACCESS || call.place != null
 
-    fun canSwipeApprove(call: PersonCall): Boolean =
+    fun answersWithUndo(call: PersonCall): Boolean =
         !isHighStakes(call) && call.kind != CallKind.DO && call.secret != true
 
     fun kindLabel(call: PersonCall): String =

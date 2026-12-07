@@ -29,13 +29,12 @@ struct StoryDeckQuestion: Equatable {
 
 enum StoryDeckRules {
     static let undoWindowMs = 3000
-    static let swipeNeverApproves = String(localized: "A swipe never approves this one.")
 
     static func isHighStakes(_ call: PersonCall) -> Bool {
         call.kind == .money || call.kind == .access || call.place != nil
     }
 
-    static func canSwipeApprove(_ call: PersonCall) -> Bool {
+    static func answersWithUndo(_ call: PersonCall) -> Bool {
         !isHighStakes(call) && call.kind != .do && call.secret != true
     }
 

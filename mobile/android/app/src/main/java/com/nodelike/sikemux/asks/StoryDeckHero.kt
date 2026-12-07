@@ -234,7 +234,6 @@ private fun HighStakesHeroCard(
         call.brief?.cannotUndo?.takeIf { it.isNotBlank() }
             ?: call.brief?.shows?.takeIf { it.isNotBlank() }
             ?: call.action?.takeIf { it.isNotBlank() }
-            ?: "Swipe right never approves this ask."
 
     Column(
         verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h),
@@ -260,12 +259,14 @@ private fun HighStakesHeroCard(
                 modifier = Modifier.weight(1f),
             )
         }
-        Text(
-            text = summary,
-            style = typography.ui(13f),
-            color = palette.secondary,
-            maxLines = 3,
-            overflow = TextOverflow.Ellipsis,
-        )
+        if (summary != null) {
+            Text(
+                text = summary,
+                style = typography.ui(13f),
+                color = palette.secondary,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
