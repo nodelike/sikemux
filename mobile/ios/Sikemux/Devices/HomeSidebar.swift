@@ -500,14 +500,25 @@ struct ProjectGlyph: View {
         if let shared, !shared.name.isEmpty {
             let hue = Self.orgHue(shared.org)
             let letter = String(shared.name.prefix(1)).uppercased()
-            Text(letter)
-                .font(Theme.ui(size * 0.54, .semibold))
-                .foregroundStyle(Self.hslColor(hue: hue, saturation: 0.6, lightness: 0.68, alpha: 1))
-                .frame(width: size, height: size)
-                .background(
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(Self.hslColor(hue: hue, saturation: 0.5, lightness: 0.5, alpha: 0.2))
-                )
+            let logo = shared.logo.flatMap { OrgLogos.shared.logos[$0] }
+            Group {
+                if let logo {
+                    Image(uiImage: logo)
+                        .resizable()
+                        .scaledToFill()
+                        .accessibilityLabel(shared.name)
+                } else {
+                    Text(letter)
+                        .font(Theme.ui(size * 0.54, .semibold))
+                        .foregroundStyle(Self.hslColor(hue: hue, saturation: 0.6, lightness: 0.68, alpha: 1))
+                }
+            }
+            .frame(width: size, height: size)
+            .background(logo == nil ? Self.hslColor(hue: hue, saturation: 0.5, lightness: 0.5, alpha: 0.2) : .clear)
+            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+            .task(id: shared.logo) {
+                if let wanted = shared.logo, !wanted.isEmpty { OrgLogos.shared.want(wanted) }
+            }
         } else {
             IconView(icon: Icons.folder, size: size)
                 .foregroundStyle(palette.live)

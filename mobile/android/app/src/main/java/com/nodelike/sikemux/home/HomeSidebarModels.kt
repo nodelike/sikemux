@@ -1,23 +1,31 @@
 package com.nodelike.sikemux.home
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nodelike.sikemux.core.AgentGroup
 import com.nodelike.sikemux.core.HostKind
+import com.nodelike.sikemux.core.LocalOrgLogos
 import com.nodelike.sikemux.core.ProjectInfo
 import com.nodelike.sikemux.core.SharedOrg
 import com.nodelike.sikemux.core.TurnState
@@ -162,20 +170,43 @@ fun ProjectGlyph(
         val background = remember(hue) { Color.hsl(hue, ORG_BG_SATURATION, ORG_BG_LIGHTNESS, ORG_BG_ALPHA) }
         val foreground = remember(hue) { Color.hsl(hue, ORG_TEXT_SATURATION, ORG_TEXT_LIGHTNESS, 1f) }
         val letter = remember(sharedName) { sharedName.first().uppercase() }
+        val logo = orgLogo(shared.logo)
         Box(
             contentAlignment = Alignment.Center,
-            modifier = modifier.size(size).clip(RoundedCornerShape(ORG_MARK_RADIUS)).background(background),
+            modifier =
+                modifier
+                    .size(size)
+                    .clip(RoundedCornerShape(ORG_MARK_RADIUS))
+                    .background(if (logo == null) background else Color.Transparent),
         ) {
-            Text(
-                text = letter,
-                style = SikemuxTheme.typography.ui(size.value * 0.56f, FontWeight.SemiBold),
-                color = foreground,
-                lineHeight = (size.value * 0.65f).sp,
-            )
+            if (logo != null) {
+                Image(
+                    bitmap = logo,
+                    contentDescription = sharedName,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Text(
+                    text = letter,
+                    style = SikemuxTheme.typography.ui(size.value * 0.56f, FontWeight.SemiBold),
+                    color = foreground,
+                    lineHeight = (size.value * 0.65f).sp,
+                )
+            }
         }
     } else {
         BrandMark(vector = PhoneIcons.Folder, size = size, tint = palette.live, modifier = modifier)
     }
+}
+
+@Composable
+private fun orgLogo(logo: String?): ImageBitmap? {
+    val logos = LocalOrgLogos.current ?: return null
+    if (logo.isNullOrBlank()) return null
+    LaunchedEffect(logo) { logos.want(logo) }
+    val loaded by logos.logos.collectAsState()
+    return loaded[logo]
 }
 
 private fun orgHueDegrees(orgId: String): Float {

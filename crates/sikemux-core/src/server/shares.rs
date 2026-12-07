@@ -57,6 +57,22 @@ pub(crate) fn org_name(core: &Core, org: &str) -> Option<String> {
         .map(|known| known.name)
 }
 
+/// Org `org` as a project's row shows it: its name and logo while this host shows it.
+fn shown_org(core: &Core, org: String) -> SharedOrg {
+    match shown_orgs(core).into_iter().find(|known| known.id == org) {
+        Some(known) => SharedOrg {
+            org,
+            name: known.name,
+            logo: known.logo,
+        },
+        None => SharedOrg {
+            org,
+            name: String::new(),
+            logo: None,
+        },
+    }
+}
+
 pub(crate) fn hidden(core: &Core, org: &str) -> bool {
     orgs(core)
         .iter()
@@ -306,8 +322,7 @@ pub(crate) fn project_org(core: &Core, path: &Path) -> Option<String> {
 /// The org the project's board is shared with, as both the rail and the Share control show it.
 pub(crate) fn shared_org(core: &Core, folder: &str) -> Option<SharedOrg> {
     let org = effective_shared_with(core, folder).filter(|org| !hidden(core, org))?;
-    let name = org_name(core, &org).unwrap_or_default();
-    Some(SharedOrg { org, name })
+    Some(shown_org(core, org))
 }
 
 /// The org `folder` is shared with directly, or through an open parent polyrepo sharing one of its
@@ -2290,10 +2305,7 @@ pub(crate) async fn team_sharing(core: &Arc<Core>) -> TeamSharing {
         let is_polyrepo = matches!(identities, Some(ProjectIdentities::Children(_)));
         let shared = resolved_shared_org(core, registry.as_ref(), &folder, identities.as_ref())
             .filter(|org| !hidden(core, org))
-            .map(|org| SharedOrg {
-                name: org_name(core, &org).unwrap_or_default(),
-                org,
-            });
+            .map(|org| shown_org(core, org));
         let current_org = shared.as_ref().map(|s| s.org.as_str());
         let children = build_children(core, &folder, identities.as_ref(), current_org, &detection);
         suggestions.extend(detection.suggestions_for_project(
@@ -2366,10 +2378,7 @@ pub(crate) async fn sharing(core: &Arc<Core>, project_named: &str) -> ProjectSha
             resolved_shared_org(core, registry.as_ref(), folder, identities.as_ref())
         })
         .filter(|org| !hidden(core, org))
-        .map(|org| SharedOrg {
-            name: org_name(core, &org).unwrap_or_default(),
-            org,
-        });
+        .map(|org| shown_org(core, org));
     let detection = DetectionContext::build(core, registry.as_ref(), &shown);
     let current_org = shared.as_ref().map(|s| s.org.as_str());
     let children = match folder.as_deref() {

@@ -79,6 +79,9 @@ pub struct SharedWith {
 pub struct SharedOrg {
     pub org: String,
     pub name: String,
+    /// The org's logo, which the core's `orgLogo` call hands back as a picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
