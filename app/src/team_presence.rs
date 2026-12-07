@@ -523,6 +523,7 @@ fn face(
         .size(px(size))
         .flex_none()
         .child(round_disc(teammate, size, read))
+        .child(hairline(size, cx).left(px(-HAIRLINE)).top(px(-HAIRLINE)))
         .children(
             dot(teammate, size, ring, hover_ring, cx).map(|dot| dot.left(px(inset)).top(px(inset))),
         )
@@ -551,6 +552,19 @@ fn round_disc(teammate: &TeammatePresence, size: f32, read: &Workbench) -> AnyEl
         })
         .child(disc(&teammate.person, size, read))
         .into_any_element()
+}
+
+const HAIRLINE: f32 = 1.;
+
+/// The thin circle just outside a face's disc, kept undimmed so dark or away pictures keep an
+/// edge against the bar and popover.
+fn hairline(size: f32, cx: &App) -> gpui_kit::Div {
+    div()
+        .absolute()
+        .size(px(size + HAIRLINE * 2.))
+        .rounded_full()
+        .border(px(HAIRLINE))
+        .border_color(Tokens::get(cx).border_strong)
 }
 
 /// The dot for where a teammate stands, placed absolutely by the caller; away has none.
@@ -608,6 +622,11 @@ fn stack(people: &[TeammatePresence], look: Stack, read: &Workbench, cx: &App) -
             .bg(look.ring_color)
             .group_hover("team-pile", move |style| style.bg(hover_ring))
             .child(round_disc(teammate, look.size, read))
+            .child(
+                hairline(look.size, cx)
+                    .left(px(look.ring - HAIRLINE))
+                    .top(px(look.ring - HAIRLINE)),
+            )
             .into_any_element()
     });
     let (_, inset) = dot_measure(look.size);
