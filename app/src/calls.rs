@@ -102,34 +102,6 @@ pub(crate) fn is_gated(call: &PersonCall) -> bool {
     matches!(call.kind, CallKind::Money | CallKind::Access)
 }
 
-pub(crate) fn option_requires_hold(call: &PersonCall, option: Option<&CallOption>) -> bool {
-    if !is_gated(call) {
-        return false;
-    }
-    let Some(opt) = option else {
-        return true;
-    };
-    let id = opt.id.trim().to_ascii_lowercase();
-    if matches!(
-        id.as_str(),
-        "hold" | "cancel" | "no" | "decline" | "skip" | "keep" | "none"
-    ) {
-        return false;
-    }
-    let label = opt.label.trim().to_ascii_lowercase();
-    if label.starts_with("hold ")
-        || label.starts_with("cancel")
-        || label.starts_with("don't ")
-        || label.starts_with("do not ")
-        || label.starts_with("no ")
-        || label.starts_with("keep ")
-        || label.contains("$0")
-    {
-        return false;
-    }
-    true
-}
-
 pub(crate) fn short_option_label(option: &CallOption) -> String {
     let trimmed = option.label.trim();
     match trimmed.char_indices().nth(26) {

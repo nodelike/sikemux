@@ -234,7 +234,7 @@ private fun HighStakesHeroCard(
         call.brief?.cannotUndo?.takeIf { it.isNotBlank() }
             ?: call.brief?.shows?.takeIf { it.isNotBlank() }
             ?: call.action?.takeIf { it.isNotBlank() }
-            ?: "Hold to confirm. Swipe right never approves this ask."
+            ?: "Swipe right never approves this ask."
 
     Column(
         verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h),

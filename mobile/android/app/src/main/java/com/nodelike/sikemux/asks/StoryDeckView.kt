@@ -224,10 +224,6 @@ private fun StoryDeckBottomDock(
     onExpandedChange: (Boolean) -> Unit,
 ) {
     val hasPrimaryAction = call.kind == CallKind.LOOK || call.kind == CallKind.DO || call.options.isNotEmpty()
-    val primaryOption =
-        remember(call, draft.explicitChosen) { StoryDeckRules.primaryOption(call, draft.explicitChosen) }
-    val holdRequired =
-        remember(call, primaryOption) { StoryDeckRules.requiresHoldToConfirm(call, primaryOption?.id) }
     val primaryLabel =
         remember(call, draft.explicitChosen) { StoryDeckRules.primaryActionLabel(call, draft.explicitChosen) }
     val needsReason =
@@ -252,10 +248,8 @@ private fun StoryDeckBottomDock(
         if (hasPrimaryAction && !composerExpanded) {
             StoryPrimaryActionButton(
                 label = primaryLabel,
-                holdRequired = holdRequired,
                 enabled = canAnswer && !draft.sending && !needsReason,
                 onCommit = { commitDeckPrimary(store, core, call, draft, canAnswer) },
-                onReleasedEarly = { store.note.show(AwayNoteState(text = StoryDeckRules.KEEP_HOLDING)) },
             )
         }
         StoryDeckComposer(

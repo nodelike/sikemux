@@ -310,7 +310,7 @@ private fun BoxScope.SwipeStampOverlay(
     val stampText =
         when {
             swipeOffset > 0f && swipeAllowedRight -> "Approve"
-            swipeOffset > 0f -> "Hold to approve"
+            swipeOffset > 0f -> "Tap to approve"
             else -> "Later"
         }
     val stampColor =

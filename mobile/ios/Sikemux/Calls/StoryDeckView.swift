@@ -56,8 +56,6 @@ struct StoryDeckView: View {
                 let watchOnly = Hub.shared.device(core)?.access == .watch
                 let canAnswer = !watchOnly && Hub.shared.live(core).isOpen
                 let swipeRightAllowed = StoryDeckRules.canSwipeApprove(call) && canAnswer && !draft.sending
-                let primaryOpt = StoryDeckRules.primaryOption(call, explicitChoice: draft.explicitChosen)
-                let holdRequired = StoryDeckRules.requiresHoldToConfirm(call, optionId: primaryOpt?.id)
                 let primaryLabel = StoryDeckRules.primaryActionLabel(call, explicitChoice: draft.explicitChosen)
                 let hasPrimary = call.kind == .look || call.kind == .do || !call.options.isEmpty
 
@@ -120,10 +118,8 @@ struct StoryDeckView: View {
                                 && draft.typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             StoryPrimaryActionButton(
                                 label: primaryLabel,
-                                holdRequired: holdRequired,
                                 enabled: canAnswer && !draft.sending && !notDoingNeedsWords,
-                                onCommit: { commitPrimary(core: core, call: call, draft: draft) },
-                                onReleasedEarly: { AwayNote.shown.offer(AwayNote(text: StoryDeckRules.keepHolding)) }
+                                onCommit: { commitPrimary(core: core, call: call, draft: draft) }
                             )
                             .padding(.horizontal, 12)
                         }

@@ -120,7 +120,7 @@ struct StoryDeckHero: View {
             call.brief?.cannotUndo.nonEmpty
             ?? call.brief?.shows.nonEmpty
             ?? call.action?.nonEmpty
-            ?? String(localized: "Hold to confirm. Swipe right never approves this ask.")
+            ?? String(localized: "Swipe right never approves this ask.")
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 IconView(icon: call.kind == .access ? Icons.lock : Icons.shield, size: 15)
@@ -130,9 +130,6 @@ struct StoryDeckHero: View {
                     .foregroundStyle(palette.ink)
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                Text("Hold to confirm")
-                    .font(Theme.mono(10.5))
-                    .foregroundStyle(tint)
             }
             Text(summary)
                 .font(Theme.ui(13))

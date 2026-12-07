@@ -187,94 +187,24 @@ struct StoryDeckMetaRow: View {
 struct StoryPrimaryActionButton: View {
     @Environment(\.palette) private var palette
     let label: String
-    let holdRequired: Bool
     let enabled: Bool
     let onCommit: () -> Void
-    let onReleasedEarly: () -> Void
-
-    @State private var fillProgress: CGFloat = 0
-    @State private var holdTask: Task<Void, Never>?
-    @State private var completedHold = false
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-        if !holdRequired {
-            Button(action: onCommit) {
-                Text(label)
-                    .font(Theme.ui(15.5, .semibold))
-                    .foregroundStyle(palette.ground)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .padding(.horizontal, 14)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 48)
-                    .background(shape.fill(palette.accent))
-            }
-            .buttonStyle(PressFade())
-            .disabled(!enabled)
-            .opacity(enabled ? 1 : 0.45)
-        } else {
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    shape.fill(palette.warn.opacity(0.18))
-                    Rectangle()
-                        .fill(palette.warn)
-                        .frame(width: geo.size.width * fillProgress)
-                    Text(label)
-                        .font(Theme.ui(15.5, .semibold))
-                        .foregroundStyle(fillProgress > 0.55 ? palette.ground : palette.ink)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .padding(.horizontal, 14)
-                        .frame(maxWidth: .infinity)
-                }
-                .clipShape(shape)
-                .overlay(shape.strokeBorder(palette.warn.opacity(0.65), lineWidth: 1))
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { _ in
-                            guard enabled, holdTask == nil, !completedHold else { return }
-                            startHold()
-                        }
-                        .onEnded { _ in
-                            endHold()
-                        }
-                )
-            }
-            .frame(height: 48)
-            .opacity(enabled ? 1 : 0.45)
+        Button(action: onCommit) {
+            Text(label)
+                .font(Theme.ui(15.5, .semibold))
+                .foregroundStyle(palette.ground)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .padding(.horizontal, 14)
+                .frame(maxWidth: .infinity)
+                .frame(height: 48)
+                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(palette.accent))
         }
-    }
-
-    private func startHold() {
-        Haptics.select()
-        completedHold = false
-        withAnimation(.linear(duration: StoryDeckRules.holdConfirmSeconds)) {
-            fillProgress = 1
-        }
-        holdTask = Task {
-            try? await Task.sleep(for: .milliseconds(Int(StoryDeckRules.holdConfirmSeconds * 1000)))
-            guard !Task.isCancelled else { return }
-            completedHold = true
-            holdTask = nil
-            Haptics.success()
-            onCommit()
-            fillProgress = 0
-        }
-    }
-
-    private func endHold() {
-        if let task = holdTask {
-            task.cancel()
-            holdTask = nil
-            withAnimation(.easeOut(duration: 0.14)) { fillProgress = 0 }
-            if !completedHold {
-                Haptics.failure()
-                onReleasedEarly()
-            }
-        }
-        completedHold = false
+        .buttonStyle(PressFade())
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.45)
     }
 }
 

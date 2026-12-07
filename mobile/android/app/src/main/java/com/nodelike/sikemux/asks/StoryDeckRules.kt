@@ -37,36 +37,13 @@ data class StoryDeckQuestion(
 
 object StoryDeckRules {
     const val UNDO_WINDOW_MS = 3_000L
-    const val HOLD_CONFIRM_MS = 800L
     const val SWIPE_NEVER_APPROVES = "A swipe never approves this one."
-    const val KEEP_HOLDING = "Keep holding to approve."
-
-    private val safeOptionTokens =
-        setOf("hold", "cancel", "no", "skip", "decline", "deny", "wait", "notdoing", "not_doing", "reject")
 
     fun isHighStakes(call: PersonCall): Boolean =
         call.kind == CallKind.MONEY || call.kind == CallKind.ACCESS || call.place != null
 
     fun canSwipeApprove(call: PersonCall): Boolean =
         !isHighStakes(call) && call.kind != CallKind.DO && call.secret != true
-
-    fun requiresHoldToConfirm(
-        call: PersonCall,
-        optionId: String?,
-    ): Boolean {
-        if (!isHighStakes(call)) return false
-        if (optionId == null) return true
-        val normalizedId = optionId.lowercase().replace("-", "")
-        if (normalizedId in safeOptionTokens) return false
-        val option = call.options.firstOrNull { it.id == optionId } ?: return true
-        val label = option.label.trim().lowercase()
-        return !label.startsWith("hold") &&
-            !label.startsWith("cancel") &&
-            !label.startsWith("don't") &&
-            !label.startsWith("do not") &&
-            !label.startsWith("wait") &&
-            !label.startsWith("decline")
-    }
 
     fun kindLabel(call: PersonCall): String =
         when {
@@ -100,11 +77,8 @@ object StoryDeckRules {
         if (call.kind == CallKind.LOOK) return CallWords.SEEN
         val option = primaryOption(call, explicitChoice)
         val short = option?.let(::shortLabel)
-        val gated = requiresHoldToConfirm(call, option?.id)
         return when {
             call.kind == CallKind.DO -> short ?: CallWords.DONE
-            gated && short != null -> "Hold to approve: $short"
-            gated -> "Hold to approve"
             short != null -> "Go with $short"
             else -> CallWords.GO_WITH_THIS
         }

@@ -29,13 +29,7 @@ struct StoryDeckQuestion: Equatable {
 
 enum StoryDeckRules {
     static let undoWindowMs = 3000
-    static let holdConfirmSeconds = 0.8
     static let swipeNeverApproves = String(localized: "A swipe never approves this one.")
-    static let keepHolding = String(localized: "Keep holding to approve.")
-
-    private static let safeOptionTokens: Set<String> = [
-        "hold", "cancel", "no", "skip", "decline", "deny", "wait", "notdoing", "not_doing", "reject",
-    ]
 
     static func isHighStakes(_ call: PersonCall) -> Bool {
         call.kind == .money || call.kind == .access || call.place != nil
@@ -43,21 +37,6 @@ enum StoryDeckRules {
 
     static func canSwipeApprove(_ call: PersonCall) -> Bool {
         !isHighStakes(call) && call.kind != .do && call.secret != true
-    }
-
-    static func requiresHoldToConfirm(_ call: PersonCall, optionId: String?) -> Bool {
-        guard isHighStakes(call) else { return false }
-        guard let optionId else { return true }
-        let normalized = optionId.lowercased().replacingOccurrences(of: "-", with: "")
-        if safeOptionTokens.contains(normalized) { return false }
-        guard let option = call.options.first(where: { $0.id == optionId }) else { return true }
-        let label = option.label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !label.hasPrefix("hold")
-            && !label.hasPrefix("cancel")
-            && !label.hasPrefix("don't")
-            && !label.hasPrefix("do not")
-            && !label.hasPrefix("wait")
-            && !label.hasPrefix("decline")
     }
 
     static func kindLabel(_ call: PersonCall) -> String {
@@ -92,12 +71,7 @@ enum StoryDeckRules {
         if call.kind == .look { return CallWords.seen }
         let option = primaryOption(call, explicitChoice: explicitChoice)
         let short = option.map(shortLabel)
-        let gated = requiresHoldToConfirm(call, optionId: option?.id)
         if call.kind == .do { return short ?? CallWords.done }
-        if gated {
-            return short.map { String(localized: "Hold to approve: \($0)") }
-                ?? String(localized: "Hold to approve")
-        }
         return short.map { String(localized: "Go with \($0)") } ?? CallWords.goWithThis
     }
 

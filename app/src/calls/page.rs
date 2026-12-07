@@ -9,23 +9,19 @@ use crate::chat::composer::{self, Act};
 use crate::ui::selectable;
 use crate::ui::Clicks;
 use chrono::{Duration as ChronoDuration, Local, NaiveTime, TimeZone};
-use gpui_kit::{
-    FocusHandle, KeyDownEvent, MouseButton, ScrollHandle, StatefulInteractiveElement, Task,
-};
+use gpui_kit::{FocusHandle, KeyDownEvent, MouseButton, ScrollHandle, StatefulInteractiveElement};
 use gpui_transcript::DocSelect;
 use sikemux_view::calls::{
     CallChange, CallChangedFile, CallLink, CallOpened, CallOption, DO_NOT_DOING,
 };
 use std::path::Path;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
 
 const COLUMN: f32 = 720.;
 const SIDE: f32 = 24.;
 const PROSE: f32 = 620.;
 const ATTACHMENT_HEIGHT: f32 = 240.;
 const HERO_PREVIEW_HEIGHT: f32 = 300.;
-const HOLD_DURATION: Duration = Duration::from_millis(800);
 const CUSTOM_SNOOZE_TIMES: [(u32, u32, &str); 4] = [
     (9, 0, "09:00"),
     (13, 0, "13:00"),
@@ -71,7 +67,7 @@ pub(crate) fn forwarded_on_desk(bench: &Workbench, agent: &str) -> Vec<PersonCal
 }
 
 /// The Calls page of one agent's desk: queue list -> Story Deck card view with progress segments,
-/// hero-first previews, inline Why/Against drawer, and 0.8s hold-to-confirm on gated asks.
+/// hero-first previews and an inline Why/Against drawer.
 pub struct Page {
     bench: WeakEntity<Workbench>,
     cards: Entity<Cards>,
@@ -84,7 +80,6 @@ pub struct Page {
     snooze_custom: bool,
     snooze_day: usize,
     snooze_time: usize,
-    hold: Option<HoldState>,
     snoozed_open: bool,
     waiting_open: bool,
     list_scroll: ScrollHandle,
@@ -94,13 +89,6 @@ pub struct Page {
     rendered: Option<Rc<RenderedCall>>,
     _cards: Subscription,
     _vault: Subscription,
-}
-
-struct HoldState {
-    call_id: String,
-    started: Instant,
-    completed: bool,
-    _task: Task<()>,
 }
 
 impl Page {
@@ -124,7 +112,6 @@ impl Page {
                 snooze_custom: false,
                 snooze_day: 1,
                 snooze_time: 0,
-                hold: None,
                 snoozed_open: false,
                 waiting_open: true,
                 list_scroll: ScrollHandle::new(),
@@ -144,7 +131,6 @@ impl Page {
         self.why_open = false;
         self.snooze_open = false;
         self.snooze_custom = false;
-        self.hold = None;
         self.rendered = None;
         self.select.clear();
         self.scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
@@ -158,7 +144,6 @@ impl Page {
         self.why_open = false;
         self.snooze_open = false;
         self.snooze_custom = false;
-        self.hold = None;
         self.rendered = None;
         self.select.clear();
         cx.notify();
@@ -186,71 +171,6 @@ impl Page {
         self.snooze_open = false;
         self.snooze_custom = false;
         cx.notify();
-    }
-
-    fn hold_progress(&self, call_id: &str) -> f32 {
-        match &self.hold {
-            Some(hold) if hold.call_id == call_id => {
-                (hold.started.elapsed().as_secs_f32() / HOLD_DURATION.as_secs_f32()).clamp(0., 1.)
-            }
-            _ => 0.,
-        }
-    }
-
-    fn start_hold(&mut self, call_id: String, cx: &mut Context<Self>) {
-        let bench = self.bench.clone();
-        let target_id = call_id.clone();
-        let started = Instant::now();
-        let task = cx.spawn(async move |page, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(32))
-                .await;
-            let elapsed = started.elapsed();
-            let done = elapsed >= HOLD_DURATION;
-            let keep_going = page
-                .update(cx, |page, cx| {
-                    let Some(hold) = page.hold.as_mut() else {
-                        return false;
-                    };
-                    if hold.call_id != target_id {
-                        return false;
-                    }
-                    if done {
-                        hold.completed = true;
-                        page.hold = None;
-                        let _ = bench.update(cx, |bench, cx| {
-                            bench.commit_deck_pick(&target_id, cx);
-                        });
-                        cx.notify();
-                        return false;
-                    }
-                    cx.notify();
-                    true
-                })
-                .unwrap_or(false);
-            if !keep_going {
-                break;
-            }
-        });
-        self.hold = Some(HoldState {
-            call_id,
-            started,
-            completed: false,
-            _task: task,
-        });
-        cx.notify();
-    }
-
-    fn cancel_hold(&mut self, call_id: &str, cx: &mut Context<Self>) {
-        let cancelled =
-            matches!(&self.hold, Some(hold) if hold.call_id == call_id && !hold.completed);
-        if cancelled {
-            self.hold = None;
-            let _ = self.bench.update(cx, |bench, cx| {
-                bench.notify(crate::toast::info(t!("Keep holding to approve")), cx);
-            });
-            cx.notify();
-        }
     }
 
     fn snooze_to_next_deck(&mut self, call_id: &str, cx: &mut Context<Self>) {
@@ -303,35 +223,28 @@ impl Page {
                     let _ = self
                         .bench
                         .update(cx, |bench, cx| bench.reply(&id, window, cx));
-                } else {
-                    let active_opt = self.cards.read(cx).effective_pick(open);
-                    if option_requires_hold(open, active_opt) {
-                        let _ = self.bench.update(cx, |bench, cx| {
-                            bench.notify(crate::toast::info(t!("Hold the button to approve")), cx);
-                        });
-                    } else if open.kind == CallKind::Look {
-                        let id = open.id.clone();
-                        let _ = self.bench.update(cx, |bench, cx| {
-                            if open.page.is_some() {
-                                bench.open_look(&id, cx);
-                            } else {
-                                bench.seen_look(&id, cx);
-                            }
-                        });
-                    } else if open.kind == CallKind::Do
-                        && open.tab.is_some()
-                        && self.cards.read(cx).chosen(open).is_empty()
-                    {
-                        let id = open.id.clone();
-                        let _ = self
-                            .bench
-                            .update(cx, |bench, cx| bench.take_over_call_tab(&id, cx));
-                    } else if !open.options.is_empty() {
-                        let id = open.id.clone();
-                        let _ = self
-                            .bench
-                            .update(cx, |bench, cx| bench.commit_deck_pick(&id, cx));
-                    }
+                } else if open.kind == CallKind::Look {
+                    let id = open.id.clone();
+                    let _ = self.bench.update(cx, |bench, cx| {
+                        if open.page.is_some() {
+                            bench.open_look(&id, cx);
+                        } else {
+                            bench.seen_look(&id, cx);
+                        }
+                    });
+                } else if open.kind == CallKind::Do
+                    && open.tab.is_some()
+                    && self.cards.read(cx).chosen(open).is_empty()
+                {
+                    let id = open.id.clone();
+                    let _ = self
+                        .bench
+                        .update(cx, |bench, cx| bench.take_over_call_tab(&id, cx));
+                } else if !open.options.is_empty() {
+                    let id = open.id.clone();
+                    let _ = self
+                        .bench
+                        .update(cx, |bench, cx| bench.commit_deck_pick(&id, cx));
                 }
                 cx.stop_propagation();
             }
@@ -414,7 +327,6 @@ impl Render for Page {
                     self.why_open = false;
                     self.snooze_open = false;
                     self.snooze_custom = false;
-                    self.hold = None;
                     self.rendered = None;
                     self.select.clear();
                     let prev = next_pos
@@ -432,7 +344,6 @@ impl Render for Page {
                 self.why_open = false;
                 self.snooze_open = false;
                 self.snooze_custom = false;
-                self.hold = None;
                 None
             }
         } else {
@@ -508,9 +419,8 @@ impl Render for Page {
         }
         let styles = ProseStyles::page(&open, through, window, cx);
         let prose = Prose::new(&rendered, styles, self.select.clone(), self.focus.clone());
-        let hold_progress = self.hold_progress(&open.id);
         let card = story_card(&open, self.why_open, &this, through, &prose, window, cx);
-        let answering = Answering::new(&open, hold_progress, &this, through, window, cx);
+        let answering = Answering::new(&open, &this, through, window, cx);
         let key_page = this.clone();
         let key_open = open.clone();
         let shown = div()
@@ -1497,7 +1407,6 @@ enum With {
 impl Answering {
     fn new(
         open: &PersonCall,
-        hold_progress: f32,
         page: &WeakEntity<Page>,
         through: Through,
         window: &mut Window,
@@ -1527,7 +1436,7 @@ impl Answering {
                     .flatten()
             }
         };
-        let actions = deck_actions(open, hold_progress, page, through, cx);
+        let actions = deck_actions(open, page, through, cx);
         let with = match reply {
             Some(view) => With::Composer(view.into_element().isolated().into_any_element()),
             None => match &field {
@@ -2021,16 +1930,6 @@ fn hero_preview(
             .action
             .as_ref()
             .map(|action| fact_kv_row(t!("Action"), action.clone(), t));
-        let requires_hold = option_requires_hold(call, active_opt);
-        let gate_row = fact_kv_row(
-            t!("Confirmation"),
-            if requires_hold {
-                t!("Hold 0.8s to approve").to_owned()
-            } else {
-                t!("Single click, no approval").to_owned()
-            },
-            t,
-        );
         return Some(
             div()
                 .mt(px(14.))
@@ -2038,11 +1937,7 @@ fn hero_preview(
                 .p(px(16.))
                 .rounded(theme::radius_3())
                 .border(theme::border())
-                .border_color(if requires_hold {
-                    Hsla { a: 0.35, ..t.warn }
-                } else {
-                    t.border
-                })
+                .border_color(Hsla { a: 0.35, ..t.warn })
                 .bg(t.surface_sunken)
                 .flex()
                 .flex_col()
@@ -2057,18 +1952,11 @@ fn hero_preview(
                                 .size(px(34.))
                                 .flex_none()
                                 .rounded(radius_2())
-                                .bg(Hsla {
-                                    a: 0.12,
-                                    ..if requires_hold { t.warn } else { t.accent }
-                                })
+                                .bg(Hsla { a: 0.12, ..t.warn })
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(ui::icon(icon, 16.).text_color(if requires_hold {
-                                    t.warn
-                                } else {
-                                    t.text_secondary
-                                })),
+                                .child(ui::icon(icon, 16.).text_color(t.warn)),
                         )
                         .child(
                             div()
@@ -2101,8 +1989,7 @@ fn hero_preview(
                         .flex_col()
                         .gap(px(5.))
                         .children(place_row)
-                        .children(action_row)
-                        .child(gate_row),
+                        .children(action_row),
                 ),
         );
     }
@@ -2491,7 +2378,6 @@ fn runs(call: &PersonCall, action: &str, t: &Tokens) -> gpui_kit::Div {
 
 fn deck_actions(
     call: &PersonCall,
-    hold_progress: f32,
     page: &WeakEntity<Page>,
     through: Through,
     cx: &App,
@@ -2640,84 +2526,33 @@ fn deck_actions(
         }
     } else if let Some(opt) = active_opt.as_ref() {
         let short = short_option_label(opt);
-        if option_requires_hold(call, Some(opt)) {
-            let (page_down, page_up, page_out) = (page.clone(), page.clone(), page.clone());
-            let (id_down, id_up, id_out) = (call.id.clone(), call.id.clone(), call.id.clone());
-            let hold_label = t!("Hold to {label}", label = short);
-            let fill_pct = (hold_progress * 100.).clamp(0., 100.);
-            let fill = (hold_progress > 0.).then(|| {
-                div()
-                    .absolute()
-                    .left_0()
-                    .top_0()
-                    .bottom_0()
-                    .w(gpui_kit::relative(fill_pct / 100.))
-                    .bg(Hsla {
-                        a: 0.28,
-                        ..t.on_accent
-                    })
-            });
-            Some(
-                div()
-                    .id(SharedString::from(format!("call-deck-hold-{}", call.id)))
-                    .relative()
-                    .h(px(30.))
-                    .px(px(12.))
-                    .min_w_0()
-                    .overflow_hidden()
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .rounded(px(7.))
-                    .bg(t.accent)
-                    .text_size(theme::ui_text(13.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.on_accent)
-                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        let _ = page_down.update(cx, |page, cx| {
-                            page.start_hold(id_down.clone(), cx);
-                        });
-                    })
-                    .on_mouse_up(MouseButton::Left, move |_, _, cx| {
-                        let _ = page_up.update(cx, |page, cx| page.cancel_hold(&id_up, cx));
-                    })
-                    .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
-                        let _ = page_out.update(cx, |page, cx| page.cancel_hold(&id_out, cx));
-                    })
-                    .children(fill)
-                    .child(div().relative().min_w_0().truncate().child(hold_label))
-                    .into_any_element(),
+        let (bench_go, id_go) = (bench.clone(), call.id.clone());
+        let is_not_doing = opt.id == DO_NOT_DOING;
+        let label = match call.kind {
+            CallKind::Taste => t!("Go with {label}", label = short),
+            CallKind::Do if is_not_doing => t!("Send Not doing").to_owned(),
+            CallKind::Do => t!("Mark as done").to_owned(),
+            _ => short,
+        };
+        Some(
+            accent_deck_button(
+                SharedString::from(format!("call-deck-go-{}", call.id)),
+                label,
+                Some("⏎"),
+                sending,
+                t,
             )
-        } else {
-            let (bench_go, id_go) = (bench.clone(), call.id.clone());
-            let is_not_doing = opt.id == DO_NOT_DOING;
-            let label = match call.kind {
-                CallKind::Taste => t!("Go with {label}", label = short),
-                CallKind::Do if is_not_doing => t!("Send Not doing").to_owned(),
-                CallKind::Do => t!("Mark as done").to_owned(),
-                _ => short,
-            };
-            Some(
-                accent_deck_button(
-                    SharedString::from(format!("call-deck-go-{}", call.id)),
-                    label,
-                    Some("⏎"),
-                    sending,
-                    t,
-                )
-                .on_click(move |_, window, cx| {
-                    let _ = bench_go.update(cx, |bench, cx| {
-                        if is_not_doing {
-                            bench.reply(&id_go, window, cx);
-                        } else {
-                            bench.commit_deck_pick(&id_go, cx);
-                        }
-                    });
-                })
-                .into_any_element(),
-            )
-        }
+            .on_click(move |_, window, cx| {
+                let _ = bench_go.update(cx, |bench, cx| {
+                    if is_not_doing {
+                        bench.reply(&id_go, window, cx);
+                    } else {
+                        bench.commit_deck_pick(&id_go, cx);
+                    }
+                });
+            })
+            .into_any_element(),
+        )
     } else {
         None
     };
