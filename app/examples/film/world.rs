@@ -626,6 +626,8 @@ impl World {
                 step.text(3).is_ok(),
             )?,
             "saved" => self.save_chat_on(step.text(0)?, step.text(1)?)?,
+            "project-on" => self.project_on_host(step.text(0)?, step.text(1)?, step.text(2)?)?,
+            "chat-on" => self.chat_on_host(step.text(0)?, step.text(1)?)?,
             "asleep" => self.freeze(step.text(0)?)?,
             "orgrole" => self.org_change("role", step.text(0)?, step.text(1)?)?,
             "orgplan" => self.org_change("plan", step.text(0)?, step.text(1)?)?,

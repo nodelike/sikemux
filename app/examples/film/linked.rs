@@ -350,6 +350,67 @@ impl World {
         Ok(())
     }
 
+    /// Gives host `name` a project of its own, `project`, cloned from `remote`, so the rail
+    /// lists it apart from any of the same name here.
+    pub(super) fn project_on_host(
+        &mut self,
+        name: &str,
+        project: &str,
+        remote: &str,
+    ) -> anyhow::Result<()> {
+        let home = self.home.clone();
+        let linked = (self.linked.iter_mut())
+            .find(|linked| linked.name == name)
+            .ok_or_else(|| anyhow!("no host named {name}"))?;
+        let path = linked.work.join("projects").join(project);
+        std::fs::create_dir_all(&path)?;
+        std::fs::write(path.join("README.md"), format!("# {project}\n"))?;
+        for words in [
+            &["init", "-q", "-b", "main"][..],
+            &["remote", "add", "origin", remote],
+            &["add", "README.md"],
+            &["commit", "-q", "-m", "Start"],
+        ] {
+            let done = sikemux_process::user_environment::command("git")
+                .args(["-c", "user.name=edon", "-c", "user.email=edon@acme.dev"])
+                .args(words)
+                .current_dir(&path)
+                .env("HOME", &home)
+                .stdout(Stdio::null())
+                .status()?;
+            if !done.success() {
+                bail!("git {} failed on {name}", words.join(" "));
+            }
+        }
+        self.runtime.block_on(linked.client.call(
+            "addProject",
+            json!({ "id": project, "name": project, "path": path }),
+        ))?;
+        linked.project = Some(sikemux_process::files::real_path(&path)?);
+        Ok(())
+    }
+
+    /// Starts a chat titled `title` on host `name`, in its last project.
+    pub(super) fn chat_on_host(&self, name: &str, title: &str) -> anyhow::Result<()> {
+        let linked = (self.linked.iter())
+            .find(|linked| linked.name == name)
+            .ok_or_else(|| anyhow!("no host named {name}"))?;
+        let project = (linked.project.as_ref())
+            .and_then(|path| path.file_name())
+            .map(|file| file.to_string_lossy().into_owned())
+            .ok_or_else(|| anyhow!("{name} holds no project; add one before the chat"))?;
+        let (chat, _) = self.runtime.block_on(linked.client.start_chat(
+            "claude:builtin-claude".to_owned(),
+            project,
+            None,
+        ))?;
+        self.runtime.block_on(linked.client.call(
+            "updateAgent",
+            json!({ "agentId": chat, "patch": { "title": title, "renamed": true } }),
+        ))?;
+        Ok(())
+    }
+
     /// Saves a Claude chat titled `title` in the last project, on host `name` or `here`.
     pub(super) fn save_chat_on(&self, name: &str, title: &str) -> anyhow::Result<()> {
         let (claude, path, first) = match name {
