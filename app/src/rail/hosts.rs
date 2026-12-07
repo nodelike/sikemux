@@ -200,7 +200,19 @@ pub(super) fn host_band(bench: &Workbench, cx: &mut Context<Workbench>) -> impl 
                         .map(|(at, pill)| draw_pill(pill, at == lit, &band.menu_open, &t, cx)),
                 ),
         )
-        .child(add_host_button(cx.weak_entity()))
+        .child(
+            div()
+                .flex_none()
+                .size(px(24.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(radius_2())
+                .border_1()
+                .border_color(t.border_strong)
+                .hover(|style| style.border_color(t.text_disabled))
+                .child(add_host_button(cx.weak_entity())),
+        )
 }
 
 fn all_pill() -> Pill {
@@ -358,8 +370,8 @@ pub(crate) struct HostBand {
     menu_open: Rc<Cell<bool>>,
 }
 
-/// The hover group of a host pill, whose ⋯ shows on hover.
-const PILL: &str = "host-pill";
+/// The hover group of a host pill's ⋯ slot, which brightens its glyph.
+const MORE: &str = "host-pill-more";
 
 fn draw_pill(
     pill: Pill,
@@ -370,11 +382,18 @@ fn draw_pill(
 ) -> AnyElement {
     let id = format!("host-pill-{}", pill.key);
     let choice = pill.choice.clone();
-    let (rest, hovered) = match lit {
-        true => (t.surface_chosen, t.surface_chosen),
-        false => (gpui_kit::transparent_black(), t.surface_hover),
+    let (fill, edge, ink) = match lit {
+        true => (t.surface_chosen, t.text_disabled, t.text_primary),
+        false => (
+            gpui_kit::transparent_black(),
+            t.border_strong,
+            t.text_secondary,
+        ),
     };
-    let text = t.text_primary;
+    let (hover_fill, hover_edge, hover_ink) = match lit {
+        true => (t.surface_chosen, t.text_disabled, t.text_primary),
+        false => (t.surface_hover, t.text_disabled, t.text_primary),
+    };
     let glyph = pill.glyph.map(|glyph| {
         div()
             .relative()
@@ -383,34 +402,46 @@ fn draw_pill(
             .child(glyph)
             .children(pill.dot.map(|tone| corner_dot(tone, t)))
     });
+    let has_menu = pill.menu.is_some();
     let body = div()
         .id(SharedString::from(id.clone()))
         .aria_label(pill.label.clone())
         .test_support()
         .flex_none()
+        .h_full()
         .flex()
         .items_center()
         .gap(px(5.))
-        .h(px(24.))
-        .px(SPACE_2)
-        .rounded(radius_2())
-        .text_size(crate::theme::ui_text(TEXT_XS))
-        .whitespace_nowrap()
-        .bg(rest)
-        .text_color(if lit {
-            t.text_primary
-        } else {
-            t.text_secondary
-        })
-        .hover(move |style| style.bg(hovered).text_color(text))
+        .pl(SPACE_2)
+        .pr(if has_menu { px(2.) } else { SPACE_2 })
         .children(glyph)
         .child(div().max_w(px(120.)).truncate().child(pill.label))
         .when_some(pill.tip.filter(|_| !menu_open.get()), |body, tip| {
             body.tooltip(ui::tooltip(tip))
         })
         .clicks(cx.listener(move |bench, _, _, cx| bench.show_host(choice.clone(), cx)));
+    let frame = div()
+        .id(SharedString::from(format!("{id}-frame")))
+        .flex_none()
+        .flex()
+        .items_center()
+        .h(px(24.))
+        .rounded(radius_2())
+        .border_1()
+        .border_color(edge)
+        .bg(fill)
+        .text_size(crate::theme::ui_text(TEXT_XS))
+        .whitespace_nowrap()
+        .text_color(ink)
+        .hover(move |style| {
+            style
+                .bg(hover_fill)
+                .border_color(hover_edge)
+                .text_color(hover_ink)
+        })
+        .child(body);
     let Some(menu) = pill.menu else {
-        return body.into_any_element();
+        return frame.into_any_element();
     };
     let menu: PillMenu = {
         let menu_open = menu_open.clone();
@@ -430,25 +461,27 @@ fn draw_pill(
         })
     };
     let more = menu.clone();
-    div()
-        .id(SharedString::from(format!("{id}-menu")))
-        .flex_none()
-        .relative()
-        .group(PILL)
+    frame
         .context_menu(ui::menu(move |popup, window, cx| menu(popup, window, cx)))
-        .child(body)
         .child(
-            ui::hover_actions(PILL)
-                .top_0()
-                .bottom_0()
-                .right(px(2.))
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .pr(px(3.))
+                .group(MORE)
                 .child(
                     KitButton::new(SharedString::from(format!("{id}-more")))
                         .ghost()
                         .compact()
-                        .rounded(radius_2())
-                        .bg(hovered)
-                        .child(ui::icon(Icon::More, 12.).text_color(t.text_secondary))
+                        .w(px(18.))
+                        .h(px(18.))
+                        .rounded(px(4.))
+                        .child(
+                            ui::icon(Icon::More, 12.)
+                                .text_color(t.text_secondary)
+                                .group_hover(MORE, |glyph| glyph.text_color(hover_ink)),
+                        )
                         .dropdown_menu_with_anchor(
                             Anchor::TopLeft,
                             ui::menu(move |popup, window, cx| more(popup, window, cx)),
@@ -482,7 +515,11 @@ fn add_host_button(bench: WeakEntity<Workbench>) -> impl IntoElement {
     ui::menu_button(
         "host-actions",
         Anchor::TopRight,
-        crate::ui::IconButton::new("host-actions-button", Icon::Plus, t!("Hosts")).small(),
+        crate::ui::IconButton::new("host-actions-button", Icon::Plus, t!("Hosts"))
+            .small()
+            .width(22.)
+            .height(22.)
+            .radius(px(5.)),
         move |popup, _, cx| {
             let bench = bench.clone();
             let find = keymap::hint(wb_actions::OpenHost::ID, cx);
