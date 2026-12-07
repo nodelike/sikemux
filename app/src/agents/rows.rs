@@ -118,10 +118,19 @@ impl Workbench {
 
     /// The agent `id` of the project `project` on the host in front.
     pub fn agent_in(&self, project: &str, id: &str) -> Option<AgentRow> {
-        let place = self.place();
-        rows_of(self.view_at(&place)?)
+        self.agent_at(&self.place(), project, id)
+    }
+
+    pub fn agent_at(&self, place: &Place, project: &str, id: &str) -> Option<AgentRow> {
+        let feed = self.feeds.at(place)?;
+        let mut row = rows_of(feed.view.as_ref()?)
             .find(|row| row.agent_id == id && row.project.as_deref() == Some(project))
-            .and_then(|row| agent_row(row, &place))
+            .and_then(|row| agent_row(row, place))?;
+        if !self.feeds.reaches(place) {
+            row.reachable = false;
+            row.last_heard = feed.away_since;
+        }
+        Some(row)
     }
 
     /// The agent `id` as the rail shows it, on the host in front or any other this window holds.

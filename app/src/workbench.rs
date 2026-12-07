@@ -169,7 +169,7 @@ pub struct Workbench {
     pub feeds: crate::hosts::Feeds,
     pub(crate) view_rev: u64,
     /// The stage's tabs while they move between one another.
-    pub(crate) track: crate::track::Slide<String>,
+    pub(crate) track: crate::track::Slide<crate::visits::Visit>,
     pub(crate) trust: Trust,
     /// The skills agents saved in their own folders that the person was told of, by path.
     pub(crate) skills_offered: HashSet<PathBuf>,
@@ -640,6 +640,17 @@ impl Workbench {
     pub fn projects(&self) -> &[ProjectInfo] {
         self.shown()
             .map_or(&[], |view| view.workspace.projects.as_slice())
+    }
+
+    pub fn projects_at(&self, place: &Place) -> &[ProjectInfo] {
+        self.view_at(place)
+            .map_or(&[], |view| view.workspace.projects.as_slice())
+    }
+
+    pub fn project_by_id(&self, place: &Place, id: &str) -> Option<&ProjectInfo> {
+        self.projects_at(place)
+            .iter()
+            .find(|project| project.id == id)
     }
 
     /// The project in front, as the core's layout says.

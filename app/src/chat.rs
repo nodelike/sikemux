@@ -1947,7 +1947,7 @@ pub fn pane(
     welcome: Option<AnyElement>,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
-    if let Some(saved) = bench.shown().and_then(|view| {
+    if let Some(saved) = bench.view_at(&agent.place).and_then(|view| {
         view.workspace
             .agents
             .iter()
@@ -2508,21 +2508,22 @@ impl Workbench {
     /// Lets go of the chats whose agents no longer have a tab. A draft let go of gives the
     /// keyboard back to the workbench, and the chat takes it again if it comes back.
     pub(crate) fn close_chats(&mut self, cx: &mut Context<Self>) {
-        let Some(view) = self.shown() else {
-            return;
-        };
-        let tabs = view
-            .layout
-            .projects
-            .values()
-            .flat_map(|layout| &layout.tabs);
-        let shown: Vec<&String> = tabs.filter_map(|tab| shows(tab, PaneKind::Agent)).collect();
         let gone: Vec<String> = self
             .chats
             .open
-            .keys()
-            .filter(|agent| !shown.contains(agent))
-            .cloned()
+            .iter()
+            .filter(|(agent, chat)| {
+                let Some(view) = self.view_at(chat.target.place()) else {
+                    return false;
+                };
+                !view
+                    .layout
+                    .projects
+                    .values()
+                    .flat_map(|layout| &layout.tabs)
+                    .any(|tab| shows(tab, PaneKind::Agent).is_some_and(|shown| shown == *agent))
+            })
+            .map(|(agent, _)| agent.clone())
             .collect();
         let closed = !gone.is_empty();
         for agent in gone {

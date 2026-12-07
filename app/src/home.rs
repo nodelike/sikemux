@@ -20,8 +20,11 @@ use crate::theme::{
 use crate::ui::{self, Button, IconButton, PaneHeader, Segmented, Variant};
 
 use crate::agents::rows::AgentRow;
-use crate::workbench::Workbench;
+use crate::panes::DrawnTab;
+use crate::workbench::{Strip, Workbench};
 use crate::{chat, terminal};
+use sikemux_view::layout::{PaneKind, Tab};
+use sikemux_view::workspace::ProjectInfo;
 
 /// The calendar's metrics, in the order its buttons show.
 pub const METRICS: [(Metric, &str); 5] = [
@@ -61,10 +64,10 @@ fn stage_shown(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) 
             .child(ui::pane(cx).child(empty_stage(cx)))
             .into_any_element();
     }
-    let Some(tab) = bench.tab() else {
+    let Some(front) = bench.stage_visit() else {
         return div().flex_1().min_w_0().into_any_element();
     };
-    let shown = crate::track::stage(bench, tab, window, cx);
+    let shown = crate::track::stage(bench, &front, window, cx);
     div()
         .flex_1()
         .min_w_0()
@@ -77,24 +80,22 @@ fn stage_shown(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) 
 /// chat opens on.
 pub fn agent_view(
     bench: &Workbench,
-    tab: &str,
+    drawn: DrawnTab<'_>,
     view: &str,
     agent: &str,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
-    let project = bench.project();
-    let agent = project.and_then(|project| {
-        bench
-            .agents_of(&project.id)
-            .into_iter()
-            .find(|row| row.id == agent)
-    });
+    let project = match drawn.strip {
+        Strip::Project(id) => bench.project_by_id(drawn.place, id),
+        _ => None,
+    };
+    let agent = project.and_then(|project| bench.agent_at(drawn.place, &project.id, agent));
     let header = agent
         .as_ref()
-        .filter(|_| project.is_some())
-        .map(|agent| pane_header(bench, agent, tab, view, cx));
+        .zip(project)
+        .map(|(agent, project)| pane_header(bench, project, agent, drawn.tab, view, cx));
     let glow = welcoming(bench, agent.as_ref(), cx);
-    let shown = agent_shown(bench, agent.as_ref(), cx);
+    let shown = agent_shown(bench, project, agent.as_ref(), cx);
     under_header(
         agent.as_ref().map(|agent| agent.id.as_str()),
         header,
@@ -110,7 +111,7 @@ fn welcoming(bench: &Workbench, agent: Option<&AgentRow>, cx: &App) -> f32 {
     let Some(agent) = agent else {
         return 1.;
     };
-    if bench.in_terminal(&agent.id) || agent.lead.is_some() {
+    if bench.in_terminal_at(&agent.place, &agent.id) || agent.lead.is_some() {
         return 0.;
     }
     match bench.chats.open.get(&agent.id) {
@@ -122,23 +123,26 @@ fn welcoming(bench: &Workbench, agent: Option<&AgentRow>, cx: &App) -> f32 {
 /// What an agent's view shows under its header.
 fn agent_shown(
     bench: &Workbench,
+    project: Option<&ProjectInfo>,
     agent: Option<&AgentRow>,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
-    if let Some((place, session)) = agent.and_then(|agent| bench.agent_terminal(&agent.id)) {
+    if let Some((place, session)) =
+        agent.and_then(|agent| bench.agent_terminal_at(&agent.place, &agent.id))
+    {
         let terminal = terminal::pane(bench, &cx.entity(), &place, &session.to_string(), cx);
         return div().size_full().child(terminal).into_any_element();
     }
-    if let Some(agent) = agent.filter(|agent| bench.in_terminal(&agent.id)) {
+    if let Some(agent) = agent.filter(|agent| bench.in_terminal_at(&agent.place, &agent.id)) {
         let asleep = bench
-            .terminal_asleep(&agent.id)
+            .terminal_asleep_at(&agent.place, &agent.id)
             .then(|| asleep_in_terminal(bench, agent, cx));
         return div().size_full().children(asleep).into_any_element();
     }
     if let Some((agent, chat)) =
         agent.and_then(|agent| Some((agent, bench.chats.open.get(&agent.id)?)))
     {
-        let resumes = bench.shown().is_some_and(|view| {
+        let resumes = bench.view_at(&agent.place).is_some_and(|view| {
             view.workspace
                 .agents
                 .iter()
@@ -146,14 +150,14 @@ fn agent_shown(
         });
         let welcome = chat.welcome_gone(cx).map(|gone| {
             chat::status::connection_note(agent, chat, resumes, cx)
-                .unwrap_or_else(|| welcome(bench, 1. - gone, cx).into_any_element())
+                .unwrap_or_else(|| welcome_for(project, 1. - gone, cx).into_any_element())
         });
         return chat::pane(bench, agent, chat, welcome, cx).into_any_element();
     }
     if agent.is_some_and(|agent| agent.lead.is_some()) {
         return div().size_full().into_any_element();
     }
-    centred(welcome(bench, 1., cx))
+    centred(welcome_for(project, 1., cx))
         .size_full()
         .into_any_element()
 }
@@ -261,8 +265,8 @@ fn asleep_in_terminal(bench: &Workbench, agent: &AgentRow, cx: &mut Context<Work
 
 /// What a chat opens on before its first message: Sikemux's logo asking what is being made in
 /// the project.
-pub fn welcome(bench: &Workbench, shown: f32, cx: &mut Context<Workbench>) -> impl IntoElement {
-    let project = bench.project().map(|project| project.name.clone());
+fn welcome_for(project: Option<&ProjectInfo>, shown: f32, cx: &App) -> impl IntoElement {
+    let project = project.map(|project| project.name.clone());
     welcome_over(project.unwrap_or_default(), div(), shown, cx)
         .max_w(px(sikemux_browser::REPLY_COLUMN_WIDTH))
         .mx(px(22.))
@@ -359,20 +363,21 @@ pub fn over_composer(welcome: impl IntoElement) -> Div {
 
 fn pane_header(
     bench: &Workbench,
+    project: &ProjectInfo,
     agent: &AgentRow,
-    tab: &str,
+    tab: &Tab,
     view: &str,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
-    let desk_open = bench
-        .desk_of(tab, &agent.id)
-        .is_some_and(|desk| !bench.panes.shutting(&desk));
-    let (tab, view, agent_id) = (tab.to_owned(), view.to_owned(), agent.id.clone());
+    let desk_open = crate::panes::views(&tab.pane)
+        .find(|v| v.kind == PaneKind::Desk && v.target == &agent.id)
+        .is_some_and(|desk| !bench.panes.shutting(desk.id));
+    let (tab, view, agent_id) = (tab.id.clone(), view.to_owned(), agent.id.clone());
     let views = vec![
         (Icon::Agent, SharedString::from("GUI")),
         (Icon::Terminal, SharedString::from("TUI")),
     ];
-    let in_terminal = bench.in_terminal(&agent.id);
+    let in_terminal = bench.in_terminal_at(&agent.place, &agent.id);
     let working = agent.busy;
     let has_chat = bench.has_chat(&agent.provider);
     let switched = agent.id.clone();
@@ -393,7 +398,7 @@ fn pane_header(
                 cx.listener(|bench, picked: &usize, _, cx| bench.narrow_task(*picked == 0, cx)),
             )
     });
-    agent_header(bench, agent, cx)
+    agent_header(bench, project, agent, cx)
         .controls(
             div()
                 .flex()
@@ -443,7 +448,12 @@ fn pane_header(
 
 /// What says which agent a view shows, wherever it shows: its mark, title and name, and what
 /// can be done to it from anywhere.
-fn agent_header(bench: &Workbench, agent: &AgentRow, cx: &mut Context<Workbench>) -> PaneHeader {
+fn agent_header(
+    bench: &Workbench,
+    project: &ProjectInfo,
+    agent: &AgentRow,
+    cx: &mut Context<Workbench>,
+) -> PaneHeader {
     let t = Tokens::get(cx).clone();
     let menu = AgentMenu::new(bench, &agent.id, cx);
     let more = KitButton::new("agent-more")
@@ -460,14 +470,10 @@ fn agent_header(bench: &Workbench, agent: &AgentRow, cx: &mut Context<Workbench>
                 None => popup,
             }),
         );
-    let in_terminal = bench.in_terminal(&agent.id);
+    let in_terminal = bench.in_terminal_at(&agent.place, &agent.id);
     let has_chat = bench.has_chat(&agent.provider);
     let shared = agent.id.clone();
-    let shared_project = bench
-        .projects()
-        .iter()
-        .find(|p| p.id == agent.project)
-        .map(|p| p.path.to_string_lossy().into_owned());
+    let shared_project = Some(project.path.to_string_lossy().into_owned());
     let open_share_dialog =
         cx.listener(move |bench, _, window, cx| bench.open_share(&shared, window, cx));
     let send_chat_agent = agent.id.clone();
@@ -514,10 +520,10 @@ fn agent_header(bench: &Workbench, agent: &AgentRow, cx: &mut Context<Workbench>
         .as_ref()
         .filter(|retitling| retitling.agent == agent.id && !retitling.in_rail)
         .map(|retitling| retitle_field(retitling, 13., cx).min_w(px(160.)));
-    let chief = agent.chief.then(|| chief_fact(bench, cx)).flatten();
+    let chief = agent.chief.then(|| chief_fact(project, cx));
     let weak = cx.weak_entity();
     let chain = (!agent.chief)
-        .then(|| chain_to(bench, agent, &weak, cx))
+        .then(|| chain_to(bench, project, agent, &weak, cx))
         .flatten();
     let side = side_of(bench, agent, cx);
     PaneHeader::new(agent.title.clone())
@@ -574,7 +580,10 @@ fn agent_header(bench: &Workbench, agent: &AgentRow, cx: &mut Context<Workbench>
 
 /// A side chat's tag naming the chat it was opened beside, which brings that chat to the front.
 fn side_of(bench: &Workbench, agent: &AgentRow, cx: &mut Context<Workbench>) -> Option<AnyElement> {
-    let main = bench.saved_agent(&agent.id)?.side_of.clone()?;
+    let main = bench
+        .saved_agent_at(&agent.place, &agent.id)?
+        .side_of
+        .clone()?;
     let name = bench.agent_by_id(&main)?.name?;
     let t = Tokens::get(cx);
     Some(
@@ -594,31 +603,32 @@ fn side_of(bench: &Workbench, agent: &AgentRow, cx: &mut Context<Workbench>) -> 
 }
 
 /// What follows @Chief in its chat's header: the project it is the chief of.
-fn chief_fact(bench: &Workbench, cx: &App) -> Option<AnyElement> {
-    let project = bench.project()?;
-    Some(
-        div()
-            .text_size(crate::theme::ui_text(TEXT_XS))
-            .text_color(Tokens::get(cx).text_tertiary)
-            .child(project.name.clone())
-            .into_any_element(),
-    )
+fn chief_fact(project: &ProjectInfo, cx: &App) -> AnyElement {
+    div()
+        .text_size(crate::theme::ui_text(TEXT_XS))
+        .text_color(Tokens::get(cx).text_tertiary)
+        .child(project.name.clone())
+        .into_any_element()
 }
 
 /// The chain down to a worker in a project with a chief, leading its header: @Chief, then each
 /// lead above it from the top down, each as its chip, which opens it.
 fn chain_to(
     bench: &Workbench,
+    project: &ProjectInfo,
     agent: &AgentRow,
     weak: &gpui_kit::WeakEntity<Workbench>,
     cx: &App,
 ) -> Option<AnyElement> {
-    let project = bench.project().filter(|project| project.chief.is_some())?;
+    let chief_id = project.chief.as_deref()?;
     let t = Tokens::get(cx);
-    let chief = (project.chief.as_deref()).and_then(|chief| bench.agent_by_id(chief));
+    let chief = bench.agent_by_id(chief_id);
     let mut leads: Vec<AgentRow> = Vec::new();
     let mut at = agent.id.clone();
-    while let Some(lead) = bench.saved_agent(&at).and_then(|saved| saved.lead.clone()) {
+    while let Some(lead) = bench
+        .saved_agent_at(&agent.place, &at)
+        .and_then(|saved| saved.lead.clone())
+    {
         if project.chief.as_deref() == Some(lead.as_str())
             || lead == agent.id
             || leads.iter().any(|row| row.id == lead)

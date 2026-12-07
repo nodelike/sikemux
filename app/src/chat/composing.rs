@@ -477,7 +477,11 @@ pub fn drafting(
         .as_ref()
         .filter(|menu| menu.answers(composing.draft.read(cx)));
     let dock = shown.and_then(|menu| {
-        let repo = (bench.project())
+        let project = bench
+            .agent_by_id(owner)
+            .and_then(|agent| bench.project_by_id(&agent.place, &agent.project))
+            .or_else(|| bench.project());
+        let repo = project
             .and_then(|project| project.code_host.as_ref())
             .map(|host| host.repo.clone());
         mention::dock(bench, owner, menu, repo.as_deref(), cx)
@@ -667,7 +671,7 @@ pub(super) fn composer(
         )
         .suggestion(composing.suggested.clone());
     let (mut composer, tray_open) = with_stash(bench, &agent.id, composer, cx);
-    let saved = bench.shown().and_then(|view| {
+    let saved = bench.view_at(&agent.place).and_then(|view| {
         view.workspace
             .agents
             .iter()

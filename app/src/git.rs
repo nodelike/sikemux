@@ -22,6 +22,7 @@ use sikemux_agents::git::status::{DiscoveredRepo, GitStatus};
 use similar::{DiffOp, TextDiff};
 
 use crate::editor::OpenAt;
+use crate::hosts::Place;
 use crate::keyboard::TakesKeys;
 use crate::reads::Read;
 use crate::syntax::LineRuns;
@@ -35,6 +36,9 @@ use sikemux_calls::git::call as git_call;
 pub struct GitTab {
     /// The Changes pane of the project whose Changes tab was last in front.
     pub(crate) pane: Option<gpui_kit::Entity<GitPane>>,
+    /// Kept Changes panes for open Changes tabs, by host and project folder, so swiping across
+    /// projects shows the incoming project's diff live.
+    pub(crate) panes: HashMap<(Place, String), gpui_kit::Entity<GitPane>>,
     /// The repository picked from the list inside a project folder, by the folder.
     pub(crate) picked: Option<(String, String)>,
     /// The list of repositories inside the project folder shows in the Changes tab.
@@ -71,17 +75,28 @@ mod review;
 /// takes the keys when it was just opened.
 pub(crate) fn pane(
     bench: &Workbench,
+    place: &Place,
+    target: &str,
+    in_front: bool,
     window: &gpui_kit::Window,
     cx: &mut gpui_kit::Context<Workbench>,
 ) -> gpui_kit::AnyElement {
-    if bench.git_repo().is_none() && bench.git_repos().is_some() {
+    let active = *place == bench.place() && bench.watched.project.as_deref() == Some(target);
+    if active && bench.git_repo().is_none() && bench.git_repos().is_some() {
         return ui::pane(cx)
             .child(repos::picker(bench, cx))
             .into_any_element();
     }
-    match &bench.git.pane {
+    let key = (place.clone(), target.to_owned());
+    let pane = bench.git.panes.get(&key).or_else(|| {
+        active
+            .then_some(bench.git.pane.as_ref())
+            .flatten()
+            .filter(|pane| pane.read(cx).place() == place)
+    });
+    match pane {
         Some(pane) => {
-            if bench.claims_keys(TakesKeys::Git) {
+            if active && in_front && bench.claims_keys(TakesKeys::Git) {
                 let focused = pane.clone();
                 cx.defer_in(window, move |_, window, cx| {
                     focused.update(cx, |pane, cx| pane.take_keys(window, cx));
@@ -1151,12 +1166,34 @@ impl Workbench {
         .detach();
     }
 
+    /// Drops cached Changes panes whose Changes tab is no longer open.
+    pub(crate) fn keep_git_panes(&mut self) {
+        if self.git.panes.is_empty() {
+            return;
+        }
+        let feeds = &self.feeds;
+        self.git.panes.retain(|(place, folder), _| {
+            let Some(view) = feeds.at(place).and_then(|feed| feed.view.as_ref()) else {
+                return true;
+            };
+            view.layout
+                .projects
+                .values()
+                .flat_map(|layout| &layout.tabs)
+                .any(|tab| {
+                    crate::panes::views(&tab.pane)
+                        .any(|view| view.kind == PaneKind::Git && view.target == folder)
+                })
+        });
+    }
+
     /// Makes the Changes pane when the project's Changes tab comes to the front.
     pub(crate) fn git_pane(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = self.project() else {
             return;
         };
-        if project.path.to_string_lossy() != *self.watched.project.as_deref().unwrap_or_default() {
+        let folder = project.path.to_string_lossy().into_owned();
+        if folder != *self.watched.project.as_deref().unwrap_or_default() {
             return;
         }
         let Some(repo) = self.git_repo() else {
@@ -1166,10 +1203,12 @@ impl Workbench {
             return;
         };
         let target = self.target();
+        let key = (target.place().clone(), folder);
         if let Some(pane) = self.git.pane.as_ref().filter(|pane| {
             let pane = pane.read(cx);
             pane.project_repo() == repo && pane.place() == target.place()
         }) {
+            self.git.panes.entry(key).or_insert_with(|| pane.clone());
             if std::mem::take(&mut self.git.behind) {
                 let status = self.feeds.in_front().git_status.as_ref();
                 pane.update(cx, |pane, cx| {
@@ -1182,20 +1221,46 @@ impl Workbench {
             return;
         }
         self.git.behind = false;
-        let bench = cx.entity().downgrade();
         let away = self.out_of_reach();
         let host = self.code_host_of(&repo);
+        let status = self.feeds.in_front().git_status.clone();
+        if let Some(pane) = self
+            .git
+            .panes
+            .get(&key)
+            .filter(|pane| {
+                let pane = pane.read(cx);
+                pane.project_repo() == repo && pane.place() == target.place()
+            })
+            .cloned()
+        {
+            pane.update(cx, |pane, cx| {
+                pane.set_out_of_reach(away, cx);
+                pane.set_code_host(host, cx);
+                if let Some(status) = status.as_ref() {
+                    pane.status(status, cx);
+                }
+                pane.git_moved(None, None, cx);
+            });
+            if let Some(hash) = self.git.wanted.take() {
+                pane.update(cx, |pane, cx| pane.show_named_commit(hash, cx));
+            }
+            self.git.pane = Some(pane);
+            return;
+        }
+        let bench = cx.entity().downgrade();
         let pane = cx.new(|cx| GitPane::new(target, repo, bench, cx));
         pane.update(cx, |pane, cx| {
             pane.set_out_of_reach(away, cx);
             pane.set_code_host(host, cx);
         });
-        if let Some(status) = self.feeds.in_front().git_status.as_ref() {
+        if let Some(status) = status.as_ref() {
             pane.update(cx, |pane, cx| pane.status(status, cx));
         }
         if let Some(hash) = self.git.wanted.take() {
             pane.update(cx, |pane, cx| pane.show_named_commit(hash, cx));
         }
+        self.git.panes.insert(key, pane.clone());
         self.git.pane = Some(pane);
     }
 

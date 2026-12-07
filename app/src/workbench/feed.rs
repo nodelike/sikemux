@@ -422,6 +422,8 @@ impl Workbench {
         self.keep_cards(cx);
         self.settle_closing();
         self.keep_terminals();
+        self.keep_git_panes();
+        self.close_chats(cx);
         crate::editor::keep(self, cx);
         if here {
             self.read_usage_at_start();
@@ -438,7 +440,6 @@ impl Workbench {
             self.watch_project();
             self.chat_in_empty_project();
             self.watch_worktree();
-            self.close_chats(cx);
             self.open_chat(cx);
             self.rest_chats_later(cx);
             self.look_for_older(false, crate::pickers::recent::PAGE, cx);

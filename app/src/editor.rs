@@ -274,11 +274,13 @@ impl Editors {
 pub fn pane(
     bench: &Workbench,
     this: &Entity<Workbench>,
+    place: &Place,
     path: &str,
+    in_front: bool,
     window: &Window,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
-    let key = FileKey::new(bench.place(), path);
+    let key = FileKey::new(place.clone(), path);
     let path = key.path.clone();
     let t = Tokens::get(cx).clone();
     if bench.editors.read(cx).viewers.contains_key(&key) {
@@ -303,7 +305,7 @@ pub fn pane(
         });
         return div().size_full().into_any_element();
     };
-    if bench.claims_keys(TakesKeys::File(path.clone())) {
+    if in_front && bench.claims_keys(TakesKeys::File(path.clone())) {
         let focused = key.clone();
         cx.defer_in(window, move |bench, window, cx| {
             let Some(document) = bench.editors.read(cx).open.get(&focused) else {

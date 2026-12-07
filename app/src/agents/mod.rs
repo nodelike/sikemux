@@ -3060,13 +3060,22 @@ impl Workbench {
     /// as a chat.
     pub fn agent_terminal(&self, agent: &str) -> Option<(Place, SessionId)> {
         let place = self.chat_target(agent).place().clone();
-        let session = self.kept_agent(agent)?.pty_id?;
-        Some((place, session))
+        self.agent_terminal_at(&place, agent)
+    }
+
+    pub fn agent_terminal_at(&self, place: &Place, agent: &str) -> Option<(Place, SessionId)> {
+        let session = self.kept_agent_at(place, agent)?.pty_id?;
+        Some((place.clone(), session))
     }
 
     /// Whether the agent runs in its CLI in a terminal, there now or starting again.
     pub fn in_terminal(&self, agent: &str) -> bool {
         self.kept_agent(agent)
+            .is_some_and(|kept| kept.terminal || kept.pty_id.is_some())
+    }
+
+    pub fn in_terminal_at(&self, place: &Place, agent: &str) -> bool {
+        self.kept_agent_at(place, agent)
             .is_some_and(|kept| kept.terminal || kept.pty_id.is_some())
     }
 
@@ -3076,12 +3085,25 @@ impl Workbench {
             .is_some_and(|kept| kept.terminal && kept.asleep && kept.pty_id.is_none())
     }
 
+    pub fn terminal_asleep_at(&self, place: &Place, agent: &str) -> bool {
+        self.kept_agent_at(place, agent)
+            .is_some_and(|kept| kept.terminal && kept.asleep && kept.pty_id.is_none())
+    }
+
     /// The agent as the core of the host it runs on keeps it.
     pub(crate) fn kept_agent(
         &self,
         agent: &str,
     ) -> Option<&sikemux_view::workspace::WorkspaceAgent> {
-        self.view_at(self.chat_target(agent).place())?
+        self.kept_agent_at(self.chat_target(agent).place(), agent)
+    }
+
+    pub(crate) fn kept_agent_at(
+        &self,
+        place: &Place,
+        agent: &str,
+    ) -> Option<&sikemux_view::workspace::WorkspaceAgent> {
+        self.view_at(place)?
             .workspace
             .agents
             .iter()

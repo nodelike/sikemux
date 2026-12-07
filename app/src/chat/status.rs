@@ -873,7 +873,7 @@ fn chat_account<'a>(
     agent: &AgentRow,
     failure: Option<&sikemux_view::chat::ChatFailure>,
 ) -> Option<&'a Profile> {
-    let saved = bench.shown().and_then(|view| {
+    let saved = bench.view_at(&agent.place).and_then(|view| {
         view.workspace
             .agents
             .iter()

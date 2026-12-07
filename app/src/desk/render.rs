@@ -148,24 +148,25 @@ pub(crate) fn page_focus(bench: &Workbench, agent: &str, cx: &App) -> Option<Foc
 
 pub fn pane(
     bench: &Workbench,
+    drawn: crate::panes::DrawnTab<'_>,
     agent: &str,
     window: &Window,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
-    if let crate::hosts::Place::Account(host) = bench.place() {
+    if let crate::hosts::Place::Account(host) = drawn.place {
         let desks = bench.desks.read(cx);
         if desks.mods_on(agent).next().is_none() && !desks.has_tabs(agent) {
-            return elsewhere(bench, &host, cx);
+            return elsewhere(bench, host, cx);
         }
     }
     let kind = bench.desk_kind(agent, cx);
-    let head = head(bench, agent, kind, cx);
+    let head = head(bench, drawn.tab, agent, kind, cx);
     let shown = match kind {
         DeskKind::Simulator => simulator_desk(bench, agent, cx),
         DeskKind::Calls => calls_desk(bench, agent, cx),
         DeskKind::Tasks => tasks_desk(bench, agent, cx),
         DeskKind::Pages | DeskKind::Files | DeskKind::Terminals | DeskKind::Mods => {
-            pages_desk(bench, agent, window, cx)
+            pages_desk(bench, drawn, agent, window, cx)
         }
     };
     frame(
@@ -187,6 +188,7 @@ pub fn pane(
 /// button that shows the desk alone.
 fn head(
     bench: &Workbench,
+    tab: &sikemux_view::layout::Tab,
     agent: &str,
     kind: DeskKind,
     cx: &mut Context<Workbench>,
@@ -548,7 +550,7 @@ fn head(
         .child(tab_strip(bench, agent, row, front, cx))
         .child(div().flex_none().pl(SPACE_1).child(add_menu(agent, cx)))
         .child(div().flex_1().min_w(SPACE_1))
-        .child(alone_toggle(bench, agent, cx))
+        .child(alone_toggle(bench, tab, agent, cx))
 }
 
 /// What a desk's + opens on it, and its list while the desk is empty.
@@ -691,15 +693,20 @@ fn add_menu(agent: &str, cx: &Context<Workbench>) -> impl IntoElement {
 
 /// The button that shows the desk alone, filling its tab, or brings its agent back beside it,
 /// as ⌘K does.
-fn alone_toggle(bench: &Workbench, agent: &str, cx: &Context<Workbench>) -> IconButton {
+fn alone_toggle(
+    bench: &Workbench,
+    tab: &sikemux_view::layout::Tab,
+    agent: &str,
+    cx: &Context<Workbench>,
+) -> IconButton {
     use crate::workbench::actions::DeskAlone;
     let label = match crate::keymap::hint(DeskAlone::ID, cx) {
         Some(keys) => t!("Show desk alone {keys}", keys = keys),
         None => t!("Show desk alone").to_owned(),
     };
-    let alone = (bench.tab())
-        .and_then(|tab| bench.desk_of(&tab.id, agent))
-        .is_some_and(|desk| bench.panes.zoomed.as_ref() == Some(&desk));
+    let alone = crate::panes::views(&tab.pane)
+        .find(|view| view.kind == sikemux_view::layout::PaneKind::Desk && view.target == agent)
+        .is_some_and(|desk| bench.panes.zoomed.as_deref() == Some(desk.id.as_str()));
     let agent = agent.to_owned();
     IconButton::new("desk-alone", Icon::Maximize, label)
         .glyph(12.)
@@ -870,6 +877,7 @@ fn handoff_pill(
 /// is a page, or what can be opened while the desk holds nothing.
 fn pages_desk(
     bench: &Workbench,
+    drawn: crate::panes::DrawnTab<'_>,
     agent: &str,
     window: &Window,
     cx: &mut Context<Workbench>,
@@ -899,9 +907,15 @@ fn pages_desk(
         .unwrap_or(agent);
     if let Some(item) = front_item {
         let shown = match item {
-            DeskItem::File(path) => {
-                crate::editor::pane(bench, &cx.entity(), &path.to_string_lossy(), window, cx)
-            }
+            DeskItem::File(path) => crate::editor::pane(
+                bench,
+                &cx.entity(),
+                drawn.place,
+                &path.to_string_lossy(),
+                drawn.in_front,
+                window,
+                cx,
+            ),
             DeskItem::Terminal { session, .. } => crate::terminal::pane(
                 bench,
                 &cx.entity(),
@@ -914,9 +928,9 @@ fn pages_desk(
         return div().flex_1().min_h_0().child(shown).into_any_element();
     }
     let no_pages = !has_tabs;
-    if let crate::hosts::Place::Account(host) = bench.place() {
+    if let crate::hosts::Place::Account(host) = drawn.place {
         if no_pages && opening.is_none() {
-            return elsewhere(bench, &host, cx);
+            return elsewhere(bench, host, cx);
         }
     }
     let artifact = opening

@@ -145,11 +145,11 @@ pub fn make(
     }
 }
 
-/// Draws the view `id` of `tab`, a `kind` showing `target`.
+/// Draws the view `id` of `drawn`, a `kind` showing `target`.
 pub fn draw(
     kind: PaneKind,
     bench: &Workbench,
-    tab: &str,
+    drawn: crate::panes::DrawnTab<'_>,
     id: &str,
     target: &str,
     window: &Window,
@@ -160,17 +160,25 @@ pub fn draw(
             .child(crate::terminal::pane(
                 bench,
                 &cx.entity(),
-                &bench.place(),
+                drawn.place,
                 target,
                 cx,
             ))
             .into_any_element(),
         PaneKind::Files => ui::pane(cx)
-            .child(crate::editor::pane(bench, &cx.entity(), target, window, cx))
+            .child(crate::editor::pane(
+                bench,
+                &cx.entity(),
+                drawn.place,
+                target,
+                drawn.in_front,
+                window,
+                cx,
+            ))
             .into_any_element(),
-        PaneKind::Git => crate::git::pane(bench, window, cx),
-        PaneKind::Agent => crate::home::agent_view(bench, tab, id, target, cx),
-        PaneKind::Desk => crate::desk::pane(bench, target, window, cx),
+        PaneKind::Git => crate::git::pane(bench, drawn.place, target, drawn.in_front, window, cx),
+        PaneKind::Agent => crate::home::agent_view(bench, drawn, id, target, cx),
+        PaneKind::Desk => crate::desk::pane(bench, drawn, target, window, cx),
         PaneKind::ProjectSettings => crate::playbook::pane(bench, target, window, cx),
         PaneKind::InstallSikemux => crate::hosts::install_pane::pane(bench, target, cx),
         PaneKind::Stash => crate::stash::pane(bench, cx),

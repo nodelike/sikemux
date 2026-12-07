@@ -15,6 +15,7 @@ use sikemux_view::layout::{Pane, PaneKind, SplitDir, Tab};
 
 use crate::core::Target;
 use crate::drag::DraggedTab;
+use crate::hosts::Place;
 use crate::pane_kind::Separable;
 use crate::text_size::Surface;
 use crate::theme::SPACE_1;
@@ -256,20 +257,31 @@ impl Panes {
     }
 }
 
+/// A tab being drawn on the stage, with the host and strip it belongs to.
+#[derive(Clone, Copy)]
+pub struct DrawnTab<'a> {
+    pub place: &'a Place,
+    pub strip: &'a Strip,
+    pub tab: &'a Tab,
+    pub in_front: bool,
+}
+
 pub fn tab(
     bench: &Workbench,
-    tab: &Tab,
+    drawn: DrawnTab<'_>,
     window: &Window,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
-    bench.panes.drawn.borrow_mut().clear();
-    bench.panes.note_desks(tab, cx.reduce_motion());
+    if drawn.in_front {
+        bench.panes.drawn.borrow_mut().clear();
+        bench.panes.note_desks(drawn.tab, cx.reduce_motion());
+    }
     let zoomed = bench
         .panes
         .zoomed
         .as_deref()
-        .and_then(|id| view_in(&tab.pane, id));
-    pane(bench, &tab.id, zoomed.unwrap_or(&tab.pane), window, cx)
+        .and_then(|id| view_in(&drawn.tab.pane, id));
+    pane(bench, drawn, zoomed.unwrap_or(&drawn.tab.pane), window, cx)
 }
 
 /// A view in a tab's pane tree: its id, its kind and what it shows.
@@ -375,7 +387,7 @@ fn neighbour(
 
 fn pane(
     bench: &Workbench,
-    tab: &str,
+    drawn: DrawnTab<'_>,
     pane: &Pane,
     window: &Window,
     cx: &mut Context<Workbench>,
@@ -383,7 +395,7 @@ fn pane(
     match pane {
         Pane::View { id, kind, target } => {
             let focused = id.clone();
-            let (aiming, dropping) = ((tab.to_owned(), id.clone()), id.clone());
+            let (aiming, dropping) = ((drawn.tab.id.clone(), id.clone()), id.clone());
             let aimed = bench
                 .panes
                 .aimed
@@ -411,18 +423,20 @@ fn pane(
                     bench.drop_split(&dropping, dropped, cx);
                 }))
                 .child(crate::pane_kind::draw(
-                    *kind, bench, tab, id, target, window, cx,
+                    *kind, bench, drawn, id, target, window, cx,
                 ))
-                .child({
-                    let (drawn, view) = (Rc::clone(&bench.panes.drawn), id.clone());
-                    canvas(
-                        move |bounds, _, _| {
-                            drawn.borrow_mut().insert(view, bounds);
-                        },
-                        |_, _, _, _| {},
+                .when(drawn.in_front, |el| {
+                    let (bounds_map, view) = (Rc::clone(&bench.panes.drawn), id.clone());
+                    el.child(
+                        canvas(
+                            move |bounds, _, _| {
+                                bounds_map.borrow_mut().insert(view, bounds);
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
                     )
-                    .absolute()
-                    .size_full()
                 })
                 .children(aimed.map(|side| gpui_kit::deferred(preview(side, cx))))
                 .into_any_element()
@@ -431,13 +445,13 @@ fn pane(
             dir: SplitDir::Stack,
             panes,
             ..
-        } => stack(bench, tab, panes, window, cx),
+        } => stack(bench, drawn, panes, window, cx),
         Pane::Split {
             id,
             dir,
             panes,
             sizes,
-        } => split(bench, tab, id, *dir, panes, sizes, window, cx),
+        } => split(bench, drawn, id, *dir, panes, sizes, window, cx),
     }
 }
 
@@ -445,7 +459,7 @@ fn pane(
 /// else the first. The views behind are not drawn, so a terminal keeps the size it last had.
 fn stack(
     bench: &Workbench,
-    tab: &str,
+    drawn: DrawnTab<'_>,
     panes: &[Pane],
     window: &Window,
     cx: &mut Context<Workbench>,
@@ -502,7 +516,7 @@ fn stack(
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
-                .child(pane(bench, tab, child, window, cx))
+                .child(pane(bench, drawn, child, window, cx))
         }))
         .into_any_element()
 }
@@ -534,7 +548,7 @@ fn preview(side: Side, cx: &App) -> impl IntoElement {
 #[allow(clippy::too_many_arguments)]
 fn split(
     bench: &Workbench,
-    tab: &str,
+    drawn: DrawnTab<'_>,
     id: &str,
     dir: SplitDir,
     panes: &[Pane],
@@ -613,14 +627,14 @@ fn split(
     let laid = (panes.iter().zip(&grows)).zip(reach.iter().zip(&shown));
     for (at, ((child, &grow), (&(reach, toward_end), &shown))) in laid.enumerate() {
         if at > 0 {
-            row = row.child(divider(tab, id, at - 1, across));
+            row = row.child(divider(&drawn.tab.id, id, at - 1, across));
         }
         let mut cell = div().flex().min_w_0().min_h_0().flex_basis(px(0.));
         cell.style().flex_grow = Some(grow);
-        let drawn = pane(bench, tab, child, window, cx);
+        let child_drawn = pane(bench, drawn, child, window, cx);
         // A sliding desk keeps its full width and shows only what its cell has room for, and
         // the view beside it covers the gap the desk will close, so neither lays out again.
-        let drawn = if shown < 1. {
+        let child_drawn = if shown < 1. {
             let full = relative(1. / shown.max(0.001));
             div()
                 .absolute()
@@ -629,7 +643,7 @@ fn split(
                 .when(across, |slid| slid.bottom_0().w(full))
                 .when(!across, |slid| slid.right_0().h(full))
                 .flex()
-                .child(drawn)
+                .child(child_drawn)
                 .into_any_element()
         } else if reach > 0. {
             let reach = px(-reach);
@@ -641,10 +655,10 @@ fn split(
                 .when(!across && toward_end, |over| over.bottom(reach))
                 .when(!across && !toward_end, |over| over.top(reach))
                 .flex()
-                .child(drawn)
+                .child(child_drawn)
                 .into_any_element()
         } else {
-            drawn
+            child_drawn
         };
         let sliding = shown < 1. || reach > 0.;
         row = row.child(
@@ -652,7 +666,7 @@ fn split(
                 .when(!across, |cell| cell.w_full())
                 .when(sliding, |cell| cell.relative())
                 .when(shown < 1., |cell| cell.overflow_hidden())
-                .child(drawn),
+                .child(child_drawn),
         );
     }
     row.into_any_element()

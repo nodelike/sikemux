@@ -23,14 +23,14 @@ use crate::workbench::{actions, Strip, Workbench};
 const KEPT: usize = 50;
 /// How long a step waits for its tab to come to the front before the tab in front counts as
 /// visited again.
-const STEP_ARRIVES: Duration = Duration::from_secs(3);
+pub(crate) const STEP_ARRIVES: Duration = Duration::from_secs(3);
 
 /// A tab the person had in front: which host's core holds it, its strip there, and its id.
-#[derive(Clone, PartialEq)]
-struct Visit {
-    place: Place,
-    strip: Strip,
-    tab: String,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Visit {
+    pub(crate) place: Place,
+    pub(crate) strip: Strip,
+    pub(crate) tab: String,
 }
 
 #[derive(Default)]
@@ -65,24 +65,46 @@ impl Workbench {
         from.iter().rev().find(|visit| self.leads_to(visit))
     }
 
+    /// The tab currently in front in the core's layout.
+    pub(crate) fn current_visit(&self) -> Option<Visit> {
+        Some(Visit {
+            place: self.place(),
+            strip: self.strip()?,
+            tab: self.tab()?.id.clone(),
+        })
+    }
+
+    /// The tab the stage is showing, or the one a swipe just stepped to while waiting for the
+    /// core's layout to catch up.
+    pub(crate) fn stage_visit(&self) -> Option<Visit> {
+        if let Some(asked) = self.visits.stepping {
+            if asked.elapsed() < STEP_ARRIVES {
+                if let Some(now) = self.visits.now.as_ref().filter(|visit| self.is_open(visit)) {
+                    return Some(now.clone());
+                }
+            }
+        }
+        self.current_visit()
+    }
+
+    /// The open layout tab at `visit`, on any project, strip or host this window holds.
+    pub(crate) fn tab_at(&self, visit: &Visit) -> Option<&sikemux_view::layout::Tab> {
+        self.view_at(&visit.place)
+            .and_then(|view| strip_layout(&view.layout, &visit.strip))
+            .and_then(|strip| strip.tabs.iter().find(|tab| tab.id == visit.tab))
+    }
+
     /// What a swipe over the stage goes through: the visit a step back sits on the left, so
     /// fingers moving right go back as in a browser, and the visit a step forward on the right.
-    pub(crate) fn around_visit(&self) -> Around<String> {
-        let place = self.place();
-        let strip = self.strip_ref();
-        let [previous, next] = [-1, 1].map(|by| self.next_visit(by));
-        let here = |visit: Option<&Visit>| {
-            visit
-                .filter(|visit| visit.place == place && strip == Some(visit.strip.borrowed()))
-                .map(|visit| visit.tab.clone())
-        };
+    pub(crate) fn around_visit(&self) -> Around<Visit> {
+        let [previous, next] = [-1, 1].map(|by| self.next_visit(by).cloned());
         Around {
             ends: Ends {
                 previous: previous.is_some(),
                 next: next.is_some(),
             },
-            previous: here(previous),
-            next: here(next),
+            previous,
+            next,
         }
     }
 
@@ -138,10 +160,7 @@ impl Workbench {
     }
 
     fn is_open(&self, visit: &Visit) -> bool {
-        self.view_at(&visit.place)
-            .and_then(|view| strip_layout(&view.layout, &visit.strip))
-            .is_some_and(|strip| strip.tabs.iter().any(|tab| tab.id == visit.tab))
-            && !self.closing(&visit.tab)
+        self.tab_at(visit).is_some() && !self.closing(&visit.tab)
     }
 
     /// Brings forward the tab visited before the one in front, or after it for `by` of 1,

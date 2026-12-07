@@ -197,6 +197,14 @@ impl Workbench {
         (self.shown()?.workspace.agents.iter()).find(|saved| saved.id == agent)
     }
 
+    pub fn saved_agent_at(
+        &self,
+        place: &crate::hosts::Place,
+        agent: &str,
+    ) -> Option<&WorkspaceAgent> {
+        (self.view_at(place)?.workspace.agents.iter()).find(|saved| saved.id == agent)
+    }
+
     /// Starts a new chat in `agent`'s project with the same agent, account, model and mode.
     pub fn fresh_chat(&self, agent: &str) {
         let Some(saved) = self.saved_agent(agent) else {
