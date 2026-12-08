@@ -209,8 +209,8 @@ pub(super) fn host_band(bench: &Workbench, cx: &mut Context<Workbench>) -> impl 
                 .justify_center()
                 .rounded(radius_2())
                 .border_1()
-                .border_color(t.border_strong)
-                .hover(|style| style.border_color(t.text_disabled))
+                .border_color(t.border)
+                .hover(|style| style.border_color(t.border_strong))
                 .child(add_host_button(cx.weak_entity())),
         )
 }
@@ -383,16 +383,12 @@ fn draw_pill(
     let id = format!("host-pill-{}", pill.key);
     let choice = pill.choice.clone();
     let (fill, edge, ink) = match lit {
-        true => (t.surface_chosen, t.text_disabled, t.text_primary),
-        false => (
-            gpui_kit::transparent_black(),
-            t.border_strong,
-            t.text_secondary,
-        ),
+        true => (t.surface_chosen, t.border_strong, t.text_primary),
+        false => (gpui_kit::transparent_black(), t.border, t.text_secondary),
     };
     let (hover_fill, hover_edge, hover_ink) = match lit {
-        true => (t.surface_chosen, t.text_disabled, t.text_primary),
-        false => (t.surface_hover, t.text_disabled, t.text_primary),
+        true => (t.surface_chosen, t.border_strong, t.text_primary),
+        false => (t.surface_hover, t.border_strong, t.text_primary),
     };
     let glyph = pill.glyph.map(|glyph| {
         div()
