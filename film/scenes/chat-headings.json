@@ -1,0 +1,10 @@
+[
+  {
+    "when": "plan the local model work",
+    "steps": [
+      {
+        "say": "# Local model plan\n\n## Where to start\n\n### 1. Run `oMLX` on throne first *(Highest leverage, start first)*\n\n- Load the 14B coder at 4-bit and measure tokens per second.\n- Keep `llama.cpp` as the fallback when a model has no MLX build.\n\n### 2. Pair nexus and sanctum as small helpers for summaries, titles and quick classification jobs *(Strong viral story, lower direct GPU ROI)*\n\n- Both have 8 GB, so stay at 3B and below.\n\n### Notes on the 2.0 release\n\nThe 2.0 release changes the cache layout, so clear it once.\n\n#### Open questions\n\n- Does the phone need its own build?\n"
+      }
+    ]
+  }
+]

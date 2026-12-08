@@ -455,6 +455,29 @@ impl Node {
         (!pictures.is_empty()).then_some(pictures)
     }
 
+    /// A level-three heading's section number and the bytes it takes, as `### 2. Setup` opens
+    /// with `2. `. A version such as `2.0` is not one. The number is drawn beside the heading,
+    /// so it is left out of the heading's text as a list's numbers are.
+    pub fn section_number(&self) -> Option<(u8, usize)> {
+        let Kind::Heading(3) = self.kind else {
+            return None;
+        };
+        let first = self.children.first()?;
+        let Kind::Text = first.kind else {
+            return None;
+        };
+        let text = first.text.as_str();
+        let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+        if !(1..=2).contains(&digits) {
+            return None;
+        }
+        let rest = text.get(digits..)?.strip_prefix(". ")?;
+        let title = rest.trim_start_matches(' ');
+        let titled = !title.is_empty() || self.children.len() > 1;
+        let number = text.get(..digits)?.parse().ok()?;
+        titled.then_some((number, text.len() - title.len()))
+    }
+
     /// The node's content as it is drawn, worked out once until a patch reaches inside it.
     pub fn flow(&self) -> &[Piece] {
         self.flow.get_or_init(|| {
@@ -466,7 +489,13 @@ impl Node {
             }
             let mut pieces = Vec::new();
             let mut rich: Option<Builder> = None;
+            let number_len = self.section_number().map_or(0, |(_, len)| len);
             for (ix, child) in self.children.iter().enumerate() {
+                if ix == 0 && number_len > 0 {
+                    let rest = child.text.get(number_len..).unwrap_or_default();
+                    rich.get_or_insert_default().push(rest, Marks::default());
+                    continue;
+                }
                 if child.kind.is_inline() {
                     rich.get_or_insert_default()
                         .flatten(child, Marks::default(), None);

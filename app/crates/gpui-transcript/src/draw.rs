@@ -233,8 +233,9 @@ pub struct Style {
     pub numbered_sections: bool,
     /// Level-one and level-two headings are larger and sit on a rule, as GitHub draws a README.
     pub ruled_headings: bool,
-    /// Reads like an article: section headings larger with room above, level-three headings as
-    /// spaced capital labels, the lead paragraph larger, list markers and quotes in the accent.
+    /// Reads like an article: section headings larger with room above, a level-three heading's
+    /// number in the list markers' column and its closing italic aside quiet, the lead
+    /// paragraph larger, list markers and quotes in the accent.
     pub editorial: bool,
     pub italic: bool,
 }
@@ -499,7 +500,7 @@ impl Blocks {
             parts,
             underlined: false,
             align: TextAlign::Left,
-            capitals: false,
+            aside: false,
             text_scale: 1.,
         };
         draw.block(block, ix, window, cx)
@@ -925,8 +926,9 @@ struct Draw<'a> {
     underlined: bool,
     /// The side the blocks being drawn line up to.
     align: TextAlign,
-    /// Draws the text's letters as capitals, for a heading set as a label.
-    capitals: bool,
+    /// The text is a heading whose code and closing italic words are drawn at regular weight,
+    /// the italic words as a quiet aside.
+    aside: bool,
     /// Current text size relative to `style.text_size`, so inline icons match heading and table text.
     text_scale: f32,
 }
@@ -943,10 +945,10 @@ impl Draw<'_> {
         match &node.kind {
             Kind::Heading(level) => {
                 let ruled = style.ruled_headings && *level <= 2;
-                let label = style.editorial && *level == 3;
+                let aside = style.editorial && *level == 3;
                 let scales = match (style.ruled_headings, style.editorial) {
                     (true, _) => [1.8, 1.4, 1.2, 1., 0.9, 0.85],
-                    (_, true) => [1.52, 1.24, 0.72, 1., 1., 1.],
+                    (_, true) => [1.52, 1.24, 1.1, 1., 1., 1.],
                     _ => [1.4, 1.2, 1.07, 1., 1., 1.],
                 };
                 let scale = scales
@@ -961,26 +963,29 @@ impl Draw<'_> {
                     let before = self.on.prefixes.h2_before.get(ix).copied().unwrap_or(0);
                     format!("{:02}", before + 1)
                 });
+                let section = node.section_number().map(|(number, _)| number);
+                let leading = if aside { 1.4 } else { 1.3 };
                 let room = match (style.editorial, *level) {
                     (true, 2) => style.text_size * 1.5,
-                    (true, 3) => style.text_size * 0.4,
+                    (true, 3) => style.text_size,
                     _ => style.text_size * (scale * 0.4),
                 };
-                let outer_capitals = std::mem::replace(&mut self.capitals, label);
+                let outer_aside = std::mem::replace(&mut self.aside, aside);
                 let outer_scale = std::mem::replace(&mut self.text_scale, scale);
                 let words = self.flow(node, window, cx);
                 self.text_scale = outer_scale;
-                self.capitals = outer_capitals;
+                self.aside = outer_aside;
                 div()
                     .when(ix > 0, |heading| heading.pt(room))
                     .text_size(style.text_size * scale)
-                    .line_height(relative(1.3))
+                    .line_height(relative(leading))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .when(style.editorial && *level <= 2, |heading| {
-                        heading.letter_spacing(if *level == 1 { -0.015 } else { -0.01 })
-                    })
-                    .when(label, |heading| {
-                        heading.letter_spacing(0.16).text_color(style.ink_dim)
+                    .when(style.editorial && *level <= 3, |heading| {
+                        heading.letter_spacing(match level {
+                            1 => -0.015,
+                            2 => -0.01,
+                            _ => -0.006,
+                        })
                     })
                     .when(*level >= 5, |heading| heading.text_color(style.ink_dim))
                     .when(ruled, |heading| {
@@ -997,7 +1002,30 @@ impl Draw<'_> {
                                 .child(number),
                         )
                     })
-                    .child(words)
+                    .map(|heading| match section {
+                        Some(section) => {
+                            let number = match style.editorial {
+                                true => div()
+                                    .w(px(22.))
+                                    .font(style.mono.clone())
+                                    .text_size(style.code_size)
+                                    .font_weight(FontWeight::NORMAL)
+                                    .text_color(style.accent)
+                                    .child(format!("{section:02}")),
+                                false => div().pr(px(6.)).child(format!("{section}.")),
+                            };
+                            heading
+                                .flex()
+                                .items_start()
+                                .child(
+                                    number
+                                        .flex_none()
+                                        .line_height(style.text_size * scale * leading),
+                                )
+                                .child(div().flex_1().min_w_0().child(words))
+                        }
+                        None => heading.child(words),
+                    })
                     .into_any_element()
             }
             Kind::Quote => div()
@@ -1363,7 +1391,22 @@ impl Draw<'_> {
                 look.underline = None;
             }
         }
-        let own = hide_chip_words(own, &chips);
+        let mut own = hide_chip_words(own, &chips);
+        if self.aside {
+            let aside = trailing_aside(rich);
+            let inside = |outer: &Range<usize>, range: &Range<usize>| {
+                outer.start <= range.start && range.end <= outer.end
+            };
+            for (range, look) in &mut own {
+                if mono.iter().any(|code| inside(code, range)) {
+                    look.font_weight = Some(FontWeight::NORMAL);
+                }
+                if aside.as_ref().is_some_and(|aside| inside(aside, range)) {
+                    look.font_weight = Some(FontWeight::NORMAL);
+                    look.color.get_or_insert(style.ink_dim);
+                }
+            }
+        }
         let own = match self.underlined {
             true => {
                 let line = HighlightStyle {
@@ -1412,10 +1455,7 @@ impl Draw<'_> {
         #[cfg(feature = "counts")]
         crate::counts::add(&crate::counts::TEXTS, 1);
         let literal = literal_ranges(rich, &chips, &files);
-        let words = match self.capitals {
-            true => uppercase_outside(&rich.text, &literal),
-            false => rich.text.clone(),
-        };
+        let words = rich.text.clone();
         let links: Vec<&(Range<usize>, SharedString)> = rich
             .links
             .iter()
@@ -2495,34 +2535,24 @@ fn merge_ranges(mut ranges: Vec<Range<usize>>, len: usize) -> Vec<Range<usize>> 
     merged
 }
 
-/// Uppercases ASCII prose outside `kept` while keeping byte offsets identical.
-fn uppercase_outside(text: &str, kept: &[Range<usize>]) -> SharedString {
-    if kept.is_empty() {
-        return SharedString::from(text.to_ascii_uppercase());
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut at = 0;
-    for range in kept {
-        let start = text.floor_char_boundary(range.start.min(text.len()));
-        let end = text.floor_char_boundary(range.end.min(text.len()));
-        if at < start {
-            if let Some(prose) = text.get(at..start) {
-                out.push_str(&prose.to_ascii_uppercase());
-            }
+/// The italic words a heading closes on, as `Setup *(start here)*` does, unless the whole
+/// heading is italic.
+fn trailing_aside(rich: &Rich) -> Option<Range<usize>> {
+    let end = rich.text.trim_end().len();
+    let mut aside: Option<Range<usize>> = None;
+    for (range, marks) in rich.marks.iter().rev() {
+        let reaches = match &aside {
+            Some(aside) => range.end == aside.start,
+            None => range.end >= end,
+        };
+        if !reaches || !marks.has(Marks::EMPHASIS) {
+            break;
         }
-        if start < end {
-            if let Some(verbatim) = text.get(start..end) {
-                out.push_str(verbatim);
-            }
-        }
-        at = at.max(end);
+        aside = Some(range.start..end);
     }
-    if at < text.len() {
-        if let Some(tail) = text.get(at..) {
-            out.push_str(&tail.to_ascii_uppercase());
-        }
-    }
-    SharedString::from(out)
+    let aside = aside?;
+    let title = rich.text.get(..aside.start)?;
+    (!title.trim().is_empty()).then_some(aside)
 }
 
 fn build_runs(
@@ -3107,7 +3137,7 @@ mod tests {
     }
 
     #[test]
-    fn editorial_h3_keeps_exact_case_and_zero_tracking_on_chips_paths_and_code() {
+    fn editorial_heading_keeps_exact_case_and_zero_tracking_on_chips_paths_and_code() {
         let doc = Markdown::new(
             &json!([{
                 "t": "h",
@@ -3145,11 +3175,10 @@ mod tests {
             FileKind::Folder,
         )];
         let literal = literal_ranges(&rich, &chips, &files);
-        let words = uppercase_outside(&rich.text, &literal);
-        assert_eq!(words.len(), rich.text.len());
+        let words = rich.text.clone();
         assert_eq!(
             words.as_ref(),
-            "1. OPENCODE MOBILE (@Chiaotzu CHECKED BOTH X POSTS + PULLED ~/proj/pers/harnesses/opencode AND src/MyFile.rs VIA camelCaseFn https://example.com/MyRepo SEE DOCS)"
+            "OpenCode Mobile (@Chiaotzu checked both X posts + pulled ~/proj/pers/harnesses/opencode and src/MyFile.rs via camelCaseFn https://example.com/MyRepo see docs)"
         );
 
         let style = Style {
@@ -3166,7 +3195,7 @@ mod tests {
             .map(|(range, _)| range.clone())
             .collect();
 
-        for tracking in [0.16, -0.015] {
+        for tracking in [-0.01, -0.015] {
             let base = TextStyle {
                 font_weight: FontWeight::SEMIBOLD,
                 letter_spacing: LetterSpacing(tracking),
@@ -3196,6 +3225,45 @@ mod tests {
             }
             assert_eq!(offset, words.len());
         }
+    }
+
+    #[test]
+    fn h3_section_number_and_trailing_aside() {
+        let heading = |c: serde_json::Value| {
+            let doc = Markdown::new(&json!([{ "t": "h", "l": 3, "c": c }]), 0);
+            let block = doc.blocks()[0].clone();
+            let rich = match block.flow() {
+                [Piece::Text(rich)] => rich.clone(),
+                other => panic!("expected one text, got {} pieces", other.len()),
+            };
+            (block.section_number().map(|(n, _)| n), rich)
+        };
+        let (number, rich) = heading(json!([
+            "3. Run ",
+            { "t": "code", "v": "oMLX" },
+            " locally ",
+            { "t": "em", "c": ["(Highest leverage, start first)"] }
+        ]));
+        assert_eq!(number, Some(3));
+        assert_eq!(
+            rich.text.as_ref(),
+            "Run oMLX locally (Highest leverage, start first)"
+        );
+        let aside = trailing_aside(&rich).expect("aside");
+        assert_eq!(
+            rich.text.get(aside),
+            Some("(Highest leverage, start first)")
+        );
+
+        assert_eq!(heading(json!(["12. Ship"])).0, Some(12));
+        assert_eq!(heading(json!(["2.0 release"])).0, None);
+        assert_eq!(heading(json!(["2026. A year"])).0, None);
+        assert_eq!(heading(json!(["1.5x faster"])).0, None);
+        let (number, rich) = heading(json!(["Plain title"]));
+        assert_eq!((number, rich.text.as_ref()), (None, "Plain title"));
+        assert!(trailing_aside(&rich).is_none());
+        let (_, rich) = heading(json!([{ "t": "em", "c": ["All italic"] }]));
+        assert!(trailing_aside(&rich).is_none());
     }
 
     #[gpui::test]

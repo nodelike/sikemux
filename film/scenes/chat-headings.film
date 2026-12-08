@@ -1,0 +1,14 @@
+# Chat headings at every level: numbered level-three headings with inline code and a quiet
+# italic aside, a plain one, bullets below, on Aura Noir.
+stage 1440 900
+window 1440 900
+replies chat-headings.json
+project storefront shop
+prefer themeId aura-noir
+chat Wren
+title "Plan the local model work"
+say "Plan the local model work for the spare laptops."
+settle 8
+front Wren
+settle 2
+snap headings
