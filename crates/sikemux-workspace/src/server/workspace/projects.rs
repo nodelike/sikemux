@@ -210,6 +210,15 @@ impl Workspaces {
             .cloned()
     }
 
+    pub(super) fn inherited_space(
+        &self,
+        path: &Path,
+        roots: &[sikemux_view::prefs::ProjectRoot],
+    ) -> Option<String> {
+        let projects = self.projects();
+        self.reaches.inherited_space(path, &projects, roots)
+    }
+
     /// Resolves the effective Space for a project folder path, accounting for inherited spaces.
     pub fn space_of_path(
         &self,
@@ -651,9 +660,13 @@ pub async fn add_project(core: &Arc<Core>, params: AddProjectParams) -> CoreResu
         }
     })
     .await?;
+    let space = params.space.filter(|wanted| {
+        let roots = core.preferences().get().project_roots;
+        core.workspaces().inherited_space(&path, &roots).as_deref() != Some(wanted.as_str())
+    });
     let project = core
         .workspaces()
-        .add_project(path, params.name, params.id, params.space)?;
+        .add_project(path, params.name, params.id, space)?;
     (core.workspace_above().projects_changed)(core);
     Ok(project)
 }

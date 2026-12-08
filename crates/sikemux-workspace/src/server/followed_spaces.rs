@@ -48,17 +48,41 @@ impl Reaches {
         }
         follow(projects, &known.1);
     }
+
+    pub fn inherited_space(
+        &self,
+        path: &Path,
+        projects: &[ProjectInfo],
+        roots: &[ProjectRoot],
+    ) -> Option<String> {
+        let mut known = self.0.locked();
+        if known.0 != roots {
+            *known = (roots.to_vec(), roots.iter().map(Reach::of).collect());
+        }
+        let mut resolved = projects.to_vec();
+        let placed = follow(&mut resolved, &known.1);
+        nearest_placed(path, &placed, &known.1).map(|(_, space)| space.clone())
+    }
 }
 
-fn follow(projects: &mut [ProjectInfo], reaches: &[Reach]) {
+fn nearest_placed<'a>(
+    path: &Path,
+    placed: &'a HashMap<PathBuf, (String, String)>,
+    reaches: &[Reach],
+) -> Option<&'a (String, String)> {
+    path.ancestors()
+        .skip(1)
+        .find_map(|folder| Some((folder, placed.get(folder)?)))
+        .filter(|(folder, _)| reaches.iter().any(|reach| reach.links(folder, path)))
+        .map(|(_, parent)| parent)
+}
+
+fn follow(projects: &mut [ProjectInfo], reaches: &[Reach]) -> HashMap<PathBuf, (String, String)> {
     let mut parents_first: Vec<&mut ProjectInfo> = projects.iter_mut().collect();
     parents_first.sort_by_key(|project| project.path.components().count());
     let mut placed: HashMap<PathBuf, (String, String)> = HashMap::new();
     for project in parents_first {
-        let nearest = (project.path.ancestors().skip(1))
-            .find_map(|folder| Some((folder, placed.get(folder)?)))
-            .filter(|(folder, _)| (reaches.iter()).any(|reach| reach.links(folder, &project.path)))
-            .map(|(_, parent)| parent.clone());
+        let nearest = nearest_placed(&project.path, &placed, reaches).cloned();
         project.space_followed = project.space.is_none() && nearest.is_some();
         if let Some((parent, space)) = nearest {
             project.space_parent = Some(parent);
@@ -70,4 +94,5 @@ fn follow(projects: &mut [ProjectInfo], reaches: &[Reach]) {
             placed.insert(project.path.clone(), (project.id.clone(), space.clone()));
         }
     }
+    placed
 }
