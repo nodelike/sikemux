@@ -107,6 +107,7 @@ return { heading, llmsLines: llms };
 - **Target flexibility:** `tab.click`, `tab.type`, `tab.fill`, and `tab.select` accept element index numbers, visible text/labels, CSS selectors, or options objects (`{ field, selector, index, optional }`).
 - **Vault integration inside scripts:** `tab.fill(target, "vault:<id>.<field>")`, `tab.upload(target, ["vault:<id>"])`, and `tab.dialog("accept", "vault:<id>")` resolve strictly inside the host.
 - **Authenticated downloads:** `tab.download(url, { filename? })` performs a read-only `GET` using the tab's signed-in WebKit session and saves the file into Sikemux's downloads folder, returning `{ path, mimeType, bytes }`.
+- **Full-resolution PNG screenshots:** `browser_screenshot` and `tab.screenshot` accept an optional `path` inside the project or a temporary folder to save a lossless native-resolution PNG to disk, returning its path, dimensions and byte size alongside a compact preview.
 - **Native desktop apps:** Beyond the browser, `desktop_drive` drives macOS, Windows, and Linux apps via the `sikemux-desktop` accessibility helper, with incremental accessibility-tree diffs, background clicks, Vault blind-fill, and instant abort on `Escape`.
 
 ## Live mobile simulator automation (`sim`)

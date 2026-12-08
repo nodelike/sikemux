@@ -9,7 +9,7 @@ An agent drives its desk tabs through Sikemux's `browser_*` tools. It can:
 - click, type, press keys, scroll and drag;
 - run a script in one page with `browser_evaluate`, or a whole flow across tabs with `browser_drive`, a sandboxed script that drives several tabs at once, picks options, uploads files, answers page dialogs and saves downloads;
 - wait for a page to reach a state, such as text appearing, a streamed answer settling, the network going quiet or a script's check coming true;
-- take screenshots, draw on them and record the tab;
+- take screenshots (optionally saving a full-resolution lossless PNG to a `path` inside the project or a temporary folder with `browser_screenshot` or `tab.screenshot`), draw on them and record the tab;
 - read the network calls and console messages of the page.
 
 You see each of these happen on the desk. Every browser tool can name the tab it works on, so an agent can drive several at once; a tab it opens in the background never takes the front from you.
