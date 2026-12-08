@@ -36,10 +36,10 @@ const MAX_LENGTH: Duration = Duration::from_secs(10 * 60);
 const FINISH_TIMEOUT: Duration = Duration::from_secs(40);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(super) const WRITER_FINISH_TIMEOUT: Duration = Duration::from_secs(30);
+const WRITER_FINISH_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BUFFERED_FRAMES: usize = 4;
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
-pub(super) const CANCELLED_ERROR: &str = "the recording was cancelled";
+const CANCELLED_ERROR: &str = "the recording was cancelled";
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
@@ -49,7 +49,7 @@ trait SessionControl: Send + Sync {
 }
 
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
-pub(super) enum NextFrame<P = Picture> {
+enum NextFrame<P = Picture> {
     Frame(Frame<P>),
     Finish,
     Cancel,
@@ -57,7 +57,7 @@ pub(super) enum NextFrame<P = Picture> {
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum FinishWait {
+enum FinishWait {
     Completed,
     Cancelled,
     TimedOut,
@@ -71,7 +71,7 @@ struct QueueInner<P> {
     finish_done: bool,
 }
 
-pub(super) struct FrameQueue<P = Picture> {
+struct FrameQueue<P = Picture> {
     stopped: AtomicBool,
     cancelled: AtomicBool,
     wake_film: tokio::sync::Notify,
@@ -95,12 +95,12 @@ impl<P> FrameQueue<P> {
         })
     }
 
-    pub(super) fn is_stopped(&self) -> bool {
+    fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
     }
 
     #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
-    pub(super) fn is_cancelled(&self) -> bool {
+    fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
 
@@ -114,7 +114,7 @@ impl<P> FrameQueue<P> {
         notified.await;
     }
 
-    pub(super) fn close_frames(&self) {
+    fn close_frames(&self) {
         self.stopped.store(true, Ordering::Release);
         self.wake_film.notify_waiters();
         {
@@ -124,7 +124,7 @@ impl<P> FrameQueue<P> {
         self.wake_encoder.notify_all();
     }
 
-    pub(super) fn cancel(&self) {
+    fn cancel(&self) {
         self.stopped.store(true, Ordering::Release);
         self.cancelled.store(true, Ordering::Release);
         self.wake_film.notify_waiters();
@@ -150,7 +150,7 @@ impl<P> FrameQueue<P> {
     }
 
     #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
-    pub(super) fn next_frame(&self) -> NextFrame<P> {
+    fn next_frame(&self) -> NextFrame<P> {
         let mut inner = self.inner.locked();
         loop {
             if inner.cancelled {
@@ -171,7 +171,7 @@ impl<P> FrameQueue<P> {
     }
 
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(super) fn mark_finish_done(&self) {
+    fn mark_finish_done(&self) {
         {
             let mut inner = self.inner.locked();
             inner.finish_done = true;
@@ -180,7 +180,7 @@ impl<P> FrameQueue<P> {
     }
 
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(super) fn wait_finish(&self, timeout: Duration) -> FinishWait {
+    fn wait_finish(&self, timeout: Duration) -> FinishWait {
         let deadline = Instant::now() + timeout;
         let mut inner = self.inner.locked();
         loop {
@@ -287,14 +287,14 @@ impl Drop for StopGuard<'_> {
 }
 
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
-pub(super) struct Frame<P = Picture> {
-    pub(super) image: P,
-    pub(super) at: Duration,
+struct Frame<P = Picture> {
+    image: P,
+    at: Duration,
 }
 
-pub(super) struct Summary {
-    pub(super) frames: u64,
-    pub(super) seconds: f64,
+struct Summary {
+    frames: u64,
+    seconds: f64,
 }
 
 /// Takes frames until closed or cancelled, then finishes or aborts the file.
