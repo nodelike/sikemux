@@ -81,7 +81,11 @@ impl Files {
         self.reader = Some(reader.downgrade());
     }
 
-    fn home(&self) -> Option<&str> {
+    pub(super) fn cwd(&self) -> &str {
+        &self.cwd
+    }
+
+    pub(super) fn home(&self) -> Option<&str> {
         self.home.as_deref()
     }
 

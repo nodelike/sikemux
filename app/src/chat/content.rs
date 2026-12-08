@@ -1,6 +1,7 @@
 //! What an agent put in its reply besides text, as its protocol gave it: a picture, or a
 //! link to a file or page.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::ui::Clicks;
@@ -28,12 +29,17 @@ const HEIGHT: f32 = 440.;
 /// this host, or a page's picture the core fetches.
 pub fn image(
     src: &str,
+    files: &Rc<RefCell<super::files::Files>>,
     bench: &WeakEntity<Workbench>,
     asks: &UnboundedSender<Ask>,
     quiet: Hsla,
     cx: &mut App,
 ) -> AnyElement {
-    let picture = match link::local_path(src) {
+    let local = {
+        let files = files.borrow();
+        link::local_path_in(src, files.cwd(), files.home())
+    };
+    let picture = match local {
         Some(path) => Picture::File(path),
         None => Picture::Remote(Remote::new(src.to_owned(), asks.clone())),
     };

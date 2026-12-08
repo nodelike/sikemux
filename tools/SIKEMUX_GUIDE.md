@@ -296,6 +296,12 @@ time and check with the person before going further.
 
 ## pages: Showing an artifact
 
+For a standalone image, screenshot, or chart, embed it inline in your reply with
+`![caption](/abs/path.png)` (renders inline up to 620x440 with click-to-zoom
+lightbox; do not paste a raw path or open a `page_show` desk tab for a single
+image). Use an artifact for multi-part reports, comparisons, interactive
+mockups, or HTML/video.
+
 An artifact is either a Markdown file (`.md`) for write-ups or an HTML file
 (`.html`) for interactive tools, mockups, charts, and dashboards. Local
 pictures and fonts (relative, absolute or `~/` paths in `src`, CSS `url()`,

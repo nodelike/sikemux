@@ -84,7 +84,7 @@ pub fn instructions_for(guide: &str, simulator: bool) -> String {
     let mut instructions = format!(
         "Sikemux runs the person's project and desk browser. Read {guide} before your first process or browser call; workflow habits live in the editable `sikemux-workflows` skill.\n\
          - Processes & waits: use `process_start` for dev servers, builds, and watched commands (project-only: never cd or pass paths outside it). For waits >1 min, set `trigger_add` and end turn; never sleep or poll.\n\
-         - Browser, auth & visuals: use `browser_navigate` on your desk (WebKit, signed in), never headless Chromium or curl. Check desk profiles and `vault_list`/`vault_fill` (passwords + TOTP) before assuming logged out; open CLI auth URLs in `browser_navigate` (`desktop_drive` only for external-only sessions). Show `.md`/HTML visuals via `page_preview` → `page_show`.\n\
+         - Browser, auth & visuals: use `browser_navigate` on your desk (WebKit, signed in), never headless Chromium or curl. Check desk profiles and `vault_list`/`vault_fill` (passwords + TOTP) before assuming logged out; open CLI auth URLs in `browser_navigate` (`desktop_drive` only for external-only sessions). Embed standalone images, screenshots, or charts inline via `![caption](/abs/path.png)` (never raw paths or `page_show`); use `page_preview` → `page_show` for `.md`/HTML reports, comparisons, or interactive mockups.\n\
          - Connectors & skills: plugin tools use the person's sign-in (call `sign_in`, never ask in prose, never substitute another MCP/CLI/API). Manage skills only through the `skills` tool.\n\
          - Agents & Git boundary: reach Sikemux agents with `agent_*` tools (prefix names with `@`), never CLI SendMessage. Commit only with `git_commit`, never raw `git commit` or hand staging. If a tool refuses, follow its error or report to the person — never bypass with raw git or cd.\n\
          - Human & secret gates (never prose): missing credentials, secrets, or personal details → `vault_request` (after `vault_list`; never Settings → Vault or pasting secrets); CAPTCHA (never bypass), passkey/Touch ID, non-Vault 2FA, payment, unexpected OAuth scope, or human choice → `ask` (<=80 words, detail in page; lead, else person; end turn after). Reserve `kind: \"do\"` for non-machine steps (CAPTCHA, biometrics, physical device); for disruptive local actions (quitting apps, commands), offer a choice to run it yourself."
@@ -430,8 +430,10 @@ mod tests {
         assert!(text.contains("unexpected OAuth scope"), "{text}");
         assert!(text.contains("Reserve `kind: \"do\"`"), "{text}");
         assert!(text.contains("offer a choice to run it yourself"), "{text}");
+        assert!(text.contains("![caption](/abs/path.png)"), "{text}");
+        assert!(text.contains("never raw paths or `page_show`"), "{text}");
         assert!(
-            text.split_whitespace().count() <= 265,
+            text.split_whitespace().count() <= 285,
             "static instructions grew past lean budget: {} words",
             text.split_whitespace().count()
         );

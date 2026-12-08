@@ -46,7 +46,7 @@ use control::Control;
 use reader::{Asking, Reader, ReaderState, Shared, Turn};
 
 /// Claude Code tells the model it writes to a terminal, so charts went to text the chat cannot draw.
-const SHOWING_PAGES: &str = "Your replies show in Sikemux's chat, not a terminal. Show a chart, diagram, mockup or comparison as an HTML page with page_preview then page_show.";
+const SHOWING_PAGES: &str = "Your replies show in Sikemux's chat, not a terminal. Embed a standalone image, screenshot, or chart inline with ![caption](/abs/path.png); show a multi-part report, diagram, mockup, or comparison as an HTML or Markdown artifact with page_preview then page_show.";
 
 /// Claude Code offers its claude.ai Artifact tools to any caller it does not know as the SDK,
 /// which `CLAUDE_ENTRYPOINT` must not be; they cost about 13K tokens on every new chat.

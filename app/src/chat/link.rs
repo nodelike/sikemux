@@ -4,6 +4,7 @@
 //! where the system opens it; Sikemux's own links are followed here. Any other link, or a web
 //! address carrying a password, goes nowhere, so a link an agent wrote cannot start another app.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::{App, WeakEntity, Window};
@@ -61,13 +62,49 @@ pub fn is_page(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
 }
 
+fn decode_path(raw: &str) -> Cow<'_, str> {
+    percent_encoding::percent_decode_str(raw)
+        .decode_utf8()
+        .unwrap_or(Cow::Borrowed(raw))
+}
+
 /// The file a link names, when it names one on this host.
 pub fn local_path(href: &str) -> Option<PathBuf> {
     if href.starts_with('/') {
-        return Some(PathBuf::from(href));
+        return Some(PathBuf::from(decode_path(href).as_ref()));
+    }
+    #[cfg(windows)]
+    if sikemux_markdown::paths::is_windows_drive(href) {
+        return Some(PathBuf::from(decode_path(href).as_ref()));
     }
     let url = Url::parse(href).ok().filter(|url| url.scheme() == "file")?;
     url.to_file_path().ok()
+}
+
+pub fn local_path_in(href: &str, cwd: &str, home: Option<&str>) -> Option<PathBuf> {
+    if let Some(path) = local_path(href) {
+        return Some(path);
+    }
+    let trimmed = href.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with(['#', '?'])
+        || sikemux_markdown::paths::has_scheme(trimmed)
+    {
+        return None;
+    }
+    let decoded = decode_path(trimmed);
+    if let Some(rest) = decoded
+        .strip_prefix('~')
+        .filter(|rest| rest.starts_with(['/', '\\']))
+    {
+        let home = home?;
+        return Some(PathBuf::from(format!("{home}{rest}")));
+    }
+    if cwd.is_empty() {
+        return None;
+    }
+    let rest = decoded.strip_prefix("./").unwrap_or(&decoded);
+    Some(Path::new(cwd).join(rest))
 }
 
 pub fn open(href: &str, agent: &str, bench: &WeakEntity<Workbench>, window: &Window, cx: &mut App) {
@@ -111,4 +148,74 @@ pub fn open(href: &str, agent: &str, bench: &WeakEntity<Workbench>, window: &Win
         }
     }
     cx.open_url(href);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_path_handles_plain_file_uri_and_percent_encoded_spaces() {
+        assert_eq!(
+            local_path("/tmp/chart.png"),
+            Some(PathBuf::from("/tmp/chart.png"))
+        );
+        assert_eq!(
+            local_path("file:///tmp/chart.png"),
+            Some(PathBuf::from("/tmp/chart.png"))
+        );
+        assert_eq!(
+            local_path("file://localhost/tmp/chart.png"),
+            Some(PathBuf::from("/tmp/chart.png"))
+        );
+        assert_eq!(
+            local_path("file:///Users/foo/Screenshot%202026.png"),
+            Some(PathBuf::from("/Users/foo/Screenshot 2026.png"))
+        );
+        assert_eq!(
+            local_path("/Users/foo/Screenshot%202026.png"),
+            Some(PathBuf::from("/Users/foo/Screenshot 2026.png"))
+        );
+        assert_eq!(
+            local_path("/Users/foo/Screenshot%202026%20at%204.50.00%E2%80%AFAM.png"),
+            Some(PathBuf::from(
+                "/Users/foo/Screenshot 2026 at 4.50.00\u{202f}AM.png"
+            ))
+        );
+        assert_eq!(
+            local_path("/tmp/100%_pass.png"),
+            Some(PathBuf::from("/tmp/100%_pass.png"))
+        );
+        assert_eq!(local_path("https://example.com/chart.png"), None);
+        assert_eq!(local_path("docs/arch.png"), None);
+    }
+
+    #[test]
+    fn local_path_in_resolves_relative_and_home_paths_without_catching_urls() {
+        assert_eq!(
+            local_path_in("docs/arch.png", "/Users/foo/repo", Some("/Users/foo")),
+            Some(PathBuf::from("/Users/foo/repo/docs/arch.png"))
+        );
+        assert_eq!(
+            local_path_in(
+                "./docs/arch%20v2.png",
+                "/Users/foo/repo",
+                Some("/Users/foo")
+            ),
+            Some(PathBuf::from("/Users/foo/repo/docs/arch v2.png"))
+        );
+        assert_eq!(
+            local_path_in(
+                "~/Desktop/Screenshot%202026.png",
+                "/Users/foo/repo",
+                Some("/Users/foo")
+            ),
+            Some(PathBuf::from("/Users/foo/Desktop/Screenshot 2026.png"))
+        );
+        assert_eq!(
+            local_path_in("https://example.com/a.png", "/Users/foo/repo", None),
+            None
+        );
+        assert_eq!(local_path_in("docs/arch.png", "", Some("/Users/foo")), None);
+    }
 }
