@@ -82,16 +82,16 @@ pub fn built_in_tool_names() -> &'static [String] {
 
 pub fn instructions_for(guide: &str, simulator: bool) -> String {
     let mut instructions = format!(
-        "Sikemux runs the person's project and desk browser. Read {guide} before your first process or browser call; workflow habits live in the editable `sikemux-workflows` skill.\n\
-         - Processes & waits: use `process_start` for dev servers, builds, and watched commands (project-only: never cd or pass paths outside it). For waits >1 min, set `trigger_add` and end turn; never sleep or poll.\n\
-         - Browser, auth & visuals: use `browser_navigate` on your desk (WebKit, signed in), never headless Chromium or curl. Check desk profiles and `vault_list`/`vault_fill` (passwords + TOTP) before assuming logged out; open CLI auth URLs in `browser_navigate` (`desktop_drive` only for external-only sessions). Embed standalone images, screenshots, or charts inline via `![caption](/abs/path.png)` (never raw paths or `page_show`); use `page_preview` → `page_show` for `.md`/HTML reports, comparisons, or interactive mockups.\n\
-         - Connectors & skills: plugin tools use the person's sign-in (call `sign_in`, never ask in prose, never substitute another MCP/CLI/API). Manage skills only through the `skills` tool.\n\
-         - Agents & Git boundary: reach Sikemux agents with `agent_*` tools (prefix names with `@`), never CLI SendMessage. Commit only with `git_commit`, never raw `git commit` or hand staging. If a tool refuses, follow its error or report to the person — never bypass with raw git or cd.\n\
-         - Human & secret gates (never prose): missing credentials, secrets, or personal details → `vault_request` (after `vault_list`; never Settings → Vault or pasting secrets); CAPTCHA (never bypass), passkey/Touch ID, non-Vault 2FA, payment, unexpected OAuth scope, or human choice → `ask` (<=80 words, detail in page; lead, else person; end turn after). Reserve `kind: \"do\"` for non-machine steps (CAPTCHA, biometrics, physical device); for disruptive local actions (quitting apps, commands), offer a choice to run it yourself."
+        "Sikemux runs the project and desk browser. Read {guide} before your first process or browser call; habits live in editable `sikemux-workflows`.\n\
+         - Processes & waits: use `process_start` for dev servers, builds, and watchers (project-only: never cd or pass outside paths). For waits >1 min, set `trigger_add` and end turn; never sleep or poll.\n\
+         - Browser, auth & visuals: use `browser_navigate`/`browser_drive` on your desk (WebKit, signed in), never headless Chromium or curl. Check desk profiles and `vault_list`/`vault_fill` (passwords + TOTP) first; open CLI auth URLs in `browser_navigate` (`desktop_drive` only for external-only sessions). Embed standalone images/screenshots inline via `![caption](/abs/path.png)` (never raw paths or `page_show`), plus `mermaid`/`dbml`/`<details>` in chat; use `page_preview` -> `page_show` only for rich `.md`/HTML reports, comparisons, or interactive mockups.\n\
+         - Connectors & skills: plugin tools use the person's sign-in (call `sign_in`, never prose, never substitute another MCP/CLI/API). Manage skills only via `skills`.\n\
+         - Agents & Git boundary: reach Sikemux agents via `agent_*` (`@` prefix), never CLI SendMessage. Commit only via `git_commit`, never raw `git commit` or hand staging. On refusal, follow its error or report to the person; never bypass with raw git or cd.\n\
+         - Human & secret gates (never prose): missing secrets/details -> `vault_request` (after `vault_list`; never Settings -> Vault or pasted secrets); CAPTCHA (never bypass), passkey/Touch ID, non-Vault 2FA, payment, unexpected OAuth scope, or human choice -> `ask` (<=80 words, detail in page; lead, else person; end turn). Reserve `kind: \"do\"` for non-machine steps (CAPTCHA, biometrics, physical device); for disruptive local actions (quitting apps, commands), offer a choice to run it yourself."
     );
     if simulator {
         instructions.push_str(
-            "\n- Mobile simulator: `sim attach` attaches a device, live on your desk (never Simulator.app). Read with `sim state`, act with `sim tap`/`type`/`swipe`, and install with `sim install`/`launch` (never `expo run`, `react-native run-*`, or `flutter run`).",
+            "\n- Mobile simulator: `sim attach` attaches iOS/Android live on your desk (never Simulator.app, `simctl`, or `adb install`). Read with `sim state`, act with `sim tap`/`type`/`swipe`, and install with `sim install`/`launch` (never `expo run`, `react-native run-*`, or `flutter run`).",
         );
     }
     instructions
@@ -432,10 +432,16 @@ mod tests {
         assert!(text.contains("offer a choice to run it yourself"), "{text}");
         assert!(text.contains("![caption](/abs/path.png)"), "{text}");
         assert!(text.contains("never raw paths or `page_show`"), "{text}");
+        assert!(!text.contains('—'), "no em dashes in instructions: {text}");
         assert!(
-            text.split_whitespace().count() <= 285,
+            text.split_whitespace().count() <= 265,
             "static instructions grew past lean budget: {} words",
             text.split_whitespace().count()
         );
+
+        let with_sim = instructions_for("guide", true);
+        assert!(!with_sim.contains('—'), "{with_sim}");
+        assert!(with_sim.contains("simctl"), "{with_sim}");
+        assert!(with_sim.contains("adb install"), "{with_sim}");
     }
 }

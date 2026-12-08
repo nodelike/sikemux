@@ -116,6 +116,16 @@ pub fn claude_args(data_dir: &Path) -> std::io::Result<Vec<String>> {
     Ok(vec![format!("--plugin-dir={}", plugin.to_string_lossy())])
 }
 
+/// `--add-dir` points Antigravity ACP at a workspace root holding `.agents/skills`
+/// linked to the Sikemux skills library without touching `~/.gemini`.
+pub fn antigravity_args(data_dir: &Path) -> std::io::Result<Vec<String>> {
+    let workspace = crate::skills::antigravity_workspace(data_dir)?;
+    Ok(vec![
+        "--add-dir".into(),
+        workspace.to_string_lossy().into_owned(),
+    ])
+}
+
 pub fn pi_args(data_dir: &Path) -> Vec<String> {
     vec![
         "--skill".into(),
@@ -295,6 +305,28 @@ mod tests {
         let args = claude_args(&data).unwrap();
         assert_eq!(args.len(), 1);
         assert!(args[0].starts_with("--plugin-dir=") && args[0].ends_with("skills-plugin"));
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn antigravity_chat_skills_adds_workspace_dir_and_library_env() {
+        let data =
+            std::env::temp_dir().join(format!("sikemux-antigravity-{}", uuid::Uuid::new_v4()));
+        crate::skills::place_built_in(&data).unwrap();
+        let mut args = vec!["acp".to_owned()];
+        let mut env = BTreeMap::new();
+        chat(&data, "antigravity", &mut args, &mut env);
+        assert_eq!(args.len(), 3);
+        assert_eq!(args[0], "acp");
+        assert_eq!(args[1], "--add-dir");
+        assert!(args[2].ends_with("antigravity-skills"), "{args:?}");
+        assert!(Path::new(&args[2])
+            .join(".agents/skills/sikemux-workflows/SKILL.md")
+            .exists());
+        assert_eq!(
+            env.get(LIBRARY_ENV).map(String::as_str),
+            Some(library(&data).to_string_lossy().as_ref())
+        );
         std::fs::remove_dir_all(data).unwrap();
     }
 

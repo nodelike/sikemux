@@ -32,6 +32,161 @@ use crate::sessions::antigravity::{subagent_log, subagent_run, subagent_started,
 
 const PRINTED: &str = "Command output:\n";
 const MAX_GATEWAY_CALLS: usize = 256;
+const MAX_ASKED_QUESTIONS: usize = 16;
+
+/// Appended to Antigravity's system prompt so Sikemux's tools win over colliding Antigravity
+/// built-ins (`ask_question`, `schedule`, `<artifacts>`/`brain/`, `file://` links, `swarm`).
+pub const COLLISIONS: &str = "Sikemux overrides these Antigravity built-ins:\n\
+- Questions: call Sikemux `ask` (not `ask_question`) so choices reach Story Deck, your lead, notch, and mobile.\n\
+- Waits and schedules: call Sikemux `trigger_add` (not `schedule`) for waits >1 min or recurring schedules so they survive close and show in the rail.\n\
+- Artifacts and links: ignore Antigravity's `<artifacts>`/`brain/` directory and `file://` link style; embed standalone images inline via `![caption](/abs/path.png)`, use bare file paths (auto-linked with icons), and use `page_preview` then `page_show` only for rich `.md`/HTML reports, interactive mockups, comparisons, or video.\n\
+- Teammates: reach Sikemux agents with `agent_*` tools (prefix `@`), never `send_message` or `swarm`.";
+
+/// Remembers recent live `ask_question` tool inputs so the matching `elicitation/create`
+/// request carries the full original choices and headers into Sikemux's question deck.
+#[derive(Default)]
+pub struct AskedQuestions(Mutex<VecDeque<Value>>);
+
+impl AskedQuestions {
+    pub fn record(&self, update: &Value) {
+        if UpdateKind::of(update) != Some(UpdateKind::ToolCall)
+            || update.get("name").and_then(Value::as_str) != Some("ask_question")
+        {
+            return;
+        }
+        let Some(input) = update.get("rawInput") else {
+            return;
+        };
+        if input
+            .get("questions")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+        {
+            return;
+        }
+        let mut queue = self.0.locked();
+        if queue.len() >= MAX_ASKED_QUESTIONS {
+            queue.pop_front();
+        }
+        queue.push_back(input.clone());
+    }
+
+    pub fn take(&self) -> Option<Value> {
+        self.0.locked().pop_front()
+    }
+
+    pub fn clear(&self) {
+        self.0.locked().clear();
+    }
+}
+
+/// Converts an ACP `elicitation/create` form request into the `{ "questions": [...] }` input
+/// accepted by Sikemux's `ask_from_cli`, when no live `ask_question` `rawInput` was queued.
+pub fn elicitation_questions(params: &Value) -> Value {
+    let mut questions = Vec::new();
+    if let Some(properties) = params
+        .pointer("/requestedSchema/properties")
+        .and_then(Value::as_object)
+    {
+        for (key, schema) in properties {
+            if key.ends_with("_other") {
+                continue;
+            }
+            let text = schema
+                .get("title")
+                .or_else(|| schema.get("description"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or(key.as_str());
+            let mut item = Map::new();
+            item.insert("question".into(), json!(text));
+            let options = elicitation_options(schema);
+            if !options.is_empty() {
+                item.insert("options".into(), Value::Array(options));
+            }
+            questions.push(Value::Object(item));
+        }
+    }
+    if questions.is_empty() {
+        if let Some(message) = params
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            questions.push(json!({ "question": message }));
+        }
+    }
+    json!({ "questions": questions })
+}
+
+fn elicitation_options(schema: &Value) -> Vec<Value> {
+    let from_choices = |value: Option<&Value>| -> Vec<Value> {
+        value
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| match entry {
+                Value::String(label) => Some(json!(label)),
+                Value::Object(map) => map
+                    .get("title")
+                    .or_else(|| map.get("const"))
+                    .and_then(Value::as_str)
+                    .map(|label| json!(label)),
+                _ => None,
+            })
+            .collect()
+    };
+    let direct = from_choices(schema.get("oneOf").or_else(|| schema.get("enum")));
+    if !direct.is_empty() {
+        return direct;
+    }
+    from_choices(
+        schema
+            .pointer("/items/oneOf")
+            .or_else(|| schema.pointer("/items/enum")),
+    )
+}
+
+/// Builds an `elicitation/create` `accept` response placing `told` into every write-in field
+/// so `agy` hands Sikemux's redirect back to the model without falling back to chat prose.
+pub fn elicitation_told(params: &Value, told: &str) -> Value {
+    let mut content = Map::new();
+    if let Some(properties) = params
+        .pointer("/requestedSchema/properties")
+        .and_then(Value::as_object)
+    {
+        for key in properties.keys() {
+            if key.ends_with("_other") {
+                content.insert(key.clone(), json!(told));
+            }
+        }
+        for (key, schema) in properties {
+            if key.ends_with("_other") || properties.contains_key(&format!("{key}_other")) {
+                continue;
+            }
+            let is_free_string = schema.get("type").and_then(Value::as_str) == Some("string")
+                && schema.get("enum").is_none()
+                && schema.get("oneOf").is_none();
+            if is_free_string {
+                content.insert(key.clone(), json!(told));
+            }
+        }
+        if content.is_empty() {
+            if let Some((key, _)) = properties
+                .iter()
+                .find(|(_, schema)| schema.get("type").and_then(Value::as_str) == Some("string"))
+            {
+                content.insert(key.clone(), json!(told));
+            }
+        }
+    }
+    json!({
+        "action": "accept",
+        "content": Value::Object(content),
+    })
+}
 
 /// Remembers the unwrapped Sikemux tool name and arguments for in-flight gateway
 /// calls by `toolCallId`, so later updates or permission requests that omit
@@ -820,5 +975,50 @@ mod tests {
             "status": "in_progress"
         });
         assert_eq!(plan_update(&other), None);
+    }
+
+    #[test]
+    fn elicitation_extracts_questions_and_fills_write_in_fields() {
+        let params = json!({
+            "mode": "form",
+            "message": "Please answer",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "q0": {
+                        "type": "string",
+                        "title": "Deploy target?",
+                        "enum": ["Staging", "Production"]
+                    },
+                    "q0_other": {
+                        "type": "string",
+                        "title": "Other"
+                    },
+                    "q1": {
+                        "type": "string",
+                        "title": "Release notes"
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            elicitation_questions(&params),
+            json!({
+                "questions": [
+                    { "question": "Deploy target?", "options": ["Staging", "Production"] },
+                    { "question": "Release notes" }
+                ]
+            })
+        );
+        assert_eq!(
+            elicitation_told(&params, "Use Sikemux ask."),
+            json!({
+                "action": "accept",
+                "content": {
+                    "q0_other": "Use Sikemux ask.",
+                    "q1": "Use Sikemux ask."
+                }
+            })
+        );
     }
 }

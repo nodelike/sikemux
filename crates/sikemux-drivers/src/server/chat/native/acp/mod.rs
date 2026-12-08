@@ -561,6 +561,8 @@ struct Driver {
     subagents: antigravity::Taken,
     /// In-flight Antigravity gateway tool calls, by `toolCallId`.
     gateway_calls: Arc<antigravity::GatewayCalls>,
+    /// Queued live `ask_question` inputs awaiting their `elicitation/create` RPC.
+    asked_questions: Arc<antigravity::AskedQuestions>,
 }
 
 impl Driver {
@@ -1231,6 +1233,16 @@ impl Driver {
             .ask(request, Asked { id }, |reply| self.responder(reply));
     }
 
+    fn handle_elicitation(&self, id: Value, params: Value) {
+        let input = self
+            .asked_questions
+            .take()
+            .unwrap_or_else(|| antigravity::elicitation_questions(&params));
+        let told = self.sink.question(&input);
+        self.rpc
+            .respond(id, antigravity::elicitation_told(&params, &told));
+    }
+
     fn responder(&self, reply: Asked) -> Respond {
         let driver = self.clone();
         Box::new(move |chosen| driver.answer_permission(reply, chosen))
@@ -1503,6 +1515,9 @@ impl Reads for Driver {
                         }
                     }
                     self.track_antigravity_tool(&update);
+                    if !self.sink.reloading() {
+                        self.asked_questions.record(&update);
+                    }
                     if let Some((card, prompt)) = antigravity::spawn(&update) {
                         if card.is_null() {
                             return;
@@ -1534,6 +1549,11 @@ impl Reads for Driver {
             {
                 self.ask(id, params);
             }
+            Some(Incoming::Request { id, method, params })
+                if self.antigravity && method == "elicitation/create" =>
+            {
+                self.handle_elicitation(id, params);
+            }
             Some(Incoming::Request { id, method, .. }) => self
                 .rpc
                 .refuse(id, &format!("Sikemux does not handle {method}")),
@@ -1560,6 +1580,7 @@ impl Reads for Driver {
         if was_compacting {
             self.sink.compaction_over();
         }
+        self.asked_questions.clear();
         self.rpc.close();
     }
 }
@@ -1623,9 +1644,14 @@ fn spawn(
     Process::spawn(launch, args, env)
 }
 
-fn initialize() -> InitializeRequest {
+fn initialize(antigravity: bool) -> InitializeRequest {
+    let capabilities = if antigravity {
+        air::antigravity_client_capabilities()
+    } else {
+        air::client_capabilities()
+    };
     InitializeRequest::new(ProtocolVersion::V1)
-        .client_capabilities(air::client_capabilities())
+        .client_capabilities(capabilities)
         .client_info(Implementation::new("sikemux", env!("CARGO_PKG_VERSION")))
 }
 
@@ -1683,6 +1709,7 @@ impl Acp {
             antigravity: is_antigravity(launch),
             subagents: Default::default(),
             gateway_calls: Arc::default(),
+            asked_questions: Arc::default(),
         };
         let (reading, _) = Reading::start(driver.clone(), lines);
         let failed = |error: String| process.start_error(error);
@@ -1691,7 +1718,7 @@ impl Acp {
             biased;
             result = driver.call(
                 AGENT_METHOD_NAMES.initialize,
-                initialize(),
+                initialize(driver.antigravity),
                 Some(ANSWER_WAIT),
             ) => match result {
                 Err(error)
@@ -1867,15 +1894,24 @@ impl Acp {
         Ok(())
     }
 
-    fn antigravity_system_prompt(tools: Option<&str>, brief: Option<&str>) -> Option<String> {
-        let tools = tools.filter(|text| !text.trim().is_empty());
-        let brief = brief.filter(|text| !text.trim().is_empty());
-        match (tools, brief) {
-            (Some(tools), Some(brief)) => Some(format!("{tools}\n\n{brief}")),
-            (Some(tools), None) => Some(tools.to_owned()),
-            (None, Some(brief)) => Some(brief.to_owned()),
-            (None, None) => None,
+    fn antigravity_system_prompt(
+        tools: Option<&str>,
+        extras: &[&str],
+        brief: Option<&str>,
+    ) -> Option<String> {
+        let mut parts: Vec<&str> = Vec::new();
+        if let Some(tools) = tools.filter(|text| !text.trim().is_empty()) {
+            parts.push(tools);
         }
+        for extra in extras {
+            if !extra.trim().is_empty() {
+                parts.push(extra);
+            }
+        }
+        if let Some(brief) = brief.filter(|text| !text.trim().is_empty()) {
+            parts.push(brief);
+        }
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
     }
 
     fn session_meta(
@@ -1886,10 +1922,18 @@ impl Acp {
     ) -> Option<Meta> {
         let mut meta = native::session_meta(&launch.provider);
         if driver.antigravity {
-            let tools = servers::offers_sikemux_tools(servers)
-                .then(|| driver.sink.tool_instructions())
-                .flatten();
-            if let Some(append) = Self::antigravity_system_prompt(tools, brief) {
+            let offers = servers::offers_sikemux_tools(servers);
+            let tools = offers.then(|| driver.sink.tool_instructions()).flatten();
+            let extras: &[&str] = if offers {
+                &[
+                    crate::server::gestures::PERSONALITY,
+                    crate::server::gestures::CHAT_VISUALS,
+                    antigravity::COLLISIONS,
+                ]
+            } else {
+                &[]
+            };
+            if let Some(append) = Self::antigravity_system_prompt(tools, extras, brief) {
                 meta.get_or_insert_with(Meta::new).insert(
                     "antigravity".into(),
                     json!({ "systemPrompt": { "append": append } }),
@@ -2372,6 +2416,7 @@ impl Backend for Acp {
             antigravity: is_antigravity(launch),
             subagents: Default::default(),
             gateway_calls: Arc::new(antigravity::GatewayCalls::restored(state.gateway_calls)),
+            asked_questions: Arc::default(),
         };
         let (reading, _) = Reading::start(driver.clone(), lines);
         if adopted.stale_compacting {
@@ -2434,18 +2479,37 @@ mod tests {
         assert!(!Acp::supports_instructions(&test_launch("grok")));
         assert!(!Acp::supports_instructions(&test_launch("hermes")));
         assert_eq!(
-            Acp::antigravity_system_prompt(Some("TOOLS"), Some("BRIEF")).as_deref(),
+            Acp::antigravity_system_prompt(Some("TOOLS"), &[], Some("BRIEF")).as_deref(),
             Some("TOOLS\n\nBRIEF")
         );
         assert_eq!(
-            Acp::antigravity_system_prompt(None, Some("BRIEF")).as_deref(),
+            Acp::antigravity_system_prompt(
+                Some("TOOLS"),
+                &[
+                    crate::server::gestures::PERSONALITY,
+                    crate::server::gestures::CHAT_VISUALS,
+                    antigravity::COLLISIONS,
+                ],
+                Some("BRIEF"),
+            )
+            .as_deref()
+            .map(|text| (
+                text.contains("[gif:"),
+                text.contains("```mermaid"),
+                text.contains("ask_question"),
+                text.contains("trigger_add"),
+            )),
+            Some((true, true, true, true))
+        );
+        assert_eq!(
+            Acp::antigravity_system_prompt(None, &[], Some("BRIEF")).as_deref(),
             Some("BRIEF")
         );
         assert_eq!(
-            Acp::antigravity_system_prompt(Some("TOOLS"), Some("   ")).as_deref(),
+            Acp::antigravity_system_prompt(Some("TOOLS"), &[], Some("   ")).as_deref(),
             Some("TOOLS")
         );
-        assert_eq!(Acp::antigravity_system_prompt(None, None), None);
+        assert_eq!(Acp::antigravity_system_prompt(None, &[], None), None);
     }
 
     #[test]
@@ -2468,6 +2532,7 @@ mod tests {
         ended: Mutex<Vec<(u64, TurnEnd)>>,
         compacted: Mutex<Vec<u64>>,
         updates: Mutex<Vec<Value>>,
+        questions: Mutex<Vec<Value>>,
         work_started: Mutex<usize>,
         after_compact: Mutex<Option<String>>,
         done: tokio::sync::Notify,
@@ -2479,6 +2544,7 @@ mod tests {
                 ended: Mutex::new(Vec::new()),
                 compacted: Mutex::new(Vec::new()),
                 updates: Mutex::new(Vec::new()),
+                questions: Mutex::new(Vec::new()),
                 work_started: Mutex::new(0),
                 after_compact: Mutex::new(None),
                 done: tokio::sync::Notify::new(),
@@ -2564,8 +2630,9 @@ mod tests {
             self.done.notify_one();
         }
         fn letter_unread(&self, _text: String) {}
-        fn question(&self, _input: &Value) -> String {
-            String::new()
+        fn question(&self, input: &Value) -> String {
+            self.questions.locked().push(input.clone());
+            "Sikemux put this question to the person in place of this tool.".to_owned()
         }
         fn ask_dialog(
             &self,
@@ -2604,8 +2671,66 @@ mod tests {
             antigravity: true,
             subagents: Default::default(),
             gateway_calls: Arc::default(),
+            asked_questions: Arc::default(),
         };
         (driver, sink, rx)
+    }
+
+    #[tokio::test]
+    async fn antigravity_intercepts_ask_question_elicitation_into_sikemux_questions() {
+        let (mut driver, sink, mut rx) = test_driver();
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "ask-1",
+                    "name": "ask_question",
+                    "title": "Run ask_question",
+                    "kind": "other",
+                    "status": "in_progress",
+                    "rawInput": {
+                        "questions": [{
+                            "question": "Ship now?",
+                            "options": ["(Recommended) Yes", "Hold"]
+                        }]
+                    }
+                }
+            }
+        }));
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "elicitation/create",
+            "params": {
+                "mode": "form",
+                "sessionId": "ses-1",
+                "message": "Ship now?",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "q0": { "type": "string", "title": "Ship now?", "enum": ["Yes", "Hold"] },
+                        "q0_other": { "type": "string", "title": "Other" }
+                    }
+                }
+            }
+        }));
+        let reply = rx.recv().await.expect("elicitation response");
+        assert_eq!(reply["id"], 77);
+        assert_eq!(reply["result"]["action"], "accept");
+        assert_eq!(
+            reply["result"]["content"]["q0_other"],
+            "Sikemux put this question to the person in place of this tool."
+        );
+        let asked = sink.questions.locked().clone();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0]["questions"][0]["question"], "Ship now?");
+        assert_eq!(
+            asked[0]["questions"][0]["options"],
+            json!(["(Recommended) Yes", "Hold"])
+        );
     }
 
     #[tokio::test]
@@ -3134,6 +3259,7 @@ mod tests {
             antigravity: true,
             subagents: Default::default(),
             gateway_calls: Arc::default(),
+            asked_questions: Arc::default(),
         };
 
         // Tool calls and messages arriving after core takeover must remain visible.

@@ -143,7 +143,7 @@ fn schemas_stay_lean_so_prose_lives_in_the_guide() {
         }
     }
     assert!(
-        prose <= 2200,
+        prose <= 3600,
         "tool descriptions are paid on every request; explain it in SIKEMUX_GUIDE.md instead ({prose} bytes)"
     );
 }

@@ -552,6 +552,19 @@ impl AgentOps for Antigravity {
         Box::pin(ready(Ok(Vec::new())))
     }
 
+    fn chat_skills(
+        &self,
+        data_dir: &Path,
+        _library: &Path,
+        args: &mut Vec<String>,
+        _env: &mut BTreeMap<String, String>,
+    ) {
+        args.extend(crate::launch::skills::skill_args(
+            Some(data_dir),
+            crate::launch::skills::antigravity_args,
+        ));
+    }
+
     fn sign_in_status<'a>(
         &self,
         program: &'a Path,

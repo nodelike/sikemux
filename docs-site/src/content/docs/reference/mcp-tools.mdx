@@ -48,8 +48,8 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 | `sim screenshot` | Capture the attached simulator's screen at 1x points (or native pixels with fullResolution), optionally saving to path. |
 | `sim launch` | Launch an installed app by bundle id, relaunching it if it runs, and read the screen. |
 | `sim terminate` | Quit an app on the attached simulator by bundle id. |
-| `sim install` | Install a built .app from inside the project on the attached simulator. |
-| `sim uninstall` | Uninstall an app on the attached simulator by bundle id. |
+| `sim install` | Install a built iOS .app or Android .apk from inside the project on the attached device. |
+| `sim uninstall` | Uninstall an app on the attached device by bundle id or package name. |
 | `sim open_url` | Open a URL or deep link on the attached simulator. |
 | `sim touch_path` | Drag one finger through points over a duration, as a long-press drag or drawing. |
 | `sim touch2_path` | Move two fingers through points together, to pinch, spread or turn. |
@@ -60,7 +60,7 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 
 | Tool | What it does |
 |---|---|
-| `workspace_inspect` | Open project processes, runs, and ports. |
+| `workspace_inspect` | Processes, runs, ports, checkout map, and failing testResults. |
 
 ## setup
 
@@ -87,7 +87,7 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 
 | Tool | What it does |
 |---|---|
-| `ui_open` | Open a file, diff, terminal, preview or mod. |
+| `ui_open` | Open a file (:line), diff, terminal, preview, or mod on the desk. |
 
 ## mod
 
@@ -100,10 +100,10 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 
 | Tool | What it does |
 |---|---|
-| `page preview` | Check a page before you show it. |
-| `page show` | Open a page in a desk tab. |
-| `page list` | Search previously shown pages. |
-| `page share` | Share or unshare a page. |
+| `page preview` | Check a .md/HTML artifact off-screen (desktop + 390px mobile). |
+| `page show` | Open a rich .md/HTML artifact tab (not single images/diagrams). |
+| `page list` | Search previously shown artifacts. |
+| `page share` | Share or unshare a sealed /p/\<id>#\<key> artifact link. |
 
 ## events
 
@@ -130,19 +130,19 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 
 | Tool | What it does |
 |---|---|
-| `who_wrote` | Who broke CI, a test, or a commit. |
+| `who_wrote` | Who wrote or broke CI, a test, commit, or line (before git log/gh). |
 
 ## why
 
 | Tool | What it does |
 |---|---|
-| `why` | Why something here is as it is. |
+| `why` | Why code, a commit, or rule exists from decisions/chat (before asking). |
 
 ## sign
 
 | Tool | What it does |
 |---|---|
-| `sign_in` | Sign-in card for connectors or harnesses. |
+| `sign_in` | Sign-in card: aws, bitbucket, cloudflare, db, forgejo, github, gitlab, googleplay, jira, linear, posthog, rundeck, signoz, slack, vercel, or harnesses. |
 
 ## ask
 
@@ -197,13 +197,13 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 
 | Tool | What it does |
 |---|---|
-| `space` | Shared Space. |
+| `space` | Shared Space KV, blobs, and fencing leases across agents/projects/orgs. |
 
 ## app
 
 | Tool | What it does |
 |---|---|
-| `app_console` | Read Sikemux's console and errors. |
+| `app_console` | Read Sikemux's console/errors (previous: true for crash logs). |
 
 ## theme
 
@@ -216,18 +216,18 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 
 | Tool | What it does |
 |---|---|
-| `vault list` | List Vault entries. |
-| `vault request` | Request Vault card (no prose). |
-| `vault fill` | Blind-fill Vault ref. |
+| `vault list` | List Vault refs (details, secrets, payments, docs; no raw values). |
+| `vault request` | Request Vault card (supports prefilled value/filePath; no prose). |
+| `vault fill` | Blind-fill Vault text/TOTP, HTTP auth, or doc upload (vault:\<id>). |
 
 ## desktop
 
 | Tool | What it does |
 |---|---|
-| `desktop_drive` | Drive desktop apps (JS). |
+| `desktop_drive` | Drive native desktop apps (QuickJS AX tree, som screenshots, Vault fill). |
 
 ## sikemux
 
 | Tool | What it does |
 |---|---|
-| `sikemux_drive` | Drive Sikemux tools (JS). |
+| `sikemux_drive` | Batch multi-step/parallel Sikemux tool + plugin calls via JS Promise.all. |

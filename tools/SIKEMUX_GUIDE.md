@@ -23,8 +23,10 @@ can see. Desk tabs run WebKit, as Safari does. `sim tap` here means `sim` with
 - Browser element numbers last only while their element is on the page; read
   again after navigating.
 - A page state's `visible` says whether the person can see that tab.
-- Plugin tools (`jira`, `slack`…) are listed only once the person signs in
-  under Settings, Connectors.
+- Plugin tools (`aws`, `bitbucket`, `cloudflare`, `database`, `forgejo`,
+  `github`, `gitlab`, `googleplay`, `jira`, `linear`, `posthog`, `rundeck`,
+  `signoz`, `slack`, `vercel`) appear once connected: call `sign_in` when you
+  need one rather than sending the person to Settings.
 
 ## Topics
 
@@ -35,7 +37,7 @@ For one area in depth, call `guide` with one of these as `topic`:
 - `processes` — starting, trust prompts, `readyWhen`, restarting, stopping
 - `output` — `process_read` paging, `plain`, `tail`, `search`, `events_wait`
 - `ui` — `ui_open` for files, diffs, terminals and the preview
-- `pages` — charts, tables, diagrams and mockups shown to the person
+- `pages`: inline chat markdown vs rich `.md`/HTML artifacts (`page_preview`, `page_show`)
 - `theme` — restyling Sikemux
 - `browser-reading` — page state, report modes, element numbers, `browser_find`, frames
 - `browser-input` — clicking, typing, `browser_drive`, keys, drag, upload, dialogs
@@ -53,6 +55,7 @@ For one area in depth, call `guide` with one of these as `topic`:
 - `agents-spawn` — spawning teammates, worktrees, linked hosts, resuming, stopping, closing
 - `agents-team` — `ask`, who decides, worker questions, standing roles
 - `tasks` — the project's tasks: adding, claiming, finishing
+- `space`: Shared Space KV, blobs, and fencing-token leases across agents, projects, and orgs
 - `triggers` — prompting your own chat later, once or on a schedule
 - `shell` — the `sikemux tool` CLI
 
@@ -294,13 +297,16 @@ person sees a note naming you, with Undo. The answer's `undo` is the
 `theme_set` call that puts back what was there before. Change a little at a
 time and check with the person before going further.
 
-## pages: Showing an artifact
+## pages: Inline chat visuals and rich artifacts
 
-For a standalone image, screenshot, or chart, embed it inline in your reply with
-`![caption](/abs/path.png)` (renders inline up to 620x440 with click-to-zoom
-lightbox; do not paste a raw path or open a `page_show` desk tab for a single
-image). Use an artifact for multi-part reports, comparisons, interactive
-mockups, or HTML/video.
+Use **inline chat markdown by default** for single visuals and structured content:
+- Standalone images, screenshots, or charts: `![caption](/abs/path.png)` (renders inline up to 620x440 with click-to-zoom lightbox; never paste raw paths or open a `page_show` desk tab for a single image).
+- Diagrams: `` ```mermaid `` and `` ```dbml `` fenced blocks (render natively as interactive SVG cards with Diagram/Source toggle).
+- Math: `$inline$`, `$$display$$`, or `` ```math `` fences.
+- Long logs, diffs, or evidence: collapsible `<details><summary>...</summary>...</details>` blocks.
+- Named code blocks: `` ```rust:src/main.rs ``, plus GFM tables and bare file paths.
+
+Use **`page_preview` -> `page_show` ONLY** for rich multi-part `.md`/HTML reports, interactive UI mockups, side-by-side comparisons, or video playback.
 
 An artifact is either a Markdown file (`.md`) for write-ups or an HTML file
 (`.html`) for interactive tools, mockups, charts, and dashboards. Local
@@ -765,9 +771,9 @@ approve each DNS change before it runs. Leave `profile` out to get the one the
 person picked for agents; `aws profiles` lists them. Your shell already has
 `AWS_PROFILE` set, so the `aws` CLI works without `--profile`.
 
-When the sign-in expired, call `sign_in`. When the CLI is missing or no profile
-is set up, stop and tell the person to fix it from the AWS pane. Never run `aws sso login` or
-`aws configure`.
+When the sign-in expired, no profile is set up, or AWS is not connected yet,
+call `sign_in` with `connectors: ["aws"]` instead of sending the person to
+Settings or an AWS pane. Never run `aws sso login` or `aws configure`.
 
 - `aws ecs` goes one level down per argument: clusters, a `cluster`'s
   services, a `service`'s deployments and events; `tasks` lists `running` or
@@ -1316,6 +1322,24 @@ Pass
 `retire: true` when it no longer stands. Pass `person: true` when the person
 chose it in their answer to your question that started this turn, so it is kept
 as theirs rather than listed as decided without them.
+
+## space: Shared Space KV, blobs, and leases
+
+Use `space` for structured cross-agent state, shared research maps, large blobs,
+and coordinated locking across agents, projects, or orgs without polluting Git
+repositories or chat transcripts.
+
+### Scopes
+Pass `scope` to choose visibility (default `"space"`):
+- `personal`: private to the person, synced across their hosts.
+- `space`: scoped to the caller's Space (pass `spaceId` to read an opt-in overlapping Space read-only).
+- `project`: scoped to the current project repository.
+- `org`: shared with teammates in the project's org (pass `orgId` or `projectScoped: true` when needed).
+
+### Actions
+- **KV documents:** `list` (omit `collection` for collection counts and active leases; pass `collection`, optional `after`/`limit` for documents), `read` (`collection`, `id`), `write` (`collection`, `id`, JSON object `value`, optional `patch: true` for merge-patch, optional `leaseToken` to enforce a lease), and `delete` (`collection`, `id`).
+- **Blobs:** `blob_put` (`path` or `content`, optional `name`) stores a binary or large text payload and returns its id; `blob_get` (`id`, optional `inline: true` for small payloads) reads it back or returns a local file path.
+- **Fencing-token leases:** `lease_acquire` (`resource`, optional `ttlMs`) returns a monotonic `fencingToken`; `lease_renew` extends it; `lease_release` drops it. Pass `leaseToken` on `write` (`resource` = `collection/id`) to reject stale writers.
 
 ## triggers: Prompts your chat gets later
 

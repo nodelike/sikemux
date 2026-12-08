@@ -10,7 +10,7 @@
   "families": [
     {
       "name": "browser",
-      "description": "Browser."
+      "description": "Signed-in WebKit desk tabs; browser_drive for parallel JS, browser_handoff for tab transfer."
     },
     {
       "name": "sim",
@@ -18,39 +18,39 @@
     },
     {
       "name": "process",
-      "description": "Processes."
+      "description": "Managed dev servers, builds, and tests with ports, readyWhen, and exit wake."
     },
     {
       "name": "agent",
-      "description": "Agents."
+      "description": "Teammate chats, role/host spawn, read-only queries (agent_read), and session resume."
     },
     {
       "name": "page",
-      "description": "Pages."
+      "description": "Rich .md/HTML artifacts via preview (desktop+mobile) then show; inline markdown for single images/diagrams."
     },
     {
       "name": "task",
-      "description": "Tasks."
+      "description": "Shared project task board (add, claim, update, close asked items)."
     },
     {
       "name": "memory",
-      "description": "Memory."
+      "description": "Persistent rules, knowledge, and decisions (memory_list first)."
     },
     {
       "name": "trigger",
-      "description": "Triggers."
+      "description": "Wake this chat later on timer, schedule+check, CI, process, agent, or webhook."
     },
     {
       "name": "vault",
-      "description": "Vault."
+      "description": "Encrypted secrets, TOTP, details, payments, docs (vault_list + blind vault_fill/upload)."
     },
     {
       "name": "mod",
-      "description": "Mods."
+      "description": "Read or atomically edit project Mod collections with undo."
     },
     {
       "name": "theme",
-      "description": "Themes."
+      "description": "Inspect or restyle Sikemux's own UI when asked."
     }
   ],
   "tools": [
@@ -1174,7 +1174,7 @@
       "row": {"verb": "install", "kind": "execute", "icon": "download", "target": ["{path}"]},
       "method": "sim.install",
       "offered": "simulator",
-      "description": "Install a built .app from inside the project on the attached simulator.",
+      "description": "Install a built iOS .app or Android .apk from inside the project on the attached device.",
       "properties": {
         "path": {
           "type": "string",
@@ -1191,7 +1191,7 @@
       "row": {"verb": "remove", "kind": "execute", "icon": "close", "target": ["{bundleId}"]},
       "method": "sim.uninstall",
       "offered": "simulator",
-      "description": "Uninstall an app on the attached simulator by bundle id.",
+      "description": "Uninstall an app on the attached device by bundle id or package name.",
       "properties": {
         "bundleId": {
           "type": "string",
@@ -1396,7 +1396,7 @@
       "name": "workspace_inspect",
       "row": {"verb": "inspect", "kind": "read", "icon": "server", "target": ["the workspace"]},
       "method": "workspace.inspect",
-      "description": "Open project processes, runs, and ports.",
+      "description": "Processes, runs, ports, checkout map, and failing testResults.",
       "properties": {},
       "required": []
     },
@@ -1559,7 +1559,7 @@
       "name": "ui_open",
       "row": {"verb": "show", "kind": "read", "icon": "window", "target": ["{path}:{line}", "{path}", "{mod}", "{kind}"]},
       "method": "ui.open",
-      "description": "Open a file, diff, terminal, preview or mod.",
+      "description": "Open a file (:line), diff, terminal, preview, or mod on the desk.",
       "properties": {
         "kind": {
           "enum": [
@@ -1662,7 +1662,7 @@
       "row": {"verb": "preview", "kind": "read", "icon": "eye", "target": ["{path}"]},
       "method": "browser.page",
       "answer": "image",
-      "description": "Check a page before you show it.",
+      "description": "Check a .md/HTML artifact off-screen (desktop + 390px mobile).",
       "properties": {
         "path": {
           "description": "Absolute HTML or .md path",
@@ -1700,7 +1700,7 @@
       "name": "page_show",
       "row": {"verb": "show", "kind": "read", "icon": "image", "target": ["{title}"]},
       "method": "page.show",
-      "description": "Open a page in a desk tab.",
+      "description": "Open a rich .md/HTML artifact tab (not single images/diagrams).",
       "properties": {
         "path": {
           "description": "Absolute HTML/.md path; with title",
@@ -1726,7 +1726,7 @@
       "name": "page_list",
       "row": {"verb": "list", "kind": "read", "icon": "image", "target": ["pages with {words}", "pages"]},
       "method": "page.list",
-      "description": "Search previously shown pages.",
+      "description": "Search previously shown artifacts.",
       "properties": {
         "words": {
           "description": "Words the title holds",
@@ -1744,7 +1744,7 @@
       "name": "page_share",
       "row": {"verb": "share", "kind": "edit", "icon": "share", "target": ["page {id}"]},
       "method": "page.share",
-      "description": "Share or unshare a page.",
+      "description": "Share or unshare a sealed /p/<id>#<key> artifact link.",
       "properties": {
         "id": {
           "type": "string",
@@ -1990,7 +1990,7 @@
       "name": "who_wrote",
       "row": {"verb": "who wrote", "kind": "search", "icon": "user", "target": ["{target}"]},
       "method": "agent.wrote",
-      "description": "Who broke CI, a test, or a commit.",
+      "description": "Who wrote or broke CI, a test, commit, or line (before git log/gh).",
       "properties": {
         "target": {
           "description": "Commit, path[:line], test, CI URL/id, or ci",
@@ -2007,7 +2007,7 @@
       "name": "why",
       "row": {"verb": "asked why", "kind": "search", "icon": "search", "target": ["{about}", "“{words}”"]},
       "method": "agent.why",
-      "description": "Why something here is as it is.",
+      "description": "Why code, a commit, or rule exists from decisions/chat (before asking).",
       "properties": {
         "about": {
           "description": "Path, path:line, commit, call id or rule N",
@@ -2225,7 +2225,7 @@
       "name": "sign_in",
       "row": {"verb": "sign in", "kind": "think", "icon": "user", "target": ["{connectors}", "{harnesses}"]},
       "method": "plugins.signin",
-      "description": "Sign-in card for connectors or harnesses.",
+      "description": "Sign-in card: aws, bitbucket, cloudflare, db, forgejo, github, gitlab, googleplay, jira, linear, posthog, rundeck, signoz, slack, vercel, or harnesses.",
       "properties": {
         "connectors": {
           "type": "array",
@@ -2874,7 +2874,7 @@
       "name": "space",
       "row": {"verb": "space", "kind": "edit", "icon": "board", "target": ["{action} {collection}", "{action} {resource}", "{action}"]},
       "method": "space.call",
-      "description": "Shared Space.",
+      "description": "Shared Space KV, blobs, and fencing leases across agents/projects/orgs.",
       "properties": {
         "action": {
           "type": "string",
@@ -2958,7 +2958,7 @@
       "name": "app_console",
       "row": {"verb": "console", "kind": "read", "icon": "terminal", "target": ["the app"]},
       "method": "app.console",
-      "description": "Read Sikemux's console and errors.",
+      "description": "Read Sikemux's console/errors (previous: true for crash logs).",
       "properties": {
         "limit": {
           "type": "integer",
@@ -3014,7 +3014,7 @@
       "name": "vault_list",
       "row": {"verb": "list", "kind": "read", "icon": "search", "target": ["{category} in vault", "vault"]},
       "method": "vault.list",
-      "description": "List Vault entries.",
+      "description": "List Vault refs (details, secrets, payments, docs; no raw values).",
       "properties": {
         "category": {
           "type": "string",
@@ -3035,7 +3035,7 @@
       "name": "vault_request",
       "row": {"verb": "ask", "kind": "think", "icon": "message", "target": ["for {title}", "for {category}"]},
       "method": "vault.request",
-      "description": "Request Vault card (no prose).",
+      "description": "Request Vault card (supports prefilled value/filePath; no prose).",
       "properties": {
         "category": {
           "type": "string",
@@ -3088,7 +3088,7 @@
       "name": "vault_fill",
       "row": {"verb": "fill", "kind": "edit", "icon": "text", "target": ["into {field}", "into {selector}", "into element {index}", "{ref}"]},
       "method": "vault.fill",
-      "description": "Blind-fill Vault ref.",
+      "description": "Blind-fill Vault text/TOTP, HTTP auth, or doc upload (vault:<id>).",
       "properties": {
         "ref": {
           "type": "string",
@@ -3127,7 +3127,7 @@
       "row": {"verb": "drive", "kind": "edit", "icon": "steps", "target": ["{script}"]},
       "method": "desktop.drive",
       "answer": "image",
-      "description": "Drive desktop apps (JS).",
+      "description": "Drive native desktop apps (QuickJS AX tree, som screenshots, Vault fill).",
       "properties": {
         "script": {
           "type": "string",
@@ -3146,7 +3146,7 @@
       "name": "sikemux_drive",
       "row": {"verb": "script", "kind": "execute", "icon": "steps", "target": ["{script}"]},
       "method": "sikemux.drive",
-      "description": "Drive Sikemux tools (JS).",
+      "description": "Batch multi-step/parallel Sikemux tool + plugin calls via JS Promise.all.",
       "properties": {
         "script": {
           "type": "string",
