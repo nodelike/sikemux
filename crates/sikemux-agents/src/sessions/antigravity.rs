@@ -247,32 +247,181 @@ pub fn turn_error(session: &str, after: i64) -> Option<String> {
     let conn = steps_db(session)?;
     let (kind, payload) = conn
         .query_row(
-            "SELECT step_type, substr(step_payload, 1, 16384) FROM steps \
+            "SELECT step_type, substr(step_payload, 1, 65536) FROM steps \
              WHERE idx > ?1 ORDER BY idx DESC LIMIT 1",
             [after],
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
         )
         .ok()?;
-    (kind == ERROR_STEP).then(|| error_line(&String::from_utf8_lossy(&payload)))
+    (kind == ERROR_STEP).then(|| error_line(&payload))
 }
 
-/// The line of an error step's record that names the error, such as
-/// `RESOURCE_EXHAUSTED (code 429): …`, among the binary fields around it.
-fn error_line(payload: &str) -> String {
-    let lines: Vec<&str> = payload
-        .split(|c: char| c.is_control() || c == char::REPLACEMENT_CHARACTER)
-        .map(str::trim)
-        .filter(|line| line.len() > 8)
-        .collect();
-    let names_error = |line: &&&str| {
+/// Extracts the error message from an Antigravity `ERROR_STEP` protobuf payload without
+/// leaking protobuf field tags or length prefixes (e.g. `0x42` = `'B'` for a 66-byte string).
+fn error_line(payload: &[u8]) -> String {
+    if let Some(message) = error_detail_message(payload) {
+        return message;
+    }
+    let mut strings = Vec::new();
+    collect_proto_strings(payload, 0, &mut strings);
+    let names_error = |line: &&String| {
         line.contains(" (code ") || (line.contains("Error ") && line.contains(", Message: "))
     };
-    lines
+    strings
         .iter()
         .find(names_error)
-        .or_else(|| lines.iter().find(|line| line.contains("error")))
-        .map(|line| (*line).to_owned())
+        .or_else(|| strings.iter().find(|line| line.contains("error")))
+        .cloned()
         .unwrap_or_else(|| "Antigravity stopped this turn because of an error.".to_owned())
+}
+
+fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    while shift < 64 {
+        let byte = *buf.get(*pos)?;
+        *pos += 1;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+        shift += 7;
+    }
+    None
+}
+
+enum ProtoValue<'a> {
+    Bytes(&'a [u8], bool),
+    Other,
+}
+
+fn next_proto_field<'a>(buf: &'a [u8], pos: &mut usize) -> Option<(u64, ProtoValue<'a>)> {
+    if *pos >= buf.len() {
+        return None;
+    }
+    let tag = read_varint(buf, pos)?;
+    let field = tag >> 3;
+    if field == 0 {
+        return None;
+    }
+    match tag & 7 {
+        0 => {
+            read_varint(buf, pos)?;
+            Some((field, ProtoValue::Other))
+        }
+        1 => {
+            *pos = pos.checked_add(8).filter(|&end| end <= buf.len())?;
+            Some((field, ProtoValue::Other))
+        }
+        2 => {
+            let len = usize::try_from(read_varint(buf, pos)?).ok()?;
+            let start = *pos;
+            let exact_end = start.checked_add(len);
+            let complete = exact_end.is_some_and(|end| end <= buf.len());
+            let end = exact_end.unwrap_or(buf.len()).min(buf.len());
+            *pos = end;
+            Some((field, ProtoValue::Bytes(buf.get(start..end)?, complete)))
+        }
+        5 => {
+            *pos = pos.checked_add(4).filter(|&end| end <= buf.len())?;
+            Some((field, ProtoValue::Other))
+        }
+        _ => None,
+    }
+}
+
+/// Decodes `CortexStep.error_message` (field 24) -> `error` (field 3) ->
+/// `user_error_message` (field 9) / `full_error` (field 2) / `short_error` (field 1).
+fn error_detail_message(payload: &[u8]) -> Option<String> {
+    let mut pos = 0;
+    while let Some((field, value)) = next_proto_field(payload, &mut pos) {
+        let ProtoValue::Bytes(error_step, _) = value else {
+            continue;
+        };
+        if field != 24 {
+            continue;
+        }
+        let mut step_pos = 0;
+        while let Some((inner_field, inner_value)) = next_proto_field(error_step, &mut step_pos) {
+            let ProtoValue::Bytes(detail, _) = inner_value else {
+                continue;
+            };
+            if inner_field != 3 {
+                continue;
+            }
+            let (mut short_err, mut full_err, mut user_err) = (None, None, None);
+            let mut detail_pos = 0;
+            while let Some((df, dv)) = next_proto_field(detail, &mut detail_pos) {
+                let ProtoValue::Bytes(bytes, true) = dv else {
+                    continue;
+                };
+                let Ok(text) = std::str::from_utf8(bytes) else {
+                    continue;
+                };
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match df {
+                    1 => short_err = Some(trimmed.to_owned()),
+                    2 => full_err = Some(trimmed.to_owned()),
+                    9 => user_err = Some(trimmed.to_owned()),
+                    _ => {}
+                }
+            }
+            if let Some(found) = user_err.or(full_err).or(short_err) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn is_complete_proto_message(buf: &[u8]) -> bool {
+    if buf.is_empty() {
+        return false;
+    }
+    let mut pos = 0;
+    let mut fields = 0usize;
+    while pos < buf.len() {
+        match next_proto_field(buf, &mut pos) {
+            Some((_, ProtoValue::Bytes(_, false))) | None => return false,
+            Some(_) => fields += 1,
+        }
+    }
+    fields > 0
+}
+
+fn collect_proto_strings(buf: &[u8], depth: usize, out: &mut Vec<String>) {
+    if depth > 4 {
+        return;
+    }
+    let mut pos = 0;
+    while let Some((_, value)) = next_proto_field(buf, &mut pos) {
+        let ProtoValue::Bytes(chunk, complete) = value else {
+            continue;
+        };
+        if !complete {
+            collect_proto_strings(chunk, depth + 1, out);
+            continue;
+        }
+        let before = out.len();
+        if is_complete_proto_message(chunk) {
+            collect_proto_strings(chunk, depth + 1, out);
+        }
+        if out.len() == before {
+            if let Ok(text) = std::str::from_utf8(chunk) {
+                let trimmed = text.trim();
+                if trimmed.len() > 8
+                    && trimmed
+                        .chars()
+                        .all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+                {
+                    out.push(trimmed.to_owned());
+                }
+            }
+        }
+    }
 }
 
 /// The folder a conversation ran in: the first of its workspaces, given as `file://` addresses.
@@ -607,5 +756,70 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let mut byte = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn pb_bytes(field: u64, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        pb_varint(&mut out, (field << 3) | 2);
+        pb_varint(&mut out, data.len() as u64);
+        out.extend_from_slice(data);
+        out
+    }
+
+    #[test]
+    fn error_line_decodes_protobuf_without_leaking_length_or_trailing_fields() {
+        let invalid_arg = "INVALID_ARGUMENT (code 400): Request contains an invalid argument.";
+        assert_eq!(invalid_arg.len(), 0x42); // ASCII 'B'
+
+        let mut detail = Vec::new();
+        detail.extend(pb_bytes(1, b"Agent execution terminated due to error."));
+        detail.extend(pb_bytes(2, invalid_arg.as_bytes()));
+        detail.extend(pb_bytes(6, b"53b6d24a-dba4-4a5b-b938-b7285b2e3e22-700"));
+        detail.extend(pb_bytes(9, invalid_arg.as_bytes()));
+        let payload = pb_bytes(24, &pb_bytes(3, &detail));
+        assert_eq!(error_line(&payload), invalid_arg);
+
+        let model_out = "model output error: model output must contain either output text or tool calls, these cannot both be empty, please try again";
+        assert_eq!(model_out.len(), 0x7c); // ASCII '|'
+        let mut model_detail = Vec::new();
+        model_detail.extend(pb_bytes(1, b"Model produced invalid output."));
+        model_detail.extend(pb_bytes(2, model_out.as_bytes()));
+        let model_payload = pb_bytes(24, &pb_bytes(3, &model_detail));
+        assert_eq!(error_line(&model_payload), model_out);
+
+        let unavailable = "API error (attempt 1): transport error (Unavailable, HTTP 503): No capacity available for model gemini-4-neon-high on the server: UNAVAILABLE (code 503): No capacity available for model gemini-4-neon-high on the server";
+        let mut unavail_detail = Vec::new();
+        unavail_detail.extend(pb_bytes(2, unavailable.as_bytes()));
+        unavail_detail.extend(pb_bytes(
+            6,
+            b"da672788-b814-499d-b8bd-40a496961d3f-16530-2010",
+        ));
+        let unavail_payload = pb_bytes(24, &pb_bytes(3, &unavail_detail));
+        assert_eq!(error_line(&unavail_payload), unavailable);
+
+        // Truncated after field 2 (e.g. a huge stack trace in field 3 cut off at the SQLite read cap).
+        let mut truncated_detail = pb_bytes(2, invalid_arg.as_bytes());
+        truncated_detail.extend(pb_bytes(3, &[b'x'; 200]));
+        let mut truncated_payload = pb_bytes(24, &pb_bytes(3, &truncated_detail));
+        truncated_payload.truncate(truncated_payload.len() - 100);
+        assert_eq!(error_line(&truncated_payload), invalid_arg);
+
+        // Fallback when Antigravity changes outer field numbers still skips wire framing.
+        let fallback_payload = pb_bytes(30, &pb_bytes(5, invalid_arg.as_bytes()));
+        assert_eq!(error_line(&fallback_payload), invalid_arg);
     }
 }
