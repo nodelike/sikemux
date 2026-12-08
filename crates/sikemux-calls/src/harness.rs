@@ -257,4 +257,12 @@ impl RunSelector {
             agent_id: Some(agent_id.to_owned()),
         }
     }
+
+    pub fn of_project(project: &str) -> Self {
+        Self {
+            execution_id: None,
+            project: Some(project.to_owned()),
+            agent_id: None,
+        }
+    }
 }

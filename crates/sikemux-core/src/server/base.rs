@@ -90,6 +90,12 @@ pub(super) fn workspace_above() -> WorkspaceAbove {
         project_removed: |core, path| {
             pins::project_removed(core, path);
             shares::project_removed(core, path);
+            if let (Some(core), Ok(runtime)) = (core.arc(), tokio::runtime::Handle::try_current()) {
+                let project = path.to_owned();
+                runtime.spawn(async move {
+                    harness::stop_runs(&core, harness::RunSelector::of_project(&project)).await;
+                });
+            }
         },
         code_hosts_picked: |core, path| {
             git::read_hosts(core, vec![path.to_owned()]);

@@ -30,16 +30,67 @@ mod system {
         (written == size).then(|| unsafe { info.assume_init() })
     }
 
+    struct KInfo {
+        stat: u8,
+        ppid: u32,
+        started: u64,
+    }
+
+    // XNU 64-bit `struct kinfo_proc` ABI (arm64 & x86_64): 648 bytes,
+    // `kp_proc.p_starttime` (timeval: i64 sec + i32 usec) at 0,
+    // `kp_proc.p_stat` at 36, `kp_eproc.e_ppid` (i32) at 560.
+    fn kinfo(pid: u32) -> Option<KInfo> {
+        const SIZE: usize = 648;
+        const OFF_STAT: usize = 36;
+        const OFF_PPID: usize = 560;
+        let pid = libc::c_int::try_from(pid).ok()?;
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+        let mut buf = [0u8; SIZE];
+        let mut size = SIZE;
+        // SAFETY: `mib` has 4 elements and `buf` is a writable buffer of `SIZE` bytes.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                buf.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || size != SIZE {
+            return None;
+        }
+        let sec = i64::from_ne_bytes(buf.get(0..8)?.try_into().ok()?);
+        let usec = i32::from_ne_bytes(buf.get(8..12)?.try_into().ok()?);
+        let ppid = i32::from_ne_bytes(buf.get(OFF_PPID..OFF_PPID + 4)?.try_into().ok()?);
+        let started = u64::try_from(sec).ok()? * 1_000_000 + u64::try_from(usec).ok()?;
+        Some(KInfo {
+            stat: *buf.get(OFF_STAT)?,
+            ppid: u32::try_from(ppid).ok()?,
+            started,
+        })
+    }
+
     fn start_of(info: &libc::proc_bsdinfo) -> u64 {
         info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
     }
 
     pub(super) fn started(pid: u32) -> Option<u64> {
-        bsd_info(pid).map(|info| start_of(&info))
+        bsd_info(pid)
+            .map(|info| start_of(&info))
+            .or_else(|| kinfo(pid).map(|info| info.started))
+    }
+
+    pub(super) fn is_zombie(pid: u32) -> bool {
+        const SZOMB: u8 = 5;
+        kinfo(pid).is_some_and(|info| info.stat == SZOMB)
     }
 
     pub(super) fn parent(pid: u32) -> Option<(u32, u64)> {
-        bsd_info(pid).map(|info| (info.pbi_ppid, start_of(&info)))
+        bsd_info(pid)
+            .map(|info| (info.pbi_ppid, start_of(&info)))
+            .or_else(|| kinfo(pid).map(|info| (info.ppid, info.started)))
     }
 
     pub(super) fn name(pid: u32) -> Option<String> {
@@ -244,8 +295,8 @@ mod system {
         all_pids()
             .into_iter()
             .filter_map(|pid| {
-                let info = bsd_info(pid)?;
-                Some((pid, info.pbi_ppid, start_of(&info)))
+                let (ppid, started) = parent(pid)?;
+                Some((pid, ppid, started))
             })
             .collect()
     }
@@ -620,6 +671,14 @@ mod system {
                 .map(|value| String::from_utf8_lossy(value).into_owned())
         })
     }
+
+    pub(super) fn is_zombie(pid: u32) -> bool {
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        stat.rsplit_once(") ")
+            .is_some_and(|(_, rest)| rest.starts_with('Z'))
+    }
 }
 
 #[cfg(windows)]
@@ -668,12 +727,21 @@ mod system {
     pub(super) fn open_files(_pid: u32) -> Vec<std::path::PathBuf> {
         Vec::new()
     }
+
+    pub(super) fn is_zombie(_pid: u32) -> bool {
+        false
+    }
 }
 
 /// When `pid` started, in the system's own terms, which tells it apart from a later process
 /// given the same pid.
 pub fn started(pid: u32) -> Option<u64> {
     system::started(pid)
+}
+
+/// Whether `pid` has exited and waits for its parent to reap it.
+pub fn is_zombie(pid: u32) -> bool {
+    system::is_zombie(pid)
 }
 
 /// `pid`'s parent, with `pid`'s start time.
@@ -842,6 +910,32 @@ mod tests {
         let _ = child.wait();
         assert_eq!(parents.get(&child.id()), Some(&std::process::id()));
         assert_eq!(name.as_deref(), Some("sleep"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn detects_unreaped_zombie_child_until_waited() {
+        let mut child = crate::user_environment::command("/usr/bin/true")
+            .spawn()
+            .expect("spawn true");
+        let pid = child.id();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !is_zombie(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(is_zombie(pid), "exited child {pid} should report as zombie");
+        let zombie_started = started(pid).expect("zombie should still report start time");
+        assert!(
+            processes().iter().any(|(p, ppid, st)| *p == pid
+                && *ppid == std::process::id()
+                && *st == zombie_started),
+            "processes() should include unreaped zombie child {pid}"
+        );
+        let _ = child.wait();
+        assert!(
+            !is_zombie(pid),
+            "reaped child {pid} should no longer report as zombie"
+        );
     }
 
     #[cfg(windows)]

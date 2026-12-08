@@ -958,7 +958,7 @@ async fn attach(
                     break (
                         create_device(manager, project, &devices).await?,
                         Some(starting),
-                    )
+                    );
                 }
             },
             Err(queued @ (Queued::TooLong { .. } | Queued::Blocked { .. })) => {
@@ -1022,13 +1022,15 @@ async fn attach(
                 return Err(format!(
                     "{} is still booting; call sim attach again in a moment",
                     device.name
-                ))
+                ));
             }
             Err(error) => {
                 manager.release(agent_id);
                 return Err(error);
             }
         }
+    } else if !super::android::is_phone(&device.udid) {
+        manager.note_adopted_headless(&device.udid);
     }
     drop(starting);
     let attach_note = if is_android(&device.udid) {

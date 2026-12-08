@@ -35,7 +35,7 @@ pub fn watch(children: Vec<(u32, u64)>) {
                     if sikemux_process::procs::started(*pid) != Some(*started) {
                         return false;
                     }
-                    if !is_zombie(*pid) {
+                    if !sikemux_process::procs::is_zombie(*pid) {
                         return true;
                     }
                     if !*seen {
@@ -52,20 +52,4 @@ pub fn watch(children: Vec<(u32, u64)>) {
                 });
             }
         });
-}
-
-#[cfg(target_os = "linux")]
-fn is_zombie(pid: u32) -> bool {
-    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return false;
-    };
-    // The state follows the parenthesised command name, which may itself hold spaces.
-    stat.rsplit_once(") ")
-        .is_some_and(|(_, rest)| rest.starts_with('Z'))
-}
-
-/// Only Linux hosts have been seen keeping one.
-#[cfg(not(target_os = "linux"))]
-fn is_zombie(_pid: u32) -> bool {
-    false
 }

@@ -131,6 +131,41 @@ impl Claims {
             }
         }
     }
+
+    fn booted_dir(&self) -> PathBuf {
+        self.dir.join(".booted")
+    }
+
+    fn booted_path(&self, udid: &str) -> Option<PathBuf> {
+        (!udid.is_empty()).then(|| self.booted_dir().join(encode_udid(udid)))
+    }
+
+    pub fn mark_booted(&self, udid: &str) {
+        let Some(path) = self.booted_path(udid) else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(self.booted_dir());
+        let _ = std::fs::write(path, b"");
+    }
+
+    pub fn unmark_booted(&self, udid: &str) {
+        let Some(path) = self.booted_path(udid) else {
+            return;
+        };
+        let _ = std::fs::remove_file(path);
+    }
+
+    pub fn booted(&self) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(self.booted_dir()) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| !name.starts_with('.'))
+            .filter_map(|name| decode_udid(&name))
+            .collect()
+    }
 }
 
 fn hex_digit(nibble: u8) -> char {
