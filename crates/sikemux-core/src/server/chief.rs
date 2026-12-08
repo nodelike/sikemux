@@ -65,8 +65,7 @@ pub(crate) const SEAT: &str = "You are @Chief, this project's chief in Sikemux. 
 /// the project's or space's rules and knowledge.
 pub(crate) fn brief(core: &Core, cwd: &std::path::Path) -> String {
     let mut parts = if let Some(space) = space_for_home_cwd(core, cwd) {
-        let roots = core.preferences().get().project_roots;
-        let projects = core.workspaces().projects_in_space(&space.id, &roots);
+        let projects = core.workspaces().projects_in_space(&space.id);
         let project_list = if projects.is_empty() {
             "Projects in this space: none yet (you can handle folderless tasks directly here)."
                 .to_owned()
@@ -292,8 +291,7 @@ pub(crate) fn chief_over(core: &Core, agent_id: &str) -> Option<String> {
     {
         return Some(chief);
     }
-    let roots = core.preferences().get().project_roots;
-    let space = core.workspaces().space_of_path(&agent.cwd, &roots)?;
+    let space = core.workspaces().space_of_path(&agent.cwd)?;
     let home_id = sikemux_view::workspace::space_home_project_id(&space.id);
     open.remove(&home_id).filter(|chief| chief != agent_id)
 }
@@ -573,8 +571,7 @@ fn scope_projects_of_chief(
     let mut paths = HashSet::from([project.path.to_string_lossy().into_owned()]);
     if project.space_home {
         if let Some(space_id) = project.space.as_deref() {
-            let roots = core.preferences().get().project_roots;
-            for member in core.workspaces().projects_in_space(space_id, &roots) {
+            for member in core.workspaces().projects_in_space(space_id) {
                 ids.insert(member.id);
                 paths.insert(member.path.to_string_lossy().into_owned());
             }

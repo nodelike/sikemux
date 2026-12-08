@@ -342,7 +342,7 @@ pub fn resolve(
         .unwrap_or_else(|| default_profile().id);
 
     let mut workspace = core.workspaces().view();
-    (core.workspaces().reaches).follow(&mut workspace.projects, &prefs.project_roots);
+    (core.workspaces().reaches).follow(&mut workspace.projects);
 
     let project_info = params
         .project
@@ -481,7 +481,7 @@ pub fn brief_line(core: &Core, project: &str) -> Option<String> {
         return None;
     }
     let mut workspace = core.workspaces().view();
-    (core.workspaces().reaches).follow(&mut workspace.projects, &prefs.project_roots);
+    (core.workspaces().reaches).follow(&mut workspace.projects);
     let project_info = workspace
         .projects
         .iter()

@@ -406,7 +406,15 @@ impl Workbench {
             Some(_) => {
                 let (followed, chosen): (Vec<_>, Vec<_>) =
                     (folded.here()).partition(|project| project.space_followed);
-                (chosen.into_iter().chain(followed)).find_map(|project| project.space.as_deref())
+                if let Some(space) = chosen.iter().find_map(|project| project.space.as_deref()) {
+                    Some(space)
+                } else if chosen.iter().any(|project| project.space_unassigned) {
+                    None
+                } else {
+                    followed
+                        .into_iter()
+                        .find_map(|project| project.space.as_deref())
+                }
             }
             None => (folded.identity.as_ref())
                 .and_then(|identity| self.preferences().elsewhere_spaces.get(identity))

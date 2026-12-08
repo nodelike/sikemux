@@ -643,9 +643,13 @@ fn general_group(
     }
 
     if match_row(query, "space") {
+        let inherited_from = bench.shown().and_then(|view| {
+            crate::spaces::inherited_parent_name(&view.workspace, project.into_iter())
+        });
+        let hint = inherited_from.map(|parent| t!("from {parent}", parent = parent).into());
         rows.push(setting_row(
             t!("Space"),
-            None,
+            hint,
             false,
             narrow,
             settings.space.view().into_any_element(),

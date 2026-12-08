@@ -136,8 +136,7 @@ pub(crate) fn repo_key_for_project(core: &Core, project: &str) -> String {
 
 fn caller_space_and_org(core: &Core, request: &HarnessRequest) -> (Option<String>, Option<String>) {
     let project = crate::server::caller::project_of(core, request);
-    let roots = core.preferences().get().project_roots;
-    let space = core.workspaces().space_of_path(Path::new(&project), &roots);
+    let space = core.workspaces().space_of_path(Path::new(&project));
     let space_id = space.as_ref().map(|s| s.id.clone());
     let org_id = space
         .as_ref()
@@ -248,8 +247,7 @@ fn parse_scope(core: &Core, request: &HarnessRequest, is_write: bool) -> Result<
         "personal" => Ok(Scope::Personal),
         "space" => {
             let project = crate::server::caller::project_of(core, request);
-            let roots = core.preferences().get().project_roots;
-            let caller_space = core.workspaces().space_of_path(Path::new(&project), &roots);
+            let caller_space = core.workspaces().space_of_path(Path::new(&project));
             let wanted =
                 opt_str(&request.params, "spaceId").or_else(|| opt_str(&request.params, "space"));
             let target = match wanted {

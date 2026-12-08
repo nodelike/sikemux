@@ -254,7 +254,9 @@ fn project_count(bench: &Workbench, space: &str) -> usize {
         view.workspace
             .projects
             .iter()
-            .filter(|project| project.space.as_deref() == Some(space) && project.id != home)
+            .filter(|project| {
+                !project.space_home && project.id != home && project.space.as_deref() == Some(space)
+            })
             .count()
     })
 }

@@ -646,8 +646,7 @@ fn target_project_cwd(
     let resolved_raw =
         sikemux_process::files::real_path(Path::new(raw)).unwrap_or_else(|_| PathBuf::from(raw));
     if let Some(space) = core.workspaces().space_of_chief(lead_id) {
-        let roots = core.preferences().get().project_roots;
-        let members = core.workspaces().projects_in_space(&space.id, &roots);
+        let members = core.workspaces().projects_in_space(&space.id);
         if let Some(exact) = members.iter().find(|project| {
             project.id == raw
                 || project.path == Path::new(raw)

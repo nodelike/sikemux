@@ -566,9 +566,7 @@ impl SpaceOffer {
                 chosen: 0,
             };
         };
-        let unchosen = crate::spaces::unchosen_label(workspace, project.into_iter());
         let chosen = project
-            .filter(|project| !project.space_followed)
             .and_then(|project| project.space.as_ref())
             .and_then(|chosen| {
                 workspace
@@ -578,7 +576,7 @@ impl SpaceOffer {
             })
             .map_or(0, |at| at + 1);
         Self {
-            labels: std::iter::once(unchosen)
+            labels: std::iter::once(t!("No Workspace").into())
                 .chain(
                     workspace
                         .spaces

@@ -713,10 +713,9 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
             }
         };
         type RankedEntry = (usize, bool, u64, Value, ListTaint);
-        let roots = core.preferences().get().project_roots;
         let workspace_in_org = core
             .workspaces()
-            .space_of_path(Path::new(&project), &roots)
+            .space_of_path(Path::new(&project))
             .is_some_and(|space| space.org_id.is_some())
             || crate::server::shares::effective_shared_org(core, &project).is_some();
         let state = core.memory().state.locked();

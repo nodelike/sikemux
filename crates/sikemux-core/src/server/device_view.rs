@@ -326,7 +326,7 @@ impl DeviceViewCore for Core {
             (project.code_host, project.git) = self.git().shown(&folder);
             project.cloning = self.clones().of(&project.id);
         }
-        (self.workspaces().reaches).follow(&mut workspace.projects, &preferences.project_roots);
+        (self.workspaces().reaches).follow(&mut workspace.projects);
         for project in &mut workspace.projects {
             let folder = project.path.to_string_lossy();
             project.browser_profile = Some(super::browser_profiles::resolve_for_project(

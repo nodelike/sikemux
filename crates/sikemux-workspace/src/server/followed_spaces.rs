@@ -1,98 +1,189 @@
-//! The space a project takes from the projects above it. One with no space of its own is in
-//! that of its nearest parent that is in one, where a folder the person keeps projects in holds
-//! that parent and reaches the project within its depth.
+//! Nearest-ancestor path inheritance for workspace membership, with explicit child overrides.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
-use sikemux_process::paths::expand_home;
-use sikemux_view::prefs::ProjectRoot;
+use sikemux_process::sync::Locked;
 use sikemux_view::workspace::ProjectInfo;
 
-use sikemux_process::sync::Locked;
-
-struct Reach {
-    root: PathBuf,
-    depth: usize,
+#[derive(Clone)]
+struct Placed {
+    project_id: String,
+    space: Option<String>,
 }
 
-impl Reach {
-    fn of(root: &ProjectRoot) -> Self {
-        let typed = expand_home(&root.path);
-        Self {
-            root: sikemux_process::files::real_path(&typed).unwrap_or(typed),
-            depth: root.depth as usize,
-        }
-    }
-
-    fn links(&self, parent: &Path, child: &Path) -> bool {
-        parent.starts_with(&self.root)
-            && child
-                .strip_prefix(&self.root)
-                .is_ok_and(|below| below.components().count() <= self.depth)
-    }
-}
-
-/// How far each folder the person keeps projects in reaches. The disk is asked where a folder
-/// is only when the folders change, since the view is made many times a second.
+/// Caches canonicalized project paths so repeated view builds do not hit the disk.
 #[derive(Default)]
-pub struct Reaches(Mutex<(Vec<ProjectRoot>, Vec<Reach>)>);
+pub struct Reaches(Mutex<HashMap<PathBuf, PathBuf>>);
 
 impl Reaches {
-    /// Fills in what each of `projects`, as kept, follows with `roots` as the person's folders.
-    pub fn follow(&self, projects: &mut [ProjectInfo], roots: &[ProjectRoot]) {
-        let mut known = self.0.locked();
-        if known.0 != roots {
-            *known = (roots.to_vec(), roots.iter().map(Reach::of).collect());
-        }
-        follow(projects, &known.1);
+    /// Resolves effective workspace membership on `projects` in place.
+    pub fn follow(&self, projects: &mut [ProjectInfo]) {
+        let mut cache = self.0.locked();
+        prune_cache(&mut cache, projects);
+        follow_with(projects, &mut cache);
     }
 
-    pub fn inherited_space(
-        &self,
-        path: &Path,
-        projects: &[ProjectInfo],
-        roots: &[ProjectRoot],
-    ) -> Option<String> {
-        let mut known = self.0.locked();
-        if known.0 != roots {
-            *known = (roots.to_vec(), roots.iter().map(Reach::of).collect());
+    /// The workspace `path` inherits from its nearest strict ancestor project in `projects`,
+    /// or `None` when no ancestor has a workspace or the nearest explicit ancestor is unassigned.
+    pub fn inherited_space(&self, path: &Path, projects: &[ProjectInfo]) -> Option<String> {
+        let mut cache = self.0.locked();
+        let target = resolve_path(path, &mut cache);
+        let placed = explicit_placements(projects, &mut cache);
+        nearest_placed(&target, &placed).and_then(|parent| parent.space.clone())
+    }
+
+    /// Clears `space_unassigned` on projects whose nearest explicit ancestor has no workspace,
+    /// so stale unassigned overrides disappear once an ancestor leaves its workspace.
+    pub fn prune_redundant_unassigned(&self, projects: &mut [ProjectInfo]) {
+        let mut cache = self.0.locked();
+        prune_cache(&mut cache, projects);
+        let mut indexed: Vec<(usize, PathBuf)> = projects
+            .iter()
+            .enumerate()
+            .map(|(idx, project)| (idx, resolve_path(&project.path, &mut cache)))
+            .collect();
+        indexed.sort_by_key(|(_, path)| path.components().count());
+
+        let mut placed: HashMap<PathBuf, Option<String>> = HashMap::new();
+        for (idx, path) in indexed {
+            let Some(project) = projects.get_mut(idx) else {
+                continue;
+            };
+            if project.space_home {
+                continue;
+            }
+            if project.space.is_some() && !project.space_followed {
+                project.space_unassigned = false;
+                placed.insert(path, project.space.clone());
+            } else if project.space_unassigned {
+                let ancestor_space = path
+                    .ancestors()
+                    .skip(1)
+                    .find_map(|folder| placed.get(folder))
+                    .and_then(|space| space.as_ref());
+                if ancestor_space.is_some() {
+                    placed.insert(path, None);
+                } else {
+                    project.space_unassigned = false;
+                }
+            }
         }
-        let mut resolved = projects.to_vec();
-        let placed = follow(&mut resolved, &known.1);
-        nearest_placed(path, &placed, &known.1).map(|(_, space)| space.clone())
     }
 }
 
-fn nearest_placed<'a>(
-    path: &Path,
-    placed: &'a HashMap<PathBuf, (String, String)>,
-    reaches: &[Reach],
-) -> Option<&'a (String, String)> {
-    path.ancestors()
-        .skip(1)
-        .find_map(|folder| Some((folder, placed.get(folder)?)))
-        .filter(|(folder, _)| reaches.iter().any(|reach| reach.links(folder, path)))
-        .map(|(_, parent)| parent)
+fn prune_cache(cache: &mut HashMap<PathBuf, PathBuf>, projects: &[ProjectInfo]) {
+    if cache.len() <= projects.len() {
+        return;
+    }
+    let live: HashSet<&Path> = projects.iter().map(|p| p.path.as_path()).collect();
+    cache.retain(|raw, _| live.contains(raw.as_path()));
 }
 
-fn follow(projects: &mut [ProjectInfo], reaches: &[Reach]) -> HashMap<PathBuf, (String, String)> {
-    let mut parents_first: Vec<&mut ProjectInfo> = projects.iter_mut().collect();
-    parents_first.sort_by_key(|project| project.path.components().count());
-    let mut placed: HashMap<PathBuf, (String, String)> = HashMap::new();
-    for project in parents_first {
-        let nearest = nearest_placed(&project.path, &placed, reaches).cloned();
-        project.space_followed = project.space.is_none() && nearest.is_some();
-        if let Some((parent, space)) = nearest {
-            project.space_parent = Some(parent);
-            project.space.get_or_insert(space);
-        } else {
-            project.space_parent = None;
+fn resolve_path(path: &Path, cache: &mut HashMap<PathBuf, PathBuf>) -> PathBuf {
+    if let Some(cached) = cache.get(path) {
+        return cached.clone();
+    }
+    let resolved =
+        sikemux_process::files::real_path(path).unwrap_or_else(|_| normalize_lexical(path));
+    cache.insert(path.to_path_buf(), resolved.clone());
+    resolved
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(part) => out.push(part),
         }
-        if let Some(space) = &project.space {
-            placed.insert(project.path.clone(), (project.id.clone(), space.clone()));
+    }
+    out
+}
+
+fn explicit_placements(
+    projects: &[ProjectInfo],
+    cache: &mut HashMap<PathBuf, PathBuf>,
+) -> HashMap<PathBuf, Placed> {
+    let mut placed = HashMap::new();
+    for project in projects {
+        if project.space_home {
+            continue;
+        }
+        if let Some(space) = project.space.as_ref().filter(|_| !project.space_followed) {
+            let path = resolve_path(&project.path, cache);
+            placed.insert(
+                path,
+                Placed {
+                    project_id: project.id.clone(),
+                    space: Some(space.clone()),
+                },
+            );
+        } else if project.space_unassigned {
+            let path = resolve_path(&project.path, cache);
+            placed.insert(
+                path,
+                Placed {
+                    project_id: project.id.clone(),
+                    space: None,
+                },
+            );
         }
     }
     placed
+}
+
+fn nearest_placed<'a>(path: &Path, placed: &'a HashMap<PathBuf, Placed>) -> Option<&'a Placed> {
+    path.ancestors()
+        .skip(1)
+        .find_map(|folder| placed.get(folder))
+}
+
+fn follow_with(projects: &mut [ProjectInfo], cache: &mut HashMap<PathBuf, PathBuf>) {
+    let placed = explicit_placements(projects, cache);
+    for project in projects.iter_mut() {
+        if project.space_home {
+            project.space_followed = false;
+            project.space_parent = None;
+            continue;
+        }
+        let path = resolve_path(&project.path, cache);
+        let nearest = nearest_placed(&path, &placed);
+        let explicit_space = project.space.is_some() && !project.space_followed;
+        if explicit_space {
+            project.space_followed = false;
+            project.space_parent = nearest
+                .filter(|parent| parent.space.is_some())
+                .map(|parent| parent.project_id.clone());
+        } else if project.space_unassigned {
+            project.space = None;
+            project.space_followed = false;
+            project.space_parent = nearest
+                .filter(|parent| parent.space.is_some())
+                .map(|parent| parent.project_id.clone());
+        } else if let Some(parent) = nearest {
+            match &parent.space {
+                Some(space) => {
+                    project.space = Some(space.clone());
+                    project.space_followed = true;
+                    project.space_parent = Some(parent.project_id.clone());
+                }
+                None => {
+                    project.space = None;
+                    project.space_followed = false;
+                    project.space_parent = None;
+                }
+            }
+        } else {
+            project.space = None;
+            project.space_followed = false;
+            project.space_parent = None;
+        }
+    }
 }

@@ -182,6 +182,7 @@ fn from_app(saved: &mut Saved, app: &Value, earlier: &Earlier) {
                 space: space_of(&cwd),
                 space_parent: None,
                 space_followed: false,
+                space_unassigned: false,
                 code_hosts: code_hosts_of(&cwd),
                 path: cwd.into(),
                 pinned: session["pinned"].as_bool().unwrap_or(false),

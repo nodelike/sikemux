@@ -1,7 +1,7 @@
 //! What changes a host's workspaces: make, name, mark, order, link and delete them, and which
 //! one the rail shows. Settings → Workspaces is where the person does it.
 
-use gpui_kit::{Context, SharedString};
+use gpui_kit::Context;
 use sikemux_view::workspace::{ProjectInfo, SpaceInfo, Workspace};
 
 use crate::workbench::{Workbench, MAX_SPACE_NAME};
@@ -31,25 +31,19 @@ pub const SPACE_ICONS: [&str; 18] = [
     n!("music"),
 ];
 
-/// What having no workspace of its own means for a project whose copies on one host are
-/// `copies`: its parent's where it follows one, so nobody is offered a No Workspace that does nothing.
-pub fn unchosen_label<'a>(
+/// The name of the ancestor project whose workspace one of `copies` currently inherits.
+pub fn inherited_parent_name<'a>(
     workspace: &Workspace,
     mut copies: impl Iterator<Item = &'a ProjectInfo>,
-) -> SharedString {
-    let followed = copies
-        .find_map(|copy| copy.space_parent.as_ref())
-        .and_then(|id| workspace.projects.iter().find(|project| project.id == *id))
-        .and_then(|parent| {
-            let id = parent.space.as_ref()?;
-            let space = workspace.spaces.iter().find(|space| space.id == *id)?;
-            Some(t!(
-                "Same as {parent} ({space})",
-                parent = parent.name,
-                space = space.name
-            ))
-        });
-    followed.unwrap_or_else(|| t!("No Workspace").into()).into()
+) -> Option<String> {
+    let parent_id = copies
+        .find(|copy| copy.space_followed)
+        .and_then(|copy| copy.space_parent.as_deref())?;
+    workspace
+        .projects
+        .iter()
+        .find(|project| project.id == parent_id)
+        .map(|parent| parent.name.clone())
 }
 
 impl Workbench {

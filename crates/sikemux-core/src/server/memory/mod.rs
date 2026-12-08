@@ -721,9 +721,8 @@ fn keyed_by_store(mut value: Value) -> Value {
 /// Keys each project's store by what the project is known by now, moving a store kept by its
 /// folder, or by what it was known by before, to that key.
 pub(crate) fn rekey(core: &Core, renamed: &[(String, String)]) {
-    let roots = core.preferences().get().project_roots;
     let mut projects = core.workspaces().projects();
-    core.workspaces().reaches.follow(&mut projects, &roots);
+    core.workspaces().reaches.follow(&mut projects);
     let mut keys = HashMap::new();
     let mut project_spaces = HashMap::new();
     let mut space_homes = HashSet::new();

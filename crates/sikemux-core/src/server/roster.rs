@@ -967,10 +967,9 @@ pub(crate) fn reaches(core: &Core, agent: &Listed, project: &str, caller: &str) 
         return false;
     }
     if let Some(space) = core.workspaces().space_of_chief(caller) {
-        let roots = core.preferences().get().project_roots;
         if core
             .workspaces()
-            .space_of_path(std::path::Path::new(&agent.project), &roots)
+            .space_of_path(std::path::Path::new(&agent.project))
             .is_some_and(|other| other.id == space.id)
         {
             return true;
@@ -988,10 +987,9 @@ fn space_chief_summary(core: &Core, caller: &str) -> Option<Value> {
         return None;
     }
     let space = core.workspaces().space_of_chief(caller)?;
-    let roots = core.preferences().get().project_roots;
     let projects: Vec<Value> = core
         .workspaces()
-        .projects_in_space(&space.id, &roots)
+        .projects_in_space(&space.id)
         .into_iter()
         .map(|project| {
             json!({

@@ -124,7 +124,6 @@ pub(crate) fn playbook_view(core: &Core, project: &str, peer: &Peer) -> Playbook
             })
         })
         .collect();
-    let roots = core.preferences().get().project_roots;
     let project_info = core
         .workspaces()
         .projects()
@@ -133,7 +132,7 @@ pub(crate) fn playbook_view(core: &Core, project: &str, peer: &Peer) -> Playbook
     let space_home = project_info.as_ref().is_some_and(|p| p.space_home);
     let space_name = core
         .workspaces()
-        .space_of_path(std::path::Path::new(project), &roots)
+        .space_of_path(std::path::Path::new(project))
         .map(|space| space.name);
     Playbook {
         rules,

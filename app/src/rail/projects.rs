@@ -453,17 +453,10 @@ fn workspace_menu(
     }
     let this = cx.weak_entity();
     let clones: Vec<String> = folded.here().map(|project| project.id.clone()).collect();
-    let chosen = (bench.space_of(folded))
-        .filter(|_| {
-            folded.own.is_none()
-                || (folded.here()).any(|project| project.space.is_some() && !project.space_followed)
-        })
-        .map(str::to_owned);
+    let chosen = bench.space_of(folded).map(str::to_owned);
     let view = bench.this_view();
-    let unchosen = view.map_or_else(
-        || t!("No Workspace").into(),
-        |view| crate::spaces::unchosen_label(&view.workspace, folded.here()),
-    );
+    let inherited_from =
+        view.and_then(|view| crate::spaces::inherited_parent_name(&view.workspace, folded.here()));
     let orgs = account_orgs(bench);
     let spaces: Vec<SpaceRow> = view.map_or(Vec::new(), |view| {
         (view.workspace.spaces.iter())
@@ -507,16 +500,22 @@ fn workspace_menu(
             org,
         } in &spaces
         {
-            let row = match (org, glyph) {
+            let checked = chosen.as_ref() == Some(space);
+            let mut row = match (org, glyph) {
                 (Some((org, id)), _) => {
                     ui::MenuRow::new(name.clone()).org_mark(org.clone(), id.clone())
                 }
                 (None, Some(glyph)) => ui::MenuRow::new(name.clone()).icon(*glyph),
                 (None, None) => ui::MenuRow::new(name.clone()).icon(Icon::Briefcase),
             };
+            if checked {
+                if let Some(parent) = &inherited_from {
+                    row = row.hint(t!("from {parent}", parent = parent));
+                }
+            }
             popup = popup.item(
                 row.item(cx)
-                    .checked(chosen.as_ref() == Some(space))
+                    .checked(checked)
                     .on_click(move_to(Some(space.clone()))),
             );
         }
@@ -535,7 +534,7 @@ fn workspace_menu(
             );
         }
         popup.item(
-            ui::MenuRow::new(unchosen.clone())
+            ui::MenuRow::new(t!("No Workspace"))
                 .icon(Icon::CircleSlash)
                 .item(cx)
                 .checked(chosen.is_none())

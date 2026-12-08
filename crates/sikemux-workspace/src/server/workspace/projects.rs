@@ -41,6 +41,7 @@ impl Workspaces {
                 space,
                 space_parent: None,
                 space_followed: false,
+                space_unassigned: false,
                 code_hosts: Default::default(),
                 identity: Some(sikemux_view::workspace::new_workspace_identity(
                     &uuid::Uuid::new_v4().to_string(),
@@ -148,6 +149,7 @@ impl Workspaces {
                 space: Some(space.id.clone()),
                 space_parent: None,
                 space_followed: false,
+                space_unassigned: false,
                 code_hosts: Default::default(),
                 identity: Some(identity),
                 copies: Vec::new(),
@@ -210,23 +212,15 @@ impl Workspaces {
             .cloned()
     }
 
-    pub(super) fn inherited_space(
-        &self,
-        path: &Path,
-        roots: &[sikemux_view::prefs::ProjectRoot],
-    ) -> Option<String> {
+    pub(super) fn inherited_space(&self, path: &Path) -> Option<String> {
         let projects = self.projects();
-        self.reaches.inherited_space(path, &projects, roots)
+        self.reaches.inherited_space(path, &projects)
     }
 
     /// Resolves the effective Space for a project folder path, accounting for inherited spaces.
-    pub fn space_of_path(
-        &self,
-        path: &Path,
-        roots: &[sikemux_view::prefs::ProjectRoot],
-    ) -> Option<SpaceInfo> {
+    pub fn space_of_path(&self, path: &Path) -> Option<SpaceInfo> {
         let mut projects = self.projects();
-        self.reaches.follow(&mut projects, roots);
+        self.reaches.follow(&mut projects);
         let resolved = self.project_of(path);
         let project = projects
             .iter()
@@ -236,13 +230,9 @@ impl Workspaces {
     }
 
     /// Every non-space-home project belonging to `space_id` (including inherited spaces).
-    pub fn projects_in_space(
-        &self,
-        space_id: &str,
-        roots: &[sikemux_view::prefs::ProjectRoot],
-    ) -> Vec<ProjectInfo> {
+    pub fn projects_in_space(&self, space_id: &str) -> Vec<ProjectInfo> {
         let mut projects = self.projects();
-        self.reaches.follow(&mut projects, roots);
+        self.reaches.follow(&mut projects);
         projects
             .into_iter()
             .filter(|project| !project.space_home && project.space.as_deref() == Some(space_id))
@@ -280,6 +270,7 @@ impl Workspaces {
                 .ok_or_else(|| CoreError::from("that folder is not a project on this host"))?;
             saved.projects.retain(|project| project.id != id);
             saved.agents.retain(|kept| kept.agent.project != id);
+            self.reaches.prune_redundant_unassigned(&mut saved.projects);
             Ok(id)
         })?;
         self.recent_stale();
@@ -291,11 +282,12 @@ impl Workspaces {
         id: &str,
         patch: Map<String, Value>,
     ) -> CoreResult<ProjectInfo> {
-        self.change(|saved| {
+        let space_patched = patch.contains_key("space");
+        let saved_projects = self.change(|saved| {
             let current = (saved.projects.iter())
                 .find(|project| project.id == id)
                 .ok_or_else(|| CoreError::from("that project is not on this host"))?;
-            let project = patched(
+            let mut project = patched(
                 current,
                 patch,
                 &[
@@ -309,14 +301,39 @@ impl Workspaces {
                     "calls",
                     "spaceParent",
                     "spaceFollowed",
+                    "spaceUnassigned",
                 ],
             )?;
             check_project(&project, saved)?;
-            if let Some(kept) = saved.projects.iter_mut().find(|known| known.id == id) {
-                *kept = project.clone();
+            if space_patched {
+                let inherited = self.reaches.inherited_space(&project.path, &saved.projects);
+                match project.space.as_deref() {
+                    Some(wanted) if inherited.as_deref() == Some(wanted) => {
+                        project.space = None;
+                        project.space_unassigned = false;
+                    }
+                    Some(_) => {
+                        project.space_unassigned = false;
+                    }
+                    None => {
+                        project.space_unassigned = inherited.is_some();
+                    }
+                }
             }
-            Ok(project)
-        })
+            if let Some(kept) = saved.projects.iter_mut().find(|known| known.id == id) {
+                *kept = project;
+            }
+            if space_patched {
+                self.reaches.prune_redundant_unassigned(&mut saved.projects);
+            }
+            Ok(saved.projects.clone())
+        })?;
+        let mut resolved = saved_projects;
+        self.reaches.follow(&mut resolved);
+        resolved
+            .into_iter()
+            .find(|project| project.id == id)
+            .ok_or_else(|| CoreError::from("that project is not on this host"))
     }
 
     /// Keeps what each project is known by.
@@ -465,6 +482,7 @@ impl Workspaces {
                     project.space = None;
                 }
             }
+            self.reaches.prune_redundant_unassigned(&mut saved.projects);
             saved.spaces = spaces;
             Ok(())
         })
@@ -661,12 +679,17 @@ pub async fn add_project(core: &Arc<Core>, params: AddProjectParams) -> CoreResu
     })
     .await?;
     let space = params.space.filter(|wanted| {
-        let roots = core.preferences().get().project_roots;
-        core.workspaces().inherited_space(&path, &roots).as_deref() != Some(wanted.as_str())
+        core.workspaces().inherited_space(&path).as_deref() != Some(wanted.as_str())
     });
     let project = core
         .workspaces()
         .add_project(path, params.name, params.id, space)?;
+    let mut projects = core.workspaces().projects();
+    core.workspaces().reaches.follow(&mut projects);
+    let project = projects
+        .into_iter()
+        .find(|known| known.id == project.id)
+        .unwrap_or(project);
     (core.workspace_above().projects_changed)(core);
     Ok(project)
 }
