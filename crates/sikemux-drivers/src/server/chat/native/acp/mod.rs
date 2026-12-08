@@ -1512,6 +1512,12 @@ impl Reads for Driver {
                         }
                         return self.sink.update(session_id, card);
                     }
+                    if let Some(plan) = antigravity::plan_update(&update) {
+                        if plan.is_null() {
+                            return;
+                        }
+                        return self.sink.update(session_id, plan);
+                    }
                     antigravity::as_common_call(
                         &mut update,
                         &self.servers,

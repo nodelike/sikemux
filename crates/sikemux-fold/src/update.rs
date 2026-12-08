@@ -237,10 +237,43 @@ pub fn plan(entries: Vec<Value>) -> Value {
 pub fn plan_entry(content: &str, status: &str) -> Value {
     let status = match status {
         "inProgress" | "in_progress" => "in_progress",
-        "completed" | "cancelled" => "completed",
+        "completed" | "cancelled" | "done" | "skipped" => "completed",
         _ => "pending",
     };
     json!({ "content": content, "status": status, "priority": "medium" })
+}
+
+/// Whether a tool call or update is Antigravity's checklist tool (`update_steps`).
+pub fn is_steps_tool(update: &Value) -> bool {
+    update.get("name").and_then(Value::as_str) == Some("update_steps")
+        || matches!(
+            update.get("title").and_then(Value::as_str).map(str::trim),
+            Some("Run update_steps" | "update_steps")
+        )
+}
+
+/// The `plan` update from an `update_steps` call's `steps` argument.
+pub fn steps_plan(update: &Value) -> Option<Value> {
+    let steps = update
+        .get("rawInput")
+        .and_then(|input| input.get("steps"))
+        .or_else(|| update.get("args").and_then(|args| args.get("steps")))?
+        .as_array()?;
+    let entries: Vec<Value> = steps
+        .iter()
+        .filter_map(|step| {
+            let title = step.get("title").and_then(Value::as_str)?.trim();
+            if title.is_empty() {
+                return None;
+            }
+            let status = step
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            Some(plan_entry(title, status))
+        })
+        .collect();
+    (!entries.is_empty()).then(|| plan(entries))
 }
 
 /// What the agent calls the session; null when it named it nothing after all.

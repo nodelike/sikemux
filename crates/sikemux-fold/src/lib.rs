@@ -80,10 +80,13 @@ pub fn plan_in(kind: ChatEventKind, payload: &Value) -> Option<Vec<PlanEntry>> {
         return None;
     }
     let update = payload.get("update")?;
-    if update.get("sessionUpdate")?.as_str()? != "plan" {
-        return None;
+    match UpdateKind::of(update)? {
+        UpdateKind::Plan => plan_entries(update),
+        UpdateKind::ToolCall | UpdateKind::ToolCallUpdate if update::is_steps_tool(update) => {
+            plan_entries(&update::steps_plan(update)?)
+        }
+        _ => None,
     }
-    plan_entries(update)
 }
 
 /// The change a call made and what it printed, from everything said of it.
@@ -525,6 +528,7 @@ pub struct Fold {
     subs: HashMap<String, Transcript>,
     cards: HashMap<String, CardPlace>,
     tools: HashMap<(Option<String>, String), ToolPlace>,
+    plan_tools: HashSet<(Option<String>, String)>,
     /// The GIF the reply asked for that has not come yet, and what the reply said after it,
     /// which waits for it so the GIF shows where it was asked for.
     gif_waits: Option<GifWait>,
@@ -875,6 +879,7 @@ impl Fold {
             subs: HashMap::new(),
             cards: HashMap::new(),
             tools: HashMap::new(),
+            plan_tools: HashSet::new(),
             gif_waits: None,
             late_gifs: HashMap::new(),
             details: Details::default(),
@@ -1632,8 +1637,7 @@ impl Fold {
             }
             UpdateKind::Notice => self.agent_notice(index, update),
             UpdateKind::Plan => {
-                self.head.plan = plan_entries(update);
-                self.set_head("plan");
+                self.set_plan(plan_entries(update));
                 self.suppress_user_echo = false;
             }
             UpdateKind::AvailableCommandsUpdate => {
@@ -1753,6 +1757,13 @@ impl Fold {
         }
     }
 
+    fn set_plan(&mut self, next: Option<Vec<PlanEntry>>) {
+        if self.head.plan != next {
+            self.head.plan = next;
+            self.set_head("plan");
+        }
+    }
+
     fn count_compaction(&mut self, id: &str, at: u64) {
         if !self.compacted.insert(id.to_owned()) {
             return;
@@ -1866,6 +1877,18 @@ impl Fold {
                 let Some(raw) = update.as_object() else {
                     return false;
                 };
+                if update::is_steps_tool(update) {
+                    if let Some(id) = text_of(raw.get("toolCallId")) {
+                        self.plan_tools.insert((within.clone(), id.to_owned()));
+                    }
+                    if within.is_none() {
+                        if let Some(plan) = update::steps_plan(update) {
+                            self.set_plan(plan_entries(&plan));
+                        }
+                        self.suppress_user_echo = false;
+                    }
+                    return false;
+                }
                 if text_of(raw.get("toolCallId")).is_none() || text_of(raw.get("title")).is_none() {
                     return false;
                 }
@@ -1875,7 +1898,21 @@ impl Fold {
                 let Some(raw) = update.as_object() else {
                     return false;
                 };
-                if text_of(raw.get("toolCallId")).is_none() {
+                let Some(id) = text_of(raw.get("toolCallId")) else {
+                    return false;
+                };
+                if update::is_steps_tool(update)
+                    || self.plan_tools.contains(&(within.clone(), id.to_owned()))
+                {
+                    if within.is_none() {
+                        if let Some(plan) = update::steps_plan(update) {
+                            self.set_plan(plan_entries(&plan));
+                        }
+                        self.suppress_user_echo = false;
+                    }
+                    if !tools::running(text_of(raw.get("status"))) {
+                        self.plan_tools.remove(&(within.clone(), id.to_owned()));
+                    }
                     return false;
                 }
                 self.upsert_tool(index, within, raw, true, fresh, at)

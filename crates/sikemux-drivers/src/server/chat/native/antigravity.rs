@@ -14,8 +14,8 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 use sikemux_corekit::cli::manifest::GATEWAY_CALL;
 use sikemux_fold::update::{
-    agent_text, mcp_title, subagent_model, subagent_usage, text_content, thought, tool_call,
-    tool_update,
+    agent_text, is_steps_tool, mcp_title, steps_plan, subagent_model, subagent_usage, text_content,
+    thought, tool_call, tool_update,
 };
 use sikemux_fold::UpdateKind;
 use sikemux_process::sync::Locked;
@@ -317,6 +317,18 @@ const START_WAIT: Duration = Duration::from_secs(60);
 
 /// The subagent conversations whose cards are already in the chat.
 pub(super) type Taken = Arc<Mutex<Vec<String>>>;
+
+/// Antigravity's `update_steps` checklist as a standard `plan` update. Its updates carry no
+/// extra steps and are dropped so the tool call never shows as a raw row.
+pub(super) fn plan_update(update: &Value) -> Option<Value> {
+    if !UpdateKind::of(update).is_some_and(UpdateKind::is_tool) || !is_steps_tool(update) {
+        return None;
+    }
+    if UpdateKind::of(update) != Some(UpdateKind::ToolCall) {
+        return Some(Value::Null);
+    }
+    Some(steps_plan(update).unwrap_or(Value::Null))
+}
 
 /// The subagent an `invoke_subagent` call starts: the card shown in place of the call, and,
 /// for the call's start, the prompt it was given. Its updates show nothing the card does not.
@@ -753,5 +765,60 @@ mod tests {
         }));
         assert_eq!(log.last_step, Some(86));
         assert!(log.at_turn_end);
+    }
+
+    #[test]
+    fn update_steps_translates_to_plan_and_drops_follow_up_updates() {
+        let call = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_steps_1",
+            "name": "update_steps",
+            "title": "Run update_steps",
+            "kind": "other",
+            "status": "in_progress",
+            "rawInput": {
+                "steps": [
+                    { "title": "Inspect workspace", "status": "done" },
+                    { "title": "Patch adapter", "status": "in_progress" },
+                    { "title": "Run checks", "status": "pending" }
+                ]
+            }
+        });
+        assert_eq!(
+            plan_update(&call),
+            Some(json!({
+                "sessionUpdate": "plan",
+                "entries": [
+                    { "content": "Inspect workspace", "status": "completed", "priority": "medium" },
+                    { "content": "Patch adapter", "status": "in_progress", "priority": "medium" },
+                    { "content": "Run checks", "status": "pending", "priority": "medium" }
+                ]
+            }))
+        );
+
+        let done = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_steps_1",
+            "name": "update_steps",
+            "title": "Run update_steps",
+            "kind": "other",
+            "status": "completed",
+            "rawInput": {
+                "steps": [
+                    { "title": "Inspect workspace", "status": "done" }
+                ]
+            }
+        });
+        assert_eq!(plan_update(&done), Some(Value::Null));
+
+        let other = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_other",
+            "name": "schedule",
+            "title": "Run schedule",
+            "kind": "other",
+            "status": "in_progress"
+        });
+        assert_eq!(plan_update(&other), None);
     }
 }

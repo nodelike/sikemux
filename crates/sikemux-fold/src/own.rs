@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 use sikemux_view::chat::{ToolAction, ToolCall, ToolRow};
 
 use super::kinds;
-use super::row::{activity, basename, duration};
+use super::row::{activity, basename, duration, tool_name};
 
 pub(super) fn reword(tool: &ToolCall, args: &Map<String, Value>, row: &mut ToolRow) {
     if row.server.is_some() {
@@ -22,7 +22,7 @@ pub(super) fn reword(tool: &ToolCall, args: &Map<String, Value>, row: &mut ToolR
         }
         return;
     }
-    let Some(name) = tool.name.as_deref() else {
+    let Some(name) = tool_name(tool) else {
         return;
     };
     let text = |key: &str| {
@@ -34,12 +34,12 @@ pub(super) fn reword(tool: &ToolCall, args: &Map<String, Value>, row: &mut ToolR
             row.detail = text("subagent_type");
             ("delegate", "agents")
         }
-        "Write" => ("write", "file-plus"),
-        "WebSearch" => {
+        "Write" | "write_file" => ("write", "file-plus"),
+        "WebSearch" | "search_web" => {
             if let Some(target) = text("query") {
                 row.target = target;
             }
-            row.detail = Some("web".into());
+            row.detail = text("domain").or_else(|| Some("web".into()));
             ("search", "search")
         }
         "WebFetch" => {
@@ -141,6 +141,160 @@ pub(super) fn reword(tool: &ToolCall, args: &Map<String, Value>, row: &mut ToolR
                 row.target = target;
             }
             ("notify", "message")
+        }
+        "schedule" => {
+            let seconds = args.get("DurationSeconds").and_then(Value::as_f64);
+            let cron = text("CronExpression");
+            let prompt = text("Prompt");
+            if let Some(seconds) = seconds {
+                row.target = duration(seconds * 1000.);
+                row.detail = prompt;
+                ("wait", "timer")
+            } else if let Some(cron) = cron {
+                row.target = cron;
+                row.detail = prompt;
+                ("schedule", "timer")
+            } else {
+                row.target = prompt.unwrap_or_else(|| "timer".into());
+                ("schedule", "timer")
+            }
+        }
+        "manage_task" => {
+            let task = text("TaskId").map(|id| basename(&id).to_owned());
+            match text("Action").as_deref() {
+                Some("list") => {
+                    row.target = "background tasks".into();
+                    ("list", "terminal")
+                }
+                Some("status") => {
+                    row.target = task.unwrap_or_else(|| "background task".into());
+                    ("check", "log-lines")
+                }
+                Some("kill") => {
+                    row.target = task.unwrap_or_else(|| "background task".into());
+                    ("stop", "stop")
+                }
+                Some("send_input") => {
+                    row.target = task.unwrap_or_else(|| "background task".into());
+                    row.detail = text("Input");
+                    ("send", "terminal")
+                }
+                _ => {
+                    row.target = task.unwrap_or_else(|| "background tasks".into());
+                    ("task", "terminal")
+                }
+            }
+        }
+        "invoke_subagent" => {
+            row.target = text("Role")
+                .or_else(|| text("TypeName"))
+                .unwrap_or_else(|| "subagent".into());
+            row.detail = text("Prompt");
+            ("delegate", "agents")
+        }
+        "define_subagent" => {
+            row.target = text("Name").unwrap_or_else(|| "subagent".into());
+            row.detail = text("Description");
+            ("define", "agents")
+        }
+        "manage_subagents" => match text("Action").as_deref() {
+            Some("list") => {
+                row.target = "subagents".into();
+                ("list", "agents")
+            }
+            Some("kill_all") => {
+                row.target = "all subagents".into();
+                ("stop", "stop")
+            }
+            Some("kill") => {
+                row.target = match args.get("ConversationIds") {
+                    Some(Value::Array(ids)) if !ids.is_empty() => {
+                        if ids.len() == 1 {
+                            "1 subagent".into()
+                        } else {
+                            format!("{} subagents", ids.len())
+                        }
+                    }
+                    Some(Value::Number(count)) => match count.as_u64() {
+                        Some(1) => "1 subagent".into(),
+                        Some(n) => format!("{n} subagents"),
+                        None => "subagents".into(),
+                    },
+                    _ => "subagents".into(),
+                };
+                ("stop", "stop")
+            }
+            _ => {
+                row.target = "subagents".into();
+                ("agents", "agents")
+            }
+        },
+        "send_message" => {
+            if let Some(target) = text("Recipient") {
+                row.target = target;
+            }
+            row.detail = text("Message");
+            ("message", "message")
+        }
+        "ask_question" => {
+            row.target = match args.get("questions") {
+                Some(Value::Array(items)) => items
+                    .first()
+                    .and_then(|item| item.get("question"))
+                    .and_then(Value::as_str)
+                    .and_then(|q| q.lines().next())
+                    .map(str::trim)
+                    .filter(|q| !q.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| match items.len() {
+                        1 => "a question".into(),
+                        n => format!("{n} questions"),
+                    }),
+                Some(Value::Number(count)) => match count.as_u64() {
+                    Some(1) => "a question".into(),
+                    Some(n) => format!("{n} questions"),
+                    None => "a question".into(),
+                },
+                _ => "a question".into(),
+            };
+            ("ask", "message")
+        }
+        "run_workflow" => {
+            row.target = text("Description")
+                .or_else(|| text("ScriptPath").map(|path| basename(&path).to_owned()))
+                .unwrap_or_else(|| "workflow".into());
+            ("workflow", "workflow")
+        }
+        "swarm" => {
+            let action = text("action");
+            row.target = text("name")
+                .or_else(|| text("title"))
+                .or_else(|| text("model"))
+                .unwrap_or_else(|| "swarm".into());
+            row.detail = text("brief");
+            let verb = match action.as_deref() {
+                Some("add") => "add",
+                Some("kill") => "stop",
+                Some("status") => "status",
+                Some("models") => "list",
+                Some("model") => "model",
+                Some("title") => "title",
+                _ => "swarm",
+            };
+            (verb, "agents")
+        }
+        "list_resources" => {
+            row.target = match text("ServerName") {
+                Some(server) => format!("{server} resources"),
+                None => "resources".into(),
+            };
+            ("list", "plug")
+        }
+        "read_resource" => {
+            row.target = text("Uri")
+                .or_else(|| text("ServerName"))
+                .unwrap_or_else(|| "resource".into());
+            ("read", "plug")
         }
         _ => return,
     };

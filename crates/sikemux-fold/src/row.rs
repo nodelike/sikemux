@@ -549,6 +549,9 @@ fn theirs(tool: &ToolCall, args: &Map<String, Value>) -> ToolRow {
         (None, None, None) => None,
     }
     .filter(|aside| !aside.is_empty());
+    let stripped_run = (file.is_none() && ran.is_none() && searched.is_none())
+        .then(|| strip_run_prefix(action, line))
+        .flatten();
     let target = match (file, ran, searched) {
         (_, _, Some(pattern)) => pattern.to_owned(),
         (Some(path), _, _) => match patched.len() {
@@ -557,7 +560,7 @@ fn theirs(tool: &ToolCall, args: &Map<String, Value>) -> ToolRow {
         },
         (None, Some(ran), _) => ran.to_owned(),
         (None, None, None) if !command && is_path(line) => basename(line).to_owned(),
-        (None, None, None) => line.to_owned(),
+        (None, None, None) => stripped_run.unwrap_or(line).to_owned(),
     };
     let verb = (action == ToolAction::Other).then(|| {
         let word = name
@@ -569,6 +572,13 @@ fn theirs(tool: &ToolCall, args: &Map<String, Value>) -> ToolRow {
             .collect::<String>()
             .to_lowercase()
     });
+    let activity = if action != ToolAction::Other || target.is_empty() {
+        None
+    } else if stripped_run.is_some() {
+        Some(activity("run", &target))
+    } else {
+        fits(&target, MAX_ACTIVITY_CHARS).then(|| target.clone())
+    };
     ToolRow {
         action,
         detail: aside,
@@ -581,14 +591,32 @@ fn theirs(tool: &ToolCall, args: &Map<String, Value>) -> ToolRow {
             })
             .flatten()
             .filter(|path| !path.contains(';')),
-        activity: (action == ToolAction::Other
-            && !target.is_empty()
-            && fits(&target, MAX_ACTIVITY_CHARS))
-        .then(|| target.clone()),
+        activity,
         verb,
         target,
         ..ToolRow::default()
     }
+}
+
+fn strip_run_prefix(action: ToolAction, line: &str) -> Option<&str> {
+    if action != ToolAction::Other {
+        return None;
+    }
+    line.strip_prefix("Run ")
+        .or_else(|| line.strip_prefix("run "))
+        .map(str::trim)
+        .filter(|rest| !rest.is_empty())
+}
+
+pub(super) fn tool_name(tool: &ToolCall) -> Option<&str> {
+    tool.name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            let rest = tool.title.trim().strip_prefix("Run ")?.trim();
+            (!rest.is_empty() && !rest.contains(char::is_whitespace)).then_some(rest)
+        })
 }
 
 pub(super) fn action(kind: &str) -> ToolAction {

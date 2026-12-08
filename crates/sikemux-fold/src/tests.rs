@@ -4557,3 +4557,232 @@ fn pure_trigger_pure_message_and_plain_user_turns_keep_single_row_behavior() {
     assert!(rows[4].letters.is_empty());
     assert!(rows[4].team.is_none());
 }
+
+#[test]
+fn antigravity_update_steps_folds_into_plan_without_tool_row() {
+    let steps_call = json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "steps-1",
+        "name": "update_steps",
+        "title": "Run update_steps",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": {
+            "steps": [
+                { "title": "Inspect ACP adapter", "status": "done" },
+                { "title": "Fix fold formatting", "status": "in_progress" },
+                { "title": "Skip old workaround", "status": "skipped" },
+                { "title": "Run regression checks", "status": "pending" }
+            ]
+        }
+    });
+    let steps_done = json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "steps-1",
+        "status": "completed"
+    });
+
+    assert_eq!(
+        plan_in(
+            ChatEventKind::SessionUpdate,
+            &json!({ "sessionId": "main", "update": steps_call }),
+        ),
+        Some(vec![
+            PlanEntry {
+                content: "Inspect ACP adapter".into(),
+                priority: PlanPriority::Medium,
+                status: PlanStatus::Completed,
+            },
+            PlanEntry {
+                content: "Fix fold formatting".into(),
+                priority: PlanPriority::Medium,
+                status: PlanStatus::InProgress,
+            },
+            PlanEntry {
+                content: "Skip old workaround".into(),
+                priority: PlanPriority::Medium,
+                status: PlanStatus::Completed,
+            },
+            PlanEntry {
+                content: "Run regression checks".into(),
+                priority: PlanPriority::Medium,
+                status: PlanStatus::Pending,
+            },
+        ])
+    );
+
+    let mut chat = Chat::running();
+    chat.update(steps_call).update(steps_done).update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "steps-2",
+        "title": "Run update_steps",
+        "kind": "other",
+        "status": "completed",
+        "rawInput": {
+            "steps": [
+                { "title": "Inspect ACP adapter", "status": "done" },
+                { "title": "Fix fold formatting", "status": "done" }
+            ]
+        }
+    }));
+
+    assert!(folded_tools(&mut chat).is_empty());
+    assert_eq!(
+        chat.head().plan,
+        Some(vec![
+            PlanEntry {
+                content: "Inspect ACP adapter".into(),
+                priority: PlanPriority::Medium,
+                status: PlanStatus::Completed,
+            },
+            PlanEntry {
+                content: "Fix fold formatting".into(),
+                priority: PlanPriority::Medium,
+                status: PlanStatus::Completed,
+            },
+        ])
+    );
+}
+
+#[test]
+fn antigravity_native_acp_tools_and_run_prefix_render_cleanly() {
+    use sikemux_view::chat::{ToolFamily, ToolIntent};
+    let mut chat = Chat::running();
+    chat.update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "sched-timer",
+        "name": "schedule",
+        "title": "Run schedule",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": {
+            "DurationSeconds": 90,
+            "Prompt": "Check Colab G4 provisioning status"
+        }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "sched-cron",
+        "title": "Run schedule",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": {
+            "CronExpression": "*/5 * * * *",
+            "Prompt": "Poll build"
+        }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "task-status",
+        "name": "manage_task",
+        "title": "Run manage_task",
+        "kind": "other",
+        "status": "completed",
+        "rawInput": {
+            "Action": "status",
+            "TaskId": "e7806363-b130-48a5-a024-c0cb30fab0d9/task-10"
+        }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "task-kill",
+        "name": "manage_task",
+        "title": "Run manage_task",
+        "kind": "other",
+        "status": "completed",
+        "rawInput": {
+            "Action": "kill",
+            "TaskId": "e7806363-b130-48a5-a024-c0cb30fab0d9/task-10"
+        }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "sub-list",
+        "name": "manage_subagents",
+        "title": "Run manage_subagents",
+        "kind": "other",
+        "status": "completed",
+        "rawInput": { "Action": "list" }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "ask-1",
+        "name": "ask_question",
+        "title": "Run ask_question",
+        "kind": "other",
+        "status": "completed",
+        "rawInput": { "questions": [{ "question": "Ship now?", "options": ["Yes", "No"] }] }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "web-1",
+        "name": "search_web",
+        "title": "\"rust acp\" on Web",
+        "kind": "search",
+        "status": "completed",
+        "rawInput": { "query": "rust acp" }
+    }))
+    .update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "generic-run",
+        "title": "Run custom_acp_tool",
+        "kind": "other",
+        "status": "completed"
+    }));
+
+    let tools = folded_tools(&mut chat);
+    let by_id = |id: &str| {
+        tools
+            .iter()
+            .find(|tool| tool.tool_call_id == id)
+            .unwrap_or_else(|| panic!("missing tool {id}"))
+    };
+
+    let timer = by_id("sched-timer");
+    assert_eq!(timer.row.verb.as_deref(), Some("wait"));
+    assert_eq!(timer.row.icon.as_deref(), Some("timer"));
+    assert_eq!(timer.row.target, "1m 30s");
+    assert_eq!(
+        timer.row.detail.as_deref(),
+        Some("Check Colab G4 provisioning status")
+    );
+    assert_eq!(timer.row.family, ToolFamily::Waiting);
+    assert_eq!(timer.row.intent, ToolIntent::Wait);
+
+    let cron = by_id("sched-cron");
+    assert_eq!(cron.row.verb.as_deref(), Some("schedule"));
+    assert_eq!(cron.row.icon.as_deref(), Some("timer"));
+    assert_eq!(cron.row.target, "*/5 * * * *");
+    assert_eq!(cron.row.detail.as_deref(), Some("Poll build"));
+
+    let status = by_id("task-status");
+    assert_eq!(status.row.verb.as_deref(), Some("check"));
+    assert_eq!(status.row.target, "task-10");
+    assert_eq!(status.row.family, ToolFamily::Waiting);
+
+    let kill = by_id("task-kill");
+    assert_eq!(kill.row.verb.as_deref(), Some("stop"));
+    assert_eq!(kill.row.target, "task-10");
+    assert_eq!(kill.row.family, ToolFamily::Shell);
+    assert_eq!(kill.row.intent, ToolIntent::Stop);
+
+    let sub_list = by_id("sub-list");
+    assert_eq!(sub_list.row.verb.as_deref(), Some("list"));
+    assert_eq!(sub_list.row.target, "subagents");
+    assert_eq!(sub_list.row.family, ToolFamily::Agents);
+
+    let ask = by_id("ask-1");
+    assert_eq!(ask.row.verb.as_deref(), Some("ask"));
+    assert_eq!(ask.row.target, "a question");
+    assert_eq!(ask.row.family, ToolFamily::Housekeeping);
+
+    let web = by_id("web-1");
+    assert_eq!(web.row.verb.as_deref(), Some("search"));
+    assert_eq!(web.row.target, "rust acp");
+    assert_eq!(web.row.family, ToolFamily::Web);
+
+    let generic = by_id("generic-run");
+    assert_eq!(generic.row.verb.as_deref(), Some("run"));
+    assert_eq!(generic.row.target, "custom_acp_tool");
+    assert_eq!(generic.row.activity.as_deref(), Some("run custom_acp_tool"));
+}

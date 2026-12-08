@@ -5,7 +5,7 @@
 use serde_json::{Map, Value};
 use sikemux_view::chat::{ToolAction, ToolCall, ToolFamily, ToolIntent};
 
-use super::row::agent_arg_value;
+use super::row::{agent_arg_value, tool_name};
 use super::servers;
 use super::tools::{sikemux_tool_name, sikemux_tool_of};
 
@@ -23,6 +23,7 @@ const HOUSEKEEPING: &[&str] = &[
     "sign_in",
     "ask",
     "AskUserQuestion",
+    "ask_question",
     "mark_chapter",
 ];
 
@@ -46,7 +47,7 @@ pub(super) fn kind(
     let called = sikemux_tool_of(&tool.title, tool.raw_input.as_ref(), args);
     let ours = (sikemux_tool_name(&tool.title) != tool.title.trim()).then_some(called.as_ref());
     let name = ours
-        .or(tool.name.as_deref())
+        .or_else(|| tool_name(tool))
         .or_else(|| server.and(Some(tool.title.as_str())))
         .unwrap_or_default();
     let name = match server {
@@ -113,9 +114,9 @@ fn named(name: &str, tool: &ToolCall, args: &Map<String, Value>) -> Option<Kind>
     };
     let (family, intent, subject) = match name {
         "Bash" | "PowerShell" => return Some(command(tool)),
-        "WebSearch" => (F::Web, I::Search, arg("query")),
+        "WebSearch" | "search_web" => (F::Web, I::Search, arg("query")),
         "WebFetch" => (F::Web, I::Fetch, None),
-        "Write" => (F::Files, I::Write, None),
+        "Write" | "write_file" => (F::Files, I::Write, None),
         "Glob" | "Grep" => {
             return Some(Kind {
                 family: F::Files,
@@ -126,8 +127,21 @@ fn named(name: &str, tool: &ToolCall, args: &Map<String, Value>) -> Option<Kind>
         }
         "ExitPlanMode" | "EnterPlanMode" => (F::Other, I::Mode, None),
         "agent_send" | "SendMessage" => (F::Agents, I::Message, agent()),
+        "send_message" => (F::Agents, I::Message, arg("Recipient")),
         "agent_spawn" => (F::Agents, I::Start, arg("name")),
         "Agent" | "Task" => (F::Agents, I::Start, arg("subagent_type")),
+        "invoke_subagent" => (F::Agents, I::Start, arg("Role").or_else(|| arg("TypeName"))),
+        "define_subagent" => (F::Agents, I::Edit, arg("Name")),
+        "manage_subagents" => match arg("Action").as_deref() {
+            Some("kill" | "kill_all") => (F::Agents, I::Stop, None),
+            _ => (F::Agents, I::Read, None),
+        },
+        "swarm" => match arg("action").as_deref() {
+            Some("add") => (F::Agents, I::Start, arg("name")),
+            Some("kill") => (F::Agents, I::Stop, arg("name")),
+            Some("status" | "models") => (F::Agents, I::Read, None),
+            _ => (F::Agents, I::Edit, arg("name")),
+        },
         "agent_close" | "agent_stop" => (F::Agents, I::Stop, agent()),
         "agent_account" => (F::Agents, I::Move, agent()),
         "agent_hire" => (F::Agents, I::Edit, agent()),
@@ -135,8 +149,14 @@ fn named(name: &str, tool: &ToolCall, args: &Map<String, Value>) -> Option<Kind>
             (F::Agents, I::Read, agent())
         }
         "agent_wait" => (F::Waiting, I::Wait, agent()),
-        "events_wait" | "Monitor" | "ScheduleWakeup" | "process_read" | "task_read"
-        | "BashOutput" | "TaskOutput" => (F::Waiting, I::Wait, None),
+        "events_wait" | "Monitor" | "ScheduleWakeup" | "schedule" | "process_read"
+        | "task_read" | "BashOutput" | "TaskOutput" => (F::Waiting, I::Wait, None),
+        "manage_task" => match arg("Action").as_deref() {
+            Some("kill") => (F::Shell, I::Stop, None),
+            Some("status") => (F::Waiting, I::Wait, None),
+            Some("list") => (F::Shell, I::List, None),
+            _ => (F::Shell, I::Run, None),
+        },
         "process_start" | "process_restart" | "task_start" | "task_restart" => {
             (F::Shell, I::Start, arg("label").or_else(|| arg("name")))
         }
