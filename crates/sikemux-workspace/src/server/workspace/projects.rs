@@ -6,6 +6,7 @@ impl Workspaces {
         path: PathBuf,
         name: Option<String>,
         id: Option<String>,
+        space: Option<String>,
     ) -> CoreResult<ProjectInfo> {
         let project = self.change(|saved| {
             if let Some(project) = saved.projects.iter().find(|project| project.path == path) {
@@ -37,7 +38,7 @@ impl Workspaces {
                 path,
                 pinned: false,
                 added_at: epoch_ms(),
-                space: None,
+                space,
                 space_parent: None,
                 space_followed: false,
                 code_hosts: Default::default(),
@@ -256,7 +257,7 @@ impl Workspaces {
     /// started there.
     pub fn project_for(&self, cwd: &Path) -> CoreResult<String> {
         let path = PathBuf::from(self.project_of(cwd));
-        Ok(self.add_project(path, None, None)?.id)
+        Ok(self.add_project(path, None, None, None)?.id)
     }
 
     /// Stops offering a project, and forgets the agents in it, answering its id.
@@ -619,6 +620,7 @@ impl AddProjectParamsExt for AddProjectParams {
             path,
             name: None,
             id: None,
+            space: None,
         }
     }
 
@@ -627,6 +629,7 @@ impl AddProjectParamsExt for AddProjectParams {
             path,
             name: Some(name),
             id: None,
+            space: None,
         }
     }
 }
@@ -650,7 +653,7 @@ pub async fn add_project(core: &Arc<Core>, params: AddProjectParams) -> CoreResu
     .await?;
     let project = core
         .workspaces()
-        .add_project(path, params.name, params.id)?;
+        .add_project(path, params.name, params.id, params.space)?;
     (core.workspace_above().projects_changed)(core);
     Ok(project)
 }

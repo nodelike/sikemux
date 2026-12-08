@@ -23,7 +23,7 @@ fn launcher() -> Launcher {
 fn offer(workspaces: &Workspaces, launchers: Vec<Launcher>) {
     let project = project();
     workspaces
-        .add_project(project.path, Some(project.name), Some(project.id))
+        .add_project(project.path, Some(project.name), Some(project.id), None)
         .unwrap();
     workspaces.set_launchers(launchers);
 }
@@ -149,7 +149,7 @@ fn a_worker_cut_from_another_repo_stays_in_its_leads_project() {
     let workspaces = Workspaces::new(None, None);
     offer(&workspaces, vec![launcher()]);
     let home = Path::new(PROJECT_PATH).parent().unwrap().to_owned();
-    let home = workspaces.add_project(home, None, None).unwrap();
+    let home = workspaces.add_project(home, None, None, None).unwrap();
     let mut lead = launch(&workspaces, choice()).unwrap();
     lead.agent_id = "agent-lead".into();
     workspaces.note_begun(&lead, None, None);
@@ -284,7 +284,7 @@ fn only_a_published_recent_chat_resumes() {
 fn a_relative_project_path_is_refused() {
     let workspaces = Workspaces::new(None, None);
     assert!(workspaces
-        .add_project("sikemux".into(), None, None)
+        .add_project("sikemux".into(), None, None, None)
         .is_err());
 }
 
@@ -297,6 +297,7 @@ fn a_first_prompt_names_an_agent_until_its_chat_titles_it_and_never_one_the_pers
             project.path.clone(),
             Some(project.name),
             Some(project.id.clone()),
+            None,
         )
         .unwrap();
     let agent = |id: &str| {
@@ -499,4 +500,25 @@ fn a_routed_model_alone_starts_omp_on_its_provider() {
         .args
         .windows(2)
         .any(|pair| pair == ["--model", "sikemux-wokey/gpt-6.2-sol"]));
+}
+
+#[test]
+fn a_folder_added_while_a_space_is_shown_joins_that_space() {
+    let workspaces = Workspaces::new(None, None);
+    let space = |id: &str| SpaceInfo {
+        id: id.into(),
+        name: id.into(),
+        icon: "folder".into(),
+        browser_profile: None,
+        org_id: None,
+        chief: None,
+        overlap_spaces: Vec::new(),
+    };
+    workspaces
+        .set_spaces(vec![space("work"), space("home")])
+        .unwrap();
+    let added = workspaces
+        .add_project(PROJECT_PATH.into(), None, None, Some("work".into()))
+        .unwrap();
+    assert_eq!(added.space.as_deref(), Some("work"));
 }

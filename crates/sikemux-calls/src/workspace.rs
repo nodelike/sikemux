@@ -82,6 +82,7 @@ pub struct AddProjectParams {
     pub path: PathBuf,
     pub name: Option<String>,
     pub id: Option<String>,
+    pub space: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]

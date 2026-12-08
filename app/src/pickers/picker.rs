@@ -360,6 +360,7 @@ impl Workbench {
             path: path.into(),
             name: None,
             id: None,
+            space: self.shown_space(),
         });
         cx.spawn(async move |bench, cx| match added.await {
             Ok(project) => Some(project.id),
