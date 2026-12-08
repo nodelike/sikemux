@@ -322,17 +322,27 @@ pub(crate) fn of(
     status: AgentStatus,
 ) -> Option<TurnState> {
     let ended = core.inbox().ending(agent_id);
+    let ended_failure = || {
+        (ended.as_ref())
+            .filter(|ended| {
+                status != AgentStatus::Working
+                    && ended.stop_by.is_none()
+                    && ended.problem.is_some()
+                    && !core.agent_now(agent_id).mid_turn()
+            })
+            .and_then(|ended| failed(core, agent_id, ended))
+    };
     if let Some(call) = call_of(core, gathered, agent_id) {
         let mut state = standing(TurnPhase::NeedsYou, call.waiting_since);
         state.call = Some(call);
-        state.failed = (ended.as_ref())
-            .filter(|_| status != AgentStatus::Working)
-            .and_then(|ended| failed(core, agent_id, ended));
+        state.failed = ended_failure();
         return Some(state);
     }
     if status == AgentStatus::Blocked {
         let since = (core.seen().active_at(agent_id)).unwrap_or_else(epoch_ms);
-        return Some(standing(TurnPhase::NeedsYou, since));
+        let mut state = standing(TurnPhase::NeedsYou, since);
+        state.failed = ended_failure();
+        return Some(state);
     }
     if status == AgentStatus::Working {
         let since = (core.seen().started_at(agent_id))
