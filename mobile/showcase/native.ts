@@ -301,12 +301,33 @@ function view() {
 
 /** Gives each text its whole markdown tree, as a host sends it, read by the core's own parser. */
 async function withTrees(rows: ChatMessage[]): Promise<ChatMessage[]> {
-  const parts = rows.flatMap((row) => row.parts.flatMap((part) => (part.kind === 'text' || part.kind === 'thought' ? [part] : [])));
-  const response = await fetch('/showcase/markdown', { method: 'POST', body: JSON.stringify(parts.map((part) => part.text)) });
+  const jobs: Array<{ text: string; assign: (blocks: MdElement[]) => void }> = [];
+  for (const row of rows) {
+    for (const part of row.parts) {
+      if (part.kind === 'text' || part.kind === 'thought') {
+        jobs.push({ text: part.text, assign: (blocks) => (part.md = { blocks, n: part.text.length }) });
+      }
+    }
+    for (const letter of row.letters ?? []) {
+      if (!letter.tree && letter.text) {
+        jobs.push({ text: letter.text, assign: (blocks) => (letter.tree = { blocks, n: letter.text.length }) });
+      }
+      const req = letter.trigger?.request;
+      if (req && !req.bodyTree && req.body) {
+        let fenced = `\`\`\`text\n${req.body}\n\`\`\``;
+        try {
+          fenced = `\`\`\`json\n${JSON.stringify(JSON.parse(req.body), null, 2)}\n\`\`\``;
+        } catch {
+          // Non-JSON payload keeps text fence.
+        }
+        jobs.push({ text: fenced, assign: (blocks) => (req.bodyTree = { blocks, n: fenced.length }) });
+      }
+    }
+  }
+  if (jobs.length === 0) return rows;
+  const response = await fetch('/showcase/markdown', { method: 'POST', body: JSON.stringify(jobs.map((job) => job.text)) });
   const trees = (await response.json()) as MdElement[][];
-  parts.forEach((part, index) => {
-    part.md = { blocks: trees[index], n: part.text.length };
-  });
+  jobs.forEach((job, index) => job.assign(trees[index]));
   return rows;
 }
 

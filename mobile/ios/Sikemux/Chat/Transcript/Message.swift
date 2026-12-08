@@ -334,7 +334,11 @@ private struct Letters: View {
                         })
                 case .letter(let letter):
                     if let trigger = letter.trigger {
-                        FiredTrigger(id: "\(message.id)/letter/\(item.group.at)", fired: trigger, at: message.sentAt)
+                        FiredTrigger(
+                            id: "\(message.id)/letter/\(item.group.at)",
+                            fired: trigger,
+                            tree: letter.tree,
+                            at: message.sentAt)
                     } else {
                         From(at: message.sentAt, separated: item.separated) {
                             SenderPill(agentId: letter.agentId, provider: letter.cli, name: letter.name, size: 12.5)

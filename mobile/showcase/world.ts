@@ -342,6 +342,42 @@ export const CHATS: DemoChat[] = [
         text: 'Read the failed run, fix it on a branch and open a pull request.',
         trigger: { title: 'CI on main', prompt: 'Read the failed run, fix it on a branch and open a pull request.' },
       }),
+      letters({
+        kind: 'trigger',
+        name: 'Trigger',
+        agentId: 'trigger',
+        cli: 'sikemux',
+        text: 'Follow the pr-fan playbook for this pull request: review it, fix what the review finds, wait for CI, then rebase and merge.\n\nOnly pull requests the person approved or labelled triage. Post nothing in their name.',
+        trigger: {
+          title: 'pr-fan: GitHub pull request event',
+          prompt:
+            'Follow the pr-fan playbook for this pull request: review it, fix what the review finds, wait for CI, then rebase and merge.\n\nOnly pull requests the person approved or labelled triage. Post nothing in their name.',
+          request: {
+            method: 'POST',
+            received: 'at 15:29',
+            query: '',
+            sender: 'github',
+            summary: 'nodelike/sikemux#256 · pull_request.opened',
+            headers: [
+              { name: 'content-type', value: 'application/json' },
+              { name: 'user-agent', value: 'GitHub-Hookshot/7f3c1a9' },
+              { name: 'x-github-event', value: 'pull_request' },
+              { name: 'x-github-delivery', value: '4c1b6f0e-d3f1-11f0-9a52-6e0d2c7a8b14' },
+            ],
+            body: JSON.stringify({
+              action: 'opened',
+              number: 256,
+              pull_request: {
+                title: "Keep the tab rail's drag handle from sticking on Windows",
+                state: 'open',
+                head: { ref: 'fix/rail-drag-windows' },
+                base: { ref: 'main' },
+              },
+              repository: { full_name: 'nodelike/sikemux' },
+            }),
+          },
+        },
+      }),
       notice({ week: { from: WEEK_START - 7 * DAY, to: WEEK_START, decided: 212, overruled: 3, answered: 14, asPicked: 12 } }),
       notice({
         overruled: { project: `${HOME}/payments-api`, decision: 7, text: 'Refunds post to the ledger as negative amounts', rule: 3 },
