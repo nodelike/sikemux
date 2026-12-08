@@ -460,6 +460,9 @@ impl BrowserManager {
         let tabs = self.tabs.locked();
         for tab in &mut snapshot.tabs {
             tab.local_file = self.local_files.path_of(&tab.url);
+            if tab.is_artifact() {
+                tab.acting = false;
+            }
             tab.dialog = tabs.get(&tab.id).and_then(|facts| facts.dialog.clone());
         }
         Ok(snapshot)
@@ -2966,9 +2969,16 @@ impl BrowserManager {
         let (tab, woke) = {
             let mut agents = self.agents.locked();
             let strip = &mut agents.get_mut(agent_id)?.strip;
-            let target = tab_id.or(strip.active.as_deref());
-            let was_awake = target.is_some_and(|id| strip.awake(id));
-            (strip.mark_acting(tab_id, mark)?, !was_awake)
+            let target = tab_id.map(str::to_owned).or_else(|| strip.active.clone())?;
+            if strip
+                .pages
+                .get(&target)
+                .is_some_and(|page| self.is_artifact_page(page))
+            {
+                return None;
+            }
+            let was_awake = strip.awake(&target);
+            (strip.mark_acting(Some(&target), mark)?, !was_awake)
         };
         self.sync_activity_assertion();
         self.announce();
@@ -3759,5 +3769,137 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
         assert!(!file_ttl.exists() && !dir_ttl.exists());
+    }
+
+    #[tokio::test]
+    async fn acting_highlight_is_scoped_per_browser_tab_and_never_marks_artifacts() {
+        struct TestHost;
+        impl Host for TestHost {
+            fn window(&self) -> Result<ParentView, String> {
+                Err("headless".into())
+            }
+            fn state_dir(&self) -> Option<PathBuf> {
+                None
+            }
+            fn cache_dir(&self) -> Option<PathBuf> {
+                None
+            }
+            fn videos_dir(&self) -> Option<PathBuf> {
+                None
+            }
+            fn tabs_changed(&self) {}
+            fn downloaded(&self, _: &BrowserDownload) {}
+            fn acting(&self, _: &str) {}
+            fn shortcut(&self, _: BrowserShortcut) {}
+        }
+
+        let manager = BrowserManager::new(Arc::new(TestHost));
+        let agent = "agent-chief";
+
+        let pages_dir = tempfile::tempdir().unwrap();
+        let preview_file = pages_dir
+            .path()
+            .join("3b6b3e1234567890abcdef1234567890.html");
+        std::fs::write(&preview_file, "<!doctype html><title>Evidence</title>").unwrap();
+        let preview_url = manager.local_page_url(&preview_file, None, None).unwrap();
+
+        let pinned_file = pages_dir
+            .path()
+            .join("abcdef1234567890abcdef1234567890.html");
+        std::fs::write(&pinned_file, "<!doctype html><title>Pinned</title>").unwrap();
+        let pinned_url = manager.local_page_url(&pinned_file, None, None).unwrap();
+
+        {
+            let mut agents = manager.agents.locked();
+            let entry = agents.entry(agent.to_owned()).or_default();
+            entry.strip.insert(
+                "tab-colab".into(),
+                page("https://colab.research.google.com/notebooks/pro.ipynb"),
+            );
+            entry
+                .strip
+                .insert("tab-sibling".into(), page("https://github.com/nodelike"));
+            entry.strip.insert(
+                "tab-artifact-pinned".into(),
+                TabPage {
+                    title: "Pinned Artifact".into(),
+                    url: pinned_url,
+                    pinned: true,
+                    ..TabPage::default()
+                },
+            );
+            entry.strip.insert(
+                "tab-artifact-preview".into(),
+                TabPage {
+                    title: "Evidence-Backed GPU Plan".into(),
+                    url: preview_url,
+                    preview: true,
+                    artifact_group: Some((agent.to_owned(), "Evidence-Backed GPU Plan".into())),
+                    ..TabPage::default()
+                },
+            );
+        }
+
+        let acting_ids = || -> Vec<String> {
+            manager
+                .snapshot(agent)
+                .unwrap()
+                .tabs
+                .into_iter()
+                .filter(|t| t.acting)
+                .map(|t| t.id)
+                .collect()
+        };
+
+        // Active tab is the preview artifact: implicit and explicit marking must refuse artifacts.
+        assert_eq!(
+            manager.active_tab_id(agent).as_deref(),
+            Some("tab-artifact-preview")
+        );
+        assert_eq!(manager.mark_acting_tab(agent, None), None);
+        assert_eq!(
+            manager.mark_acting_tab(agent, Some("tab-artifact-preview")),
+            None
+        );
+        assert_eq!(
+            manager.mark_acting_tab(agent, Some("tab-artifact-pinned")),
+            None
+        );
+        assert!(acting_ids().is_empty());
+
+        // Driving tab-colab marks ONLY tab-colab, never sibling browser tab or artifacts.
+        let (colab_tab, colab_mark) = manager.mark_acting_tab(agent, Some("tab-colab")).unwrap();
+        assert_eq!(colab_tab, "tab-colab");
+        assert_eq!(acting_ids(), vec!["tab-colab"]);
+
+        // Parallel per-tab driving marks both driven browser tabs while leaving artifacts clean.
+        let (sibling_tab, sibling_mark) =
+            manager.mark_acting_tab(agent, Some("tab-sibling")).unwrap();
+        assert_eq!(sibling_tab, "tab-sibling");
+        assert_eq!(acting_ids(), vec!["tab-colab", "tab-sibling"]);
+
+        // Even if an artifact tab somehow entered strip.acting, snapshot suppresses acting on it.
+        {
+            let mut agents = manager.agents.locked();
+            let strip = &mut agents.get_mut(agent).unwrap().strip;
+            strip.acting.insert("tab-artifact-preview".into(), 999);
+            strip.acting.insert("tab-artifact-pinned".into(), 1000);
+        }
+        assert_eq!(acting_ids(), vec!["tab-colab", "tab-sibling"]);
+
+        // Releasing one tab leaves the other driven tab highlighted.
+        {
+            let mut agents = manager.agents.locked();
+            let strip = &mut agents.get_mut(agent).unwrap().strip;
+            assert!(strip.release_acting("tab-sibling", sibling_mark));
+        }
+        assert_eq!(acting_ids(), vec!["tab-colab"]);
+
+        {
+            let mut agents = manager.agents.locked();
+            let strip = &mut agents.get_mut(agent).unwrap().strip;
+            assert!(strip.release_acting("tab-colab", colab_mark));
+        }
+        assert!(acting_ids().is_empty());
     }
 }

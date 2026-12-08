@@ -255,7 +255,7 @@ fn head(
         };
         let shown = lit && !any_projected_active && page.active && front_item.is_none();
         let artifact_id = page.local_file.as_deref().and_then(page_id_of);
-        let is_artifact = artifact_id.is_some() || page.preview || page.artifact_group.is_some();
+        let is_artifact = page.is_artifact();
         let is_preview = is_artifact && !page.pinned;
         let (switch_agent, switch_tab, switch_title) =
             (agent.to_owned(), page.id.clone(), label.clone());
@@ -296,7 +296,7 @@ fn head(
         };
         let at_work = acting
             .as_ref()
-            .filter(|_| page.acting)
+            .filter(|_| tab_shows_agent_driving(page))
             .map(|(tint, row)| (*tint, row.mark(16., cx)));
         let pin_action = is_artifact.then(|| {
             let (pin_agent, pin_tab, pin_title) =
@@ -1800,6 +1800,10 @@ fn tasks_desk(bench: &Workbench, agent: &str, cx: &mut Context<Workbench>) -> An
         .into_any_element()
 }
 
+fn tab_shows_agent_driving(tab: &sikemux_browser::BrowserTab) -> bool {
+    tab.acting && !tab.is_artifact()
+}
+
 fn simulator_desk(bench: &Workbench, agent: &str, cx: &mut Context<Workbench>) -> AnyElement {
     let t = Tokens::get(cx).clone();
     div()
@@ -1824,4 +1828,59 @@ fn simulator_desk(bench: &Workbench, agent: &str, cx: &mut Context<Workbench>) -
                 .child(crate::sim::pane::body(bench, agent, cx)),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use sikemux_browser::BrowserTab;
+
+    use super::tab_shows_agent_driving;
+
+    fn browser_tab(id: &str, acting: bool) -> BrowserTab {
+        BrowserTab {
+            id: id.into(),
+            title: id.into(),
+            url: format!("https://{id}.example.com"),
+            active: false,
+            loading: false,
+            can_go_back: false,
+            can_go_forward: false,
+            favicon: None,
+            acting,
+            local_file: None,
+            background: false,
+            dialog: None,
+            profile_id: None,
+            profile_override: false,
+            profile_override_by: None,
+            preview: false,
+            pinned: false,
+            artifact_group: None,
+            handoff: None,
+            person_locked: false,
+        }
+    }
+
+    #[test]
+    fn driving_highlight_applies_only_to_driven_non_artifact_browser_tabs() {
+        let driven_browser = browser_tab("colab", true);
+        let sibling_browser = browser_tab("docs", false);
+        let mut preview_artifact = browser_tab("artifact-preview", true);
+        preview_artifact.preview = true;
+        let mut grouped_artifact = browser_tab("artifact-group", true);
+        grouped_artifact.artifact_group = Some(("agent-1".into(), "Evidence".into()));
+        let mut pinned_page_artifact = browser_tab("artifact-page", true);
+        pinned_page_artifact.pinned = true;
+        pinned_page_artifact.local_file = Some(PathBuf::from(
+            "/tmp/pages/3b6b3e1234567890abcdef1234567890.html",
+        ));
+
+        assert!(tab_shows_agent_driving(&driven_browser));
+        assert!(!tab_shows_agent_driving(&sibling_browser));
+        assert!(!tab_shows_agent_driving(&preview_artifact));
+        assert!(!tab_shows_agent_driving(&grouped_artifact));
+        assert!(!tab_shows_agent_driving(&pinned_page_artifact));
+    }
 }

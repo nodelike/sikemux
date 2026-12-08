@@ -87,6 +87,50 @@ pub fn execute_with_vault(
     execute_with_host(manager, request, vault, None, &[])
 }
 
+pub(crate) struct ActingGuard<'a> {
+    manager: &'a BrowserManager,
+    agent_id: &'a str,
+    marks: Vec<(String, u64)>,
+}
+
+impl<'a> ActingGuard<'a> {
+    pub(crate) fn new(manager: &'a BrowserManager, agent_id: &'a str) -> Self {
+        Self {
+            manager,
+            agent_id,
+            marks: Vec::new(),
+        }
+    }
+
+    pub(crate) fn mark_tab(&mut self, tab_id: Option<&str>) {
+        if let Some(mark) = self.manager.mark_acting_tab(self.agent_id, tab_id) {
+            self.marks.push(mark);
+        }
+    }
+}
+
+impl Drop for ActingGuard<'_> {
+    fn drop(&mut self) {
+        let marks = std::mem::take(&mut self.marks);
+        if !marks.is_empty() {
+            self.manager.release_acting(self.agent_id, marks);
+        }
+    }
+}
+
+pub(crate) fn manages_own_acting(method: &str, params: &Value) -> bool {
+    match method {
+        "browser.drive"
+        | "browser.navigate"
+        | "browser.handoff"
+        | "browser.tab.close"
+        | "browser.page"
+        | BROWSER_PICTURE_METHOD => true,
+        "browser.record" => params.get("stop").and_then(Value::as_bool) == Some(true),
+        _ => false,
+    }
+}
+
 /// Runs a browser tool call with Vault blind-fill and core-resolved Browser Profiles.
 pub fn execute_with_host(
     manager: &BrowserManager,
@@ -103,15 +147,17 @@ pub fn execute_with_host(
     let has_target = manager.tab_view(agent_id, req_tab).is_ok();
     let acts_on_a_tab = brings_the_desk_out(&request.method, has_target);
     let bg = is_background_call(&request.method, &request.params, manager, agent_id);
-    let mut marks = Vec::new();
+    let mut acting = ActingGuard::new(manager, agent_id);
     if acts_on_a_tab {
         if !bg {
             manager.announce_acting(agent_id);
         }
-        let reloading = manager.reloading_tab(agent_id, req_tab);
-        marks.extend(manager.mark_acting_tab(agent_id, req_tab));
-        if reloading {
-            wait_for_reload(manager, agent_id, req_tab);
+        if !manages_own_acting(&request.method, &request.params) {
+            let reloading = manager.reloading_tab(agent_id, req_tab);
+            acting.mark_tab(req_tab);
+            if reloading {
+                wait_for_reload(manager, agent_id, req_tab);
+            }
         }
     }
     let before = tab_ids(manager, agent_id);
@@ -126,15 +172,7 @@ pub fn execute_with_host(
         &request.method,
         &request.params,
     ));
-    if acts_on_a_tab {
-        let acted_tab = result
-            .as_ref()
-            .ok()
-            .and_then(|value| value.get("tabId").and_then(Value::as_str))
-            .or(req_tab);
-        marks.extend(manager.mark_acting_tab(agent_id, acted_tab));
-        manager.release_acting(agent_id, marks);
-    }
+    drop(acting);
     if let Ok(Value::Object(map)) = &mut result {
         let after = tab_ids(manager, agent_id);
         if request.method != "browser.navigate" {
@@ -439,7 +477,7 @@ async fn run(
                         .filter(|(id, _)| {
                             manager
                                 .page(agent_id, id)
-                                .is_some_and(|page| !manager.shows_page(&page.url))
+                                .is_some_and(|page| !manager.is_artifact_page(&page))
                         })
                         .map(|(id, _)| id)
                 }
@@ -488,6 +526,7 @@ async fn run(
                     note = Some("your tab on this site was used rather than opening another; close tabs you are done with");
                 }
             }
+            let mut acting = ActingGuard::new(manager, agent_id);
             let mut closed = None;
             let mut tabs_changed = false;
             let tab_id = if new_tab || target_id.is_none() {
@@ -503,7 +542,7 @@ async fn run(
                     .as_ref()
                     .map(|resolved| resolved.tab_profile.clone())
                     .unwrap_or_default();
-                manager
+                let tab_id = manager
                     .open_tab_in_profile(
                         agent_id,
                         Some(&url),
@@ -513,7 +552,9 @@ async fn run(
                         tab_profile,
                     )
                     .await
-                    .map_err(|error| error.to_string())?
+                    .map_err(|error| error.to_string())?;
+                acting.mark_tab(Some(&tab_id));
+                tab_id
             } else {
                 let tab_id = target_id.unwrap_or_default();
                 if explicit_bg == Some(false)
@@ -531,6 +572,7 @@ async fn run(
                     .map(|page| page.url)
                     .unwrap_or_default();
                 crate::person::leave_be(&tab_id)?;
+                acting.mark_tab(Some(&tab_id));
                 if !crate::address::same_site(&current, &wanted) {
                     manager.hand_back(agent_id, &tab_id);
                 }

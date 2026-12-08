@@ -949,12 +949,22 @@ impl<'a> DriveBackend for LiveBackend<'a> {
         }
         Box::pin(async move {
             let tab_hint = requested_tab(&params).map(str::to_owned);
-            let mut marks = Vec::new();
-            if method != "browser.tab.close" {
-                marks.extend(
-                    self.manager
-                        .mark_acting_tab(self.agent_id, tab_hint.as_deref()),
-                );
+            let mut acting = ActingGuard::new(self.manager, self.agent_id);
+            if !manages_own_acting(&method, &params) {
+                let reloading = self
+                    .manager
+                    .reloading_tab(self.agent_id, tab_hint.as_deref());
+                acting.mark_tab(tab_hint.as_deref());
+                if reloading {
+                    if let Ok((tab_id, _)) =
+                        self.manager.tab_view(self.agent_id, tab_hint.as_deref())
+                    {
+                        let _ = self
+                            .manager
+                            .wait_until_loaded(self.agent_id, &tab_id, LOAD_TIMEOUT)
+                            .await;
+                    }
+                }
             }
             let outcome = match method.as_str() {
                 "browser.select" => {
@@ -975,15 +985,7 @@ impl<'a> DriveBackend for LiveBackend<'a> {
                     .await
                 }
             };
-            if method != "browser.tab.close" {
-                let acted_tab = outcome
-                    .as_ref()
-                    .ok()
-                    .and_then(|value| value.get("tabId").and_then(Value::as_str))
-                    .or(tab_hint.as_deref());
-                marks.extend(self.manager.mark_acting_tab(self.agent_id, acted_tab));
-                self.manager.release_acting(self.agent_id, marks);
-            }
+            drop(acting);
             let secrets = self.manager.blind_secrets_for(self.agent_id, None);
             let mut outcome = outcome;
             match &mut outcome {

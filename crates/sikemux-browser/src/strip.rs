@@ -119,6 +119,13 @@ impl TabStrip {
             Some(_) => return None,
             None => self.active.clone()?,
         };
+        if self
+            .pages
+            .get(&tab)
+            .is_some_and(|page| page.preview || page.artifact_group.is_some())
+        {
+            return None;
+        }
         self.acting.insert(tab.clone(), mark);
         self.rendering.insert(tab.clone(), mark);
         self.driven.insert(tab.clone());

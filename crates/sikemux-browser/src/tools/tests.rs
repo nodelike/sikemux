@@ -588,3 +588,133 @@ fn hidden_screenshot_warning_only_fires_when_document_is_not_visible() {
     assert!(warning.contains("requestAnimationFrame"), "{warning}");
     assert!(warning.contains("animations"), "{warning}");
 }
+
+#[tokio::test]
+#[allow(clippy::unwrap_used)]
+async fn untargeted_drive_navigate_and_handoff_do_not_pre_mark_active_artifact_or_sibling() {
+    use crate::{BrowserDownload, BrowserShortcut, Host, ParentView, TabPage};
+    use sikemux_process::sync::Locked;
+    use std::sync::Arc;
+
+    struct TestHost;
+    impl Host for TestHost {
+        fn window(&self) -> Result<ParentView, String> {
+            Err("headless".into())
+        }
+        fn state_dir(&self) -> Option<PathBuf> {
+            None
+        }
+        fn cache_dir(&self) -> Option<PathBuf> {
+            None
+        }
+        fn videos_dir(&self) -> Option<PathBuf> {
+            None
+        }
+        fn tabs_changed(&self) {}
+        fn downloaded(&self, _: &BrowserDownload) {}
+        fn acting(&self, _: &str) {}
+        fn shortcut(&self, _: BrowserShortcut) {}
+    }
+
+    assert!(manages_own_acting("browser.drive", &json!({})));
+    assert!(manages_own_acting(
+        "browser.navigate",
+        &json!({ "url": "https://colab.research.google.com", "newTab": true })
+    ));
+    assert!(manages_own_acting(
+        "browser.navigate",
+        &json!({ "go": "reload" })
+    ));
+    assert!(manages_own_acting("browser.handoff", &json!({})));
+    assert!(manages_own_acting("browser.tab.close", &json!({})));
+    assert!(manages_own_acting(
+        "browser.record",
+        &json!({ "stop": true })
+    ));
+    assert!(!manages_own_acting("browser.click", &json!({})));
+    assert!(!manages_own_acting("browser.state", &json!({})));
+    assert!(!manages_own_acting("browser.record", &json!({})));
+
+    let manager = BrowserManager::new(Arc::new(TestHost));
+    let agent = "agent-chief";
+
+    let pages_dir = tempfile::tempdir().unwrap();
+    let page_file = pages_dir
+        .path()
+        .join("3b6b3e1234567890abcdef1234567890.html");
+    std::fs::write(&page_file, "<!doctype html><title>Artifact</title>").unwrap();
+    let artifact_url = manager.local_page_url(&page_file, None, None).unwrap();
+
+    {
+        let mut agents = manager.agents.locked();
+        let entry = agents.entry(agent.to_owned()).or_default();
+        entry.strip.insert(
+            "tab-colab".into(),
+            TabPage {
+                url: "https://colab.research.google.com".into(),
+                ..TabPage::default()
+            },
+        );
+        entry.strip.insert(
+            "tab-sibling".into(),
+            TabPage {
+                url: "https://example.com".into(),
+                ..TabPage::default()
+            },
+        );
+        entry.strip.insert(
+            "tab-artifact".into(),
+            TabPage {
+                title: "Evidence-Backed GPU Plan".into(),
+                url: artifact_url,
+                preview: true,
+                artifact_group: Some((agent.to_owned(), "Evidence-Backed GPU Plan".into())),
+                ..TabPage::default()
+            },
+        );
+    }
+
+    let run_call = |method: &'static str, params: Value| {
+        let manager = Arc::clone(&manager);
+        let req = HarnessRequest {
+            id: "req-1".into(),
+            method: method.into(),
+            params,
+            project: String::new(),
+            agent_id: Some(agent.into()),
+        };
+        std::thread::spawn(move || execute_with_host(&manager, &req, None, None, &[]))
+            .join()
+            .unwrap()
+    };
+
+    // browser.drive without top-level tabId while artifact tab is active must not mark artifact or siblings.
+    let _ = run_call("browser.drive", json!({ "script": "return 1;" }));
+    let acting_after_drive: Vec<String> = manager
+        .snapshot(agent)
+        .unwrap()
+        .tabs
+        .into_iter()
+        .filter(|t| t.acting)
+        .map(|t| t.id)
+        .collect();
+    assert!(acting_after_drive.is_empty(), "{acting_after_drive:?}");
+
+    // Switch active tab to sibling browser tab and run browser.drive (no tabId) + browser.handoff status:
+    // sibling browser tab must stay unhighlighted when untouched.
+    {
+        let mut agents = manager.agents.locked();
+        agents.get_mut(agent).unwrap().strip.activate("tab-sibling");
+    }
+    let _ = run_call("browser.drive", json!({ "script": "return 1;" }));
+    let _ = run_call("browser.handoff", json!({}));
+    let acting_after_sibling: Vec<String> = manager
+        .snapshot(agent)
+        .unwrap()
+        .tabs
+        .into_iter()
+        .filter(|t| t.acting)
+        .map(|t| t.id)
+        .collect();
+    assert!(acting_after_sibling.is_empty(), "{acting_after_sibling:?}");
+}

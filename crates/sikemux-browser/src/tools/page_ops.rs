@@ -402,6 +402,8 @@ pub(super) async fn step(
 ) -> Result<Value, String> {
     let (tab_id, view) = target_tab(manager, agent_id, tab_id)?;
     crate::person::leave_be(&tab_id)?;
+    let mut acting = super::ActingGuard::new(manager, agent_id);
+    acting.mark_tab(Some(&tab_id));
     let started = Instant::now();
     let before_seq = manager.nav_seq(&tab_id);
     let hard = params.get("hard").and_then(Value::as_bool) == Some(true);
