@@ -2,7 +2,7 @@
 
 use std::path::Path;
 use std::ptr::NonNull;
-use std::sync::mpsc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use block2::RcBlock;
@@ -30,7 +30,7 @@ use objc2_foundation::{NSDictionary, NSError, NSNumber, NSString, NSURL};
 use objc2_web_kit::{WKSnapshotConfiguration, WKWebView};
 use sikemux_process::sync::Locked;
 
-use super::{Frame, Summary};
+use super::{FinishWait, FrameQueue, NextFrame, Summary, CANCELLED_ERROR, WRITER_FINISH_TIMEOUT};
 
 pub(super) type Picture = CFRetained<CGImage>;
 
@@ -153,33 +153,60 @@ impl Writer {
         })
     }
 
-    pub(super) fn write(self, incoming: mpsc::Receiver<Frame>) -> Result<Summary, String> {
+    pub(super) fn write(self, queue: Arc<FrameQueue<Picture>>) -> Result<Summary, String> {
         let mut frames = 0;
         let mut last: Option<Duration> = None;
-        for frame in incoming {
-            let at_ms = frame.at.as_millis();
-            if last.is_some_and(|last| at_ms <= last.as_millis()) || !self.ready() {
-                continue;
-            }
-            let Some(buffer) = self.draw(&frame.image) else {
-                continue;
-            };
-            if !self.ready() {
-                continue;
-            }
-            // SAFETY: builds a plain value from two integers.
-            let at = unsafe { CMTime::new(at_ms as i64, 1000) };
-            // SAFETY: `buffer` came from the adaptor's own pool, and `at` is later than every
-            // frame already appended.
-            if unsafe {
-                self.adaptor
-                    .appendPixelBuffer_withPresentationTime(&buffer, at)
-            } {
-                frames += 1;
-                last = Some(frame.at);
+        loop {
+            match queue.next_frame() {
+                NextFrame::Frame(frame) => {
+                    let at_ms = frame.at.as_millis();
+                    if last.is_some_and(|last| at_ms <= last.as_millis()) {
+                        continue;
+                    }
+                    if self.status() != AVAssetWriterStatus::Writing {
+                        queue.close_frames();
+                        return Err(self.failure());
+                    }
+                    if !self.ready() {
+                        continue;
+                    }
+                    let Some(buffer) = self.draw(&frame.image) else {
+                        continue;
+                    };
+                    if queue.is_cancelled() {
+                        self.cancel();
+                        return Err(CANCELLED_ERROR.into());
+                    }
+                    if !self.ready() {
+                        continue;
+                    }
+                    // SAFETY: builds a plain value from two integers.
+                    let at = unsafe { CMTime::new(at_ms as i64, 1000) };
+                    // SAFETY: `buffer` came from the adaptor's own pool, and `at` is later than every
+                    // frame already appended.
+                    if unsafe {
+                        self.adaptor
+                            .appendPixelBuffer_withPresentationTime(&buffer, at)
+                    } {
+                        frames += 1;
+                        last = Some(frame.at);
+                    } else if self.status() != AVAssetWriterStatus::Writing {
+                        queue.close_frames();
+                        return Err(self.failure());
+                    }
+                }
+                NextFrame::Finish => return self.finish(frames, last.unwrap_or_default(), &queue),
+                NextFrame::Cancel => {
+                    self.cancel();
+                    return Err(CANCELLED_ERROR.into());
+                }
             }
         }
-        self.finish(frames, last.unwrap_or_default())
+    }
+
+    fn status(&self) -> AVAssetWriterStatus {
+        // SAFETY: `writer` belongs to this thread; reading its status is always allowed.
+        unsafe { self.writer.status() }
     }
 
     /// AVFoundation throws, rather than refusing, when a frame arrives while the
@@ -189,6 +216,14 @@ impl Writer {
         unsafe {
             self.writer.status() == AVAssetWriterStatus::Writing
                 && self.input.isReadyForMoreMediaData()
+        }
+    }
+
+    fn cancel(&self) {
+        if self.status() == AVAssetWriterStatus::Writing {
+            // SAFETY: this thread alone owns the writer and appends no frames concurrently;
+            // AVFoundation closes and deletes the unfinished output file.
+            unsafe { self.writer.cancelWriting() };
         }
     }
 
@@ -252,29 +287,48 @@ impl Writer {
         context.map(|_| buffer)
     }
 
-    fn finish(self, frames: u64, length: Duration) -> Result<Summary, String> {
-        // SAFETY: the writer belongs to this thread; reading its status is always allowed.
-        if unsafe { self.writer.status() } != AVAssetWriterStatus::Writing {
+    fn finish(
+        self,
+        frames: u64,
+        length: Duration,
+        queue: &Arc<FrameQueue<Picture>>,
+    ) -> Result<Summary, String> {
+        if queue.is_cancelled() {
+            self.cancel();
+            return Err(CANCELLED_ERROR.into());
+        }
+        if self.status() != AVAssetWriterStatus::Writing {
             return Err(self.failure());
         }
-        let (sender, finished) = mpsc::channel();
+        let notify = Arc::clone(queue);
         let block = RcBlock::new(move || {
-            let _ = sender.send(());
+            notify.mark_finish_done();
         });
         // SAFETY: this thread alone owns the input and writer, and appends no frame after this.
         unsafe {
             self.input.markAsFinished();
             self.writer.finishWritingWithCompletionHandler(&block);
         }
-        let _ = finished.recv_timeout(Duration::from_secs(30));
-        // SAFETY: the writer belongs to this thread; reading its status is always allowed.
-        if unsafe { self.writer.status() } != AVAssetWriterStatus::Completed {
-            return Err(self.failure());
+        match queue.wait_finish(WRITER_FINISH_TIMEOUT) {
+            FinishWait::Completed => {
+                if self.status() != AVAssetWriterStatus::Completed {
+                    self.cancel();
+                    return Err(self.failure());
+                }
+                Ok(Summary {
+                    frames,
+                    seconds: length.as_secs_f64(),
+                })
+            }
+            FinishWait::Cancelled => {
+                self.cancel();
+                Err(CANCELLED_ERROR.into())
+            }
+            FinishWait::TimedOut => {
+                self.cancel();
+                Err("the video did not finish in time".into())
+            }
         }
-        Ok(Summary {
-            frames,
-            seconds: length.as_secs_f64(),
-        })
     }
 
     fn failure(&self) -> String {
@@ -282,6 +336,12 @@ impl Writer {
         unsafe { self.writer.error() }
             .map(|error| describe(&error))
             .unwrap_or_else(|| "the video could not be finished".into())
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }
 
@@ -293,8 +353,13 @@ fn describe(error: &NSError) -> String {
 pub(super) fn capture(
     webview: &WKWebView,
     width: f64,
+    queue: Arc<FrameQueue<Picture>>,
     done: Box<dyn FnOnce(Option<CFRetained<CGImage>>) + Send>,
 ) {
+    if queue.is_stopped() {
+        done(None);
+        return;
+    }
     let webview = webview.retain();
     let Some(mtm) = MainThreadMarker::new() else {
         done(None);
@@ -311,6 +376,9 @@ pub(super) fn capture(
         let Some(done) = done.locked().take() else {
             return;
         };
+        if queue.is_stopped() {
+            return;
+        }
         // SAFETY: WebKit passes a live image or nil; `retain` takes our own reference.
         let picture = unsafe { Retained::retain(image) }
             // SAFETY: a null rect and no context or hints ask for the image at its own size.

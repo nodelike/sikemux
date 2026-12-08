@@ -1,7 +1,7 @@
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::Arc;
 
-use super::{Frame, Summary};
+use super::{FrameQueue, Summary};
 use crate::windows::{Page, NOT_HERE};
 
 pub(super) enum Picture {}
@@ -14,7 +14,12 @@ pub(super) fn size(_page: &Page) -> (f64, f64) {
     (0.0, 0.0)
 }
 
-pub(super) fn capture(_page: &Page, _width: f64, done: Box<dyn FnOnce(Option<Picture>) + Send>) {
+pub(super) fn capture(
+    _page: &Page,
+    _width: f64,
+    _queue: Arc<FrameQueue<Picture>>,
+    done: Box<dyn FnOnce(Option<Picture>) + Send>,
+) {
     done(None);
 }
 
@@ -25,7 +30,7 @@ impl Writer {
         Err(NOT_HERE.into())
     }
 
-    pub(super) fn write(self, _incoming: mpsc::Receiver<Frame>) -> Result<Summary, String> {
+    pub(super) fn write(self, _queue: Arc<FrameQueue<Picture>>) -> Result<Summary, String> {
         match self {}
     }
 }

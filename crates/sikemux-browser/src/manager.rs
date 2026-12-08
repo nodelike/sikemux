@@ -1642,7 +1642,7 @@ impl BrowserManager {
         };
         self.takeover_pins.locked().remove(tab_id);
         self.streams.drop_tab(tab_id);
-        let (view, removed_facts) = {
+        let (view, removed_facts, no_tabs_left) = {
             let mut agents = self.agents.locked();
             let agent = agents
                 .get_mut(agent_id)
@@ -1672,7 +1672,8 @@ impl BrowserManager {
             agent.all_widths.remove(tab_id);
             agent.scroll_y.remove(tab_id);
             let removed_facts = self.tabs.locked().remove(tab_id);
-            if agent.strip.order.is_empty() && agent.active_projected.is_none() {
+            let no_tabs_left = agent.strip.order.is_empty();
+            if no_tabs_left && agent.active_projected.is_none() {
                 agents.remove(agent_id);
             }
             if let Some(display_desk) = former_display_desk.as_deref() {
@@ -1688,8 +1689,9 @@ impl BrowserManager {
                     }
                 }
             }
-            (view, removed_facts)
+            (view, removed_facts, no_tabs_left)
         };
+        crate::recording::cancel_for_tab(self, agent_id, tab_id, no_tabs_left);
         drop(removed_facts);
         if let Some(view) = view {
             view.close();
@@ -1709,7 +1711,7 @@ impl BrowserManager {
 
     pub fn close_agent(&self, agent_id: &str) -> BrowserResult<()> {
         validate_agent_id(agent_id)?;
-        self.recordings.locked().remove(agent_id);
+        crate::recording::cancel_agent(self, agent_id);
         self.closed.locked().remove(agent_id);
         let projected_here: Vec<String> = self
             .tab_display_desk
