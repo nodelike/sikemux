@@ -77,7 +77,7 @@ export function ReposPage({ org, team }: { org: Org; team: TeamAccess }) {
     return (
       <Page
         title="Repositories"
-        lede="Git orgs and repos members can connect in one tap."
+        lede="Git orgs and repositories that automatically connect for members."
         mark={mark}
         scene={scene}
         tone="failed"
@@ -119,7 +119,7 @@ export function ReposPage({ org, team }: { org: Org; team: TeamAccess }) {
   return (
     <Page
       title="Repositories"
-      lede="Git orgs and repos members can connect in one tap."
+      lede="Git orgs and repositories that automatically connect for members."
       notice={notice}
       mark={mark}
       scene={scene}
@@ -131,8 +131,8 @@ export function ReposPage({ org, team }: { org: Org; team: TeamAccess }) {
         <>
           <p className="note">
             {canManage
-              ? "Add a Git org prefix (like bitbucket.org/acme or github.com/acme) or a single repository. Once at least one rule is added, members can only connect matching repositories and can request approval for others; source code, local paths, tasks, and encrypted org rules never leave their hosts."
-              : `Set by ${org.name}'s owners and admins. Matching local repos on your hosts appear in Settings -> Team for 1-tap connect, and you can request approval for unlisted repositories. Source code, local paths, tasks, and encrypted org rules never leave your host.`}
+              ? "Add a Git org prefix (like bitbucket.org/acme or github.com/acme) or a single repository. Matching local repos on members' hosts automatically connect to this org. Once at least one rule is added, members can only connect matching repositories and can request approval for others; source code, local paths, tasks, and encrypted org rules never leave their hosts."
+              : `Set by ${org.name}'s owners and admins. Matching local repos on your hosts automatically connect to ${org.name}, and you can request approval for unlisted repositories. Source code, local paths, tasks, and encrypted org rules never leave your host.`}
           </p>
           {requests.length > 0 ? (
             <Section label="Pending approval requests" count={requests.length}>
@@ -164,7 +164,7 @@ export function ReposPage({ org, team }: { org: Org; team: TeamAccess }) {
               }
             >
               {open
-                ? "Add a Git org prefix or repository slug so new members can connect matching local repos in one tap."
+                ? "Add a Git org prefix or repository slug so matching local repos automatically connect for members."
                 : !canManage
                   ? "Ask an owner or admin to add your Git orgs or repositories here."
                   : ended
@@ -312,8 +312,8 @@ function RepoRuleRow({
       </div>
       <p>
         {rule.kind === "git_org"
-          ? `Any local repository under ${slug} is offered to members for 1-tap connect. Added ${formatDay(rule.createdAt, "long")}.`
-          : `Local clones of ${slug} are offered to members for 1-tap connect. Added ${formatDay(rule.createdAt, "long")}.`}
+          ? `Any local repository under ${slug} is automatically connected for members. Added ${formatDay(rule.createdAt, "long")}.`
+          : `Local clones of ${slug} are automatically connected for members. Added ${formatDay(rule.createdAt, "long")}.`}
       </p>
       {removing ? (
         <RemoveRepoRuleConfirm
@@ -362,8 +362,8 @@ function RemoveRepoRuleConfirm({
       }
     >
       <p>
-        New clones matching {slug} will no longer be offered or auto-connected
-        for {org.name}. Repositories already connected stay connected.
+        New clones matching {slug} will no longer automatically connect for{" "}
+        {org.name}. Repositories already connected stay connected.
       </p>
     </Confirm>
   );

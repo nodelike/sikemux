@@ -696,15 +696,6 @@ calls! { core, client, method, params;
     "dismissShareSuggestion" = DismissShareSuggestion: Full => {
         super::shares::dismiss_suggestion(&core, params).await
     },
-    "connectOrgRepos" = ConnectOrgRepos: Full => {
-        super::shares::connect_org_repos(&core, params).await?
-    },
-    "dismissOrgOnboarding" = DismissOrgOnboarding: Full => {
-        super::shares::dismiss_org_onboarding(&core, params).await
-    },
-    "setAutoConnectPrefix" = SetAutoConnectPrefix: Full => {
-        super::shares::set_auto_connect_prefix(&core, params).await?
-    },
     "requestOrgRepoApproval" = RequestOrgRepoApproval: Full => {
         super::shares::request_repo_approval(&core, params).await?
     },

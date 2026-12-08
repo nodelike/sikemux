@@ -1665,58 +1665,6 @@
         }
       }
     },
-    "1 matching repo is already connected to another org and will be skipped.": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "1 dépôt correspondant est déjà connecté à une autre organisation et sera ignoré."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "1 repositorio coincidente ya está conectado a otra organización y se omitirá."
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "1 passendes Repository ist bereits mit einer anderen Organisation verbunden und wird übersprungen."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "1 个匹配的仓库已连接到其他组织，将被跳过。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "一致するリポジトリ 1 件はすでに別の組織に接続されているため、スキップされます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "일치하는 저장소 1개는 이미 다른 조직에 연결되어 있어 건너뜁니다."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "1 подходящий репозиторий уже подключён к другой организации и будет пропущен."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "1 repositório correspondente já está conectado a outra organização e será ignorado."
-          }
-        }
-      }
-    },
     "1 message": {
       "localizations": {
         "fr": {
@@ -18877,214 +18825,6 @@
         }
       }
     },
-    "Auto-connect future repos under these Git orgs": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Connecter automatiquement les futurs dépôts de ces organisations Git"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Conectar automáticamente los futuros repositorios de estas organizaciones de Git"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Künftige Repositorys dieser Git-Organisationen automatisch verbinden"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "自动连接这些 Git 组织下的新仓库"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "これらの Git 組織の今後のリポジトリを自動接続"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "이 Git 조직의 향후 저장소를 자동 연결"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Автоматически подключать будущие репозитории этих Git-организаций"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Conectar automaticamente futuros repositórios destas organizações Git"
-          }
-        }
-      }
-    },
-    "Auto-connect future repos under this Git org": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Connecter automatiquement les futurs dépôts de cette organisation Git"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Conectar automáticamente los futuros repositorios de esta organización de Git"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Künftige Repositorys dieser Git-Organisation automatisch verbinden"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "自动连接此 Git 组织下的新仓库"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "この Git 組織の今後のリポジトリを自動接続"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "이 Git 조직의 향후 저장소를 자동 연결"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Автоматически подключать будущие репозитории этой Git-организации"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Conectar automaticamente futuros repositórios desta organização Git"
-          }
-        }
-      }
-    },
-    "Auto-connect turned off for {slug}": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Connexion automatique désactivée pour {slug}"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Conexión automática desactivada para {slug}"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Automatisches Verbinden für {slug} ausgeschaltet"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已关闭 {slug} 的自动连接"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{slug} の自動接続をオフにしました"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{slug} 자동 연결을 껐습니다"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Автоподключение для {slug} выключено"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Conexão automática desativada para {slug}"
-          }
-        }
-      }
-    },
-    "Auto-connects new local repos under this Git org": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Connecte automatiquement les nouveaux dépôts locaux de cette organisation Git"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Conecta automáticamente los nuevos repositorios locales de esta organización de Git"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Verbindet neue lokale Repositorys dieser Git-Organisation automatisch"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "自动连接此 Git 组织下的新本地仓库"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "この Git 組織の新しいローカルリポジトリを自動接続します"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "이 Git 조직의 새 로컬 저장소를 자동 연결합니다"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Автоматически подключает новые локальные репозитории этой Git-организации"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Conecta automaticamente novos repositórios locais desta organização Git"
-          }
-        }
-      }
-    },
     "Automatic": {
       "localizations": {
         "fr": {
@@ -30785,58 +30525,6 @@
         }
       }
     },
-    "Connect all": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tout connecter"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Conectar todos"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Alle verbinden"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "全部连接"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "すべて接続"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "모두 연결"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Подключить все"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Conectar todos"
-          }
-        }
-      }
-    },
     "Connect app": {
       "localizations": {
         "fr": {
@@ -31253,58 +30941,6 @@
         }
       }
     },
-    "Connected 1 repository to {org}": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "1 dépôt connecté à {org}"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "1 repositorio conectado a {org}"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "1 Repository mit {org} verbunden"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已将 1 个仓库连接到 {org}"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "1 件のリポジトリを {org} に接続しました"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "저장소 1개를 {org}에 연결함"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "1 репозиторий подключён к {org}"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "1 repositório conectado a {org}"
-          }
-        }
-      }
-    },
     "Connected by {who} in {org}": {
       "localizations": {
         "fr": {
@@ -31613,162 +31249,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Conectado a {org} · {people}"
-          }
-        }
-      }
-    },
-    "Connected {count} repositories to {org}": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{count} dépôts connectés à {org}"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{count} repositorios conectados a {org}"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{count} Repositorys mit {org} verbunden"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已将 {count} 个仓库连接到 {org}"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{count} 件のリポジトリを {org} に接続しました"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "저장소 {count}개를 {org}에 연결함"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Репозиториев подключено к {org}: {count}"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{count} repositórios conectados a {org}"
-          }
-        }
-      }
-    },
-    "Connected {count} repositories to {org} ({skipped} skipped, already connected elsewhere)": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{count} dépôts connectés à {org} ({skipped} ignorés, déjà connectés ailleurs)"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{count} repositorios conectados a {org} ({skipped} omitidos, ya conectados en otro lugar)"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{count} Repositorys mit {org} verbunden ({skipped} übersprungen, bereits anderswo verbunden)"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已将 {count} 个仓库连接到 {org}（跳过 {skipped} 个，已连接到别处）"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{count} 件のリポジトリを {org} に接続しました（{skipped} 件は他で接続済みのためスキップ）"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "저장소 {count}개를 {org}에 연결함 ({skipped}개는 이미 다른 곳에 연결되어 건너뜀)"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Репозиториев подключено к {org}: {count} (пропущено: {skipped}, уже подключены в другом месте)"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{count} repositórios conectados a {org} ({skipped} ignorados, já conectados em outro lugar)"
-          }
-        }
-      }
-    },
-    "Connected {count} repositories to {org} and enabled auto-connect": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{count} dépôts connectés à {org} et connexion automatique activée"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{count} repositorios conectados a {org} y conexión automática activada"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{count} Repositorys mit {org} verbunden und automatisches Verbinden aktiviert"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已将 {count} 个仓库连接到 {org} 并开启自动连接"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{count} 件のリポジトリを {org} に接続し、自動接続をオンにしました"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "저장소 {count}개를 {org}에 연결하고 자동 연결을 켰습니다"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Репозиториев подключено к {org}: {count}, автоподключение включено"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{count} repositórios conectados a {org} e conexão automática ativada"
           }
         }
       }
@@ -36141,58 +35621,6 @@
         }
       }
     },
-    "Could not connect repositories: {error}": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Impossible de connecter les dépôts : {error}"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No se pudieron conectar los repositorios: {error}"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Repositorys konnten nicht verbunden werden: {error}"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法连接仓库：{error}"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "リポジトリを接続できませんでした: {error}"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "저장소를 연결할 수 없음: {error}"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Не удалось подключить репозитории: {error}"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Não foi possível conectar os repositórios: {error}"
-          }
-        }
-      }
-    },
     "Could not create a worktree: {error}": {
       "localizations": {
         "fr": {
@@ -36397,58 +35825,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Não foi possível dispensar a sugestão: {error}"
-          }
-        }
-      }
-    },
-    "Could not dismiss suggestions: {error}": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Impossible d'ignorer les suggestions : {error}"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No se pudieron descartar las sugerencias: {error}"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Vorschläge konnten nicht verworfen werden: {error}"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法忽略建议：{error}"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "提案を閉じられませんでした: {error}"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "제안을 닫을 수 없음: {error}"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Не удалось скрыть предложения: {error}"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Não foi possível dispensar as sugestões: {error}"
           }
         }
       }
@@ -37489,58 +36865,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Não foi possível confiar no sikemux.json"
-          }
-        }
-      }
-    },
-    "Could not update auto-connect: {error}": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Impossible de mettre à jour la connexion automatique : {error}"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No se pudo actualizar la conexión automática: {error}"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Automatisches Verbinden konnte nicht aktualisiert werden: {error}"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法更新自动连接：{error}"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "自動接続を更新できませんでした: {error}"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "자동 연결을 업데이트할 수 없음: {error}"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Не удалось обновить автоподключение: {error}"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Não foi possível atualizar a conexão automática: {error}"
           }
         }
       }
@@ -83045,58 +82369,6 @@
         }
       }
     },
-    "No new repositories to connect to {org}": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Aucun nouveau dépôt à connecter à {org}"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No hay repositorios nuevos para conectar a {org}"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Keine neuen Repositorys zum Verbinden mit {org}"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "没有可连接到 {org} 的新仓库"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{org} に接続できる新しいリポジトリはありません"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{org}에 연결할 새 저장소가 없습니다"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Нет новых репозиториев для подключения к {org}"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Nenhum repositório novo para conectar a {org}"
-          }
-        }
-      }
-    },
     "No newer version on the {channel} channel yet.": {
       "localizations": {
         "fr": {
@@ -100413,6 +99685,58 @@
         }
       }
     },
+    "Payload · {size}": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Contenu · {size}"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Contenido · {size}"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Inhalt · {size}"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "载荷 · {size}"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ペイロード · {size}"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "페이로드 · {size}"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Содержимое · {size}"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conteúdo · {size}"
+          }
+        }
+      }
+    },
     "Payments": {
       "localizations": {
         "fr": {
@@ -104465,6 +103789,58 @@
           "stringUnit": {
             "state": "translated",
             "value": "Projetos que este host conecta às suas organizações."
+          }
+        }
+      }
+    },
+    "Prompt": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Prompt"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Prompt"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Prompt"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "提示词"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プロンプト"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "프롬프트"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Промпт"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Prompt"
           }
         }
       }
@@ -132649,58 +132025,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Skills"
-          }
-        }
-      }
-    },
-    "Skipped {org} suggestions for now": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Suggestions de {org} ignorées pour l'instant"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Sugerencias de {org} omitidas por ahora"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{org}-Vorschläge vorerst übersprungen"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "暂时跳过了 {org} 的建议"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{org} の提案をいったんスキップしました"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{org} 제안을 일단 건너뜀"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Предложения {org} пока пропущены"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Sugestões de {org} ignoradas por enquanto"
           }
         }
       }
@@ -191777,58 +191101,6 @@
         }
       }
     },
-    "{count} matching repos are already connected to another org and will be skipped.": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{count} dépôts correspondants sont déjà connectés à une autre organisation et seront ignorés."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{count} repos coincidentes ya están conectados a otra organización y se omitirán."
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{count} passende Repos sind bereits mit einer anderen Organisation verbunden und werden übersprungen."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{count} 个匹配的仓库已连接到其他组织，将被跳过。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "一致する {count} 個のリポジトリは既に別の組織に接続されているため、スキップされます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "일치하는 저장소 {count}개는 이미 다른 조직에 연결되어 있어 건너뜁니다."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Подходящие репозитории ({count}) уже подключены к другой организации и будут пропущены."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{count} repos correspondentes já estão conectados a outra organização e serão ignorados."
-          }
-        }
-      }
-    },
     "{count} min": {
       "localizations": {
         "fr": {
@@ -198277,58 +197549,6 @@
         }
       }
     },
-    "{names} and {extra} more": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{names} et {extra} autres"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{names} y {extra} más"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{names} und {extra} weitere"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{names} 等另外 {extra} 个"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{names} ほか {extra} 件"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{names} 외 {extra}개"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{names} и ещё {extra}"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{names} e mais {extra}"
-          }
-        }
-      }
-    },
     "{names} and {last}": {
       "localizations": {
         "fr": {
@@ -203009,110 +202229,6 @@
         }
       }
     },
-    "{org} matches 1 repo on this host": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{org} correspond à 1 dépôt sur cet hôte"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{org} coincide con 1 repo en este host"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{org} passt zu 1 Repo auf diesem Host"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{org} 匹配此主机上的 1 个仓库"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{org} はこのホストの 1 個のリポジトリに一致します"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{org}이(가) 이 호스트의 저장소 1개와 일치"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{org} совпадает с 1 репозиторием на этом хосте"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{org} corresponde a 1 repo neste host"
-          }
-        }
-      }
-    },
-    "{org} matches {count} repos on this host": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{org} correspond à {count} dépôts sur cet hôte"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{org} coincide con {count} repos en este host"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{org} passt zu {count} Repos auf diesem Host"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{org} 匹配此主机上的 {count} 个仓库"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{org} はこのホストの {count} 個のリポジトリに一致します"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{org}이(가) 이 호스트의 저장소 {count}개와 일치"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{org} совпадает с репозиториями на этом хосте: {count}"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{org} corresponde a {count} repos neste host"
-          }
-        }
-      }
-    },
     "{org} paused": {
       "localizations": {
         "fr": {
@@ -204361,58 +203477,7 @@
         }
       }
     },
-    "{pos} of {total}": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{pos} sur {total}"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{pos} de {total}"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{pos} von {total}"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "第 {pos} / {total} 个"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{pos} / {total}"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{pos} / {total}"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{pos} из {total}"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{pos} de {total}"
-          }
-        }
-      }
-    },
+    "{pos} / {total}": {},
     "{program} from PATH": {
       "localizations": {
         "fr": {
@@ -208361,110 +207426,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "… Mais no chat"
-          }
-        }
-      }
-    },
-    "Prompt": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Prompt"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Prompt"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Prompt"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "提示词"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "プロンプト"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "프롬프트"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Промпт"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Prompt"
-          }
-        }
-      }
-    },
-    "Payload · {size}": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Contenu · {size}"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Contenido · {size}"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Inhalt · {size}"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "载荷 · {size}"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ペイロード · {size}"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "페이로드 · {size}"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Содержимое · {size}"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Conteúdo · {size}"
           }
         }
       }

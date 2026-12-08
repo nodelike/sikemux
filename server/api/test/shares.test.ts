@@ -545,6 +545,30 @@ describe("org repo allowlist enforcement and approval queue", () => {
     expect(actions).toContain("repo_request_approved");
     expect(actions).toContain("repo_request_denied");
   });
+
+  it("notifies all org members with orgs.changed and shares.changed when an org repo rule is added", async () => {
+    const orgId = await org(true);
+    const beforeCount = (await events(database)).length;
+
+    const added = await asUser(ARJUN, `/v1/orgs/${orgId}/repos`, {
+      method: "POST",
+      json: { target: "bitbucket.org/benplat" },
+    });
+    expect(added.status).toBe(201);
+
+    const emitted = (await events(database))
+      .slice(beforeCount)
+      .map((row) => ({ userId: row.user_id, type: row.type }));
+
+    expect(emitted).toEqual(
+      expect.arrayContaining([
+        { userId: ARJUN, type: "orgs.changed" },
+        { userId: MEI, type: "orgs.changed" },
+        { userId: ARJUN, type: "shares.changed" },
+        { userId: MEI, type: "shares.changed" },
+      ]),
+    );
+  });
 });
 
 describe("live host presence on org members", () => {

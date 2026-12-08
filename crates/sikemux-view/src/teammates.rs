@@ -184,41 +184,6 @@ pub enum SuggestionReason {
     },
 }
 
-fn is_zero_u32(value: &u32) -> bool {
-    *value == 0
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AutoConnectPrefix {
-    pub org: String,
-    pub git_host: String,
-    pub git_owner: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OrgOnboardingOffer {
-    pub org: String,
-    pub org_name: String,
-    pub repo_count: u32,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub repo_names: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub prefixes: Vec<AutoConnectPrefix>,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
-    pub conflict_count: u32,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConnectOrgReposResult {
-    pub connected: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
-    pub skipped_conflicts: u32,
-    pub sharing: TeamSharing,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareSuggestion {
@@ -294,10 +259,6 @@ pub struct TeamProject {
 pub struct TeamSharing {
     pub orgs: Vec<TeamOrg>,
     pub approvals: Vec<PendingOrgApproval>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub onboarding: Vec<OrgOnboardingOffer>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub auto_connect_prefixes: Vec<AutoConnectPrefix>,
     pub suggestions: Vec<ShareSuggestion>,
     pub projects: Vec<TeamProject>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

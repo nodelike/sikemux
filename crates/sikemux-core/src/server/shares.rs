@@ -1,7 +1,8 @@
 //! A project's board shared with one org the account is in. The project's home keeps the share in
-//! the board's settings and tells the account server it is the host to dial for it. A share starts
-//! only at the person's Share tap. Nothing is shared, registered or served for an org whose Team
-//! plan is unpaid; the share stays in place.
+//! the board's settings and tells the account server it is the host to dial for it. Projects
+//! matching an active org's admin-configured allowed repositories auto-connect unless explicitly
+//! disconnected. Nothing is shared, registered or served for an org whose Team plan is unpaid; the
+//! share stays in place.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -15,9 +16,8 @@ use sikemux_process::sync::Locked;
 use sikemux_view::changed::Topic;
 use sikemux_view::device::AccountOrg;
 use sikemux_view::teammates::{
-    AutoConnectPrefix, ConnectOrgReposResult, OrgChoice, OrgOnboardingOffer, ProjectOrgAccess,
-    ProjectSharing, RepoAllowStatus, ShareSuggestion, SharedChildRepo, SharedOrg, SharedWith,
-    SuggestionReason, TeamOrg, TeamProject, TeamSharing, Teammate,
+    OrgChoice, ProjectOrgAccess, ProjectSharing, RepoAllowStatus, ShareSuggestion, SharedChildRepo,
+    SharedOrg, SharedWith, SuggestionReason, TeamOrg, TeamProject, TeamSharing, Teammate,
 };
 
 use crate::accounts::protocol::{
@@ -138,6 +138,34 @@ pub(crate) fn set_identities(
     (child_renamed, changed)
 }
 
+pub(crate) fn project_removed(core: &Core, project: &str) {
+    core.peer()
+        .shares
+        .identities
+        .locked()
+        .remove(Path::new(project));
+}
+
+pub(crate) fn schedule_auto_connect(core: &Core) {
+    if core.remote().core_id().is_none() {
+        return;
+    }
+    let Some(core) = core.arc() else {
+        return;
+    };
+    tokio::spawn(async move {
+        let _running = core.peer().shares.running.lock().await;
+        let Some(registry) = shares::read(&core).await else {
+            return;
+        };
+        if auto_connect_inner(&core, &registry).await {
+            super::peer::changed(&core);
+            told(&core);
+            core.changed(What::Read(Topic::Boards));
+        }
+    });
+}
+
 pub(crate) fn identities_changed(core: &Core) {
     let Some(core) = core.arc() else {
         return;
@@ -145,20 +173,7 @@ pub(crate) fn identities_changed(core: &Core) {
     super::peer::changed(&core);
     told(&core);
     core.changed(What::Read(Topic::Boards));
-    if core.peer().shares.has_auto_connect_prefixes() {
-        let core = core.clone();
-        tokio::spawn(async move {
-            let _running = core.peer().shares.running.lock().await;
-            let Some(registry) = shares::read(&core).await else {
-                return;
-            };
-            if auto_connect_inner(&core, &registry).await {
-                super::peer::changed(&core);
-                told(&core);
-                core.changed(What::Read(Topic::Boards));
-            }
-        });
-    }
+    schedule_auto_connect(&core);
 }
 
 /// Discovered single or child git repository identities for `path`.
@@ -357,8 +372,6 @@ type Waiting = (ShareRegistry, Option<Takeover>);
 #[serde(rename_all = "camelCase")]
 struct AutoConnectState {
     #[serde(default)]
-    prefixes: BTreeSet<AutoConnectPrefix>,
-    #[serde(default)]
     opt_out: BTreeSet<(String, String)>,
 }
 
@@ -379,8 +392,8 @@ pub(crate) struct Reconciling {
     /// Dismissed local share suggestions, keyed by `(org_id, project_key)`, kept across restarts.
     dismissed: Mutex<BTreeSet<(String, String)>>,
     dismissed_kept: Kept,
-    /// Explicitly approved per-host `(org_id, git_host, git_owner)` auto-connect prefixes and
-    /// per-repo opt-outs for repos the person disconnected, kept across restarts.
+    /// Per-repo opt-outs for repos the person explicitly disconnected, kept across restarts so
+    /// org allowlist auto-connect does not reconnect them.
     autoconnect: Mutex<AutoConnectState>,
     autoconnect_kept: Kept,
 }
@@ -418,50 +431,12 @@ impl Reconciling {
         }
     }
 
-    fn dismiss_many(&self, org: &str, keys: impl IntoIterator<Item = String>) {
-        let mut dismissed = self.dismissed.locked();
-        let mut changed = false;
-        for project_key in keys {
-            changed |= dismissed.insert((org.to_owned(), project_key));
-        }
-        if changed {
-            self.dismissed_kept.save(&*dismissed);
-        }
-    }
-
     fn dismissed_snapshot(&self) -> BTreeSet<(String, String)> {
         self.dismissed.locked().clone()
     }
 
-    fn has_auto_connect_prefixes(&self) -> bool {
-        !self.autoconnect.locked().prefixes.is_empty()
-    }
-
-    fn auto_connect_snapshot(&self) -> AutoConnectState {
-        self.autoconnect.locked().clone()
-    }
-
-    fn add_auto_connect_prefixes(&self, prefixes: impl IntoIterator<Item = AutoConnectPrefix>) {
-        let mut state = self.autoconnect.locked();
-        let mut changed = false;
-        for prefix in prefixes {
-            changed |= state.prefixes.insert(prefix);
-        }
-        if changed {
-            self.autoconnect_kept.save(&*state);
-        }
-    }
-
-    fn set_auto_connect_prefix(&self, prefix: AutoConnectPrefix, enabled: bool) {
-        let mut state = self.autoconnect.locked();
-        let changed = if enabled {
-            state.prefixes.insert(prefix)
-        } else {
-            state.prefixes.remove(&prefix)
-        };
-        if changed {
-            self.autoconnect_kept.save(&*state);
-        }
+    fn opt_out_snapshot(&self) -> BTreeSet<(String, String)> {
+        self.autoconnect.locked().opt_out.clone()
     }
 
     fn opt_out_auto_connect(&self, org: &str, keys: &[String]) {
@@ -1147,9 +1122,14 @@ pub(crate) async fn share(
             })?;
     }
     let others = keys_held_by_others(core, &folder);
-    let dropped_keys: Vec<String> = prev_keys
+    let unchecked_keys: Vec<String> = prev_keys
         .into_iter()
-        .filter(|k| !target_keys.contains(k) && !others.contains(k))
+        .filter(|k| !target_keys.contains(k))
+        .collect();
+    let dropped_keys: Vec<String> = unchecked_keys
+        .iter()
+        .filter(|k| !others.contains(*k))
+        .cloned()
         .collect();
     if !dropped_keys.is_empty() {
         if let Some(registry) = shares::refresh(core).await {
@@ -1158,11 +1138,11 @@ pub(crate) async fn share(
                 let _ = shares::remove(core, &removal).await;
             }
         }
-        if prev_org.as_deref() == Some(params.org.as_str()) {
-            core.peer()
-                .shares
-                .opt_out_auto_connect(&params.org, &dropped_keys);
-        }
+    }
+    if !unchecked_keys.is_empty() && prev_org.as_deref() == Some(params.org.as_str()) {
+        core.peer()
+            .shares
+            .opt_out_auto_connect(&params.org, &unchecked_keys);
     }
     core.peer()
         .shares
@@ -1261,25 +1241,35 @@ pub(crate) async fn unshare(
         .await
         .ok_or("the account couldn't be reached, so the board is still shared")?;
     let others = keys_held_by_others(core, &folder);
-    let mut drop_keys: Vec<String> = match &identities {
+    let mut all_keys: Vec<String> = match &identities {
         ProjectIdentities::Single(identity) => keys(core, identity),
         ProjectIdentities::Children(children) => children
             .iter()
             .flat_map(|child| keys(core, &child.identity))
             .collect(),
     };
-    drop_keys.sort();
-    drop_keys.dedup();
-    drop_keys.retain(|k| !others.contains(k));
+    all_keys.sort();
+    all_keys.dedup();
+    let drop_keys: Vec<String> = all_keys
+        .iter()
+        .filter(|k| !others.contains(*k))
+        .cloned()
+        .collect();
     let prev_org = shared_with(core, &folder);
     let orgs = (orgs(core).into_iter().map(|org| org.id)).chain(prev_org.clone());
-    for removal in removals(&registry, &drop_keys, orgs) {
-        shares::remove(core, &removal).await.map_err(|error| {
+    let to_remove = removals(&registry, &drop_keys, orgs);
+    for removal in &to_remove {
+        shares::remove(core, removal).await.map_err(|error| {
             format!("the account didn't drop the share, so the board is still shared: {error}")
         })?;
     }
     if let Some(org_id) = prev_org {
-        core.peer().shares.opt_out_auto_connect(&org_id, &drop_keys);
+        core.peer().shares.opt_out_auto_connect(&org_id, &all_keys);
+    }
+    for removal in &to_remove {
+        core.peer()
+            .shares
+            .opt_out_auto_connect(&removal.org, std::slice::from_ref(&removal.project));
     }
     board::set_share_paused(core, folder.clone(), false).await?;
     board::person_share(core, folder, None).await?;
@@ -1321,42 +1311,6 @@ pub(crate) async fn dismiss_suggestion(
     core.changed(What::Read(Topic::Boards));
     core.changed(What::View);
     team_sharing(core).await
-}
-
-/// Dismisses all currently offered allowlist matches for `org` on this host. New repos cloned
-/// later or new prefixes added by an admin will still be offered.
-pub(crate) async fn dismiss_org_onboarding(
-    core: &Arc<Core>,
-    params: sikemux_calls::board::DismissOrgOnboardingParams,
-) -> TeamSharing {
-    let registry = shares::read(core).await;
-    let shown = shown_orgs(core);
-    let detection = DetectionContext::build(core, registry.as_ref(), &shown);
-    let keys = collect_onboarding_keys(core, registry.as_ref(), &detection, &params.org);
-    core.peer().shares.dismiss_many(&params.org, keys);
-    core.changed(What::Read(Topic::Boards));
-    core.changed(What::View);
-    team_sharing(core).await
-}
-
-/// Enables or removes an approved `(org, git_host, git_owner)` auto-connect prefix on this host.
-pub(crate) async fn set_auto_connect_prefix(
-    core: &Arc<Core>,
-    params: sikemux_calls::board::SetAutoConnectPrefixParams,
-) -> Result<TeamSharing, String> {
-    if params.enabled && !active(core, &params.org) {
-        return Err("auto-connect can only be enabled for an active org".into());
-    }
-    let prefix = AutoConnectPrefix {
-        org: params.org,
-        git_host: params.git_host.trim().to_lowercase(),
-        git_owner: params.git_owner.trim().to_lowercase(),
-    };
-    core.peer()
-        .shares
-        .set_auto_connect_prefix(prefix, params.enabled);
-    core.changed(What::View);
-    Ok(team_sharing(core).await)
 }
 
 /// Submits one or more unallowed repositories for org admin allowlist approval.
@@ -1414,78 +1368,6 @@ pub(crate) async fn request_repo_approval(
     told(core);
     core.changed(What::Read(Topic::Boards));
     Ok(team_sharing(core).await)
-}
-
-/// Connects every non-conflicting unshared local repository (single or polyrepo child) matching
-/// `params.org`'s admin allowlist in one batch, optionally saving approved per-host auto-connect
-/// prefixes strictly bound to `(org, git_host, git_owner)`.
-pub(crate) async fn connect_org_repos(
-    core: &Arc<Core>,
-    params: sikemux_calls::board::ConnectOrgReposParams,
-) -> Result<ConnectOrgReposResult, String> {
-    if !active(core, &params.org) {
-        return Err(
-            "repositories can only be connected to an org whose Team plan is active".into(),
-        );
-    }
-    let host = (core.remote().core_id())
-        .ok_or("this host isn't signed in to the account, so repositories can't be connected")?;
-    let running = core.peer().shares.running.lock().await;
-    let registry = match shares::refresh(core).await {
-        Some(fresh) => Some(fresh),
-        None => shares::read(core).await,
-    };
-    let shown = shown_orgs(core);
-    let detection = DetectionContext::build(core, registry.as_ref(), &shown);
-
-    let approved_prefixes: Vec<AutoConnectPrefix> = params
-        .auto_connect_prefixes
-        .into_iter()
-        .filter(|prefix| {
-            prefix.org == params.org
-                && detection
-                    .allowed_repos
-                    .get(&params.org)
-                    .is_some_and(|rules| {
-                        rules.iter().any(|rule| {
-                            rule.host == prefix.git_host && rule.owner == prefix.git_owner
-                        })
-                    })
-        })
-        .collect();
-
-    let (connected, skipped_conflicts) = connect_matching_projects(
-        core,
-        registry.as_ref(),
-        &detection,
-        &params.org,
-        &host,
-        None,
-    )
-    .await?;
-
-    if !approved_prefixes.is_empty() {
-        core.peer()
-            .shares
-            .add_auto_connect_prefixes(approved_prefixes);
-    }
-
-    if connected > 0 {
-        shares::refresh(core).await;
-    }
-    drop(running);
-    if connected > 0 {
-        super::peer::changed(core);
-        told(core);
-        core.changed(What::Read(Topic::Boards));
-    } else {
-        core.changed(What::View);
-    }
-    Ok(ConnectOrgReposResult {
-        connected,
-        skipped_conflicts,
-        sharing: team_sharing(core).await,
-    })
 }
 
 fn identity_repo_slug(identity: &str) -> Option<String> {
@@ -1570,16 +1452,15 @@ fn registry_mine_org<'a>(
     })
 }
 
-async fn connect_matching_projects(
+async fn auto_connect_org(
     core: &Arc<Core>,
-    registry: Option<&ShareRegistry>,
+    registry: &ShareRegistry,
     detection: &DetectionContext,
     org_id: &str,
     host: &str,
-    auto_filter: Option<&AutoConnectState>,
-) -> Result<(u32, u32), String> {
+) -> bool {
     if !detection.allowed_repos.contains_key(org_id) {
-        return Ok((0, 0));
+        return false;
     }
     let mut local_projects: Vec<_> = core
         .workspaces()
@@ -1602,61 +1483,37 @@ async fn connect_matching_projects(
     });
 
     let mut registered_keys: HashSet<String> = HashSet::new();
-    let mut connected_keys: HashSet<String> = HashSet::new();
-    let mut conflict_keys: HashSet<String> = HashSet::new();
+    let mut connected_any = false;
 
     for known in local_projects {
         let folder = known.path.to_string_lossy().into_owned();
         let Some(identities) = project_identities(core, &known.path) else {
             continue;
         };
-        let current_org = resolved_shared_org(core, registry, &folder, Some(&identities));
+        let current_org = resolved_shared_org(core, Some(registry), &folder, Some(&identities))
+            .or_else(|| effective_shared_with(core, &folder));
         match identities {
             ProjectIdentities::Single(identity) => {
-                let project_key = key(&identity);
                 if current_org.is_some() {
-                    if current_org.as_deref() != Some(org_id)
-                        && detection.matching_rule(org_id, &identity).is_some()
-                    {
-                        conflict_keys.insert(project_key);
-                    }
                     continue;
                 }
                 if detection.matching_rule(org_id, &identity).is_none() {
                     continue;
                 }
+                let project_key = key(&identity);
                 if detection
-                    .dismissed
+                    .opt_out
                     .contains(&(org_id.to_owned(), project_key.clone()))
                 {
                     continue;
                 }
-                if let Some(auto) = auto_filter {
-                    if auto
-                        .opt_out
-                        .contains(&(org_id.to_owned(), project_key.clone()))
-                    {
-                        continue;
-                    }
-                    let Some((git_host, git_owner)) = identity_git_org(&identity) else {
-                        continue;
-                    };
-                    if !auto.prefixes.contains(&AutoConnectPrefix {
-                        org: org_id.to_owned(),
-                        git_host,
-                        git_owner,
-                    }) {
-                        continue;
-                    }
-                }
-                let mine_elsewhere =
-                    registry_mine_org(registry, &project_key).is_some_and(|other| other != org_id);
+                let mine_elsewhere = registry_mine_org(Some(registry), &project_key)
+                    .is_some_and(|other| other != org_id);
                 if mine_elsewhere
                     || detection.allowlist_conflict(org_id, &identity)
                     || local_conflict(core, &folder, org_id, std::slice::from_ref(&project_key))
                         .is_some()
                 {
-                    conflict_keys.insert(project_key);
                     continue;
                 }
                 if !registered_keys.contains(&project_key) {
@@ -1666,30 +1523,36 @@ async fn connect_matching_projects(
                         host: host.to_owned(),
                         repo: identity_repo_slug(&identity),
                     };
-                    shares::register(core, &registration)
-                        .await
-                        .map_err(|error| {
-                            format!("the account didn't accept the connection: {error}")
-                        })?;
+                    if let Err(error) = shares::register(core, &registration).await {
+                        eprintln!(
+                            "sikemux core: auto-connect did not register {folder} for {org_id}: {error}"
+                        );
+                        continue;
+                    }
                     registered_keys.insert(project_key.clone());
                 }
-                board::set_share_paused(core, folder.clone(), false).await?;
-                board::person_share(core, folder, Some(org_id.to_owned())).await?;
+                if let Err(error) = board::set_share_paused(core, folder.clone(), false).await {
+                    eprintln!(
+                        "sikemux core: auto-connect did not clear pause for {folder}: {error}"
+                    );
+                    continue;
+                }
+                if let Err(error) =
+                    board::person_share(core, folder.clone(), Some(org_id.to_owned())).await
+                {
+                    eprintln!(
+                        "sikemux core: auto-connect did not save share for {folder}: {error}"
+                    );
+                    continue;
+                }
                 core.peer()
                     .shares
                     .clear_opt_out_and_dismissed(org_id, std::slice::from_ref(&project_key));
-                connected_keys.insert(project_key);
+                connected_any = true;
             }
             ProjectIdentities::Children(all_children) => {
-                if let Some(other) = current_org.as_deref() {
-                    if other != org_id {
-                        for child in &all_children {
-                            if detection.matching_rule(org_id, &child.identity).is_some() {
-                                conflict_keys.insert(key(&child.identity));
-                            }
-                        }
-                        continue;
-                    }
+                if current_org.as_deref().is_some_and(|other| other != org_id) {
+                    continue;
                 }
                 let parent_already_shared = current_org.as_deref() == Some(org_id);
                 let existing_selected: Vec<String> = if parent_already_shared {
@@ -1711,40 +1574,20 @@ async fn connect_matching_projects(
                     }
                     let project_key = key(&child.identity);
                     if detection
-                        .dismissed
+                        .opt_out
                         .contains(&(org_id.to_owned(), project_key.clone()))
                     {
                         continue;
                     }
-                    if let Some(auto) = auto_filter {
-                        if auto
-                            .opt_out
-                            .contains(&(org_id.to_owned(), project_key.clone()))
-                        {
-                            continue;
-                        }
-                        let Some((git_host, git_owner)) = identity_git_org(&child.identity) else {
-                            continue;
-                        };
-                        if !auto.prefixes.contains(&AutoConnectPrefix {
-                            org: org_id.to_owned(),
-                            git_host,
-                            git_owner,
-                        }) {
-                            continue;
-                        }
-                    }
-                    let mine_elsewhere = registry_mine_org(registry, &project_key)
+                    let mine_elsewhere = registry_mine_org(Some(registry), &project_key)
                         .is_some_and(|other| other != org_id);
                     if mine_elsewhere
                         || detection.allowlist_conflict(org_id, &child.identity)
                         || local_conflict(core, &folder, org_id, std::slice::from_ref(&project_key))
                             .is_some()
                     {
-                        conflict_keys.insert(project_key);
                         continue;
                     }
-                    merged.push(child.rel_path.clone());
                     new_children.push((
                         child.rel_path.clone(),
                         project_key,
@@ -1755,284 +1598,84 @@ async fn connect_matching_projects(
                     continue;
                 }
                 let mut folder_keys = Vec::with_capacity(new_children.len());
-                for (_, project_key, child_identity) in &new_children {
-                    if !registered_keys.contains(project_key) {
+                for (rel_path, project_key, child_identity) in new_children {
+                    if !registered_keys.contains(&project_key) {
                         let registration = ShareRegistration {
                             org: org_id.to_owned(),
                             project: project_key.clone(),
                             host: host.to_owned(),
-                            repo: identity_repo_slug(child_identity),
+                            repo: identity_repo_slug(&child_identity),
                         };
-                        shares::register(core, &registration)
-                            .await
-                            .map_err(|error| {
-                                format!("the account didn't accept the connection: {error}")
-                            })?;
+                        if let Err(error) = shares::register(core, &registration).await {
+                            eprintln!(
+                                "sikemux core: auto-connect did not register {folder}/{rel_path} for {org_id}: {error}"
+                            );
+                            continue;
+                        }
                         registered_keys.insert(project_key.clone());
                     }
-                    folder_keys.push(project_key.clone());
+                    merged.push(rel_path);
+                    folder_keys.push(project_key);
+                }
+                if folder_keys.is_empty() {
+                    continue;
                 }
                 // Always save explicit child rel paths so unrelated repos cloned into the
                 // polyrepo folder later are never silently connected.
-                board::set_shared_children(core, folder.clone(), Some(merged)).await?;
+                if let Err(error) =
+                    board::set_shared_children(core, folder.clone(), Some(merged)).await
+                {
+                    eprintln!(
+                        "sikemux core: auto-connect did not save children for {folder}: {error}"
+                    );
+                    continue;
+                }
                 if !parent_already_shared {
-                    board::set_share_paused(core, folder.clone(), false).await?;
-                    board::person_share(core, folder, Some(org_id.to_owned())).await?;
+                    if let Err(error) = board::set_share_paused(core, folder.clone(), false).await {
+                        eprintln!(
+                            "sikemux core: auto-connect did not clear pause for {folder}: {error}"
+                        );
+                        continue;
+                    }
+                    if let Err(error) =
+                        board::person_share(core, folder.clone(), Some(org_id.to_owned())).await
+                    {
+                        eprintln!(
+                            "sikemux core: auto-connect did not save share for {folder}: {error}"
+                        );
+                        continue;
+                    }
                 }
                 core.peer()
                     .shares
                     .clear_opt_out_and_dismissed(org_id, &folder_keys);
-                connected_keys.extend(folder_keys);
+                connected_any = true;
             }
         }
     }
 
-    Ok((connected_keys.len() as u32, conflict_keys.len() as u32))
+    connected_any
 }
 
 async fn auto_connect_inner(core: &Arc<Core>, registry: &ShareRegistry) -> bool {
-    let state = core.peer().shares.auto_connect_snapshot();
-    if state.prefixes.is_empty() {
-        return false;
-    }
     let Some(host) = core.remote().core_id() else {
         return false;
     };
     let shown = shown_orgs(core);
     let detection = DetectionContext::build(core, Some(registry), &shown);
-    let org_ids: BTreeSet<String> = state
-        .prefixes
-        .iter()
-        .map(|prefix| prefix.org.clone())
-        .filter(|org| active(core, org) && !hidden(core, org))
-        .collect();
+    if detection.allowed_repos.is_empty() {
+        return false;
+    }
+    let mut org_ids: Vec<String> = detection.allowed_repos.keys().cloned().collect();
+    org_ids.sort();
     let mut connected_any = false;
     for org_id in org_ids {
-        match connect_matching_projects(
-            core,
-            Some(registry),
-            &detection,
-            &org_id,
-            &host,
-            Some(&state),
-        )
-        .await
-        {
-            Ok((connected, _)) if connected > 0 => {
-                connected_any = true;
-            }
-            Ok(_) => {}
-            Err(error) => {
-                eprintln!("sikemux core: auto-connect did not finish for {org_id}: {error}");
-            }
-        }
+        connected_any |= auto_connect_org(core, registry, &detection, &org_id, &host).await;
     }
     if connected_any {
         shares::refresh(core).await;
     }
     connected_any
-}
-
-fn collect_onboarding_keys(
-    core: &Core,
-    registry: Option<&ShareRegistry>,
-    detection: &DetectionContext,
-    org_id: &str,
-) -> Vec<String> {
-    let mut keys = Vec::new();
-    for known in core.workspaces().projects() {
-        if core.hosts().copies.home_of(core, &known).is_some() {
-            continue;
-        }
-        let folder = known.path.to_string_lossy().into_owned();
-        let Some(identities) = project_identities(core, &known.path) else {
-            continue;
-        };
-        let current_org = resolved_shared_org(core, registry, &folder, Some(&identities));
-        match identities {
-            ProjectIdentities::Single(identity) => {
-                if current_org.is_some() {
-                    continue;
-                }
-                if detection.matching_rule(org_id, &identity).is_some() {
-                    keys.push(key(&identity));
-                }
-            }
-            ProjectIdentities::Children(all_children) => {
-                if current_org.as_deref().is_some_and(|other| other != org_id) {
-                    continue;
-                }
-                let parent_shared = current_org.as_deref() == Some(org_id);
-                let selected = board::shared_children(core, &folder);
-                for child in all_children {
-                    let is_checked = parent_shared
-                        && selected
-                            .as_ref()
-                            .is_none_or(|list| list.iter().any(|rel| rel == &child.rel_path));
-                    if !is_checked && detection.matching_rule(org_id, &child.identity).is_some() {
-                        keys.push(key(&child.identity));
-                    }
-                }
-            }
-        }
-    }
-    keys
-}
-
-fn build_onboarding_offers(
-    core: &Core,
-    registry: Option<&ShareRegistry>,
-    orgs: &[AccountOrg],
-    detection: &DetectionContext,
-) -> Vec<OrgOnboardingOffer> {
-    let mut local_projects: Vec<_> = core
-        .workspaces()
-        .projects()
-        .into_iter()
-        .filter(|known| core.hosts().copies.home_of(core, known).is_none())
-        .collect();
-    local_projects.sort_by(|a, b| {
-        folder_display_name(&a.path)
-            .to_lowercase()
-            .cmp(&folder_display_name(&b.path).to_lowercase())
-            .then_with(|| a.path.cmp(&b.path))
-    });
-
-    let mut offers = Vec::new();
-    for org in orgs.iter().filter(|org| org.active && !org.hidden) {
-        if !detection.allowed_repos.contains_key(&org.id) {
-            continue;
-        }
-        let mut matched_keys: HashSet<String> = HashSet::new();
-        let mut conflict_keys: HashSet<String> = HashSet::new();
-        let mut repo_names: Vec<String> = Vec::new();
-        let mut prefixes: BTreeSet<AutoConnectPrefix> = BTreeSet::new();
-
-        for known in &local_projects {
-            let folder = known.path.to_string_lossy().into_owned();
-            let display_name = folder_display_name(&known.path);
-            let Some(identities) = project_identities(core, &known.path) else {
-                continue;
-            };
-            let current_org = resolved_shared_org(core, registry, &folder, Some(&identities));
-            match identities {
-                ProjectIdentities::Single(identity) => {
-                    if current_org.is_some() {
-                        continue;
-                    }
-                    if detection.matching_rule(&org.id, &identity).is_none() {
-                        continue;
-                    }
-                    let project_key = key(&identity);
-                    if detection
-                        .dismissed
-                        .contains(&(org.id.clone(), project_key.clone()))
-                    {
-                        continue;
-                    }
-                    let mine_elsewhere = registry_mine_org(registry, &project_key)
-                        .is_some_and(|other| other != org.id);
-                    if mine_elsewhere
-                        || detection.allowlist_conflict(&org.id, &identity)
-                        || local_conflict(
-                            core,
-                            &folder,
-                            &org.id,
-                            std::slice::from_ref(&project_key),
-                        )
-                        .is_some()
-                    {
-                        conflict_keys.insert(project_key);
-                        continue;
-                    }
-                    if matched_keys.insert(project_key) {
-                        if repo_names.len() < 6 {
-                            repo_names.push(display_name);
-                        }
-                        if let Some((git_host, git_owner)) = identity_git_org(&identity) {
-                            prefixes.insert(AutoConnectPrefix {
-                                org: org.id.clone(),
-                                git_host,
-                                git_owner,
-                            });
-                        }
-                    }
-                }
-                ProjectIdentities::Children(all_children) => {
-                    if current_org.as_deref().is_some_and(|other| other != org.id) {
-                        for child in &all_children {
-                            if detection.matching_rule(&org.id, &child.identity).is_some() {
-                                conflict_keys.insert(key(&child.identity));
-                            }
-                        }
-                        continue;
-                    }
-                    let parent_shared = current_org.as_deref() == Some(org.id.as_str());
-                    let selected = board::shared_children(core, &folder);
-                    for child in all_children {
-                        let is_checked = parent_shared
-                            && selected
-                                .as_ref()
-                                .is_none_or(|list| list.iter().any(|rel| rel == &child.rel_path));
-                        if is_checked {
-                            continue;
-                        }
-                        if detection.matching_rule(&org.id, &child.identity).is_none() {
-                            continue;
-                        }
-                        let project_key = key(&child.identity);
-                        if detection
-                            .dismissed
-                            .contains(&(org.id.clone(), project_key.clone()))
-                        {
-                            continue;
-                        }
-                        let mine_org = registry_mine_org(registry, &project_key);
-                        if mine_org == Some(org.id.as_str()) {
-                            continue;
-                        }
-                        if mine_org.is_some()
-                            || detection.allowlist_conflict(&org.id, &child.identity)
-                            || local_conflict(
-                                core,
-                                &folder,
-                                &org.id,
-                                std::slice::from_ref(&project_key),
-                            )
-                            .is_some()
-                        {
-                            conflict_keys.insert(project_key);
-                            continue;
-                        }
-                        if matched_keys.insert(project_key) {
-                            if repo_names.len() < 6 {
-                                repo_names.push(child.name);
-                            }
-                            if let Some((git_host, git_owner)) = identity_git_org(&child.identity) {
-                                prefixes.insert(AutoConnectPrefix {
-                                    org: org.id.clone(),
-                                    git_host,
-                                    git_owner,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if !matched_keys.is_empty() {
-            offers.push(OrgOnboardingOffer {
-                org: org.id.clone(),
-                org_name: org.name.clone(),
-                repo_count: matched_keys.len() as u32,
-                repo_names,
-                prefixes: prefixes.into_iter().collect(),
-                conflict_count: conflict_keys.len() as u32,
-            });
-        }
-    }
-    offers
 }
 
 fn folder_display_name(path: &Path) -> String {
@@ -2128,6 +1771,7 @@ struct DetectionContext {
     pending_requests: HashMap<String, HashSet<String>>,
     shared_git_orgs: HashMap<(String, String, String), String>,
     dismissed: BTreeSet<(String, String)>,
+    opt_out: BTreeSet<(String, String)>,
 }
 
 impl DetectionContext {
@@ -2136,6 +1780,7 @@ impl DetectionContext {
         let allowed_repos = allowed_repos_by_org(registry, orgs);
         let pending_requests = pending_requests_by_org(registry, orgs);
         let dismissed = core.peer().shares.dismissed_snapshot();
+        let opt_out = core.peer().shares.opt_out_snapshot();
         let mut shared_git_orgs: HashMap<(String, String, String), String> = HashMap::new();
         let mut local_projects: Vec<_> = core
             .workspaces()
@@ -2171,6 +1816,7 @@ impl DetectionContext {
             pending_requests,
             shared_git_orgs,
             dismissed,
+            opt_out,
         }
     }
 
@@ -2352,10 +1998,8 @@ impl DetectionContext {
                         continue;
                     }
                     let project_key = key(identity);
-                    if self
-                        .dismissed
-                        .contains(&(org.id.clone(), project_key.clone()))
-                    {
+                    let pair = (org.id.clone(), project_key.clone());
+                    if self.dismissed.contains(&pair) || self.opt_out.contains(&pair) {
                         continue;
                     }
                     if local_conflict(core, folder, &org.id, std::slice::from_ref(&project_key))
@@ -2391,10 +2035,8 @@ impl DetectionContext {
                             continue;
                         }
                         let project_key = key(&child.identity);
-                        if self
-                            .dismissed
-                            .contains(&(org.id.clone(), project_key.clone()))
-                        {
+                        let pair = (org.id.clone(), project_key.clone());
+                        if self.dismissed.contains(&pair) || self.opt_out.contains(&pair) {
                             continue;
                         }
                         if local_conflict(core, folder, &org.id, std::slice::from_ref(&project_key))
@@ -2593,22 +2235,10 @@ pub(crate) async fn team_sharing(core: &Arc<Core>) -> TeamSharing {
 
     let approvals = super::memory::pending_org_approvals(core);
     let teammates = super::teammate_asks::all_teammates(core);
-    let onboarding = build_onboarding_offers(core, registry.as_ref(), &shown, &detection);
-    let shown_ids: HashSet<&str> = shown.iter().map(|org| org.id.as_str()).collect();
-    let auto_connect_prefixes: Vec<AutoConnectPrefix> = core
-        .peer()
-        .shares
-        .auto_connect_snapshot()
-        .prefixes
-        .into_iter()
-        .filter(|prefix| shown_ids.contains(prefix.org.as_str()))
-        .collect();
 
     TeamSharing {
         orgs: team_orgs,
         approvals,
-        onboarding,
-        auto_connect_prefixes,
         suggestions,
         projects,
         teammates,
@@ -2929,11 +2559,619 @@ mod tests {
         assert_eq!(suggestions.len(), 1);
         assert_eq!(suggestions[0].name, "marketingiq-web");
         assert_eq!(suggestions[0].child_rel.as_deref(), Some("marketingiq-web"));
+    }
 
-        let offers = build_onboarding_offers(&core, Some(&registry), &shown, &detection);
-        assert_eq!(offers.len(), 1);
-        assert_eq!(offers[0].repo_count, 2);
-        assert!(offers[0].repo_names.contains(&"marketingiq-web".to_owned()));
-        assert!(offers[0].repo_names.contains(&"terraform".to_owned()));
+    struct MockSharesServer {
+        orgs: crate::accounts::protocol::OrgMemberships,
+        registry: ShareRegistry,
+        registrations: Vec<ShareRegistration>,
+        removals: Vec<ShareRemoval>,
+    }
+
+    impl MockSharesServer {
+        fn new(orgs: &[AccountOrg], registry: ShareRegistry) -> Self {
+            use crate::accounts::protocol::{
+                OrgMembership, OrgMemberships, OrgPlan, OrgPolicy, OrgRole, OrgRuleAdding,
+            };
+            let memberships = orgs
+                .iter()
+                .map(|org| OrgMembership {
+                    id: org.id.clone(),
+                    name: org.name.clone(),
+                    role: OrgRole::Owner,
+                    plan: if org.active {
+                        OrgPlan::Active
+                    } else {
+                        OrgPlan::Lapsed
+                    },
+                    policy: OrgPolicy {
+                        rule_adding: OrgRuleAdding::EveryMember,
+                        asking: true,
+                        daily_questions: 30,
+                    },
+                    preview: None,
+                    hidden: org.hidden.then_some(true),
+                    logo: None,
+                })
+                .collect();
+            Self {
+                orgs: OrgMemberships { orgs: memberships },
+                registry,
+                registrations: Vec::new(),
+                removals: Vec::new(),
+            }
+        }
+    }
+
+    async fn spawn_mock_shares_server(state: Arc<Mutex<MockSharesServer>>) -> String {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let mut stream = BufReader::new(stream);
+                    let mut first = String::new();
+                    if stream.read_line(&mut first).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut length = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let lower = line.trim().to_ascii_lowercase();
+                        if lower.is_empty() {
+                            break;
+                        }
+                        if let Some(value) = lower.strip_prefix("content-length:") {
+                            length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body = vec![0; length];
+                    if length > 0 {
+                        let _ = stream.read_exact(&mut body).await;
+                    }
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let (status, answer) = {
+                        let mut s = state.locked();
+                        match (method, path) {
+                            ("GET", "/v1/account/orgs") => {
+                                (200, serde_json::to_string(&s.orgs).unwrap())
+                            }
+                            ("GET", "/v1/account/shares") => {
+                                (200, serde_json::to_string(&s.registry).unwrap())
+                            }
+                            ("PUT", "/v1/account/shares") => {
+                                let reg: ShareRegistration = serde_json::from_slice(&body).unwrap();
+                                s.registrations.push(reg.clone());
+                                if let Some(list) =
+                                    s.registry.orgs.iter_mut().find(|l| l.org == reg.org)
+                                {
+                                    list.mine.retain(|m| m.project != reg.project);
+                                    list.mine.push(SharedProject {
+                                        project: reg.project,
+                                        member: "me".into(),
+                                        host: reg.host,
+                                    });
+                                }
+                                (204, String::new())
+                            }
+                            ("POST", "/v1/account/shares/remove") => {
+                                let rem: ShareRemoval = serde_json::from_slice(&body).unwrap();
+                                s.removals.push(rem.clone());
+                                if let Some(list) =
+                                    s.registry.orgs.iter_mut().find(|l| l.org == rem.org)
+                                {
+                                    list.mine.retain(|m| m.project != rem.project);
+                                }
+                                (204, String::new())
+                            }
+                            _ => (404, "{}".to_owned()),
+                        }
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 {status} OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                        answer.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        base
+    }
+
+    fn org_rule(id: &str, host: &str, owner: &str, repo: Option<&str>) -> OrgRepoRule {
+        OrgRepoRule {
+            id: id.into(),
+            kind: if repo.is_some() {
+                OrgRepoRuleKind::Repo
+            } else {
+                OrgRepoRuleKind::GitOrg
+            },
+            host: host.into(),
+            owner: owner.into(),
+            repo: repo.map(Into::into),
+            created_at: "2026-12-08T00:00:00Z".into(),
+        }
+    }
+
+    fn account_org(id: &str, name: &str, active: bool, hidden: bool) -> AccountOrg {
+        AccountOrg {
+            id: id.into(),
+            name: name.into(),
+            role: sikemux_view::device::OrgRole::Owner,
+            active,
+            preview: false,
+            hidden,
+            logo: None,
+        }
+    }
+
+    async fn signed_in_core_with_orgs(dir: &Path, base: &str) -> Arc<Core> {
+        use crate::server::ServerCore;
+        let core = Core::new(Default::default(), Some(dir)).unwrap();
+        core.remote().stand_in(
+            iroh::SecretKey::generate(),
+            Some("user_kishore"),
+            Vec::new(),
+        );
+        core.remote().set_accounts_api(base);
+        crate::server::account::refresh_orgs(&core).await;
+        core
+    }
+
+    fn init_git_repo(path: &Path, remote: Option<&str>) {
+        std::fs::create_dir_all(path).unwrap();
+        let status = sikemux_process::user_environment::command("git")
+            .args(["init", "-q"])
+            .current_dir(path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        if let Some(url) = remote {
+            let status = sikemux_process::user_environment::command("git")
+                .args(["remote", "add", "origin", url])
+                .current_dir(path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        } else {
+            let status = sikemux_process::user_environment::command("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "--allow-empty",
+                    "-q",
+                    "-m",
+                    "init",
+                ])
+                .current_dir(path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn auto_connects_single_and_polyrepo_children_matching_org_allowed_repos() {
+        use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let single_dir = dir.path().join("analytics-service");
+        let poly_dir = dir.path().join("swishx-poly");
+        std::fs::create_dir_all(&data).unwrap();
+        init_git_repo(
+            &single_dir,
+            Some("git@bitbucket.org:benplat/analytics-service.git"),
+        );
+        init_git_repo(
+            &poly_dir.join("marketingiq-web"),
+            Some("git@bitbucket.org:benplat/marketingiq-web.git"),
+        );
+        init_git_repo(&poly_dir.join("pharma-video-lab"), None);
+
+        let swishx = account_org("org-swishx", "SwishX", true, false);
+        let initial_registry = ShareRegistry {
+            orgs: vec![OrgShareList {
+                org: "org-swishx".into(),
+                members: Vec::new(),
+                shares: Vec::new(),
+                mine: Vec::new(),
+                allowed_repos: Some(vec![org_rule("rule-1", "bitbucket.org", "benplat", None)]),
+                pending_repo_requests: None,
+            }],
+        };
+        let server_state = Arc::new(Mutex::new(MockSharesServer::new(
+            std::slice::from_ref(&swishx),
+            initial_registry.clone(),
+        )));
+        let base = spawn_mock_shares_server(server_state.clone()).await;
+        let core = signed_in_core_with_orgs(&data, &base).await;
+
+        let single_proj =
+            crate::server::workspace::add_project(&core, AddProjectParams::at(single_dir))
+                .await
+                .unwrap();
+        let poly_proj =
+            crate::server::workspace::add_project(&core, AddProjectParams::at(poly_dir))
+                .await
+                .unwrap();
+
+        let single_identity = sikemux_git::remote::normalized_remote(
+            "git@bitbucket.org:benplat/analytics-service.git",
+        );
+        assert_eq!(single_identity, "bitbucket.org/benplat/analytics-service");
+
+        set_identities(
+            &core,
+            &[
+                (
+                    single_proj.path.clone(),
+                    Some(ProjectIdentities::Single(single_identity.clone())),
+                ),
+                (
+                    poly_proj.path.clone(),
+                    Some(ProjectIdentities::Children(vec![
+                        ChildRepo {
+                            name: "marketingiq-web".into(),
+                            rel_path: "marketingiq-web".into(),
+                            identity: "bitbucket.org/benplat/marketingiq-web".into(),
+                        },
+                        ChildRepo {
+                            name: "pharma-video-lab".into(),
+                            rel_path: "pharma-video-lab".into(),
+                            identity: "deadbeef0123456789abcdef0123456789abcdef".into(),
+                        },
+                    ])),
+                ),
+            ],
+        );
+
+        let single_folder = single_proj.path.to_string_lossy().into_owned();
+        let poly_folder = poly_proj.path.to_string_lossy().into_owned();
+        assert_eq!(shared_with(&core, &single_folder), None);
+        assert_eq!(shared_with(&core, &poly_folder), None);
+
+        // Zero prior opt-in: reconcile auto-connects both the single repo and matching polyrepo child.
+        reconcile(&core, initial_registry).await;
+
+        assert_eq!(
+            shared_with(&core, &single_folder).as_deref(),
+            Some("org-swishx")
+        );
+        assert_eq!(
+            shared_with(&core, &poly_folder).as_deref(),
+            Some("org-swishx")
+        );
+        assert_eq!(
+            board::shared_children(&core, &poly_folder),
+            Some(vec!["marketingiq-web".to_owned()])
+        );
+
+        let regs = &server_state.locked().registrations;
+        assert_eq!(regs.len(), 2);
+        assert!(regs.iter().any(|r| r.project == key(&single_identity)));
+        assert!(regs
+            .iter()
+            .any(|r| r.project == key("bitbucket.org/benplat/marketingiq-web")));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn explicit_disconnect_and_child_uncheck_opt_out_until_reconnected() {
+        use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let single_dir = dir.path().join("analytics-service");
+        let poly_dir = dir.path().join("backend");
+        std::fs::create_dir_all(&data).unwrap();
+        init_git_repo(
+            &single_dir,
+            Some("git@bitbucket.org:benplat/analytics-service.git"),
+        );
+        init_git_repo(
+            &poly_dir.join("api-gateway"),
+            Some("git@bitbucket.org:benplat/api-gateway.git"),
+        );
+        init_git_repo(
+            &poly_dir.join("cart-service"),
+            Some("git@bitbucket.org:benplat/cart-service.git"),
+        );
+
+        let swishx = account_org("org-swishx", "SwishX", true, false);
+        let initial_registry = ShareRegistry {
+            orgs: vec![OrgShareList {
+                org: "org-swishx".into(),
+                members: Vec::new(),
+                shares: Vec::new(),
+                mine: Vec::new(),
+                allowed_repos: Some(vec![org_rule("rule-1", "bitbucket.org", "benplat", None)]),
+                pending_repo_requests: None,
+            }],
+        };
+        let server_state = Arc::new(Mutex::new(MockSharesServer::new(
+            std::slice::from_ref(&swishx),
+            initial_registry.clone(),
+        )));
+        let base = spawn_mock_shares_server(server_state.clone()).await;
+        let core = signed_in_core_with_orgs(&data, &base).await;
+
+        let single_proj =
+            crate::server::workspace::add_project(&core, AddProjectParams::at(single_dir))
+                .await
+                .unwrap();
+        let poly_proj =
+            crate::server::workspace::add_project(&core, AddProjectParams::at(poly_dir))
+                .await
+                .unwrap();
+
+        set_identities(
+            &core,
+            &[
+                (
+                    single_proj.path.clone(),
+                    Some(ProjectIdentities::Single(
+                        "bitbucket.org/benplat/analytics-service".into(),
+                    )),
+                ),
+                (
+                    poly_proj.path.clone(),
+                    Some(ProjectIdentities::Children(vec![
+                        ChildRepo {
+                            name: "api-gateway".into(),
+                            rel_path: "api-gateway".into(),
+                            identity: "bitbucket.org/benplat/api-gateway".into(),
+                        },
+                        ChildRepo {
+                            name: "cart-service".into(),
+                            rel_path: "cart-service".into(),
+                            identity: "bitbucket.org/benplat/cart-service".into(),
+                        },
+                    ])),
+                ),
+            ],
+        );
+
+        let single_folder = single_proj.path.to_string_lossy().into_owned();
+        let poly_folder = poly_proj.path.to_string_lossy().into_owned();
+
+        // First reconcile auto-connects everything matching bitbucket.org/benplat.
+        reconcile(&core, initial_registry).await;
+        assert_eq!(
+            shared_with(&core, &single_folder).as_deref(),
+            Some("org-swishx")
+        );
+        assert_eq!(
+            board::shared_children(&core, &poly_folder),
+            Some(vec!["api-gateway".to_owned(), "cart-service".to_owned()])
+        );
+
+        // User explicitly disconnects analytics-service and unchecks cart-service in the polyrepo.
+        unshare(
+            &core,
+            sikemux_calls::board::BoardParams {
+                project: single_folder.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        share(
+            &core,
+            sikemux_calls::board::ShareProjectParams {
+                project: poly_folder.clone(),
+                org: "org-swishx".into(),
+                children: Some(vec!["api-gateway".to_owned()]),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(shared_with(&core, &single_folder), None);
+        assert_eq!(
+            board::shared_children(&core, &poly_folder),
+            Some(vec!["api-gateway".to_owned()])
+        );
+
+        // Subsequent reconcile must NOT fight the user and re-connect either opted-out repo.
+        let latest = server_state.locked().registry.clone();
+        reconcile(&core, latest).await;
+        assert_eq!(shared_with(&core, &single_folder), None);
+        assert_eq!(
+            board::shared_children(&core, &poly_folder),
+            Some(vec!["api-gateway".to_owned()])
+        );
+
+        // Manual reconnect clears the opt-out.
+        share(
+            &core,
+            sikemux_calls::board::ShareProjectParams {
+                project: single_folder.clone(),
+                org: "org-swishx".into(),
+                children: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            shared_with(&core, &single_folder).as_deref(),
+            Some("org-swishx")
+        );
+        assert!(!core.peer().shares.opt_out_snapshot().contains(&(
+            "org-swishx".to_owned(),
+            key("bitbucket.org/benplat/analytics-service"),
+        )));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn auto_connect_skips_ambiguous_multi_org_existing_org_and_inactive_or_hidden_orgs() {
+        use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let ambiguous_dir = dir.path().join("shared-lib");
+        let existing_dir = dir.path().join("owned-by-beta");
+        let inactive_dir = dir.path().join("inactive-repo");
+        let hidden_dir = dir.path().join("hidden-repo");
+        std::fs::create_dir_all(&data).unwrap();
+        init_git_repo(
+            &ambiguous_dir,
+            Some("git@github.com:overlap/shared-lib.git"),
+        );
+        init_git_repo(
+            &existing_dir,
+            Some("git@bitbucket.org:benplat/owned-by-beta.git"),
+        );
+        init_git_repo(&inactive_dir, Some("git@github.com:inactive-org/repo.git"));
+        init_git_repo(&hidden_dir, Some("git@github.com:hidden-org/repo.git"));
+
+        let org_a = account_org("org-a", "Alpha", true, false);
+        let org_b = account_org("org-b", "Beta", true, false);
+        let org_inactive = account_org("org-inactive", "PausedOrg", false, false);
+        let org_hidden = account_org("org-hidden", "HiddenOrg", true, true);
+
+        let existing_identity = "bitbucket.org/benplat/owned-by-beta";
+        let initial_registry = ShareRegistry {
+            orgs: vec![
+                OrgShareList {
+                    org: "org-a".into(),
+                    members: Vec::new(),
+                    shares: Vec::new(),
+                    mine: Vec::new(),
+                    allowed_repos: Some(vec![
+                        org_rule("r-a1", "github.com", "overlap", None),
+                        org_rule("r-a2", "bitbucket.org", "benplat", None),
+                    ]),
+                    pending_repo_requests: None,
+                },
+                OrgShareList {
+                    org: "org-b".into(),
+                    members: Vec::new(),
+                    shares: Vec::new(),
+                    mine: vec![SharedProject {
+                        project: key(existing_identity),
+                        member: "me".into(),
+                        host: "other-host".into(),
+                    }],
+                    allowed_repos: Some(vec![org_rule("r-b1", "github.com", "overlap", None)]),
+                    pending_repo_requests: None,
+                },
+                OrgShareList {
+                    org: "org-inactive".into(),
+                    members: Vec::new(),
+                    shares: Vec::new(),
+                    mine: Vec::new(),
+                    allowed_repos: Some(vec![org_rule("r-i1", "github.com", "inactive-org", None)]),
+                    pending_repo_requests: None,
+                },
+                OrgShareList {
+                    org: "org-hidden".into(),
+                    members: Vec::new(),
+                    shares: Vec::new(),
+                    mine: Vec::new(),
+                    allowed_repos: Some(vec![org_rule("r-h1", "github.com", "hidden-org", None)]),
+                    pending_repo_requests: None,
+                },
+            ],
+        };
+        let server_state = Arc::new(Mutex::new(MockSharesServer::new(
+            &[org_a.clone(), org_b.clone(), org_inactive, org_hidden],
+            initial_registry.clone(),
+        )));
+        let base = spawn_mock_shares_server(server_state.clone()).await;
+        let core = signed_in_core_with_orgs(&data, &base).await;
+
+        let ambiguous_proj =
+            crate::server::workspace::add_project(&core, AddProjectParams::at(ambiguous_dir))
+                .await
+                .unwrap();
+        let existing_proj =
+            crate::server::workspace::add_project(&core, AddProjectParams::at(existing_dir))
+                .await
+                .unwrap();
+        let inactive_proj =
+            crate::server::workspace::add_project(&core, AddProjectParams::at(inactive_dir))
+                .await
+                .unwrap();
+        let hidden_proj =
+            crate::server::workspace::add_project(&core, AddProjectParams::at(hidden_dir))
+                .await
+                .unwrap();
+
+        set_identities(
+            &core,
+            &[
+                (
+                    ambiguous_proj.path.clone(),
+                    Some(ProjectIdentities::Single(
+                        "github.com/overlap/shared-lib".into(),
+                    )),
+                ),
+                (
+                    existing_proj.path.clone(),
+                    Some(ProjectIdentities::Single(existing_identity.into())),
+                ),
+                (
+                    inactive_proj.path.clone(),
+                    Some(ProjectIdentities::Single(
+                        "github.com/inactive-org/repo".into(),
+                    )),
+                ),
+                (
+                    hidden_proj.path.clone(),
+                    Some(ProjectIdentities::Single(
+                        "github.com/hidden-org/repo".into(),
+                    )),
+                ),
+            ],
+        );
+
+        let existing_folder = existing_proj.path.to_string_lossy().into_owned();
+        board::person_share(&core, existing_folder.clone(), Some("org-b".into()))
+            .await
+            .unwrap();
+
+        let auto_connected = auto_connect_inner(&core, &initial_registry).await;
+        assert!(!auto_connected);
+        assert!(server_state.locked().registrations.is_empty());
+
+        let ambiguous_folder = ambiguous_proj.path.to_string_lossy().into_owned();
+        let inactive_folder = inactive_proj.path.to_string_lossy().into_owned();
+        let hidden_folder = hidden_proj.path.to_string_lossy().into_owned();
+
+        assert_eq!(shared_with(&core, &ambiguous_folder), None);
+        assert_eq!(
+            shared_with(&core, &existing_folder).as_deref(),
+            Some("org-b")
+        );
+        assert_eq!(shared_with(&core, &inactive_folder), None);
+        assert_eq!(shared_with(&core, &hidden_folder), None);
+
+        // The ambiguous repo remains surfaced as a suggestion for both matching orgs.
+        let shown = vec![org_a, org_b];
+        let detection = DetectionContext::build(&core, Some(&initial_registry), &shown);
+        let suggestions = detection.suggestions_for_project(
+            &core,
+            &shown,
+            &ambiguous_folder,
+            "shared-lib",
+            Some(&ProjectIdentities::Single(
+                "github.com/overlap/shared-lib".into(),
+            )),
+            None,
+        );
+        let orgs_suggested: BTreeSet<String> = suggestions.into_iter().map(|s| s.org).collect();
+        assert_eq!(
+            orgs_suggested,
+            BTreeSet::from(["org-a".to_owned(), "org-b".to_owned()])
+        );
     }
 }

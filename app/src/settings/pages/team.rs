@@ -1,5 +1,5 @@
-//! Settings -> Team: 1-tap org repo onboarding, pending org rule approvals, local repo detection,
-//! connected projects (with Pause, Disconnect, polyrepo child repos, and auto-connect prefixes),
+//! Settings -> Team: pending org rule approvals, local repo detection,
+//! connected projects (with Pause, Disconnect, and polyrepo child repos),
 //! and local-only projects.
 
 use std::collections::HashSet;
@@ -12,8 +12,7 @@ use gpui_kit::{
     ParentElement, SharedString, Styled, Window,
 };
 use sikemux_calls::board::{
-    BoardParams, ConnectOrgReposParams, DismissOrgOnboardingParams, DismissShareSuggestionParams,
-    RequestOrgRepoApprovalParams, SetAutoConnectPrefixParams, SetSharePausedParams,
+    BoardParams, DismissShareSuggestionParams, RequestOrgRepoApprovalParams, SetSharePausedParams,
     SetTeammateAskTrustParams, ShareProjectParams,
 };
 use sikemux_calls::call;
@@ -22,9 +21,9 @@ use sikemux_corekit::accounts;
 use sikemux_view::calls::AnswerCallParams;
 use sikemux_view::device::OrgRole;
 use sikemux_view::teammates::{
-    ApprovalEntryKind, AutoConnectPrefix, OrgOnboardingOffer, PendingOrgApproval,
-    ProjectAskSummary, ProjectOrgAccess, RepoAllowStatus, ShareSuggestion, SharedChildRepo,
-    SuggestionReason, TeamOrg, TeamProject, TeamSharing, TeammateTrust, TeammateTrustState,
+    ApprovalEntryKind, PendingOrgApproval, ProjectAskSummary, ProjectOrgAccess, RepoAllowStatus,
+    ShareSuggestion, SharedChildRepo, SuggestionReason, TeamOrg, TeamProject, TeamSharing,
+    TeammateTrust, TeammateTrustState,
 };
 
 use crate::core::Target;
@@ -32,7 +31,7 @@ use crate::icons::Icon;
 use crate::settings::index::Page::Team;
 use crate::settings::index::{row, section, Entry};
 use crate::settings::rows;
-use crate::theme::{self, Tokens, SPACE_1H, SPACE_2, SPACE_3, SPACE_4, TEXT_2XS_H, TEXT_SM};
+use crate::theme::{self, Tokens, SPACE_1H, SPACE_2, SPACE_4, TEXT_2XS_H, TEXT_SM};
 use crate::toast;
 use crate::ui::{self, MenuRow};
 use crate::workbench::Workbench;
@@ -77,7 +76,6 @@ pub struct Fields {
     pub(super) data: Option<TeamSharing>,
     pub(super) stale: bool,
     pub(super) busy: HashSet<String>,
-    pub(super) auto_connect_opt_in: HashSet<String>,
 }
 
 pub(super) fn make(bench: &mut Workbench, _window: &mut Window, cx: &mut Context<Workbench>) {
@@ -349,198 +347,6 @@ fn toggle_pause(
     });
 }
 
-fn toggle_auto_connect_opt_in(this: &Entity<Workbench>, org: String, cx: &mut App) {
-    this.update(cx, |bench, cx| {
-        super::change_form(
-            bench,
-            cx,
-            |pages| pages.team.as_mut(),
-            |fields, _| {
-                if !fields.auto_connect_opt_in.remove(&org) {
-                    fields.auto_connect_opt_in.insert(org);
-                }
-            },
-        );
-    });
-}
-
-fn connect_org_repos(
-    this: &Entity<Workbench>,
-    org: String,
-    org_name: String,
-    auto_connect_prefixes: Vec<AutoConnectPrefix>,
-    cx: &mut App,
-) {
-    let busy_key = format!("onboard:{org}");
-    let enabled_auto = !auto_connect_prefixes.is_empty();
-    this.update(cx, |bench, cx| {
-        set_busy(bench, &busy_key, true, cx);
-        let target = Target::here(&bench.asks);
-        let asked = target.request_typed::<call::ConnectOrgRepos>(ConnectOrgReposParams {
-            org: org.clone(),
-            auto_connect_prefixes,
-        });
-        let busy_done = busy_key.clone();
-        cx.spawn(async move |bench, cx| {
-            let outcome = asked.await;
-            let _ = bench.update(cx, |bench, cx| {
-                set_busy(bench, &busy_done, false, cx);
-                match outcome {
-                    Ok(result) => {
-                        super::change_pages(bench, cx, |pages, _| {
-                            let fields = pages.team.get_or_insert_default();
-                            fields.data = Some(result.sharing);
-                            fields.stale = false;
-                            fields.auto_connect_opt_in.remove(&org);
-                        });
-                        let message = match (result.connected, result.skipped_conflicts) {
-                            (0, 0) => t!("No new repositories to connect to {org}", org = org_name),
-                            (1, 0) => t!("Connected 1 repository to {org}", org = org_name),
-                            (n, 0) => {
-                                if enabled_auto {
-                                    t!(
-                                        "Connected {count} repositories to {org} and enabled auto-connect",
-                                        count = n,
-                                        org = org_name
-                                    )
-                                } else {
-                                    t!(
-                                        "Connected {count} repositories to {org}",
-                                        count = n,
-                                        org = org_name
-                                    )
-                                }
-                            }
-                            (n, skipped) => t!(
-                                "Connected {count} repositories to {org} ({skipped} skipped, already connected elsewhere)",
-                                count = n,
-                                org = org_name,
-                                skipped = skipped
-                            ),
-                        };
-                        bench.notify(toast::success(message), cx);
-                        if let Some(project) = bench.project() {
-                            let folder = project.path.to_string_lossy().into_owned();
-                            let place = bench.place();
-                            let target = Target::here(&bench.asks);
-                            let asked = target.request_typed::<call::ProjectSharing>(BoardParams {
-                                project: folder,
-                            });
-                            cx.spawn(async move |bench, cx| {
-                                if let Ok(sharing) = asked.await {
-                                    let _ = bench.update(cx, |bench, cx| {
-                                        if bench.place() == place {
-                                            bench.feeds.at_mut(&place).sharing = Some(sharing);
-                                            bench.parts.redraw_stage(cx);
-                                        }
-                                    });
-                                }
-                            })
-                            .detach();
-                        }
-                    }
-                    Err(error) => {
-                        bench.notify(
-                            toast::error(t!("Could not connect repositories: {error}", error = error)),
-                            cx,
-                        );
-                    }
-                }
-            });
-        })
-        .detach();
-    });
-}
-
-fn dismiss_org_onboarding(this: &Entity<Workbench>, org: String, org_name: String, cx: &mut App) {
-    let busy_key = format!("onboard:{org}");
-    this.update(cx, |bench, cx| {
-        set_busy(bench, &busy_key, true, cx);
-        let target = Target::here(&bench.asks);
-        let asked =
-            target.request_typed::<call::DismissOrgOnboarding>(DismissOrgOnboardingParams {
-                org: org.clone(),
-            });
-        let busy_done = busy_key.clone();
-        cx.spawn(async move |bench, cx| {
-            let outcome = asked.await;
-            let _ = bench.update(cx, |bench, cx| {
-                set_busy(bench, &busy_done, false, cx);
-                match outcome {
-                    Ok(data) => {
-                        super::change_pages(bench, cx, |pages, _| {
-                            let fields = pages.team.get_or_insert_default();
-                            fields.data = Some(data);
-                            fields.stale = false;
-                            fields.auto_connect_opt_in.remove(&org);
-                        });
-                        bench.notify(
-                            toast::success(t!("Skipped {org} suggestions for now", org = org_name)),
-                            cx,
-                        );
-                    }
-                    Err(error) => {
-                        bench.notify(
-                            toast::error(t!(
-                                "Could not dismiss suggestions: {error}",
-                                error = error
-                            )),
-                            cx,
-                        );
-                    }
-                }
-            });
-        })
-        .detach();
-    });
-}
-
-fn disable_auto_connect_prefix(this: &Entity<Workbench>, prefix: AutoConnectPrefix, cx: &mut App) {
-    let slug = format!("{}/{}", prefix.git_host, prefix.git_owner);
-    let busy_key = format!("autoconnect:{}:{slug}", prefix.org);
-    this.update(cx, |bench, cx| {
-        set_busy(bench, &busy_key, true, cx);
-        let target = Target::here(&bench.asks);
-        let asked =
-            target.request_typed::<call::SetAutoConnectPrefix>(SetAutoConnectPrefixParams {
-                org: prefix.org,
-                git_host: prefix.git_host,
-                git_owner: prefix.git_owner,
-                enabled: false,
-            });
-        let busy_done = busy_key.clone();
-        cx.spawn(async move |bench, cx| {
-            let outcome = asked.await;
-            let _ = bench.update(cx, |bench, cx| {
-                set_busy(bench, &busy_done, false, cx);
-                match outcome {
-                    Ok(data) => {
-                        super::change_pages(bench, cx, |pages, _| {
-                            let fields = pages.team.get_or_insert_default();
-                            fields.data = Some(data);
-                            fields.stale = false;
-                        });
-                        bench.notify(
-                            toast::success(t!("Auto-connect turned off for {slug}", slug = slug)),
-                            cx,
-                        );
-                    }
-                    Err(error) => {
-                        bench.notify(
-                            toast::error(t!(
-                                "Could not update auto-connect: {error}",
-                                error = error
-                            )),
-                            cx,
-                        );
-                    }
-                }
-            });
-        })
-        .detach();
-    });
-}
-
 fn dismiss_suggestion(
     this: &Entity<Workbench>,
     org: String,
@@ -787,215 +593,6 @@ fn open_web(
             let url = format!("{}{path}", accounts::app_base());
             this.update(cx, |_, cx| cx.open_url(&url))
         })
-}
-
-fn onboarding_card(
-    offer: &OrgOnboardingOffer,
-    auto_connect_checked: bool,
-    busy: &HashSet<String>,
-    this: &Entity<Workbench>,
-    cx: &App,
-) -> AnyElement {
-    let t = Tokens::get(cx);
-    let is_busy = busy.contains(&format!("onboard:{}", offer.org));
-    let headline = match offer.repo_count {
-        1 => t!("{org} matches 1 repo on this host", org = offer.org_name),
-        n => t!(
-            "{org} matches {count} repos on this host",
-            org = offer.org_name,
-            count = n
-        ),
-    };
-
-    let preview_line = if offer.repo_names.is_empty() {
-        None
-    } else {
-        let shown = offer.repo_names.join(", ");
-        let extra = (offer.repo_count as usize).saturating_sub(offer.repo_names.len());
-        let text = if extra > 0 {
-            t!("{names} and {extra} more", names = shown, extra = extra)
-        } else {
-            shown
-        };
-        Some(text)
-    };
-
-    let conflict_line = (offer.conflict_count > 0).then(|| match offer.conflict_count {
-        1 => t!("1 matching repo is already connected to another org and will be skipped.")
-            .to_owned(),
-        n => t!(
-            "{count} matching repos are already connected to another org and will be skipped.",
-            count = n
-        ),
-    });
-
-    let toggle_this = this.clone();
-    let toggle_org = offer.org.clone();
-    let auto_label = if offer.prefixes.len() == 1 {
-        t!("Auto-connect future repos under this Git org")
-    } else {
-        t!("Auto-connect future repos under these Git orgs")
-    };
-
-    let dismiss_this = this.clone();
-    let dismiss_org = offer.org.clone();
-    let dismiss_org_name = offer.org_name.clone();
-
-    let connect_this = this.clone();
-    let connect_org = offer.org.clone();
-    let connect_org_name = offer.org_name.clone();
-    let connect_prefixes = if auto_connect_checked {
-        offer.prefixes.clone()
-    } else {
-        Vec::new()
-    };
-
-    div()
-        .w_full()
-        .rounded(theme::radius_3())
-        .border(theme::border())
-        .border_color(t.accent.opacity(0.35))
-        .bg(t.accent.opacity(0.06))
-        .p(SPACE_4)
-        .flex()
-        .flex_col()
-        .gap(SPACE_3)
-        .child(
-            div()
-                .flex()
-                .items_start()
-                .justify_between()
-                .gap(SPACE_3)
-                .child(
-                    div()
-                        .flex()
-                        .items_start()
-                        .gap(SPACE_3)
-                        .min_w_0()
-                        .child(
-                            ui::mark_box(28., ui::icon(Icon::Users, 15.))
-                                .bg(t.accent.opacity(0.14))
-                                .text_color(t.accent),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.))
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .text_size(theme::ui_text(TEXT_SM))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(t.text_primary)
-                                        .child(headline),
-                                )
-                                .children(preview_line.map(|line| {
-                                    div()
-                                        .text_size(theme::ui_text(TEXT_2XS_H))
-                                        .text_color(t.text_secondary)
-                                        .child(line)
-                                }))
-                                .children(conflict_line.map(|line| {
-                                    div()
-                                        .text_size(theme::ui_text(TEXT_2XS_H))
-                                        .text_color(t.text_tertiary)
-                                        .child(line)
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(SPACE_2)
-                        .flex_none()
-                        .child(
-                            ui::Button::new(
-                                SharedString::from(format!("team-onboard-dismiss-{}", offer.org)),
-                                t!("Not now"),
-                                ui::Variant::Ghost,
-                            )
-                            .disabled(is_busy)
-                            .on_click(move |_, _, cx| {
-                                dismiss_org_onboarding(
-                                    &dismiss_this,
-                                    dismiss_org.clone(),
-                                    dismiss_org_name.clone(),
-                                    cx,
-                                );
-                            }),
-                        )
-                        .child(
-                            ui::Button::new(
-                                SharedString::from(format!("team-onboard-connect-{}", offer.org)),
-                                t!("Connect all"),
-                                ui::Variant::Primary,
-                            )
-                            .disabled(is_busy)
-                            .on_click(move |_, _, cx| {
-                                connect_org_repos(
-                                    &connect_this,
-                                    connect_org.clone(),
-                                    connect_org_name.clone(),
-                                    connect_prefixes.clone(),
-                                    cx,
-                                );
-                            }),
-                        ),
-                ),
-        )
-        .when(!offer.prefixes.is_empty(), |card| {
-            card.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(SPACE_2)
-                    .pl(px(40.))
-                    .children(offer.prefixes.iter().map(|prefix| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.))
-                            .px(px(8.))
-                            .py(px(3.))
-                            .rounded(theme::radius_2())
-                            .border(theme::border())
-                            .border_color(t.line_soft)
-                            .bg(t.surface_raised)
-                            .text_size(theme::ui_text(TEXT_2XS_H))
-                            .text_color(t.text_secondary)
-                            .child(ui::icon(git_host_icon(&prefix.git_host), 12.))
-                            .child(format!("{}/{}", prefix.git_host, prefix.git_owner))
-                    })),
-            )
-            .child(
-                div()
-                    .pl(px(40.))
-                    .flex()
-                    .items_center()
-                    .gap(SPACE_2)
-                    .child(
-                        Checkbox::new(SharedString::from(format!(
-                            "team-onboard-auto-{}",
-                            offer.org
-                        )))
-                        .checked(auto_connect_checked)
-                        .disabled(is_busy)
-                        .on_click(move |_, _, cx| {
-                            toggle_auto_connect_opt_in(&toggle_this, toggle_org.clone(), cx);
-                        }),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme::ui_text(TEXT_2XS_H))
-                            .text_color(t.text_secondary)
-                            .child(auto_label),
-                    ),
-            )
-        })
-        .into_any_element()
 }
 
 fn initial_mark(name: &str, warm: bool, cx: &App) -> AnyElement {
@@ -2021,41 +1618,7 @@ struct OrgSectionData<'a> {
     shared_projects: &'a [&'a TeamProject],
     top_suggestions: &'a [&'a ShareSuggestion],
     child_suggestions: &'a [&'a ShareSuggestion],
-    auto_connect: &'a [&'a AutoConnectPrefix],
     busy: &'a HashSet<String>,
-}
-
-fn auto_connect_row(
-    prefix: &AutoConnectPrefix,
-    busy: &HashSet<String>,
-    this: &Entity<Workbench>,
-    cx: &App,
-) -> AnyElement {
-    let t = Tokens::get(cx);
-    let slug = format!("{}/{}", prefix.git_host, prefix.git_owner);
-    let is_busy = busy.contains(&format!("autoconnect:{}:{slug}", prefix.org));
-    let mark = ui::mark_box(24., ui::icon(git_host_icon(&prefix.git_host), 15.))
-        .text_color(t.accent)
-        .into_any_element();
-    let disable_this = this.clone();
-    let disable_prefix = prefix.clone();
-    let control = ui::Button::new(
-        SharedString::from(format!("team-autoconnect-off-{}-{slug}", prefix.org)),
-        t!("Turn off"),
-        ui::Variant::Ghost,
-    )
-    .disabled(is_busy)
-    .on_click(move |_, _, cx| {
-        disable_auto_connect_prefix(&disable_this, disable_prefix.clone(), cx);
-    });
-    rows::row_with(
-        Some(mark),
-        slug,
-        Some(t!("Auto-connects new local repos under this Git org").into()),
-        control,
-        cx,
-    )
-    .into_any_element()
 }
 
 fn org_section(
@@ -2070,7 +1633,6 @@ fn org_section(
         shared_projects,
         top_suggestions,
         child_suggestions,
-        auto_connect,
         busy,
     } = section;
     let mut meta_parts: Vec<String> = vec![ui::org_role_name(org.role).to_owned()];
@@ -2108,34 +1670,28 @@ fn org_section(
         ))
         .into_any_element();
 
-    let body: AnyElement =
-        if shared_projects.is_empty() && top_suggestions.is_empty() && auto_connect.is_empty() {
-            rows::note(
-                t!(
-                    "No projects on this host are connected to {org} yet.",
-                    org = org.name
-                ),
-                cx,
+    let body: AnyElement = if shared_projects.is_empty() && top_suggestions.is_empty() {
+        rows::note(
+            t!(
+                "No projects on this host are connected to {org} yet.",
+                org = org.name
+            ),
+            cx,
+        )
+    } else {
+        div()
+            .flex()
+            .flex_col()
+            .children(shared_projects.iter().map(|project| {
+                shared_project_row(bench, project, org, child_suggestions, busy, this, cx)
+            }))
+            .children(
+                top_suggestions
+                    .iter()
+                    .map(|suggestion| suggestion_row(suggestion, busy, this, cx)),
             )
-        } else {
-            div()
-                .flex()
-                .flex_col()
-                .children(shared_projects.iter().map(|project| {
-                    shared_project_row(bench, project, org, child_suggestions, busy, this, cx)
-                }))
-                .children(
-                    top_suggestions
-                        .iter()
-                        .map(|suggestion| suggestion_row(suggestion, busy, this, cx)),
-                )
-                .children(
-                    auto_connect
-                        .iter()
-                        .map(|prefix| auto_connect_row(prefix, busy, this, cx)),
-                )
-                .into_any_element()
-        };
+            .into_any_element()
+    };
 
     rows::section_with(
         org.name.clone(),
@@ -2566,15 +2122,6 @@ pub fn render(
     };
 
     let mut sections = Vec::new();
-    for offer in &data.onboarding {
-        sections.push(onboarding_card(
-            offer,
-            fields.auto_connect_opt_in.contains(&offer.org),
-            &fields.busy,
-            this,
-            cx,
-        ));
-    }
 
     let manages_any = data
         .orgs
@@ -2627,11 +2174,6 @@ pub fn render(
             .copied()
             .filter(|s| s.org == org.org)
             .collect();
-        let org_auto_connect: Vec<&AutoConnectPrefix> = data
-            .auto_connect_prefixes
-            .iter()
-            .filter(|prefix| prefix.org == org.org)
-            .collect();
         sections.push(org_section(
             bench,
             OrgSectionData {
@@ -2639,7 +2181,6 @@ pub fn render(
                 shared_projects: &shared_here,
                 top_suggestions: &org_top_suggestions,
                 child_suggestions: &child_suggestions,
-                auto_connect: &org_auto_connect,
                 busy: &fields.busy,
             },
             lit("Connected projects"),

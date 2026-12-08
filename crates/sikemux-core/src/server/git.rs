@@ -500,7 +500,9 @@ pub(crate) fn follow_projects(core: &Core) {
         core.git()
             .watches
             .follow(|| core.workspaces().project_paths(), &changed);
-        set_identities(&core, identities_of(core.workspaces().project_paths()));
+        if !set_identities(&core, identities_of(core.workspaces().project_paths())) {
+            super::shares::schedule_auto_connect(&core);
+        }
     });
 }
 
@@ -509,7 +511,7 @@ pub(crate) fn follow_projects(core: &Core) {
 fn set_identities(
     core: &Core,
     discovered: Vec<(PathBuf, Option<crate::git::remote::ProjectIdentities>)>,
-) {
+) -> bool {
     use crate::git::remote::ProjectIdentities;
     let existing_projects = core.workspaces().projects();
     let identities: Vec<(PathBuf, Option<String>)> = discovered
@@ -573,7 +575,7 @@ fn set_identities(
         super::shares::identities_changed(core);
     }
     if renamed.is_empty() {
-        return;
+        return identities_changed;
     }
     let preferences = core.preferences().get();
     let moved = |keyed: &std::collections::BTreeMap<String, String>| {
@@ -598,6 +600,7 @@ fn set_identities(
     ] {
         let _ = super::preferences::set(core, change);
     }
+    identities_changed
 }
 
 /// What each of `paths` is known by on every host (ADR 0023), including immediate child repos

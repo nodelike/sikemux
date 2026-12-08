@@ -415,9 +415,6 @@ crate::calls! {
     "unshareProject" UnshareProject (crate::board::BoardParams) -> sikemux_view::teammates::ProjectSharing;
     "setProjectSharePaused" SetProjectSharePaused (crate::board::SetSharePausedParams) -> sikemux_view::teammates::ProjectSharing;
     "dismissShareSuggestion" DismissShareSuggestion (crate::board::DismissShareSuggestionParams) -> sikemux_view::teammates::TeamSharing;
-    "connectOrgRepos" ConnectOrgRepos (crate::board::ConnectOrgReposParams) -> sikemux_view::teammates::ConnectOrgReposResult;
-    "dismissOrgOnboarding" DismissOrgOnboarding (crate::board::DismissOrgOnboardingParams) -> sikemux_view::teammates::TeamSharing;
-    "setAutoConnectPrefix" SetAutoConnectPrefix (crate::board::SetAutoConnectPrefixParams) -> sikemux_view::teammates::TeamSharing;
     "requestOrgRepoApproval" RequestOrgRepoApproval (crate::board::RequestOrgRepoApprovalParams) -> sikemux_view::teammates::TeamSharing;
     "projectSharing" ProjectSharing (crate::board::BoardParams) -> sikemux_view::teammates::ProjectSharing;
     "teamSharing" TeamSharing (crate::params::NoParams) -> sikemux_view::teammates::TeamSharing;

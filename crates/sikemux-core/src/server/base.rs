@@ -87,7 +87,10 @@ pub(super) fn above() -> Above {
 pub(super) fn workspace_above() -> WorkspaceAbove {
     WorkspaceAbove {
         projects_changed: git::follow_projects,
-        project_removed: pins::project_removed,
+        project_removed: |core, path| {
+            pins::project_removed(core, path);
+            shares::project_removed(core, path);
+        },
         code_hosts_picked: |core, path| {
             git::read_hosts(core, vec![path.to_owned()]);
             codehost::picked(core, path);
