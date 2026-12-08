@@ -160,7 +160,7 @@ pub fn traced_for_commit(
         .changed
         .keys()
         .chain(&diff.untracked)
-        .map(|path| diff.top.join(path))
+        .map(|path| super::join_git_path(&diff.top, path))
         .collect();
     core.edits().flush_for(&diff.top, agent_id, changed);
     let (owners, uncertain) = record_over_traced(core, dir, false, &diff, true);
@@ -390,7 +390,14 @@ fn record_over_traced(
     let paths: HashMap<String, String> = changed
         .keys()
         .chain(untracked)
-        .map(|path| (top.join(path).to_string_lossy().into_owned(), path.clone()))
+        .map(|path| {
+            (
+                super::join_git_path(top, path)
+                    .to_string_lossy()
+                    .into_owned(),
+                path.clone(),
+            )
+        })
         .collect();
     let mut owners = Owners::default();
     let mut uncertain = HashMap::new();

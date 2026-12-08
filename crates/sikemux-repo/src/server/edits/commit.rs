@@ -440,10 +440,10 @@ fn lands_from(core: &Core, agent_id: &str, project: &Path, dir: &Path) -> Result
             .agent(agent_id)
             .map_or_else(|| project.to_owned(), |agent| agent.cwd),
     };
-    let real = |p: PathBuf| sikemux_process::files::real_path(&p).unwrap_or(p);
-    let top = real(super::land::top(dir)?);
-    match super::land::top(&home).map(real) {
-        Ok(home) if home != top => Err(format!(
+    let real = |p: &Path| sikemux_process::files::real_path(p).unwrap_or_else(|_| p.to_owned());
+    let top = super::land::top(dir)?;
+    match super::land::top(&home) {
+        Ok(home) if real(&home) != real(&top) => Err(format!(
             "Nothing was committed or landed: land takes your checkout, {}, and these paths are in {}, which has no branch on record to land on. Push its own branch with push: true and no land.",
             home.display(),
             top.display()
@@ -702,9 +702,15 @@ fn placed(
     {
         return found.to_string_lossy().into_owned();
     }
-    let ending = format!("/{}", path.trim_start_matches("./").trim_end_matches('/'));
+    let normalized = super::git_path(given);
+    let ending = format!(
+        "/{}",
+        normalized.trim_start_matches("./").trim_end_matches('/')
+    );
     let files = changed();
-    let mut ends = files.iter().filter(|file| file.ends_with(&ending));
+    let mut ends = files
+        .iter()
+        .filter(|file| super::git_path(Path::new(file)).ends_with(&ending));
     if let (Some(file), None) = (ends.next(), ends.next()) {
         return file.clone();
     }
@@ -712,7 +718,7 @@ fn placed(
         let tops = holding.get_or_insert_with(|| uncommitted_in(&files));
         if let [top] = tops.as_slice() {
             let candidate = top.join(given);
-            let committed = format!("HEAD:{}", given.display());
+            let committed = format!("HEAD:{normalized}");
             if candidate.symlink_metadata().is_ok()
                 || git(top, &["cat-file", "-e", &committed]).is_ok()
             {
@@ -746,7 +752,7 @@ fn uncommitted_in(files: &HashSet<String>) -> Vec<PathBuf> {
             by_top
                 .entry(real_top)
                 .or_default()
-                .push(format!(":(top,literal){}", inside.display()));
+                .push(format!(":(top,literal){}", super::git_path(inside)));
         }
     }
     by_top
@@ -775,7 +781,8 @@ pub fn repo_below(folder: &Path, path: &Path) -> Result<Option<PathBuf>, String>
     if git(folder, &["rev-parse", "--show-toplevel"]).is_ok() {
         return Ok(None);
     }
-    let committed = format!("HEAD:{}", inside.display());
+    let inside_git = super::git_path(inside);
+    let committed = format!("HEAD:{inside_git}");
     let mut direct: Vec<PathBuf> = Vec::new();
     let mut trees: Vec<PathBuf> = Vec::new();
     for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
@@ -811,7 +818,7 @@ pub fn repo_below(folder: &Path, path: &Path) -> Result<Option<PathBuf>, String>
         let changed: Vec<PathBuf> = holding
             .iter()
             .filter(|repo| {
-                let literal = format!(":(literal){}", inside.display());
+                let literal = format!(":(literal){inside_git}");
                 git(repo, &["status", "--porcelain", "--", &literal])
                     .is_ok_and(|status| !status.trim().is_empty())
             })
@@ -1044,7 +1051,7 @@ fn tidy(
         let (Some(before), Some(content)) = (before, &change.content) else {
             continue;
         };
-        let file = top.join(&change.path);
+        let file = super::join_git_path(top, &change.path);
         if std::fs::read(&file).is_ok_and(|now| now == *before)
             && std::fs::write(&file, content).is_ok()
         {
@@ -1141,7 +1148,7 @@ pub fn in_checkout(top: &Path, dir: &Path, path: &str) -> Result<String, String>
     }
     let real = sikemux_process::files::real_path(&clean).unwrap_or(clean);
     real.strip_prefix(top)
-        .map(|inside| inside.to_string_lossy().into_owned())
+        .map(super::git_path)
         .map_err(|_| format!("{path} is outside this checkout"))
 }
 

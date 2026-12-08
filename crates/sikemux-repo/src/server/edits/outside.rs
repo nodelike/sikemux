@@ -527,8 +527,9 @@ fn watch(core: &Arc<Core>, top: &Path, seen: Arc<Mutex<Seen>>) -> Option<WatchHa
 }
 
 fn inside(top: &Path, path: &Path) -> Option<String> {
-    let inside = path.strip_prefix(top).ok()?.to_str()?;
-    (!inside.is_empty() && !inside.contains('\n')).then(|| inside.to_owned())
+    let inside = path.strip_prefix(top).ok()?;
+    let text = inside.to_str()?;
+    (!text.is_empty() && !text.contains('\n')).then(|| super::git_path(inside))
 }
 
 /// Which of a checkout's files [`reconcile`] looks at.
@@ -574,7 +575,7 @@ fn reconcile(store: &Store, top: &Path, seen: &Mutex<Seen>, look: Look<'_>) {
         let mut seen = seen.locked();
         for entry in status.split('\0').filter(|entry| entry.len() > 3) {
             let (code, path) = entry.split_at(3);
-            let path = top.join(path.trim_end_matches('/'));
+            let path = super::join_git_path(top, path.trim_end_matches('/'));
             match code {
                 "!! " => seen.ignore(path),
                 _ => {
@@ -965,8 +966,8 @@ fn learn_ignored<'a>(
             .filter(|folder| file.starts_with(*folder))
             .min_by_key(|folder| folder.len());
         match topmost {
-            Some(folder) => seen.ignore(top.join(folder.trim_end_matches('/'))),
-            None if all_ignored => seen.ignore(top.join(file)),
+            Some(folder) => seen.ignore(super::join_git_path(top, folder.trim_end_matches('/'))),
+            None if all_ignored => seen.ignore(super::join_git_path(top, file)),
             None => {}
         }
     }

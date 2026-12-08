@@ -704,6 +704,29 @@ pub fn read_text(path: &Path) -> Option<String> {
         .and_then(|_| std::fs::read_to_string(path).ok())
 }
 
+fn git_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        text.replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        text.into_owned()
+    }
+}
+
+fn join_git_path(top: &Path, path: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        top.join(path.replace('/', "\\"))
+    }
+    #[cfg(not(windows))]
+    {
+        top.join(path)
+    }
+}
+
 pub fn line_count(text: &str) -> u64 {
     let breaks = text.matches('\n').count() as u64;
     breaks + u64::from(!text.is_empty() && !text.ends_with('\n'))
