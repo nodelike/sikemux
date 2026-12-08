@@ -321,16 +321,19 @@ pub(crate) fn of(
     agent_id: &str,
     status: AgentStatus,
 ) -> Option<TurnState> {
+    let ended = core.inbox().ending(agent_id);
     if let Some(call) = call_of(core, gathered, agent_id) {
         let mut state = standing(TurnPhase::NeedsYou, call.waiting_since);
         state.call = Some(call);
+        state.failed = (ended.as_ref())
+            .filter(|_| status != AgentStatus::Working)
+            .and_then(|ended| failed(core, agent_id, ended));
         return Some(state);
     }
     if status == AgentStatus::Blocked {
         let since = (core.seen().active_at(agent_id)).unwrap_or_else(epoch_ms);
         return Some(standing(TurnPhase::NeedsYou, since));
     }
-    let ended = core.inbox().ending(agent_id);
     if status == AgentStatus::Working {
         let since = (core.seen().started_at(agent_id))
             .or_else(|| ended.as_ref().map(|ended| ended.started_at))
@@ -1080,6 +1083,53 @@ mod tests {
         let turn = now(&core, "agent").expect("the turn ended");
         assert_eq!(turn.state, TurnPhase::Done);
         assert!(turn.seen);
+    }
+
+    #[tokio::test]
+    async fn a_turn_refused_for_its_account_keeps_its_remedies_while_the_agent_asks_the_person() {
+        use crate::server::person_calls::{self, Raise};
+        use sikemux_view::calls::{CallAsker, CallKind};
+        let core = Core::new(Default::default(), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = crate::server::workspace::AddProjectParams::at(dir.path().to_owned());
+        let project = crate::server::workspace::add_project(&core, folder)
+            .await
+            .expect("the project");
+        let raise = Raise {
+            project: project.path.to_string_lossy().into_owned(),
+            kind: CallKind::Access,
+            asker: CallAsker {
+                agent_id: "agent".into(),
+                name: "agent".into(),
+                cli: "claude".into(),
+                chief: false,
+            },
+            question: "Send the email?".into(),
+            context: None,
+            options: Vec::new(),
+            pick: None,
+            against: None,
+            evidence: Vec::new(),
+            action: None,
+            brief: None,
+            place: None,
+            key: None,
+            yes: None,
+        };
+        person_calls::raise(&core, raise).expect("raised");
+        core.note_activity("agent", Activity::Started);
+        core.note_activity("agent", Activity::Finished { cancelled: false });
+        core.inbox().failed(
+            "agent",
+            "payment is past due",
+            Fault::Account,
+            Some(FailureKind::Payment),
+        );
+        let turn = now(&core, "agent").expect("the turn ended");
+        assert_eq!(turn.state, TurnPhase::NeedsYou);
+        let failed = turn.failed.expect("the refusal is kept");
+        assert_eq!(failed.why, FailureKind::Payment);
+        assert!(failed.can.contains(&Remedy::OtherAccount));
     }
 
     async fn trigger(core: &Arc<Core>, dir: &std::path::Path, params: Value) {
