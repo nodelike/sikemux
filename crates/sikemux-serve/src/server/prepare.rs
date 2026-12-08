@@ -174,7 +174,10 @@ pub fn prepare_terminal(
                 shim::stand_in_for_heavy(std::path::Path::new(cwd));
                 withheld = identity::note(std::path::Path::new(cwd));
             }
-            let mut guard = shim::environment(env.get("PATH").map(String::as_str));
+            let mut guard = shim::environment_for(
+                env.get("PATH").map(String::as_str),
+                env.contains_key("BROWSER"),
+            );
             guard.extend(homes::environment(
                 owner.agent_type.as_deref().unwrap_or_default(),
                 owner.agent_id.as_deref().unwrap_or_default(),
@@ -315,7 +318,10 @@ pub fn prepare_task(
     let in_line = in_line.map(|(agent, cwd)| {
         shim::stand_in_for_heavy(std::path::Path::new(&cwd));
         withheld = identity::note(std::path::Path::new(&cwd));
-        let mut given = shim::environment(env.get("PATH").map(String::as_str));
+        let mut given = shim::environment_for(
+            env.get("PATH").map(String::as_str),
+            env.contains_key("BROWSER"),
+        );
         given.push((vars::AGENT_ID.to_owned(), agent));
         given
     });

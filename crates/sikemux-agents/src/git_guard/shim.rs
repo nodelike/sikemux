@@ -24,6 +24,9 @@ const AGENT_BIN: &str = "agent-bin";
 const HOOK: &str = "sikemux-git-hook";
 /// macOS has no `timeout`, which agents reach for out of habit.
 const TIMEOUT: &str = "timeout";
+/// Desk-browser `$BROWSER` shim that opens CLI OAuth URLs inside Sikemux's browser.
+pub const BROWSER: &str = "sikemux-browser";
+const BROWSER_OPEN_WAIT: Duration = Duration::from_secs(30);
 
 static FOLDER: OnceLock<PathBuf> = OnceLock::new();
 static HOOKS_FOLDER: OnceLock<PathBuf> = OnceLock::new();
@@ -45,6 +48,9 @@ pub fn install(data_dir: &Path, endpoint: Option<&Path>) {
     }
     if let Err(error) = link(&folder, TIMEOUT) {
         eprintln!("sikemux core: agents have no timeout command: {error}");
+    }
+    if let Err(error) = link(&folder, BROWSER) {
+        eprintln!("sikemux core: agents have no desk browser shim: {error}");
     }
     crate::agent_shell::install(data_dir);
     match link(&folder, "git") {
@@ -174,9 +180,22 @@ fn quoted(path: &Path) -> String {
 /// person's PATH, with the shim's folder ahead of it, and the real git. None
 /// before [`install`].
 pub fn environment(path: Option<&str>) -> Vec<(String, String)> {
+    environment_for(path, false)
+}
+
+/// Like [`environment`], preserving a caller-supplied `BROWSER` when `preserve_browser` is true.
+pub fn environment_for(path: Option<&str>, preserve_browser: bool) -> Vec<(String, String)> {
     let Some(folder) = FOLDER.get() else {
         return Vec::new();
     };
+    environment_in_folder(folder, path, preserve_browser)
+}
+
+fn environment_in_folder(
+    folder: &Path,
+    path: Option<&str>,
+    preserve_browser: bool,
+) -> Vec<(String, String)> {
     let folder = folder.to_string_lossy();
     let path = path
         .map(str::to_owned)
@@ -186,6 +205,9 @@ pub fn environment(path: Option<&str>) -> Vec<(String, String)> {
         None => folder.into_owned(),
     };
     let mut env = vec![("PATH".to_owned(), path)];
+    if !preserve_browser {
+        env.push(("BROWSER".to_owned(), program_file(BROWSER)));
+    }
     crate::android_sdk::extend(&mut env);
     env.extend(crate::agent_shell::environment());
     env.extend(super::heavy::rustc_cache());
@@ -208,6 +230,19 @@ pub fn environment(path: Option<&str>) -> Vec<(String, String)> {
         ));
     }
     env
+}
+
+pub fn is_browser_shim_env(value: Option<&str>) -> bool {
+    let Some(value) = value else {
+        return false;
+    };
+    let trimmed = value.trim();
+    trimmed == BROWSER
+        || trimmed == program_file(BROWSER)
+        || Path::new(trimmed)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name == BROWSER || name == program_file(BROWSER))
 }
 
 /// Has `command`, a `git commit` the core runs in `dir`, put the footer on
@@ -271,7 +306,7 @@ pub fn run_if_git() -> Option<i32> {
         .unwrap_or(name);
     let ours = matches!(
         name,
-        "git" | HOOK | TIMEOUT | footer::LINK | identity::HELPER
+        "git" | HOOK | TIMEOUT | BROWSER | footer::LINK | identity::HELPER
     ) || stands_in_for(name)
         || linked_as(name);
     if !ours {
@@ -282,6 +317,7 @@ pub fn run_if_git() -> Option<i32> {
         "git" => run(args.collect()),
         HOOK => run_hook(),
         TIMEOUT => crate::timeout::run(args.collect()),
+        BROWSER => run_browser(args.collect()),
         footer::LINK => footer::run(args.collect()),
         identity::HELPER => credential::run(args.collect()),
         program => run_program(program, args.collect()),
@@ -332,6 +368,7 @@ fn unlink_others(folder: &Path) {
         };
         let kept = name == "git"
             || name == TIMEOUT
+            || name == BROWSER
             || stands_in_for(name)
             || listed.iter().any(|listed| listed == name);
         if !kept && crate::os::is_link(&entry.path()) {
@@ -389,6 +426,92 @@ fn listed_programs(folder: &Path) -> Vec<String> {
         .and_then(|table| serde_json::from_slice::<Value>(&table).ok())
         .and_then(|table| serde_json::from_value(table.get("programs")?.clone()).ok())
         .unwrap_or_default()
+}
+
+fn parse_browser_url(args: &[OsString]) -> Result<String, String> {
+    let mut after_double_dash = false;
+    let mut fallback: Option<String> = None;
+    for raw in args {
+        let arg = raw.to_string_lossy();
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if !after_double_dash && arg.starts_with('-') {
+            continue;
+        }
+        let trimmed = arg.trim();
+        if is_http_url(trimmed) {
+            return Ok(trimmed.to_owned());
+        }
+        if fallback.is_none() && !trimmed.is_empty() {
+            fallback = Some(trimmed.to_owned());
+        }
+    }
+    match fallback {
+        Some(other) => Err(format!(
+            "unsupported URL '{other}' (expected an http:// or https:// URL)"
+        )),
+        None => Err(format!("usage: {BROWSER} <http(s)://url>")),
+    }
+}
+
+fn is_http_url(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+        .is_some_and(|rest| !rest.is_empty())
+}
+
+fn run_browser(args: Vec<OsString>) -> i32 {
+    let url = match parse_browser_url(&args) {
+        Ok(url) => url,
+        Err(error) => {
+            eprintln!("{BROWSER}: {error}");
+            return 1;
+        }
+    };
+    let Some(endpoint) = footer::endpoint() else {
+        eprintln!("{BROWSER}: Sikemux CLI endpoint is unavailable; open {url} manually");
+        return 1;
+    };
+    let project = std::env::var(vars::PROJECT)
+        .ok()
+        .filter(|project| !project.is_empty())
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|dir| dir.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default();
+    let agent_id = std::env::var(vars::AGENT_ID).ok();
+    let params = json!({ "url": url, "newTab": true });
+    match crate::cli::client::attempt(
+        &endpoint,
+        &project,
+        agent_id.as_deref(),
+        "browser.navigate",
+        &params,
+        BROWSER_OPEN_WAIT,
+    ) {
+        Ok(answer) => {
+            let tab = answer
+                .get("tabId")
+                .and_then(Value::as_str)
+                .map(|id| format!(" (tab {id})"))
+                .unwrap_or_default();
+            eprintln!("{BROWSER}: opened {url} in Sikemux desk browser{tab}");
+            0
+        }
+        Err(
+            crate::cli::client::Failure::NotSent(message)
+            | crate::cli::client::Failure::Sent(message),
+        ) => {
+            eprintln!("{BROWSER}: could not open {url} in Sikemux desk browser: {message}");
+            1
+        }
+    }
 }
 
 /// Checks the shell command in the tool call a harness writes to stdin, in
@@ -863,7 +986,7 @@ mod tests {
         std::fs::write(&program, "").unwrap();
         let folder = top.path().join(AGENT_BIN);
         std::fs::create_dir(&folder).unwrap();
-        for name in ["git", TIMEOUT, "gh", "cargo", "npm", "curl", "tsc"] {
+        for name in ["git", TIMEOUT, BROWSER, "gh", "cargo", "npm", "curl", "tsc"] {
             crate::os::symlink(&program, &folder.join(program_file(name))).unwrap();
         }
         std::fs::write(folder.join(LISTED), r#"{"programs":["tsc"]}"#).unwrap();
@@ -875,12 +998,64 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         left.sort();
-        let mut kept: Vec<String> = ["cargo", "gh", "git", TIMEOUT, "tsc"]
+        let mut kept: Vec<String> = [BROWSER, "cargo", "gh", "git", TIMEOUT, "tsc"]
             .map(program_file)
             .into_iter()
             .chain([LISTED.to_owned()])
             .collect();
         kept.sort();
         assert_eq!(left, kept);
+    }
+
+    #[test]
+    fn browser_shim_env_injects_and_respects_custom_browser() {
+        let top = tempfile::tempdir().unwrap();
+        let folder = top.path().join(AGENT_BIN);
+        let default_env = environment_in_folder(&folder, Some("/usr/bin"), false);
+        let browser = default_env
+            .iter()
+            .find(|(key, _)| key == "BROWSER")
+            .map(|(_, value)| value.as_str());
+        assert_eq!(browser, Some(program_file(BROWSER).as_str()));
+        let path = default_env
+            .iter()
+            .find(|(key, _)| key == "PATH")
+            .map(|(_, value)| value.as_str())
+            .unwrap_or_default();
+        assert!(path.starts_with(folder.to_string_lossy().as_ref()));
+
+        let custom_env = environment_in_folder(&folder, Some("/usr/bin"), true);
+        assert!(!custom_env.iter().any(|(key, _)| key == "BROWSER"));
+
+        assert!(is_browser_shim_env(Some(BROWSER)));
+        assert!(is_browser_shim_env(Some(&program_file(BROWSER))));
+        assert!(is_browser_shim_env(Some(&format!(
+            "/tmp/agent-bin/{}",
+            program_file(BROWSER)
+        ))));
+        assert!(!is_browser_shim_env(Some("zen")));
+        assert!(!is_browser_shim_env(Some("/usr/bin/firefox")));
+        assert!(!is_browser_shim_env(None));
+    }
+
+    #[test]
+    fn parse_browser_url_handles_cli_flags_and_rejects_bad_schemes() {
+        let os = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            parse_browser_url(&os(&["https://accounts.google.com/o/oauth2/auth?x=1"])).unwrap(),
+            "https://accounts.google.com/o/oauth2/auth?x=1"
+        );
+        assert_eq!(
+            parse_browser_url(&os(&["--new-tab", "http://localhost:8085/callback"])).unwrap(),
+            "http://localhost:8085/callback"
+        );
+        assert_eq!(
+            parse_browser_url(&os(&["--", "https://example.com/login"])).unwrap(),
+            "https://example.com/login"
+        );
+        assert!(parse_browser_url(&os(&[])).is_err());
+        assert!(parse_browser_url(&os(&["https://"])).is_err());
+        assert!(parse_browser_url(&os(&["javascript:alert(1)"])).is_err());
+        assert!(parse_browser_url(&os(&["file:///etc/passwd"])).is_err());
     }
 }

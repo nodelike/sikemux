@@ -113,6 +113,9 @@ impl Process {
         env: impl IntoIterator<Item = (String, String)>,
     ) -> Result<(Self, Writer, Lines), String> {
         git_guard::shim::stand_in_for_heavy(&launch.cwd);
+        let extra_env: Vec<(String, String)> = env.into_iter().collect();
+        let preserve_browser =
+            launch.env.contains_key("BROWSER") || extra_env.iter().any(|(key, _)| key == "BROWSER");
         let mut command =
             sikemux_process::user_environment::agent_command_in_own_cgroup(&launch.program);
         command
@@ -122,9 +125,10 @@ impl Process {
             .current_dir(&launch.cwd)
             .envs(sikemux_pty::user_shell::login_shell_locale())
             .envs(&launch.env)
-            .envs(env)
-            .envs(git_guard::shim::environment(
+            .envs(extra_env)
+            .envs(git_guard::shim::environment_for(
                 launch.env.get("PATH").map(String::as_str),
+                preserve_browser,
             ))
             .envs(git_guard::homes::environment(
                 &launch.provider,
