@@ -621,17 +621,25 @@ impl Workbench {
         } else if let Some(path) = key.strip_prefix(CREATE) {
             self.make_folder(path.to_owned(), then, window, cx);
         } else if let Some(name) = key.strip_prefix(NEW) {
+            let space = (self.place() == crate::hosts::Place::This)
+                .then(|| self.shown_space())
+                .flatten();
             let made = self
                 .target()
                 .request_typed::<call::NewProject>(NewProjectParams {
                     name: name.to_owned(),
+                    space,
                 });
             self.made_project(made, then, window, cx);
         } else if let Some(url) = key.strip_prefix(CLONE) {
+            let space = (self.place() == crate::hosts::Place::This)
+                .then(|| self.shown_space())
+                .flatten();
             let made = self
                 .target()
                 .request_typed::<call::CloneProject>(CloneProjectParams {
                     url: url.to_owned(),
+                    space,
                 });
             self.made_project(made, ThenPicked::Open, window, cx);
         } else if let Some(alias) = key.strip_prefix(HOST) {

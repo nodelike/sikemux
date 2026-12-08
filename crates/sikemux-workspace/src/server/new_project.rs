@@ -160,7 +160,21 @@ pub async fn create(core: &Arc<Core>, params: NewProjectParams) -> CoreResult<Pr
         }
     })
     .await?;
-    super::workspace::add_project(core, AddProjectParams::named(dir, name)).await
+    match super::workspace::add_project(
+        core,
+        AddProjectParams {
+            space: params.space,
+            ..AddProjectParams::named(dir.clone(), name)
+        },
+    )
+    .await
+    {
+        Ok(project) => Ok(project),
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            Err(error)
+        }
+    }
 }
 
 /// Starts cloning `url` into a new folder in the projects folder, a project from the start.
@@ -170,15 +184,21 @@ pub async fn clone(core: &Arc<Core>, params: CloneProjectParams) -> CoreResult<P
     let parent = home_of(core)?;
     let folder = name.clone();
     let dir = blocking(move || claim_folder(&parent, &folder).map_err(CoreError::from)).await?;
-    let project =
-        match super::workspace::add_project(core, AddProjectParams::named(dir.clone(), name)).await
-        {
-            Ok(project) => project,
-            Err(error) => {
-                let _ = std::fs::remove_dir(&dir);
-                return Err(error);
-            }
-        };
+    let project = match super::workspace::add_project(
+        core,
+        AddProjectParams {
+            space: params.space,
+            ..AddProjectParams::named(dir.clone(), name)
+        },
+    )
+    .await
+    {
+        Ok(project) => project,
+        Err(error) => {
+            let _ = std::fs::remove_dir(&dir);
+            return Err(error);
+        }
+    };
     let cloning = Cloning {
         url: url.clone(),
         phase: "Starting".into(),
