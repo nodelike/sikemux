@@ -9763,6 +9763,7 @@ name = "sikemux-agents"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
+ "base64 0.22.1",
  "hex",
  "libc",
  "notify",
@@ -9784,6 +9785,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "tokio-rustls",
  "toml 1.1.6+spec-1.1.0",
  "url",
  "uuid",

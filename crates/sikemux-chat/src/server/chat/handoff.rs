@@ -770,6 +770,14 @@ async fn restart(
     Ok(ChatHandedOff { agent_id, project })
 }
 
+/// Whether `context` is a Sikemux chat handoff context.
+pub fn is_handoff(context: &ChatContext) -> bool {
+    context
+        .uri
+        .strip_prefix(sikemux_wire::protocol::FOR_AGENT_URI)
+        == Some("handoff")
+}
+
 /// Builds a full handoff context when a resumed chat had to start a fresh vendor session
 /// (for example after an Antigravity account switch or a missing Codex thread).
 pub fn for_fresh_session(core: &Core, chat: &super::Chat) -> Option<ChatContext> {
@@ -787,6 +795,38 @@ pub fn for_fresh_session(core: &Core, chat: &super::Chat) -> Option<ChatContext>
         model.as_deref(),
     )?;
     Some(pending.context)
+}
+
+/// Builds a text-only handoff context carrying prior answered exchanges when recovering from a
+/// poisoned vendor session (e.g. Antigravity pre-generation 400 INVALID_ARGUMENT).
+pub fn for_poisoned_recovery(core: &Core, chat: &super::Chat) -> Option<ChatContext> {
+    let said = strip_trailing_unanswered(chat.feed.handed_over());
+    if said.0.is_empty() {
+        return None;
+    }
+    let project = core.workspaces().project_of(&chat.launch.cwd);
+    let workspace = snapshot_for(core, &project, chat.agent_id(), &chat.launch.cwd);
+    let model = chat.current_launch().model;
+    let pending = build(
+        said,
+        &workspace,
+        chat.provider(),
+        chat.agent_id(),
+        false,
+        chat.provider(),
+        model.as_deref(),
+    )?;
+    Some(pending.context)
+}
+
+fn strip_trailing_unanswered((mut exchanges, commands): HandedOver) -> HandedOver {
+    while exchanges
+        .last()
+        .is_some_and(|exchange| exchange.answered.trim().is_empty())
+    {
+        exchanges.pop();
+    }
+    (exchanges, commands)
 }
 
 /// The chat's next message goes without the handoff waiting for it.
@@ -1056,5 +1096,46 @@ mod tests {
         assert!(!text.contains("## The person's first request"));
         assert!(text.contains(" [cut]"));
         assert!(text.chars().count() <= budget.total_chars + 2_000);
+    }
+
+    #[test]
+    fn poisoned_recovery_strips_unanswered_failed_prompt_and_keeps_text_only_history() {
+        let said = strip_trailing_unanswered((
+            vec![
+                Exchange {
+                    asked: "Inspect the crash".into(),
+                    answered: "Found root cause in parser.rs".into(),
+                    person: true,
+                },
+                Exchange {
+                    asked: "Now fix it".into(),
+                    answered: String::new(),
+                    person: true,
+                },
+            ],
+            Vec::new(),
+        ));
+        assert_eq!(said.0.len(), 1);
+        let pending = build(
+            said,
+            &WorkspaceSnapshot::default(),
+            "antigravity",
+            "agent-ag",
+            false,
+            "antigravity",
+            None,
+        )
+        .expect("recovery handoff built");
+        assert!(is_handoff(&pending.context));
+        assert!(pending.context.text.contains("Inspect the crash"));
+        assert!(pending
+            .context
+            .text
+            .contains("Found root cause in parser.rs"));
+        assert!(!pending.context.text.contains("Now fix it"));
+        assert!(pending
+            .context
+            .text
+            .contains("attachments are not carried over"));
     }
 }

@@ -1932,3 +1932,67 @@ fn gateway_instructions_inline_compact_signatures_for_top_5_hot_tools_within_bud
         "inline hot-tool signatures added {sig_bytes} bytes (budget <= 450)"
     );
 }
+
+#[test]
+fn gateway_declarations_mark_antigravity_always_load_and_parse_json_string_arguments() {
+    let manifest = Manifest::load().offering(false);
+    let decls = manifest.gateway_declarations();
+    assert_eq!(decls.len(), 2);
+    for decl in &decls {
+        assert_eq!(
+            decl.pointer("/_meta/antigravity~1alwaysLoad"),
+            Some(&json!(true)),
+            "gateway tool must opt into eager loading on Antigravity: {decl}"
+        );
+    }
+
+    let offer = Offer::with_gateway(manifest, Some(Vec::new()));
+    let captured: Mutex<Vec<(String, Value)>> = Mutex::new(Vec::new());
+    let record = |method: &str, params: &Value| -> Result<Value, String> {
+        captured.locked().push((method.to_owned(), params.clone()));
+        Ok(json!({ "ok": true }))
+    };
+
+    // Normal object arguments still work.
+    let obj_res = call_gateway(
+        &offer,
+        &unreachable_app,
+        &record,
+        GATEWAY_CALL,
+        &json!({ "name": "task", "arguments": { "action": "list" } }),
+    );
+    assert_eq!(obj_res["isError"], json!(false), "{obj_res}");
+
+    // JSON-encoded string arguments are parsed cleanly server-side.
+    let str_res = call_gateway(
+        &offer,
+        &unreachable_app,
+        &record,
+        GATEWAY_CALL,
+        &json!({ "name": "task", "arguments": r#"{"action":"list"}"# }),
+    );
+    assert_eq!(str_res["isError"], json!(false), "{str_res}");
+    let recorded = captured.locked();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0], recorded[1]);
+    drop(recorded);
+
+    // Invalid JSON string or non-object JSON string still returns a validation error.
+    let bad_array = call_gateway(
+        &offer,
+        &unreachable_app,
+        &unreachable_app,
+        GATEWAY_CALL,
+        &json!({ "name": "task", "arguments": "[1, 2]" }),
+    );
+    assert_eq!(bad_array["isError"], json!(true), "{bad_array}");
+
+    let bad_json = call_gateway(
+        &offer,
+        &unreachable_app,
+        &unreachable_app,
+        GATEWAY_CALL,
+        &json!({ "name": "task", "arguments": "{not valid json" }),
+    );
+    assert_eq!(bad_json["isError"], json!(true), "{bad_json}");
+}

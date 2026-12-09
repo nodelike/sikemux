@@ -74,6 +74,13 @@ pub enum TurnEnd {
         failure: Failure,
         response: Option<Value>,
     },
+    /// The vendor session rejected the prompt before running any tools (e.g. a poisoned
+    /// Antigravity trajectory returning pre-generation 400 INVALID_ARGUMENT). The chat loop
+    /// starts a fresh session once carrying text-only history and retries, or surfaces `failure`.
+    PoisonedSession {
+        failure: Failure,
+        response: Option<Value>,
+    },
     /// The agent turned the prompt down with this error.
     Refused(String),
     /// The agent can take no more turns in this session, for this reason, and

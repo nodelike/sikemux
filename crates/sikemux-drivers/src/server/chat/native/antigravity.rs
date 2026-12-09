@@ -432,6 +432,16 @@ fn mcp_target(call: &Value, servers: &[String]) -> Option<(String, String, Optio
 fn extract_gateway_args(raw_source: Option<&Value>) -> Value {
     match raw_source.and_then(|input| input.get("arguments")) {
         Some(Value::Object(object)) => Value::Object(object.clone()),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                json!({})
+            } else if let Ok(Value::Object(object)) = serde_json::from_str::<Value>(trimmed) {
+                Value::Object(object)
+            } else {
+                json!({ "arguments": text })
+            }
+        }
         None | Some(Value::Null) => json!({}),
         Some(other) => json!({ "arguments": other.clone() }),
     }
@@ -762,7 +772,20 @@ fn proxied(input: &Value) -> Option<(String, String, Value)> {
     if server.is_empty() || tool.is_empty() {
         return None;
     }
-    let arguments = input.get("Arguments").cloned().unwrap_or_else(|| json!({}));
+    let arguments = match input.get("Arguments") {
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                json!({})
+            } else if let Ok(Value::Object(object)) = serde_json::from_str::<Value>(trimmed) {
+                Value::Object(object)
+            } else {
+                Value::String(text.clone())
+            }
+        }
+        Some(value) => value.clone(),
+        None => json!({}),
+    };
     Some((server.to_owned(), tool.to_owned(), arguments))
 }
 
@@ -805,23 +828,29 @@ pub(super) const DROPPED_ANSWER: &str =
     "Google's server dropped Antigravity's answer at the last moment, so nothing in it ran";
 
 /// What Antigravity is told when its answer was dropped that way, so it gives it once more.
-pub(super) const ANSWER_AGAIN: &str = "Google's server dropped your last answer at the end of its reply, so none of its tool calls ran. Give that answer again.";
+pub(super) const ANSWER_AGAIN: &str = "Google's server dropped your last answer at the end of its reply, so none of its tool calls ran. Give that answer again. If you tried to make many parallel tool calls at once, split them into smaller batches (2-3 at a time).";
 
 /// What Antigravity is told when Google stopped a request with a verification check, so it
 /// tries the interrupted step once more.
 pub(super) const VERIFY_AGAIN: &str = "Google paused your last request for an account verification check, so that step did not run. Continue from where you left off without repeating completed work.";
+
+/// What Antigravity is told when `daily-cloudcode-pa` returned a transient 404 NOT_FOUND on a
+/// mid-turn step after the model already answered earlier in the turn.
+pub(super) const NOT_FOUND_AGAIN: &str = "Google's server returned a transient 404 NOT_FOUND on that step, so nothing in it ran. Continue from where you left off without repeating completed work.";
 
 pub(super) fn retry_prompt(error: &TurnError) -> Option<&'static str> {
     if is_validation_required(error) {
         Some(VERIFY_AGAIN)
     } else if error.after_answer {
         Some(ANSWER_AGAIN)
+    } else if is_mid_turn_not_found(error) {
+        Some(NOT_FOUND_AGAIN)
     } else {
         None
     }
 }
 
-fn is_validation_required(error: &TurnError) -> bool {
+pub(super) fn is_validation_required(error: &TurnError) -> bool {
     if error.verify_at.is_some() {
         return true;
     }
@@ -830,6 +859,26 @@ fn is_validation_required(error: &TurnError) -> bool {
         || lower.contains("permission_denied")
         || lower.contains("validation_required"))
         && (lower.contains("validation_required") || lower.contains("verify your account"))
+}
+
+pub(super) fn is_mid_turn_not_found(error: &TurnError) -> bool {
+    if !error.had_response_id {
+        return false;
+    }
+    let lower = error.said.to_lowercase();
+    lower.contains("not_found")
+        || lower.contains("(code 404)")
+        || (lower.contains("404") && lower.contains("not found"))
+}
+
+pub(super) fn is_poisoned_session(error: &TurnError) -> bool {
+    if error.verify_at.is_some() || error.after_answer || error.had_response_id || error.ran_tools {
+        return false;
+    }
+    let lower = error.said.to_lowercase();
+    let is_400_invalid = lower.contains("invalid_argument")
+        && (lower.contains("400") || lower.contains("request contains an invalid argument"));
+    is_400_invalid && !lower.contains("api key")
 }
 
 /// The failure an error step names, such as `RESOURCE_EXHAUSTED (code 429): …` or
@@ -1070,6 +1119,31 @@ mod tests {
                     "q1": "Use Sikemux ask."
                 }
             })
+        );
+    }
+
+    #[test]
+    fn gateway_call_unwraps_json_string_arguments_and_answer_again_nudges_smaller_batches() {
+        let mut update = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_gw_str",
+            "name": "call_mcp_tool",
+            "title": "MCP Tool call",
+            "kind": "other",
+            "status": "in_progress",
+            "rawInput": {
+                "ServerName": "sikemux-tools",
+                "ToolName": "call",
+                "Arguments": r#"{"name":"task","arguments":"{\"action\":\"list\"}"}"#
+            }
+        });
+        as_common_call(&mut update, &["sikemux-tools".to_owned()], None);
+        assert_eq!(update["title"], "mcp__sikemux-tools__task");
+        assert_eq!(update["rawInput"], json!({ "action": "list" }));
+
+        assert!(
+            ANSWER_AGAIN.contains("smaller batches"),
+            "ANSWER_AGAIN must nudge splitting large parallel calls: {ANSWER_AGAIN}"
         );
     }
 }

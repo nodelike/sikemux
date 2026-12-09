@@ -413,16 +413,17 @@ fn serve(offer: Arc<Offer>, agent_id: String) {
                 let (offer, relays, calls) =
                     (Arc::clone(&offer), Arc::clone(&relays), Arc::clone(&calls));
                 let manifest = offer.manifest();
-                let empty = json!({});
                 let (track_name, track_args) = if offer.gateway && name == GATEWAY_CALL {
-                    gateway_target(&arguments, &empty).unwrap_or((name.as_str(), &arguments))
+                    gateway_target(&arguments)
+                        .map(|(inner, args)| (inner, std::borrow::Cow::Owned(args)))
+                        .unwrap_or((name.as_str(), std::borrow::Cow::Borrowed(&arguments)))
                 } else {
-                    (name.as_str(), &arguments)
+                    (name.as_str(), std::borrow::Cow::Borrowed(&arguments))
                 };
-                let member = manifest.member(track_name, track_args);
+                let member = manifest.member(track_name, &track_args);
                 calls.start(&id, member.map_or(track_name, |tool| tool.name.as_str()));
                 let ticket = member
-                    .and_then(|tool| tab_lock_key(&tool.method, track_args))
+                    .and_then(|tool| tab_lock_key(&tool.method, &track_args))
                     .map(|key| tab_turns.take(&key));
                 // A call waits on the app, so it runs off the read loop; a host
                 // that pipelines a ping behind a navigation still gets answered.
@@ -705,17 +706,31 @@ fn list(offer: &Offer, relay: &Relay<'_>) -> Vec<Value> {
     tools
 }
 
-fn gateway_target<'a>(arguments: &'a Value, empty: &'a Value) -> Option<(&'a str, &'a Value)> {
+fn parse_gateway_args(raw: Option<&Value>) -> Option<Value> {
+    match raw {
+        None | Some(Value::Null) => Some(json!({})),
+        Some(value) if value.is_object() => Some(value.clone()),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                Some(json!({}))
+            } else {
+                serde_json::from_str::<Value>(trimmed)
+                    .ok()
+                    .filter(Value::is_object)
+            }
+        }
+        Some(_) => None,
+    }
+}
+
+fn gateway_target(arguments: &Value) -> Option<(&str, Value)> {
     let object = arguments.as_object()?;
     let inner_name = object.get("name")?.as_str()?.trim();
     if inner_name.is_empty() || inner_name == GATEWAY_CALL {
         return None;
     }
-    let inner_args = match object.get("arguments") {
-        None | Some(Value::Null) => empty,
-        Some(value) if value.is_object() => value,
-        Some(_) => return None,
-    };
+    let inner_args = parse_gateway_args(object.get("arguments"))?;
     Some((inner_name, inner_args))
 }
 
@@ -737,8 +752,7 @@ fn call_by_deadline(
     arguments: Value,
 ) -> Value {
     let label = if offer.gateway && name == GATEWAY_CALL {
-        let empty = json!({});
-        gateway_target(&arguments, &empty)
+        gateway_target(&arguments)
             .map(|(inner, _)| inner.to_owned())
             .unwrap_or_else(|| name.clone())
     } else {
@@ -936,14 +950,10 @@ fn call_gateway(
             true,
         );
     }
-    let inner_args = match object.get("arguments") {
-        None | Some(Value::Null) => json!({}),
-        Some(value) if value.is_object() => value.clone(),
-        Some(_) => {
-            return invalid(&format!(
-                "'arguments' must be a JSON object. Call {guide_name} with tool: \"{inner_name}\" to see its parameters."
-            ));
-        }
+    let Some(inner_args) = parse_gateway_args(object.get("arguments")) else {
+        return invalid(&format!(
+            "'arguments' must be a JSON object. Call {guide_name} with tool: \"{inner_name}\" to see its parameters."
+        ));
     };
     let manifest = offer.built_in(quick);
     let plugins = offer.plugin_tools(quick);

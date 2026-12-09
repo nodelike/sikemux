@@ -416,6 +416,59 @@ pub struct Chat {
 }
 
 impl Chat {
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        launch: ChatLaunch,
+        saved: bool,
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<ChatCommand>) {
+        let (commands, rx) = mpsc::unbounded_channel();
+        let feed = Feed::new(launch.agent_id.clone(), launch.permission_mode, None);
+        let chat = Arc::new(Self {
+            generation: 1,
+            model_grant: Mutex::default(),
+            commands,
+            task: Mutex::new(None),
+            feed,
+            permissions: Mutex::new(HashMap::new()),
+            readiness: watch::channel(Readiness::Starting).0,
+            turn: Mutex::new(TurnProgress::saved(saved)),
+            turn_over: tokio::sync::Notify::new(),
+            at_rest: AtomicBool::new(false),
+            releasing: AtomicBool::new(false),
+            offline_failed: AtomicBool::new(false),
+            retry_waits: AtomicBool::new(false),
+            reloadable: AtomicBool::new(true),
+            moving_on: AtomicBool::new(false),
+            needs_sign_in: AtomicBool::new(false),
+            edits: Box::new(()),
+            cli_version: Mutex::new(None),
+            keeper: Keeper::new(None, "test"),
+            agent: Mutex::new(None),
+            restarts: Mutex::new(Default::default()),
+            published: Mutex::new(AgentState::Unknown),
+            unstarted: AtomicBool::new(false),
+            message_waiting: AtomicBool::new(false),
+            brief: Mutex::new(None),
+            given_task: Mutex::new(None),
+            meter: Default::default(),
+            chief: AtomicBool::new(false),
+            rotation: Default::default(),
+            streamed_at: AtomicU64::new(0),
+            seen_mem_rev: AtomicU64::new(0),
+            open_tools: Mutex::default(),
+            wanted: tokio::sync::Notify::new(),
+            person_came: tokio::sync::Notify::new(),
+            answering: Mutex::new(None),
+            saved_shown: AtomicBool::new(false),
+            saved_reading: watch::channel(false).0,
+            current: Mutex::new(launch.clone()),
+            launch,
+            origin: Origin::default(),
+            core: Weak::new(),
+        });
+        (chat, rx)
+    }
+
     pub fn agent_id(&self) -> &str {
         &self.launch.agent_id
     }

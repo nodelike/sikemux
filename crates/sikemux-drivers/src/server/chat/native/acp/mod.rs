@@ -360,6 +360,9 @@ struct Turns {
     /// The turn last retried once after an Antigravity error step that ran no tool calls.
     #[serde(skip)]
     retried_turn: Option<u64>,
+    /// Whether any tool call ran in the active turn (used to gate poisoned-session recovery).
+    #[serde(skip)]
+    turn_had_tools: bool,
     #[serde(default)]
     session_id: String,
     #[serde(default)]
@@ -560,6 +563,8 @@ struct Driver {
     compact: &'static str,
     free_models: bool,
     antigravity: bool,
+    /// The Antigravity account folder this chat runs on, when on an added account.
+    account_config: Option<String>,
     /// Antigravity's subagent conversations whose cards the chat shows.
     subagents: antigravity::Taken,
     /// In-flight Antigravity gateway tool calls, by `toolCallId`.
@@ -720,9 +725,13 @@ impl Driver {
         };
         let status = update.get("status").and_then(Value::as_str);
         let finished = matches!(status, Some("completed" | "failed" | "cancelled"));
+        let reloading = self.sink.reloading();
         let should_cancel = {
             let mut turns = self.turns.locked();
             turns.boundary_token = turns.boundary_token.wrapping_add(1);
+            if !reloading && !sikemux_fold::update::is_steps_tool(update) {
+                turns.turn_had_tools = true;
+            }
             if finished {
                 turns.in_flight_tools.remove(id);
                 turns.mid_turn_compact == MidTurnCompact::Pending && turns.at_clean_boundary()
@@ -1171,7 +1180,7 @@ impl Driver {
                         .await
                         .ok()
                         .flatten();
-                        driver.finish_antigravity_turn(turn, response, read);
+                        driver.finish_antigravity_turn(turn, response, read).await;
                     });
                     return;
                 } else {
@@ -1217,28 +1226,38 @@ impl Driver {
         self.sink.end_turn(turn, end);
     }
 
-    fn finish_antigravity_turn(
+    async fn finish_antigravity_turn(
         &self,
         turn: u64,
         response: Value,
         read: Option<(sessions::antigravity::TurnError, (String, i64))>,
     ) {
-        let failure = match read {
-            Some((error, log)) => {
+        let end = match read {
+            Some((mut error, log)) => {
                 if let Some(prompt) = antigravity::retry_prompt(&error) {
                     if self.answer_again(turn, log, prompt) {
                         return;
                     }
                 }
-                Some(antigravity::step_failure(error))
+                let turn_had_tools = self.turns.locked().turn_had_tools;
+                if !turn_had_tools && antigravity::is_poisoned_session(&error) {
+                    TurnEnd::PoisonedSession {
+                        failure: antigravity::step_failure(error),
+                        response: Some(response),
+                    }
+                } else {
+                    if error.verify_at.is_none() && antigravity::is_validation_required(&error) {
+                        error.verify_at = sessions::antigravity::load_code_assist_verify_url(
+                            self.account_config.as_deref(),
+                        )
+                        .await;
+                    }
+                    TurnEnd::Failed {
+                        failure: antigravity::step_failure(error),
+                        response: Some(response),
+                    }
+                }
             }
-            None => None,
-        };
-        let end = match failure {
-            Some(failure) => TurnEnd::Failed {
-                failure,
-                response: Some(response),
-            },
             None => TurnEnd::Completed(response),
         };
         self.sink.end_turn(turn, end);
@@ -1630,6 +1649,7 @@ impl Reads for Driver {
             turns.mid_turn_compact = MidTurnCompact::Idle;
             turns.mid_turn_compact_continued = false;
             turns.in_flight_tools.clear();
+            turns.turn_had_tools = false;
             turns.pending_permissions = 0;
             turns.prompt_settled.notify_waiters();
             let was = std::mem::take(&mut turns.compacting);
@@ -1768,6 +1788,8 @@ impl Acp {
             compact: compact_word(launch),
             free_models: on_free_models(launch),
             antigravity: is_antigravity(launch),
+            account_config: crate::launch::named_account("antigravity", &launch.env)
+                .map(str::to_owned),
             subagents: Default::default(),
             gateway_calls: Arc::default(),
             asked_questions: Arc::default(),
@@ -1994,11 +2016,19 @@ impl Acp {
             } else {
                 &[]
             };
+            let mut ag = serde_json::Map::new();
             if let Some(append) = Self::antigravity_system_prompt(tools, extras, brief) {
-                meta.get_or_insert_with(Meta::new).insert(
-                    "antigravity".into(),
-                    json!({ "systemPrompt": { "append": append } }),
+                ag.insert("systemPrompt".into(), json!({ "append": append }));
+            }
+            if offers {
+                ag.insert(
+                    "eagerMcpServers".into(),
+                    json!([crate::launch::tools::TOOLS_SERVER]),
                 );
+            }
+            if !ag.is_empty() {
+                meta.get_or_insert_with(Meta::new)
+                    .insert("antigravity".into(), Value::Object(ag));
             }
         }
         meta
@@ -2281,6 +2311,7 @@ impl Backend for Acp {
             turns.manual_compact_turn = manual_compact.then_some(turn);
             turns.session_id = self.kept.session_id.clone();
             turns.in_flight_tools.clear();
+            turns.turn_had_tools = false;
             turns.pending_permissions = 0;
             turns.mid_turn_compact = MidTurnCompact::Idle;
             turns.mid_turn_compact_continued = false;
@@ -2475,6 +2506,8 @@ impl Backend for Acp {
             compact: compact_word(launch),
             free_models: on_free_models(launch),
             antigravity: is_antigravity(launch),
+            account_config: crate::launch::named_account("antigravity", &launch.env)
+                .map(str::to_owned),
             subagents: Default::default(),
             gateway_calls: Arc::new(antigravity::GatewayCalls::restored(state.gateway_calls)),
             asked_questions: Arc::default(),
@@ -2730,6 +2763,7 @@ mod tests {
             compact: COMPACT,
             free_models: false,
             antigravity: true,
+            account_config: None,
             subagents: Default::default(),
             gateway_calls: Arc::default(),
             asked_questions: Arc::default(),
@@ -3318,6 +3352,7 @@ mod tests {
             compact: COMPACT,
             free_models: false,
             antigravity: true,
+            account_config: None,
             subagents: Default::default(),
             gateway_calls: Arc::default(),
             asked_questions: Arc::default(),
@@ -3928,6 +3963,8 @@ mod tests {
             said: "INVALID_ARGUMENT (code 400): Request contains an invalid argument.".to_owned(),
             verify_at: None,
             after_answer: true,
+            had_response_id: true,
+            ran_tools: false,
         });
         assert_eq!(failure.title, antigravity::DROPPED_ANSWER);
         assert_eq!(
@@ -3949,13 +3986,17 @@ mod tests {
             said: "PERMISSION_DENIED (code 403): Verify your account to continue.".to_owned(),
             verify_at: Some(first_url.to_owned()),
             after_answer: false,
+            had_response_id: false,
+            ran_tools: false,
         };
 
-        driver.finish_antigravity_turn(
-            7,
-            json!({ "stopReason": "end_turn" }),
-            Some((error, ("ses-verify".to_owned(), 102))),
-        );
+        driver
+            .finish_antigravity_turn(
+                7,
+                json!({ "stopReason": "end_turn" }),
+                Some((error, ("ses-verify".to_owned(), 102))),
+            )
+            .await;
 
         let retry = rx.recv().await.expect("silent retry prompt sent");
         assert_eq!(retry["method"], AGENT_METHOD_NAMES.session_prompt);
@@ -3969,7 +4010,9 @@ mod tests {
         );
         assert!(sink.ended.locked().is_empty());
 
-        driver.finish_antigravity_turn(7, json!({ "stopReason": "end_turn" }), None);
+        driver
+            .finish_antigravity_turn(7, json!({ "stopReason": "end_turn" }), None)
+            .await;
         let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
             .await
             .expect("turn completes cleanly after retry");
@@ -3989,34 +4032,42 @@ mod tests {
         let second_url = "https://accounts.google.com/v3/signin/continue?plt=SECOND";
         let said = "PERMISSION_DENIED (code 403): Verify your account to continue.";
 
-        driver.finish_antigravity_turn(
-            8,
-            json!({ "stopReason": "end_turn" }),
-            Some((
-                sessions::antigravity::TurnError {
-                    said: said.to_owned(),
-                    verify_at: Some(first_url.to_owned()),
-                    after_answer: false,
-                },
-                ("ses-verify".to_owned(), 201),
-            )),
-        );
+        driver
+            .finish_antigravity_turn(
+                8,
+                json!({ "stopReason": "end_turn" }),
+                Some((
+                    sessions::antigravity::TurnError {
+                        said: said.to_owned(),
+                        verify_at: Some(first_url.to_owned()),
+                        after_answer: false,
+                        had_response_id: false,
+                        ran_tools: false,
+                    },
+                    ("ses-verify".to_owned(), 201),
+                )),
+            )
+            .await;
         let retry = rx.recv().await.expect("first 403 triggers 1x retry");
         assert_eq!(retry["method"], AGENT_METHOD_NAMES.session_prompt);
         assert!(sink.ended.locked().is_empty());
 
-        driver.finish_antigravity_turn(
-            8,
-            json!({ "stopReason": "end_turn" }),
-            Some((
-                sessions::antigravity::TurnError {
-                    said: said.to_owned(),
-                    verify_at: Some(second_url.to_owned()),
-                    after_answer: false,
-                },
-                ("ses-verify".to_owned(), 203),
-            )),
-        );
+        driver
+            .finish_antigravity_turn(
+                8,
+                json!({ "stopReason": "end_turn" }),
+                Some((
+                    sessions::antigravity::TurnError {
+                        said: said.to_owned(),
+                        verify_at: Some(second_url.to_owned()),
+                        after_answer: false,
+                        had_response_id: false,
+                        ran_tools: false,
+                    },
+                    ("ses-verify".to_owned(), 203),
+                )),
+            )
+            .await;
         assert!(tokio::time::timeout(Duration::from_millis(50), rx.recv())
             .await
             .is_err());
@@ -4036,5 +4087,199 @@ mod tests {
             }
             _ => panic!("expected TurnEnd::Failed"),
         }
+    }
+
+    #[test]
+    fn antigravity_session_meta_marks_sikemux_tools_eager() {
+        let (driver, _, _) = test_driver();
+        let launch = ChatLaunch {
+            agent_id: "agent-1".to_owned(),
+            provider: "antigravity".to_owned(),
+            program: std::path::PathBuf::from("agy"),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            cwd: std::path::PathBuf::from("/tmp"),
+            permission_mode: PermissionMode::Bypass,
+            model: None,
+            model_provider: None,
+            effort: None,
+            resume_id: None,
+            mcp_servers: Vec::new(),
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        let tools_server = McpServer::Stdio(
+            agent_client_protocol::schema::v1::McpServerStdio::new("sikemux-tools", "/bin/tools"),
+        );
+        let meta = Acp::session_meta(&driver, &launch, &[tools_server], None)
+            .expect("meta present when sikemux-tools is offered");
+        assert_eq!(
+            meta["antigravity"]["eagerMcpServers"],
+            json!(["sikemux-tools"])
+        );
+
+        let without = Acp::session_meta(&driver, &launch, &[], None);
+        assert!(without
+            .as_ref()
+            .and_then(|m| m.get("antigravity"))
+            .and_then(|ag| ag.get("eagerMcpServers"))
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn antigravity_retries_mid_turn_404_once_and_skips_first_step_404() {
+        let (driver, sink, mut rx) = test_driver();
+        {
+            let mut turns = driver.turns.locked();
+            turns.prompted = 9;
+            turns.session_id = "ses-404".to_owned();
+        }
+        let said = "NOT_FOUND (code 404): Requested entity was not found.";
+
+        // First-step 404 (no earlier response_id) must NOT retry.
+        driver
+            .finish_antigravity_turn(
+                9,
+                json!({ "stopReason": "end_turn" }),
+                Some((
+                    sessions::antigravity::TurnError {
+                        said: said.to_owned(),
+                        verify_at: None,
+                        after_answer: false,
+                        had_response_id: false,
+                        ran_tools: false,
+                    },
+                    ("ses-404".to_owned(), 10),
+                )),
+            )
+            .await;
+        assert!(tokio::time::timeout(Duration::from_millis(50), rx.recv())
+            .await
+            .is_err());
+        let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+            .await
+            .expect("first-step 404 fails immediately");
+        assert_eq!(turn, 9);
+        assert!(matches!(end, TurnEnd::Failed { .. }));
+
+        // Mid-turn 404 (earlier planner step had response_id) retries once cleanly.
+        {
+            let mut turns = driver.turns.locked();
+            turns.prompted = 10;
+            turns.retried_turn = None;
+        }
+        driver
+            .finish_antigravity_turn(
+                10,
+                json!({ "stopReason": "end_turn" }),
+                Some((
+                    sessions::antigravity::TurnError {
+                        said: said.to_owned(),
+                        verify_at: None,
+                        after_answer: false,
+                        had_response_id: true,
+                        ran_tools: true,
+                    },
+                    ("ses-404".to_owned(), 25),
+                )),
+            )
+            .await;
+        let retry = rx.recv().await.expect("mid-turn 404 triggers 1x retry");
+        assert_eq!(retry["method"], AGENT_METHOD_NAMES.session_prompt);
+        assert_eq!(
+            retry["params"]["prompt"][0]["text"],
+            antigravity::NOT_FOUND_AGAIN
+        );
+
+        // Second mid-turn 404 on same turn surfaces failure without looping.
+        driver
+            .finish_antigravity_turn(
+                10,
+                json!({ "stopReason": "end_turn" }),
+                Some((
+                    sessions::antigravity::TurnError {
+                        said: said.to_owned(),
+                        verify_at: None,
+                        after_answer: false,
+                        had_response_id: true,
+                        ran_tools: true,
+                    },
+                    ("ses-404".to_owned(), 27),
+                )),
+            )
+            .await;
+        assert!(tokio::time::timeout(Duration::from_millis(50), rx.recv())
+            .await
+            .is_err());
+        let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+            .await
+            .expect("second mid-turn 404 surfaces failure");
+        assert_eq!(turn, 10);
+        assert!(matches!(end, TurnEnd::Failed { .. }));
+    }
+
+    #[tokio::test]
+    async fn antigravity_emits_poisoned_session_only_on_pre_generation_400_without_tools() {
+        let (driver, sink, mut rx) = test_driver();
+        {
+            let mut turns = driver.turns.locked();
+            turns.prompted = 11;
+            turns.session_id = "ses-poison".to_owned();
+            turns.turn_had_tools = false;
+        }
+        let said = "INVALID_ARGUMENT (code 400): Request contains an invalid argument.";
+
+        driver
+            .finish_antigravity_turn(
+                11,
+                json!({ "stopReason": "end_turn" }),
+                Some((
+                    sessions::antigravity::TurnError {
+                        said: said.to_owned(),
+                        verify_at: None,
+                        after_answer: false,
+                        had_response_id: false,
+                        ran_tools: false,
+                    },
+                    ("ses-poison".to_owned(), 40),
+                )),
+            )
+            .await;
+        assert!(tokio::time::timeout(Duration::from_millis(50), rx.recv())
+            .await
+            .is_err());
+        let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+            .await
+            .expect("poisoned session signal emitted");
+        assert_eq!(turn, 11);
+        assert!(matches!(end, TurnEnd::PoisonedSession { .. }));
+
+        // If a tool ran in this turn, do NOT classify as a poisoned session.
+        {
+            let mut turns = driver.turns.locked();
+            turns.prompted = 12;
+            turns.turn_had_tools = true;
+        }
+        driver
+            .finish_antigravity_turn(
+                12,
+                json!({ "stopReason": "end_turn" }),
+                Some((
+                    sessions::antigravity::TurnError {
+                        said: said.to_owned(),
+                        verify_at: None,
+                        after_answer: false,
+                        had_response_id: false,
+                        ran_tools: false,
+                    },
+                    ("ses-poison".to_owned(), 44),
+                )),
+            )
+            .await;
+        let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+            .await
+            .expect("400 after tool execution surfaces normal failure");
+        assert_eq!(turn, 12);
+        assert!(matches!(end, TurnEnd::Failed { .. }));
     }
 }

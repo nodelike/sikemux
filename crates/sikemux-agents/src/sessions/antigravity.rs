@@ -92,10 +92,12 @@ const STEP_PENDING: i64 = 1;
 const STEP_RUNNING: i64 = 2;
 const STEP_CANCELLED: i64 = 6;
 const STEP_GENERATING: i64 = 8;
+const USER_INPUT_STEP: i64 = 14;
 const PLANNER_STEP: i64 = 15;
 
 /// The step Antigravity records when an error ends a turn.
 const ERROR_STEP: i64 = 17;
+const CHECKPOINT_STEP: i64 = 23;
 
 enum StepsState {
     Missing,
@@ -250,6 +252,11 @@ pub struct TurnError {
     /// Google had already accepted the request and streamed the whole answer when its stream
     /// ended in the error, so the request was sound and none of the answer's tool calls ran.
     pub after_answer: bool,
+    /// An earlier planner step in this turn received a Google `ResponseID`, so the session
+    /// and model were already accepted mid-turn before this error.
+    pub had_response_id: bool,
+    /// At least one tool step executed in this turn before the error step.
+    pub ran_tools: bool,
 }
 
 /// The error that ended conversation `session`'s turn, when its last step after step `after`
@@ -276,27 +283,45 @@ fn turn_error_in(conn: &Connection, after: i64) -> Option<TurnError> {
     if kind != ERROR_STEP {
         return None;
     }
-    let answer = conn
-        .query_row(
-            "SELECT step_type, metadata FROM steps WHERE idx = ?1",
-            [idx - 1],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<Vec<u8>>>(1)?)),
-        )
-        .ok();
-    let after_answer = matches!(
-        answer,
-        Some((PLANNER_STEP, Some(metadata))) if streamed_answer(&metadata)
-    );
+    let mut after_answer = false;
+    let mut had_response_id = false;
+    let mut ran_tools = false;
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT idx, step_type, metadata FROM steps WHERE idx > ?1 AND idx < ?2 ORDER BY idx ASC",
+    ) {
+        if let Ok(rows) = stmt.query_map([after, idx], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<Vec<u8>>>(2)?,
+            ))
+        }) {
+            for (step_idx, step_type, metadata) in rows.flatten() {
+                if step_type == PLANNER_STEP {
+                    if let Some(metadata) = metadata.as_deref() {
+                        if has_response_id(metadata) {
+                            had_response_id = true;
+                        }
+                        if step_idx == idx - 1 && streamed_answer(metadata) {
+                            after_answer = true;
+                        }
+                    }
+                } else if !matches!(step_type, USER_INPUT_STEP | ERROR_STEP | CHECKPOINT_STEP) {
+                    ran_tools = true;
+                }
+            }
+        }
+    }
     Some(TurnError {
         said: error_line(&payload),
         verify_at: verify_url(&payload),
         after_answer,
+        had_response_id,
+        ran_tools,
     })
 }
 
-/// Whether a planner step's metadata holds Google's response id (`usage` field 9 -> 7) and
-/// output tokens (9 -> 3), which Google gives only to a request it accepted and answered.
-fn streamed_answer(metadata: &[u8]) -> bool {
+fn planner_usage_flags(metadata: &[u8]) -> (bool, u64) {
     let mut pos = 0;
     while let Some((field, value)) = next_proto_field(metadata, &mut pos) {
         let (9, ProtoValue::Bytes(usage, true)) = (field, value) else {
@@ -311,9 +336,20 @@ fn streamed_answer(metadata: &[u8]) -> bool {
                 _ => {}
             }
         }
-        return response_id && output_tokens > 0;
+        return (response_id, output_tokens);
     }
-    false
+    (false, 0)
+}
+
+fn has_response_id(metadata: &[u8]) -> bool {
+    planner_usage_flags(metadata).0
+}
+
+/// Whether a planner step's metadata holds Google's response id (`usage` field 9 -> 7) and
+/// output tokens (9 -> 3), which Google gives only to a request it accepted and answered.
+fn streamed_answer(metadata: &[u8]) -> bool {
+    let (response_id, output_tokens) = planner_usage_flags(metadata);
+    response_id && output_tokens > 0
 }
 
 /// Extracts the error message from an Antigravity `ERROR_STEP` protobuf payload without
@@ -335,6 +371,38 @@ fn error_line(payload: &[u8]) -> String {
         .unwrap_or_else(|| "Antigravity stopped this turn because of an error.".to_owned())
 }
 
+const LOAD_CODE_ASSIST_URL: &str = "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist";
+const LOAD_CODE_ASSIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+const MAX_VERIFY_URL_LEN: usize = 4_096;
+
+/// Accepts only Google's account verification origin (`https://accounts.google.com/...`),
+/// preserving query parameters such as `&authuser` while rejecting other hosts, userinfo,
+/// custom ports, fragments, and control characters.
+pub fn valid_verify_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_VERIFY_URL_LEN
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https"
+        || parsed.host_str() != Some("accounts.google.com")
+        || parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+        || !parsed.path().starts_with('/')
+        || parsed.path().len() <= 1
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 /// `validation_url` of the `google.rpc.ErrorInfo` Google sends with reason `VALIDATION_REQUIRED`,
 /// kept in the error's `details` (field 10) as JSON.
 fn verify_url(payload: &[u8]) -> Option<String> {
@@ -347,8 +415,168 @@ fn verify_url(payload: &[u8]) -> Option<String> {
                 return None;
             }
             let url = info.pointer("/metadata/validation_url")?.as_str()?;
-            url.starts_with("https://").then(|| url.to_owned())
+            valid_verify_url(url)
         })
+}
+
+pub fn parse_load_code_assist_verify_url(reply: &serde_json::Value) -> Option<String> {
+    reply
+        .get("ineligibleTiers")?
+        .as_array()?
+        .iter()
+        .find_map(|tier| {
+            let url = tier.get("validationUrl")?.as_str()?;
+            valid_verify_url(url)
+        })
+}
+
+/// Queries Google's `loadCodeAssist` endpoint with a bounded 3s timeout using the chat's local
+/// Antigravity OAuth token to recover `ineligibleTiers[].validationUrl` when an error step
+/// emits a bare 403 `Verify your account to continue` without a `validation_url`.
+pub async fn load_code_assist_verify_url(config_path: Option<&str>) -> Option<String> {
+    let config_path = config_path.map(str::to_owned);
+    tokio::time::timeout(LOAD_CODE_ASSIST_TIMEOUT, async move {
+        let token = oauth_access_token(config_path.as_deref()).await?;
+        load_code_assist_verify_url_at(LOAD_CODE_ASSIST_URL, &token, LOAD_CODE_ASSIST_TIMEOUT).await
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn load_code_assist_verify_url_at(
+    endpoint: &str,
+    token: &str,
+    timeout: std::time::Duration,
+) -> Option<String> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let client = crate::http::shared(&CLIENT, || {
+        crate::http::builder().timeout(LOAD_CODE_ASSIST_TIMEOUT)
+    })
+    .ok()?;
+    let response = client
+        .post(endpoint)
+        .bearer_auth(token)
+        .json(&serde_json::json!({
+            "metadata": { "ideType": "ANTIGRAVITY", "pluginType": "GEMINI" }
+        }))
+        .timeout(timeout)
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let reply = response.json::<serde_json::Value>().await.ok()?;
+    parse_load_code_assist_verify_url(&reply)
+}
+
+fn valid_oauth_token(value: Option<&serde_json::Value>) -> Option<String> {
+    value
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|token| !token.is_empty() && *token != "expired")
+        .map(str::to_owned)
+}
+
+fn token_from_json(doc: &serde_json::Value) -> Option<String> {
+    valid_oauth_token(doc.pointer("/token/access_token"))
+        .or_else(|| valid_oauth_token(doc.get("token")))
+        .or_else(|| valid_oauth_token(doc.get("access_token")))
+}
+
+fn oauth_access_token_in(base: &Path) -> Option<String> {
+    let candidates = [
+        base.join("antigravity-cli/antigravity-oauth-token"),
+        base.join("antigravity-acp/antigravity-oauth-token"),
+        base.join("antigravity-acp/acp_token.json"),
+    ];
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            if let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                if let Some(token) = token_from_json(&doc) {
+                    return Some(token);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn decode_go_keyring_secret(raw: &str) -> Option<String> {
+    use base64::Engine as _;
+
+    const PREFIX: &str = "go-keyring-base64:";
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let decode_b64 = |encoded: &str| {
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded.trim())
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+    };
+    if let Some(encoded) = trimmed.strip_prefix(PREFIX) {
+        return decode_b64(encoded);
+    }
+    if trimmed.starts_with('{') {
+        return Some(trimmed.to_owned());
+    }
+    if let Ok(bytes) = hex::decode(trimmed) {
+        if let Ok(decoded) = String::from_utf8(bytes) {
+            let decoded = decoded.trim_end_matches(['\r', '\n']);
+            if let Some(encoded) = decoded.strip_prefix(PREFIX) {
+                return decode_b64(encoded);
+            }
+            if decoded.starts_with('{') {
+                return Some(decoded.to_owned());
+            }
+        }
+    }
+    None
+}
+
+async fn oauth_access_token(config_path: Option<&str>) -> Option<String> {
+    if let Some(folder) = config_path.map(str::trim).filter(|path| !path.is_empty()) {
+        let dir = sikemux_process::paths::account_dir(folder);
+        return tokio::task::spawn_blocking(move || oauth_access_token_in(&dir))
+            .await
+            .ok()
+            .flatten();
+    }
+    let default_base = home()?.join(".gemini");
+    if let Some(token) = tokio::task::spawn_blocking(move || oauth_access_token_in(&default_base))
+        .await
+        .ok()
+        .flatten()
+    {
+        return Some(token);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for account in ["antigravity", "antigravity-acp"] {
+            let mut cmd = sikemux_process::command::Command::into_async(
+                sikemux_process::user_environment::command("/usr/bin/security"),
+            );
+            cmd.args(["find-generic-password", "-w", "-s", "gemini", "-a", account]);
+            if let Ok(output) = cmd.output().await {
+                if output.status.success() {
+                    if let Ok(raw) = String::from_utf8(output.stdout) {
+                        if let Some(decoded) = decode_go_keyring_secret(&raw) {
+                            if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&decoded) {
+                                if let Some(token) = token_from_json(&doc) {
+                                    return Some(token);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
@@ -936,6 +1164,132 @@ mod tests {
         assert_eq!(verify_url(&other), None);
     }
 
+    #[test]
+    fn verify_url_rejects_non_accounts_google_hosts_and_preserves_query_params() {
+        let valid = "https://accounts.google.com/v3/signin/continue?plt=REDACTED&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini&sarp=1&scc=1&flowName=GlifWebSignIn&authuser";
+        assert_eq!(valid_verify_url(valid).as_deref(), Some(valid));
+        assert_eq!(
+            valid_verify_url("https://accounts.google.com/signin/continue?sarp=1&authuser=0")
+                .as_deref(),
+            Some("https://accounts.google.com/signin/continue?sarp=1&authuser=0")
+        );
+
+        for rejected in [
+            "",
+            "http://accounts.google.com/v3/signin/continue?plt=x",
+            "https://evil.example/v3/signin/continue?plt=x",
+            "https://accounts.google.com.evil.example/v3/signin/continue?plt=x",
+            "https://evil@accounts.google.com/v3/signin/continue?plt=x",
+            "https://accounts.google.com:8443/v3/signin/continue?plt=x",
+            "https://accounts.google.com/",
+            "https://accounts.google.com",
+            "https://accounts.google.com/v3/signin/continue?plt=x#frag",
+            "https://accounts.google.com/v3/signin/continue?plt=x\u{0007}",
+            "https://accounts.google.com/v3/signin/continue?plt=x y",
+        ] {
+            assert_eq!(valid_verify_url(rejected), None, "must reject {rejected:?}");
+        }
+
+        let spoofed_info = r#"{"reason":"VALIDATION_REQUIRED","metadata":{"validation_url":"https://accounts.google.com.evil.example/signin?plt=1"}}"#;
+        let spoofed_payload = pb_bytes(24, &pb_bytes(3, &pb_bytes(10, spoofed_info.as_bytes())));
+        assert_eq!(verify_url(&spoofed_payload), None);
+    }
+
+    #[tokio::test]
+    async fn load_code_assist_fallback_recovers_valid_url_and_rejects_untrusted_hosts() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let valid_url = "https://accounts.google.com/v3/signin/continue?plt=RECOVERED&authuser";
+        let valid_body = serde_json::json!({
+            "ineligibleTiers": [{
+                "reasonCode": "VALIDATION_REQUIRED",
+                "validationUrl": valid_url
+            }]
+        })
+        .to_string();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let body_clone = valid_body.clone();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 2048];
+            let n = socket.read(&mut buf).await.expect("read");
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            assert!(
+                req.contains("authorization: Bearer ya29.test-token")
+                    || req.contains("Authorization: Bearer ya29.test-token"),
+                "{req}"
+            );
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body_clone.len(),
+                body_clone
+            );
+            socket.write_all(reply.as_bytes()).await.expect("write");
+        });
+
+        let endpoint = format!("http://{addr}/v1internal:loadCodeAssist");
+        let recovered = load_code_assist_verify_url_at(
+            &endpoint,
+            "ya29.test-token",
+            std::time::Duration::from_secs(2),
+        )
+        .await;
+        server.await.expect("server");
+        assert_eq!(recovered.as_deref(), Some(valid_url));
+
+        let untrusted = serde_json::json!({
+            "ineligibleTiers": [{
+                "reasonCode": "VALIDATION_REQUIRED",
+                "validationUrl": "https://evil.example/signin"
+            }]
+        });
+        assert_eq!(parse_load_code_assist_verify_url(&untrusted), None);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("antigravity-cli")).expect("mkdir");
+        std::fs::create_dir_all(dir.path().join("antigravity-acp")).expect("mkdir");
+        std::fs::write(
+            dir.path().join("antigravity-cli/antigravity-oauth-token"),
+            r#"{"token":{"access_token":"expired"}}"#,
+        )
+        .expect("write expired");
+        std::fs::write(
+            dir.path().join("antigravity-acp/acp_token.json"),
+            r#"{"access_token":"ya29.fallback"}"#,
+        )
+        .expect("write fallback");
+        assert_eq!(
+            oauth_access_token_in(dir.path()).as_deref(),
+            Some("ya29.fallback")
+        );
+        std::fs::write(
+            dir.path().join("antigravity-cli/antigravity-oauth-token"),
+            r#"{"token":{"access_token":"ya29.primary"}}"#,
+        )
+        .expect("write primary");
+        assert_eq!(
+            oauth_access_token_in(dir.path()).as_deref(),
+            Some("ya29.primary")
+        );
+
+        use base64::Engine as _;
+        let encoded = format!(
+            "go-keyring-base64:{}",
+            base64::engine::general_purpose::STANDARD
+                .encode(r#"{"token":{"access_token":"ya29.kc"}}"#)
+        );
+        assert_eq!(
+            decode_go_keyring_secret(&encoded).as_deref(),
+            Some(r#"{"token":{"access_token":"ya29.kc"}}"#)
+        );
+    }
+
     fn write_turn(conn: &Connection, rows: &[(i64, i64, &[u8], &[u8])]) {
         conn.execute(
             "CREATE TABLE IF NOT EXISTS steps (
@@ -995,6 +1349,28 @@ mod tests {
             &conn,
             &[(8553, 14, b"", b""), (8555, ERROR_STEP, b"", error)],
         );
-        assert!(!turn_error_in(&conn, 8553).expect("error step").after_answer);
+        let pre_gen = turn_error_in(&conn, 8553).expect("error step");
+        assert!(!pre_gen.after_answer);
+        assert!(!pre_gen.had_response_id);
+        assert!(!pre_gen.ran_tools);
+
+        // Mid-turn 404 after an earlier planner step succeeded with a response_id and ran a tool.
+        let not_found_text = "NOT_FOUND (code 404): Requested entity was not found.";
+        let not_found_error = pb_bytes(24, &pb_bytes(3, &pb_bytes(2, not_found_text.as_bytes())));
+        write_turn(
+            &conn,
+            &[
+                (9000, USER_INPUT_STEP, b"", b""),
+                (9001, PLANNER_STEP, metadata, b""),
+                (9002, 132, b"", b""),
+                (9003, PLANNER_STEP, &refused_before_answering, b""),
+                (9004, ERROR_STEP, b"", &not_found_error),
+            ],
+        );
+        let mid_turn_404 = turn_error_in(&conn, 8999).expect("mid-turn 404");
+        assert_eq!(mid_turn_404.said, not_found_text);
+        assert!(!mid_turn_404.after_answer);
+        assert!(mid_turn_404.had_response_id);
+        assert!(mid_turn_404.ran_tools);
     }
 }

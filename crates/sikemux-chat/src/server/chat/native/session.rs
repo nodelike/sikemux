@@ -78,6 +78,7 @@ pub struct Failed {
     turn: u64,
     failure: Failure,
     response: Option<Value>,
+    poisoned_session: bool,
 }
 
 /// What tells a chat a session's history, the one thing a chat's saved history
@@ -288,7 +289,9 @@ impl SinkPort for ChatSink {
         chat.cancel_permissions();
         let answer = match &end {
             TurnEnd::Completed(payload) => Some(payload),
-            TurnEnd::Failed { response, .. } => response.as_ref(),
+            TurnEnd::Failed { response, .. } | TurnEnd::PoisonedSession { response, .. } => {
+                response.as_ref()
+            }
             _ => None,
         };
         if let (Some(answer), Some(core)) = (answer, chat.core.upgrade()) {
@@ -317,6 +320,17 @@ impl SinkPort for ChatSink {
                     turn,
                     failure,
                     response,
+                    poisoned_session: false,
+                });
+                return;
+            }
+            TurnEnd::PoisonedSession { failure, response } => {
+                chat.end_unprompted();
+                let _ = self.failed.send(Failed {
+                    turn,
+                    failure,
+                    response,
+                    poisoned_session: true,
                 });
                 return;
             }
@@ -456,6 +470,8 @@ pub struct SessionState {
     failed_prompt: Option<Replay>,
     exhausted: Vec<String>,
     signed_in_again: bool,
+    #[serde(default)]
+    poisoned_recovered: bool,
     signed_in_at_start: Option<SignIn>,
     reloadable: bool,
     /// The turn asked to stop, which is given a while before the agent is
@@ -576,6 +592,7 @@ pub async fn run<B: Backend>(
                 replay,
                 exhausted,
                 signed_in_again,
+                poisoned_recovered,
                 notice: carried,
                 quiet_load,
             } = Carried::from(rebind);
@@ -627,7 +644,13 @@ pub async fn run<B: Backend>(
                         pin_rev,
                     );
                 }
-                if fresh_after_resume && chat.has_answered() {
+                if poisoned_recovered && chat.has_answered() {
+                    if let Some(context) = handoff::for_poisoned_recovery(&core, &chat) {
+                        core.chats()
+                            .handoffs
+                            .carry(chat.agent_id(), context, &opened.session_id);
+                    }
+                } else if fresh_after_resume && chat.has_answered() {
                     if let Some(context) = handoff::for_fresh_session(&core, &chat) {
                         core.chats()
                             .handoffs
@@ -645,6 +668,7 @@ pub async fn run<B: Backend>(
                 failed_prompt: None,
                 exhausted,
                 signed_in_again,
+                poisoned_recovered,
                 signed_in_at_start,
                 reloadable: backend.reloadable(),
                 stopping: None,
@@ -1198,47 +1222,78 @@ impl<B: Backend> Running<'_, B> {
             _ => None,
         };
         let person = (state.last_prompt.as_ref()).is_some_and(|prompt| prompt.person);
-        let retry = match failed.failure.kind {
-            _ if stopped => None,
-            FailureKind::Limit if refilled.is_some() && refilled == current => {
-                chat.relaunch(self.launch).map(|launch| Rebind {
+        let retry = if failed.poisoned_session
+            && !stopped
+            && !state.poisoned_recovered
+            && (chat.has_answered() || self.launch.resume_id.is_some())
+        {
+            state.last_prompt.clone().and_then(|mut replay| {
+                replay
+                    .context
+                    .retain(|context| !handoff::is_handoff(context));
+                let mut launch = chat.relaunch(self.launch)?;
+                launch.resume_id = None;
+                Some(Rebind {
                     launch,
-                    replay: state.last_prompt.clone(),
+                    replay: Some(replay),
                     exhausted: state.exhausted.clone(),
                     signed_in_again: state.signed_in_again,
-                    notice: None,
+                    poisoned_recovered: true,
+                    notice: Some(sikemux_fold::update::notice(
+                        "warning",
+                        "Started a fresh session after Antigravity rejected the previous one",
+                        Some(
+                            "Sikemux carried text-only chat history into a fresh session and retried once.",
+                        ),
+                    )),
                 })
-            }
-            FailureKind::SignIn if state.reloadable && !state.signed_in_again => {
-                chat.relaunch(self.launch).map(|launch| Rebind {
-                    launch,
-                    replay: state.last_prompt.clone(),
-                    exhausted: state.exhausted.clone(),
-                    signed_in_again: true,
-                    notice: None,
-                })
-            }
-            FailureKind::Limit if at_limit => {
-                let mut tried = state.exhausted.clone();
-                tried.extend(current.clone());
-                tried.retain(|id| Some(id) != refilled.as_ref());
-                let refilled_elsewhere = (self.launch.fallbacks.iter())
-                    .find(|fallback| Some(&fallback.id) == refilled.as_ref());
-                let next = refilled_elsewhere
-                    .or_else(|| next_account(chat, self.provider, self.launch, &tried, person));
-                next.and_then(|next| {
-                    let notice = switch_notice(self.launch, next, "limit");
-                    let moved = on_account(self.provider, self.launch, next);
-                    chat.relaunch(&moved).map(|launch| Rebind {
+            })
+        } else {
+            match failed.failure.kind {
+                _ if stopped => None,
+                FailureKind::Limit if refilled.is_some() && refilled == current => {
+                    chat.relaunch(self.launch).map(|launch| Rebind {
                         launch,
                         replay: state.last_prompt.clone(),
-                        exhausted: tried,
-                        signed_in_again: false,
-                        notice: Some(notice),
+                        exhausted: state.exhausted.clone(),
+                        signed_in_again: state.signed_in_again,
+                        poisoned_recovered: state.poisoned_recovered,
+                        notice: None,
                     })
-                })
+                }
+                FailureKind::SignIn if state.reloadable && !state.signed_in_again => {
+                    chat.relaunch(self.launch).map(|launch| Rebind {
+                        launch,
+                        replay: state.last_prompt.clone(),
+                        exhausted: state.exhausted.clone(),
+                        signed_in_again: true,
+                        poisoned_recovered: state.poisoned_recovered,
+                        notice: None,
+                    })
+                }
+                FailureKind::Limit if at_limit => {
+                    let mut tried = state.exhausted.clone();
+                    tried.extend(current.clone());
+                    tried.retain(|id| Some(id) != refilled.as_ref());
+                    let refilled_elsewhere = (self.launch.fallbacks.iter())
+                        .find(|fallback| Some(&fallback.id) == refilled.as_ref());
+                    let next = refilled_elsewhere
+                        .or_else(|| next_account(chat, self.provider, self.launch, &tried, person));
+                    next.and_then(|next| {
+                        let notice = switch_notice(self.launch, next, "limit");
+                        let moved = on_account(self.provider, self.launch, next);
+                        chat.relaunch(&moved).map(|launch| Rebind {
+                            launch,
+                            replay: state.last_prompt.clone(),
+                            exhausted: tried,
+                            signed_in_again: false,
+                            poisoned_recovered: state.poisoned_recovered,
+                            notice: Some(notice),
+                        })
+                    })
+                }
+                _ => None,
             }
-            _ => None,
         };
         if let Some(rebind) = retry {
             return ControlFlow::Break(Outcome::Rebind(Box::new(rebind)));
@@ -1519,6 +1574,7 @@ impl<B: Backend> Running<'_, B> {
                     replay: Some(replay),
                     exhausted: Vec::new(),
                     signed_in_again: false,
+                    poisoned_recovered: false,
                     notice: None,
                 })));
             }
@@ -1824,6 +1880,7 @@ fn switch_to(
         replay,
         exhausted: Vec::new(),
         signed_in_again: false,
+        poisoned_recovered: false,
         notice,
     })))
 }
@@ -1852,6 +1909,7 @@ impl SessionState {
     fn fresh_turn(&mut self, chat: &Chat) {
         self.exhausted.clear();
         self.signed_in_again = false;
+        self.poisoned_recovered = false;
         self.hold_failed(chat, None);
         chat.offline_failed.store(false, Ordering::Release);
         reset::cancel(chat);
@@ -1881,6 +1939,7 @@ fn not_taken_over(chat: &Chat, launch: &ChatLaunch, error: &str) -> Outcome {
             replay: None,
             exhausted: Vec::new(),
             signed_in_again: false,
+            poisoned_recovered: false,
             notice: Some(notice),
         })),
         None => {
@@ -1945,6 +2004,7 @@ async fn restart(
         }),
         exhausted: Vec::new(),
         signed_in_again: false,
+        poisoned_recovered: false,
         notice: Some(super::super::restart_notice(title, why)),
     }))
 }
@@ -1958,4 +2018,196 @@ fn offers_sign_in(capabilities: &Value, method_id: &str) -> bool {
     methods
         .iter()
         .any(|method| matches!(method, SignInMethod::Agent { id, .. } if id == method_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sikemux_drivers::server::chat::native::process::{Lines, Process, Writer};
+    use sikemux_drivers::server::chat::native::session::Opened;
+
+    struct PoisonBackend {
+        sink: Sink,
+    }
+
+    impl Backend for PoisonBackend {
+        type Reply = Value;
+
+        async fn start(
+            launch: &ChatLaunch,
+            _brief: Option<&str>,
+            sink: Sink,
+        ) -> Result<(Self, Opened), String> {
+            let session_id = launch
+                .resume_id
+                .clone()
+                .unwrap_or_else(|| "ses-fresh".to_owned());
+            Ok((
+                Self { sink },
+                Opened {
+                    session_id,
+                    capabilities: json!({}),
+                    setup: json!({}),
+                },
+            ))
+        }
+
+        async fn prompt(&mut self, turn: u64, _prompt: Prompt) -> Result<(), String> {
+            self.sink.end_turn(
+                turn,
+                TurnEnd::PoisonedSession {
+                    failure: Failure::other(
+                        "INVALID_ARGUMENT (code 400): Request contains an invalid argument.",
+                    ),
+                    response: Some(json!({ "stopReason": "end_turn" })),
+                },
+            );
+            Ok(())
+        }
+
+        fn steer(
+            &mut self,
+            _prompt: Prompt,
+        ) -> impl std::future::Future<Output = Result<Steered, String>> + Send + 'static {
+            std::future::ready(Ok(Steered::PromptRequired))
+        }
+
+        async fn cancel(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn set_permission_mode(&mut self, _mode: PermissionMode) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn set_config(&mut self, _config_id: &str, _value: &str) -> Result<Value, String> {
+            Ok(Value::Null)
+        }
+
+        async fn stop_task(&mut self, _task_id: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn rewind(&mut self, _message_id: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+
+        async fn closed(&self) -> String {
+            std::future::pending().await
+        }
+
+        fn pid(&self) -> u32 {
+            1
+        }
+
+        async fn release(self) -> Result<(Value, Released), String> {
+            Err("unused".into())
+        }
+
+        fn adopt(
+            _launch: &ChatLaunch,
+            _sink: Sink,
+            _state: Value,
+            _agent: (Process, Writer, Lines),
+        ) -> Result<Self, String> {
+            Err("unused".into())
+        }
+
+        fn responder(&self, _reply: Self::Reply) -> Respond {
+            Box::new(|_| {})
+        }
+    }
+
+    #[tokio::test]
+    async fn poisoned_session_hands_off_to_fresh_session_once_and_never_loops() {
+        let launch = ChatLaunch {
+            agent_id: "agent-ag".to_owned(),
+            provider: "antigravity".to_owned(),
+            program: std::path::PathBuf::from("agy"),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            cwd: std::path::PathBuf::from("/tmp"),
+            permission_mode: PermissionMode::Bypass,
+            model: None,
+            model_provider: None,
+            effort: None,
+            resume_id: Some("ses-poisoned".to_owned()),
+            mcp_servers: Vec::new(),
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+
+        let tx = chat.clone();
+        tokio::spawn(async move {
+            let _ = tx.send(ChatCommand::Prompt {
+                message_id: Some("m1".to_owned()),
+                text: "retry me in a fresh session".to_owned(),
+                paths: Vec::new(),
+                context: Vec::new(),
+                shown: false,
+                whose: Whose::of(true),
+            });
+        });
+
+        let first = run::<PoisonBackend>(
+            chat.clone(),
+            launch,
+            &mut rx,
+            Begin::Start {
+                rebind: None,
+                notice: None,
+            },
+        )
+        .await
+        .expect("first run finishes with rebind");
+
+        let rebind = match first {
+            Outcome::Rebind(rebind) => rebind,
+            _ => panic!("expected Outcome::Rebind on first poisoned-session 400"),
+        };
+        assert_eq!(rebind.launch.resume_id, None, "must open a fresh session");
+        assert!(rebind.poisoned_recovered);
+        assert_eq!(
+            rebind.replay.as_ref().map(|r| r.text.as_str()),
+            Some("retry me in a fresh session")
+        );
+        assert!(rebind.notice.is_some());
+
+        // Second run replays on the fresh session; when it ALSO fails with pre-generation 400,
+        // it must NOT rebind again and must surface the failure cleanly.
+        let fresh_launch = rebind.launch.clone();
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
+        let chat_stop = chat.clone();
+        let mut rx_second = rx;
+        let handle = tokio::spawn(async move {
+            let res = run::<PoisonBackend>(
+                chat_stop,
+                fresh_launch,
+                &mut rx_second,
+                Begin::Start {
+                    rebind: Some(rebind),
+                    notice: None,
+                },
+            )
+            .await;
+            let _ = done_tx.send(res);
+        });
+
+        // Wait for the replayed turn to fail and settle instead of rebinding again.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if chat.retry_waits.load(Ordering::Acquire) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("second poisoned 400 must surface failure and hold retry_waits");
+
+        // Close the command channel cleanly and confirm run() did not return Outcome::Rebind.
+        handle.abort();
+        assert!(done_rx.try_recv().is_err());
+    }
 }
