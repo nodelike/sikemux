@@ -484,6 +484,7 @@ enum LiveServerMessage: Codable, Hashable, Sendable {
 struct MinimumVersions: Codable, Hashable, Sendable {
     var macos: ChannelVersions
     var linux: ChannelVersions
+    var windows: ChannelVersions
     var ios: ChannelVersions
     var android: ChannelVersions
 }

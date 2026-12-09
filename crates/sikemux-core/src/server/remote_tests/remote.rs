@@ -669,6 +669,7 @@ fn network_allowing(version: &str) -> Network {
         "minimumVersions": {
             "macos": { "nightly": version, "stable": version },
             "linux": { "nightly": version, "stable": version },
+            "windows": { "nightly": version, "stable": version },
             "ios": any,
             "android": any,
         },

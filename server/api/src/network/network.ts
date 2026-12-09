@@ -17,7 +17,7 @@ const ANY_VERSION = "0.0.0";
 /**
  * Reads the relay and the minimum app versions from the environment:
  *   RELAY_URL, RELAY_REGION, RELAY_QUIC_PORT ("none" when the relay has no QUIC port),
- *   MINIMUM_VERSION_<MACOS|IOS|ANDROID>_<NIGHTLY|STABLE>.
+ *   MINIMUM_VERSION_<MACOS|LINUX|WINDOWS|IOS|ANDROID>_<NIGHTLY|STABLE>.
  */
 export function readNetwork(
   env: NodeJS.ProcessEnv,
@@ -60,6 +60,7 @@ export function readNetwork(
     minimumVersions: {
       macos: versions("macos"),
       linux: versions("linux"),
+      windows: versions("windows"),
       ios: versions("ios"),
       android: versions("android"),
     },

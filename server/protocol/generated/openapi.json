@@ -10076,10 +10076,11 @@
         "properties": {
           "macos": { "$ref": "#/components/schemas/ChannelVersions" },
           "linux": { "$ref": "#/components/schemas/ChannelVersions" },
+          "windows": { "$ref": "#/components/schemas/ChannelVersions" },
           "ios": { "$ref": "#/components/schemas/ChannelVersions" },
           "android": { "$ref": "#/components/schemas/ChannelVersions" }
         },
-        "required": ["macos", "linux", "ios", "android"],
+        "required": ["macos", "linux", "windows", "ios", "android"],
         "additionalProperties": false
       },
       "ModConflict": {

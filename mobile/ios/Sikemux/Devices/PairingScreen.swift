@@ -11,7 +11,14 @@ private func accessLabel(_ access: DeviceAccess) -> String {
 }
 
 private func platformName(_ platform: String) -> String {
-    ["ios": "iOS", "android": "Android", "macos": "macOS", "linux": "Linux", "windows": "Windows", "web": "Web"][platform] ?? platform
+    [
+        "ios": "iOS",
+        "android": "Android",
+        "macos": "macOS",
+        "linux": "Linux",
+        "windows": "Windows",
+        "web": "Web",
+    ][platform] ?? platform
 }
 
 /// Who may connect to a host: the devices asking now, answered here, and those already paired, changed or removed here.

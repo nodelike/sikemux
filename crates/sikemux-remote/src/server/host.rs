@@ -86,6 +86,7 @@ pub const PLATFORM: Platform = os::PLATFORM;
 pub fn minimum_version(versions: &MinimumVersions) -> &ChannelVersions {
     match PLATFORM {
         Platform::Linux => &versions.linux,
+        Platform::Windows => &versions.windows,
         _ => &versions.macos,
     }
 }
