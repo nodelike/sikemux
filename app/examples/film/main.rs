@@ -25,6 +25,7 @@
 //!   signed-out                  signs Antigravity out; its sign-in in a terminal asks for a
 //!                               code: 4821 signs it in, 0000 ends well but leaves it signed out
 //!   slow S                      has Antigravity take S seconds to start from here on
+//!   claude-version V            has the stand-in Claude say it is release V, as an old one
 //!   pick CONFIG VALUE           picks VALUE for the last chat's CONFIG, such as its model
 //!   host NAME                   signs in another host on the same account, a throwaway core
 //!                               of its own holding a copy of the last project
@@ -208,6 +209,11 @@ fn main() -> anyhow::Result<()> {
         })
         .transpose()?;
     std::fs::create_dir_all(&args.work)?;
+    if let Some(step) = header("claude-version") {
+        let claude = args.work.join("home/.claude");
+        std::fs::create_dir_all(&claude)?;
+        std::fs::write(claude.join("fake-version"), step.text(0)?)?;
+    }
     let clock = args.work.join("clock");
     std::fs::write(&clock, "0")?;
     let asks = steps.iter().any(|step| step.verb == "ask");
