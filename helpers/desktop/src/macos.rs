@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -148,6 +148,8 @@ extern "C" {
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrusted() -> bool;
+    #[cfg(not(test))]
+    fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
     fn AXUIElementCreateSystemWide() -> CFTypeRef;
     fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
     fn AXUIElementCopyAttributeValue(
@@ -1259,15 +1261,34 @@ fn is_clickthrough_system_overlay(owner: &str, win_name: &str, layer: i64) -> bo
     )
 }
 
+static ACCESSIBILITY_PROMPTED: AtomicBool = AtomicBool::new(false);
+
+fn register_for_accessibility_once() {
+    let already_prompted = ACCESSIBILITY_PROMPTED.swap(true, Ordering::SeqCst);
+    #[cfg(not(test))]
+    if !already_prompted {
+        let key = CFString::new("AXTrustedCheckOptionPrompt");
+        let options = CFDictionary::from_CFType_pairs(&[(
+            key.as_CFType(),
+            CFBoolean::true_value().as_CFType(),
+        )]);
+        // SAFETY: `options` is a live CFDictionary for the duration of the call.
+        unsafe { AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) };
+    }
+    #[cfg(test)]
+    let _ = already_prompted;
+}
+
 fn missing_accessibility_step() -> String {
+    register_for_accessibility_once();
     format!(
-        "Grant Accessibility in System Settings -> Privacy & Security -> Accessibility ({MACOS_ACCESSIBILITY_SETTINGS_URL}) for Sikemux (if already checked after an update, toggle it off and back on)."
+        "Grant Accessibility to `Sikemux Core` in System Settings -> Privacy & Security -> Accessibility ({MACOS_ACCESSIBILITY_SETTINGS_URL}). If it is already listed after an update, toggle it off and back on."
     )
 }
 
 fn missing_accessibility_error() -> HelperError {
     HelperError::permission(format!(
-        "Accessibility permission is not granted on macOS. {} For web pages prefer `browser_navigate`; if you must drive an external app or browser, call `ask` with `kind: \"access\"` so the person can enable Accessibility and retry.",
+        "Accessibility permission is not granted on macOS. {} For web pages prefer `browser_navigate`; if you must drive an external app or browser, call `ask` so the person can enable Accessibility and retry.",
         missing_accessibility_step()
     ))
 }
@@ -2770,6 +2791,7 @@ mod tests {
             .contains("System Settings -> Privacy & Security -> Accessibility"));
         assert!(err.message.contains("Privacy_Accessibility"));
         assert!(err.message.contains("browser_navigate"));
-        assert!(err.message.contains("kind: \"access\""));
+        assert!(err.message.contains("`Sikemux Core`"));
+        assert!(!err.message.contains("kind:"));
     }
 }
