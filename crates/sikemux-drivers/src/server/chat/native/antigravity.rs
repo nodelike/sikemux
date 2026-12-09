@@ -807,6 +807,31 @@ pub(super) const DROPPED_ANSWER: &str =
 /// What Antigravity is told when its answer was dropped that way, so it gives it once more.
 pub(super) const ANSWER_AGAIN: &str = "Google's server dropped your last answer at the end of its reply, so none of its tool calls ran. Give that answer again.";
 
+/// What Antigravity is told when Google stopped a request with a verification check, so it
+/// tries the interrupted step once more.
+pub(super) const VERIFY_AGAIN: &str = "Google paused your last request for an account verification check, so that step did not run. Continue from where you left off without repeating completed work.";
+
+pub(super) fn retry_prompt(error: &TurnError) -> Option<&'static str> {
+    if is_validation_required(error) {
+        Some(VERIFY_AGAIN)
+    } else if error.after_answer {
+        Some(ANSWER_AGAIN)
+    } else {
+        None
+    }
+}
+
+fn is_validation_required(error: &TurnError) -> bool {
+    if error.verify_at.is_some() {
+        return true;
+    }
+    let lower = error.said.to_lowercase();
+    (lower.contains("403")
+        || lower.contains("permission_denied")
+        || lower.contains("validation_required"))
+        && (lower.contains("validation_required") || lower.contains("verify your account"))
+}
+
 /// The failure an error step names, such as `RESOURCE_EXHAUSTED (code 429): …` or
 /// `Error 502, Message: …, Status: …`, titled by its message and kept whole in the details.
 pub(super) fn turn_failure(line: String) -> Failure {

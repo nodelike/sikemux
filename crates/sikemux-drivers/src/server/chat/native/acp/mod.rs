@@ -357,9 +357,9 @@ struct Turns {
     /// prompted, so its end can tell an error it recorded since.
     #[serde(skip)]
     log: Option<(String, i64)>,
-    /// The turn last asked to give again an answer Google's server dropped.
+    /// The turn last retried once after an Antigravity error step that ran no tool calls.
     #[serde(skip)]
-    answered_again: Option<u64>,
+    retried_turn: Option<u64>,
     #[serde(default)]
     session_id: String,
     #[serde(default)]
@@ -1171,23 +1171,7 @@ impl Driver {
                         .await
                         .ok()
                         .flatten();
-                        let failure = match read {
-                            Some((error, log)) => {
-                                if error.after_answer && driver.answer_again(turn, log) {
-                                    return;
-                                }
-                                Some(antigravity::step_failure(error))
-                            }
-                            None => None,
-                        };
-                        let end = match failure {
-                            Some(failure) => TurnEnd::Failed {
-                                failure,
-                                response: Some(response),
-                            },
-                            None => TurnEnd::Completed(response),
-                        };
-                        driver.sink.end_turn(turn, end);
+                        driver.finish_antigravity_turn(turn, response, read);
                     });
                     return;
                 } else {
@@ -1233,12 +1217,39 @@ impl Driver {
         self.sink.end_turn(turn, end);
     }
 
-    /// Asks Antigravity once per turn to give again an answer Google's server dropped after
-    /// sending it whole, which ran none of its tool calls. `log` is where its steps stand now.
-    fn answer_again(&self, turn: u64, log: (String, i64)) -> bool {
+    fn finish_antigravity_turn(
+        &self,
+        turn: u64,
+        response: Value,
+        read: Option<(sessions::antigravity::TurnError, (String, i64))>,
+    ) {
+        let failure = match read {
+            Some((error, log)) => {
+                if let Some(prompt) = antigravity::retry_prompt(&error) {
+                    if self.answer_again(turn, log, prompt) {
+                        return;
+                    }
+                }
+                Some(antigravity::step_failure(error))
+            }
+            None => None,
+        };
+        let end = match failure {
+            Some(failure) => TurnEnd::Failed {
+                failure,
+                response: Some(response),
+            },
+            None => TurnEnd::Completed(response),
+        };
+        self.sink.end_turn(turn, end);
+    }
+
+    /// Retries an Antigravity turn once when Google dropped or paused a step before any tool
+    /// calls ran. `log` is where its steps stand now.
+    fn answer_again(&self, turn: u64, log: (String, i64), prompt: &str) -> bool {
         let request = {
             let mut turns = self.turns.locked();
-            if turns.answered_again == Some(turn)
+            if turns.retried_turn == Some(turn)
                 || turns.prompted != turn
                 || turns.cancelled == turn
                 || turns.gone
@@ -1247,7 +1258,7 @@ impl Driver {
                 return false;
             }
             let request = prompt_blocks(
-                antigravity::ANSWER_AGAIN.to_owned(),
+                prompt.to_owned(),
                 Vec::new(),
                 Vec::new(),
                 turns.embedded_context,
@@ -1256,13 +1267,15 @@ impl Driver {
             let Ok(request) = request else {
                 return false;
             };
-            turns.answered_again = Some(turn);
+            turns.retried_turn = Some(turn);
             turns.unanswered = 1;
             turns.log = Some(log);
             request
         };
         if self.send_prompt(turn, request).is_err() {
-            self.turns.locked().unanswered = 0;
+            let mut turns = self.turns.locked();
+            turns.unanswered = 0;
+            turns.log = None;
             return false;
         }
         true
@@ -3897,7 +3910,7 @@ mod tests {
             turns.prompted = 4;
             turns.session_id = "ses-1".to_owned();
         }
-        assert!(driver.answer_again(4, ("ses-1".to_owned(), 8555)));
+        assert!(driver.answer_again(4, ("ses-1".to_owned(), 8555), antigravity::ANSWER_AGAIN));
         let again = rx.recv().await.expect("prompt sent again");
         assert_eq!(again["method"], AGENT_METHOD_NAMES.session_prompt);
         assert_eq!(
@@ -3906,7 +3919,7 @@ mod tests {
         );
         assert_eq!(driver.turns.locked().log, Some(("ses-1".to_owned(), 8555)));
 
-        assert!(!driver.answer_again(4, ("ses-1".to_owned(), 8557)));
+        assert!(!driver.answer_again(4, ("ses-1".to_owned(), 8557), antigravity::ANSWER_AGAIN));
         assert!(tokio::time::timeout(Duration::from_millis(50), rx.recv())
             .await
             .is_err());
@@ -3921,5 +3934,107 @@ mod tests {
             failure.details.as_deref(),
             Some("INVALID_ARGUMENT (code 400): Request contains an invalid argument.")
         );
+    }
+
+    #[tokio::test]
+    async fn antigravity_retries_403_validation_required_once_and_completes_cleanly() {
+        let (driver, sink, mut rx) = test_driver();
+        {
+            let mut turns = driver.turns.locked();
+            turns.prompted = 7;
+            turns.session_id = "ses-verify".to_owned();
+        }
+        let first_url = "https://accounts.google.com/v3/signin/continue?plt=FIRST";
+        let error = sessions::antigravity::TurnError {
+            said: "PERMISSION_DENIED (code 403): Verify your account to continue.".to_owned(),
+            verify_at: Some(first_url.to_owned()),
+            after_answer: false,
+        };
+
+        driver.finish_antigravity_turn(
+            7,
+            json!({ "stopReason": "end_turn" }),
+            Some((error, ("ses-verify".to_owned(), 102))),
+        );
+
+        let retry = rx.recv().await.expect("silent retry prompt sent");
+        assert_eq!(retry["method"], AGENT_METHOD_NAMES.session_prompt);
+        assert_eq!(
+            retry["params"]["prompt"][0]["text"],
+            antigravity::VERIFY_AGAIN
+        );
+        assert_eq!(
+            driver.turns.locked().log,
+            Some(("ses-verify".to_owned(), 102))
+        );
+        assert!(sink.ended.locked().is_empty());
+
+        driver.finish_antigravity_turn(7, json!({ "stopReason": "end_turn" }), None);
+        let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+            .await
+            .expect("turn completes cleanly after retry");
+        assert_eq!(turn, 7);
+        assert!(matches!(end, TurnEnd::Completed(_)));
+    }
+
+    #[tokio::test]
+    async fn antigravity_surfaces_verify_banner_after_second_403_validation_required() {
+        let (driver, sink, mut rx) = test_driver();
+        {
+            let mut turns = driver.turns.locked();
+            turns.prompted = 8;
+            turns.session_id = "ses-verify".to_owned();
+        }
+        let first_url = "https://accounts.google.com/v3/signin/continue?plt=FIRST";
+        let second_url = "https://accounts.google.com/v3/signin/continue?plt=SECOND";
+        let said = "PERMISSION_DENIED (code 403): Verify your account to continue.";
+
+        driver.finish_antigravity_turn(
+            8,
+            json!({ "stopReason": "end_turn" }),
+            Some((
+                sessions::antigravity::TurnError {
+                    said: said.to_owned(),
+                    verify_at: Some(first_url.to_owned()),
+                    after_answer: false,
+                },
+                ("ses-verify".to_owned(), 201),
+            )),
+        );
+        let retry = rx.recv().await.expect("first 403 triggers 1x retry");
+        assert_eq!(retry["method"], AGENT_METHOD_NAMES.session_prompt);
+        assert!(sink.ended.locked().is_empty());
+
+        driver.finish_antigravity_turn(
+            8,
+            json!({ "stopReason": "end_turn" }),
+            Some((
+                sessions::antigravity::TurnError {
+                    said: said.to_owned(),
+                    verify_at: Some(second_url.to_owned()),
+                    after_answer: false,
+                },
+                ("ses-verify".to_owned(), 203),
+            )),
+        );
+        assert!(tokio::time::timeout(Duration::from_millis(50), rx.recv())
+            .await
+            .is_err());
+
+        let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+            .await
+            .expect("second 403 surfaces failure");
+        assert_eq!(turn, 8);
+        match end {
+            TurnEnd::Failed { failure, .. } => {
+                assert_eq!(
+                    failure.title,
+                    "Google wants to confirm this account is yours"
+                );
+                assert_eq!(failure.verify_at.as_deref(), Some(second_url));
+                assert_eq!(failure.details.as_deref(), Some(said));
+            }
+            _ => panic!("expected TurnEnd::Failed"),
+        }
     }
 }
