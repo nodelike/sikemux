@@ -258,7 +258,7 @@ fn read(text: &str, options: MarkdownOptions, skip: usize) -> (Vec<MdElement>, V
     };
     let rewritten = options
         .math
-        .then(|| delimiters::as_dollars(text_read))
+        .then(|| delimiters::prepare_math(text_read))
         .flatten();
     let (read, moved) = match &rewritten {
         Some((dollars, moved)) => (dollars.as_str(), Some(moved)),

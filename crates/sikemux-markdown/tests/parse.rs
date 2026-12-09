@@ -427,3 +427,152 @@ fn a_review_reads_like_github_shows_it() {
         json!({"t": "pre", "v": "ssh: connect to host dev port 22: Connection refused\nretrying in 500ms\n"})
     );
 }
+
+const ANSWER_MATH: MarkdownOptions = MarkdownOptions { math: true, ..CHAT };
+
+fn answer(text: &str) -> Value {
+    blocks(text, ANSWER_MATH)
+}
+
+#[test]
+fn currency_amounts_and_inline_code_never_collide_with_inline_math() {
+    let line1 = "Total including the one-time trial: **$440 in month 1** ($140/mo developer credits + $300 free trial on dev@example.com).";
+    assert_eq!(
+        answer(line1),
+        json!([{"t": "p", "c": [
+            "Total including the one-time trial: ",
+            {"t": "strong", "c": ["$440 in month 1"]},
+            " ($140/mo developer credits + $300 free trial on ",
+            {"t": "a", "href": "mailto:dev@example.com", "c": ["dev@example.com"]},
+            ").",
+        ]}])
+    );
+
+    let line2 = "costs roughly **$2 to $6 total**, so `$140/mo` covers dozens of runs easily.";
+    assert_eq!(
+        answer(line2),
+        json!([{"t": "p", "c": [
+            "costs roughly ",
+            {"t": "strong", "c": ["$2 to $6 total"]},
+            ", so ",
+            {"t": "code", "v": "$140/mo"},
+            " covers dozens of runs easily.",
+        ]}])
+    );
+
+    for plain in [
+        "costs $2 to $6",
+        "between $10 and $20.",
+        "$100/mo and $300",
+        "$100/mo vs $300",
+        "costs $5 ($10 total)",
+        "($5\u{2013}$10)",
+        "5$, not 10$.",
+        "US$100 and CA$200",
+        "Set $PATH:$HOME",
+        "rated $$ and $$$ on Yelp",
+    ] {
+        assert_eq!(
+            answer(plain),
+            json!([{"t": "p", "c": [plain]}]),
+            "unexpected math parse in {plain:?}"
+        );
+    }
+
+    assert_eq!(
+        answer("costs **$2 to $6 total**"),
+        json!([{"t": "p", "c": ["costs ", {"t": "strong", "c": ["$2 to $6 total"]}]}])
+    );
+    assert_eq!(
+        answer("`$140/mo`"),
+        json!([{"t": "p", "c": [{"t": "code", "v": "$140/mo"}]}])
+    );
+    assert_eq!(
+        answer("It costs $100 and **$x$** is the answer ($y + 1$)."),
+        json!([{"t": "p", "c": [
+            "It costs $100 and ",
+            {"t": "strong", "c": [{"t": "code", "v": "x", "math": true}]},
+            " is the answer (",
+            {"t": "code", "v": "y + 1", "math": true},
+            ").",
+        ]}])
+    );
+}
+
+#[test]
+fn real_inline_and_display_math_still_parse() {
+    assert_eq!(
+        answer("$x + y = z$, $E = mc^2$, $O(n \\log n)$, $2x + 1$, $\\alpha + \\beta$, $1 + 2 = 3$, and $n$th."),
+        json!([{"t": "p", "c": [
+            {"t": "code", "v": "x + y = z", "math": true}, ", ",
+            {"t": "code", "v": "E = mc^2", "math": true}, ", ",
+            {"t": "code", "v": "O(n \\log n)", "math": true}, ", ",
+            {"t": "code", "v": "2x + 1", "math": true}, ", ",
+            {"t": "code", "v": "\\alpha + \\beta", "math": true}, ", ",
+            {"t": "code", "v": "1 + 2 = 3", "math": true}, ", and ",
+            {"t": "code", "v": "n", "math": true}, "th.",
+        ]}])
+    );
+
+    assert_eq!(
+        answer("**$2x + 1$** and \\(a + b\\)"),
+        json!([{"t": "p", "c": [
+            {"t": "strong", "c": [{"t": "code", "v": "2x + 1", "math": true}]},
+            " and ",
+            {"t": "code", "v": "a + b", "math": true},
+        ]}])
+    );
+
+    assert_eq!(
+        answer("$$x^2$$"),
+        json!([{"t": "p", "c": [{"t": "pre", "lang": "math", "v": "x^2\n"}]}])
+    );
+    assert_eq!(
+        answer("$$\nE = mc^2\n$$"),
+        json!([{"t": "p", "c": [{"t": "pre", "lang": "math", "v": "E = mc^2\n"}]}])
+    );
+    assert_eq!(
+        answer("\\[E = mc^2\\]"),
+        json!([{"t": "p", "c": [{"t": "pre", "lang": "math", "v": "E = mc^2\n"}]}])
+    );
+}
+
+#[test]
+fn dollars_inside_code_blocks_stay_unescaped_when_math_is_on() {
+    let fenced = "```sh\necho $HOME $140\n```";
+    assert_eq!(
+        answer(fenced),
+        json!([{"t": "pre", "lang": "sh", "v": "echo $HOME $140\n"}])
+    );
+
+    let indented = "Example:\n\n    echo $HOME $140\n";
+    assert_eq!(
+        answer(indented),
+        json!([
+            {"t": "p", "c": ["Example:"]},
+            {"t": "pre", "v": "echo $HOME $140\n"},
+        ])
+    );
+}
+
+#[test]
+fn currency_blocks_keep_exact_source_offsets_and_mentions() {
+    let text = "Total: **$440 in month 1** ($140/mo + $300).\n\nSecond paragraph with `$140/mo` and $x^2$.";
+    let (_, starts) = sikemux_markdown::parse_blocks(text, ANSWER_MATH);
+    assert_eq!(starts, vec![0, text.find("Second").unwrap()]);
+
+    let whole = parse(text, ANSWER_MATH, 0);
+    for prefix in char_prefixes(text) {
+        let partial = parse(prefix, ANSWER_MATH, 0);
+        let settled = partial.len().saturating_sub(2);
+        assert_eq!(partial[..settled], whole[..settled], "after {prefix:?}");
+    }
+
+    assert_eq!(
+        sikemux_markdown::prefix_bare_names(
+            "Total: **$440 from Nova** ($140/mo) and $Nova + 1$.",
+            &["Nova"]
+        ),
+        Some("Total: **$440 from @Nova** ($140/mo) and $Nova + 1$.".to_owned())
+    );
+}

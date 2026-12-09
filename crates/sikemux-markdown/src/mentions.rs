@@ -26,6 +26,11 @@ pub fn prefix_bare_names(text: &str, names: &[&str]) -> Option<String> {
         return None;
     }
 
+    let rewritten = crate::delimiters::prepare_math(text);
+    let (read, moved) = match &rewritten {
+        Some((prepared, moved)) => (prepared.as_str(), Some(moved)),
+        None => (text, None),
+    };
     let flags = ParserOptions::ENABLE_TABLES
         | ParserOptions::ENABLE_STRIKETHROUGH
         | ParserOptions::ENABLE_TASKLISTS
@@ -35,7 +40,7 @@ pub fn prefix_bare_names(text: &str, names: &[&str]) -> Option<String> {
     let mut insertions: Vec<usize> = Vec::new();
     let mut taken: Vec<Range<usize>> = Vec::new();
 
-    for (event, range) in Parser::new_ext(text, flags).into_offset_iter() {
+    for (event, range) in Parser::new_ext(read, flags).into_offset_iter() {
         match &event {
             Event::Start(
                 Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. } | Tag::HtmlBlock,
@@ -44,7 +49,7 @@ pub fn prefix_bare_names(text: &str, names: &[&str]) -> Option<String> {
                 skip = skip.saturating_sub(1);
             }
             Event::Text(words) if skip == 0 => {
-                let Some(slice) = text
+                let Some(slice) = read
                     .get(range.clone())
                     .filter(|slice| *slice == words.as_ref())
                 else {
@@ -54,17 +59,18 @@ pub fn prefix_bare_names(text: &str, names: &[&str]) -> Option<String> {
                 for name in &wanted {
                     for (rel, _) in slice.match_indices(name) {
                         let start = range.start + rel;
-                        let end = start + name.len();
-                        let hit = start..end;
+                        let orig_start = moved.map_or(start, |moved| moved.original(start));
+                        let orig_end = orig_start + name.len();
+                        let hit = orig_start..orig_end;
                         if taken
                             .iter()
                             .any(|held| held.start < hit.end && hit.start < held.end)
                         {
                             continue;
                         }
-                        if is_bare_prose_name(text, start, end) {
+                        if is_bare_prose_name(text, orig_start, orig_end) {
                             taken.push(hit);
-                            insertions.push(start);
+                            insertions.push(orig_start);
                         }
                     }
                 }
