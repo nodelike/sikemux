@@ -1,5 +1,6 @@
 package com.nodelike.sikemux.core
 
+import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -15,7 +16,7 @@ internal class HostEventListener(
     private val scope: CoroutineScope,
     private val mainDispatcher: CoroutineDispatcher,
     private val defaultDispatcher: CoroutineDispatcher,
-    private val onDeliver: (CoreListener, List<ChatDelivery>, DeviceView?, String?) -> Unit,
+    private val onDeliver: (CoreListener, List<ChatDelivery>, DeviceView?, String?, Boolean) -> Unit,
     private val onClosed: (CoreListener) -> Unit,
 ) : CoreListener {
     override fun events(events: List<CoreEvent>) {
@@ -29,11 +30,19 @@ internal class HostEventListener(
         }
         if (chats.isEmpty() && latestViewJson == null) return
         scope.launch(defaultDispatcher) {
-            val decoded =
-                latestViewJson?.let { raw ->
-                    runCatching { WireJson.decodeFromString<DeviceView>(raw) }.getOrNull()
+            var decoded: DeviceView? = null
+            var viewDecodeFailed = false
+            latestViewJson?.let { raw ->
+                val parsed = runCatching { WireJson.decodeFromString<DeviceView>(raw) }
+                decoded = parsed.getOrNull()
+                if (parsed.isFailure) {
+                    viewDecodeFailed = true
+                    runCatching { Log.w("SikemuxHub", "Failed to decode DeviceView", parsed.exceptionOrNull()) }
                 }
-            withContext(mainDispatcher) { onDeliver(this@HostEventListener, chats, decoded, latestViewJson) }
+            }
+            withContext(mainDispatcher) {
+                onDeliver(this@HostEventListener, chats, decoded, latestViewJson, viewDecodeFailed)
+            }
         }
     }
 

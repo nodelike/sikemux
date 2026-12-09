@@ -366,11 +366,11 @@ async fn write_frames(
     version: u32,
     compression: FrameCompression,
 ) -> std::io::Result<()> {
-    let older = older_phones::needs(version);
+    let compat = older_phones::compat(version);
     while let Some(frame) = queue.recv().await {
         let mut written = frame.len();
         let mut frames = 1usize;
-        let fitted = older_phones::fit(older, &frame);
+        let fitted = older_phones::fit(compat, &frame);
         writer
             .write_all(&compress_frame(compression, &fitted))
             .await?;
@@ -380,7 +380,7 @@ async fn write_frames(
             };
             written += frame.len();
             frames += 1;
-            let fitted = older_phones::fit(older, &frame);
+            let fitted = older_phones::fit(compat, &frame);
             writer
                 .write_all(&compress_frame(compression, &fitted))
                 .await?;

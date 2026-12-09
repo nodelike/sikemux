@@ -772,11 +772,16 @@ private struct UnifiedCalls: View {
     var onExitAsks: (() -> Void)? = nil
 
     var body: some View {
-        let open: [StoryDeckItem] = hosts.flatMap { host in
+        let reached = hosts.filter { host in
+            if case .closed = host.live.status { return false }
+            return true
+        }
+        let targets = hosts.count > 1 && !reached.isEmpty ? reached : hosts
+        let open: [StoryDeckItem] = targets.flatMap { host in
             let paths = selectedProject?.pathsByCore[host.core] ?? []
             let ids = selectedProject?.projectIdsByCore[host.core] ?? []
             return HostCalls.of(host.core)
-                .open(in: nil)
+                .open(in: nil, now: now)
                 .filter { call in
                     selectedProject == nil || paths.contains(call.project) || ids.contains(call.project)
                 }
@@ -784,11 +789,11 @@ private struct UnifiedCalls: View {
         }
         .sorted { $0.call.raisedAt > $1.call.raisedAt }
 
-        let snoozed: [(core: String, call: PersonCall)] = hosts.flatMap { host in
+        let snoozed: [(core: String, call: PersonCall)] = targets.flatMap { host in
             let paths = selectedProject?.pathsByCore[host.core] ?? []
             let ids = selectedProject?.projectIdsByCore[host.core] ?? []
             return HostCalls.of(host.core)
-                .snoozed(in: nil)
+                .snoozed(in: nil, now: now)
                 .filter { call in
                     selectedProject == nil || paths.contains(call.project) || ids.contains(call.project)
                 }

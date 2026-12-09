@@ -16,6 +16,7 @@ struct HomeScreen: View {
     @State private var limitsShown = false
     @State private var manageHost: PairedDevice?
     @State private var accountShown = false
+    @State private var snoozeTick = 0
 
     private func selectCore(_ core: String?) {
         searchingCore = nil
@@ -76,12 +77,16 @@ struct HomeScreen: View {
             let selectedProject = selectedProjectKey.flatMap { key in
                 sidebarProjects.first { $0.key == key }
             }
+            let _ = snoozeTick
+            let now = Date()
+            let nextSnoozeExpiryMs = HomeSidebarBuilder.nextSnoozeExpiryMs(
+                devices: devices, activeCore: activePairedCore, now: now)
             let allAgentsCount = HomeSidebarBuilder.activeAgentsCount(
                 devices: devices, activeCore: activePairedCore, selectedProject: nil)
             let allAsksCount = HomeSidebarBuilder.pendingAsksCount(
-                devices: devices, activeCore: activePairedCore, selectedProject: nil)
+                devices: devices, activeCore: activePairedCore, selectedProject: nil, now: now)
             let pendingAsks = HomeSidebarBuilder.pendingAsksCount(
-                devices: devices, activeCore: activePairedCore, selectedProject: selectedProject)
+                devices: devices, activeCore: activePairedCore, selectedProject: selectedProject, now: now)
             let allArtifactsCount = HomeSidebarBuilder.artifactsCount(devices: devices, activeCore: activePairedCore)
             let sidebarHosts = HomeSidebarBuilder.hosts(
                 devices: devices, accountHosts: accountHosts.hosts, unpaired: unpaired, selectedCore: activeCore)
@@ -242,6 +247,13 @@ struct HomeScreen: View {
             }
             .environment(\.palette, activePalette)
             .watchingHosts(devices.map(\.core))
+            .task(id: nextSnoozeExpiryMs) {
+                guard let expiry = nextSnoozeExpiryMs else { return }
+                let nowMs = Int(Date().timeIntervalSince1970 * 1000)
+                let waitMs = max(0, expiry - nowMs) + 1
+                try? await Task.sleep(for: .milliseconds(waitMs))
+                if !Task.isCancelled { snoozeTick += 1 }
+            }
             .sheet(shown: $hostsShown) {
                 HostsSheet(
                     devices: devices, selectedCore: activeCore, initialHost: manageHost,

@@ -34,8 +34,11 @@ private fun singleHostSidebarProjects(
         val openAgents = view.inbox.agents.filter { isOpenWorkerAgent(it) && it.project == project.id }
         val count = maxOf(openAgents.size, project.agents?.toInt()?.coerceAtLeast(0) ?: 0)
         val asksCount =
-            project.calls?.toInt()
-                ?: calls.count { it.project == project.path || it.project == project.id }
+            if (view.calls != null) {
+                calls.count { it.project == project.path || it.project == project.id }
+            } else {
+                project.calls?.toInt() ?: 0
+            }
         val artifactsCount =
             hostArtifacts.count { item ->
                 val proj = item.project
@@ -170,8 +173,9 @@ private fun buildUnifiedSidebarProject(
     hosts: List<UnifiedHostEntry>,
     artifactRefs: List<SidebarArtifactRef>,
 ): SidebarProject {
+    val asksHosts = asksHostEntries(hosts)
     val asksCount =
-        hosts.sumOf { host ->
+        asksHosts.sumOf { host ->
             val paths = group.pathsByCore[host.core].orEmpty()
             val ids = group.projectIdsByCore[host.core].orEmpty()
             if (paths.isEmpty() && ids.isEmpty()) {

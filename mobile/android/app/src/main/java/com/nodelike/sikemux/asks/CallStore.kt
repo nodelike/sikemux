@@ -25,6 +25,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -124,15 +125,20 @@ class CallStore(
     private val _seen = MutableStateFlow<Set<String>>(emptySet())
     val seen: StateFlow<Set<String>> = _seen.asStateFlow()
     private val seeing = Collections.synchronizedSet(HashSet<String>())
+    private val snoozeTick = MutableStateFlow(0L)
+    private var snoozeWakeJob: Job? = null
 
     val note = AwayToastController(scope)
     val deck = StoryDeckController(hub = hub, store = this, scope = scope)
 
     val asks: StateFlow<PendingAsks> =
-        combine(hub.paired, hub.selection, hub.snapshots) { paired, selection, snapshots ->
+        combine(hub.paired, hub.selection, hub.snapshots, snoozeTick) { paired, selection, snapshots, _ ->
             pendingAsks(snapshots, paired.devices, selection).copy(loaded = paired.loaded)
         }.flowOn(defaultDispatcher)
-            .onEach { pending -> pruneDrafts((pending.asks + pending.snoozed).mapTo(HashSet()) { it.call.id }) }
+            .onEach { pending ->
+                pruneDrafts((pending.asks + pending.snoozed).mapTo(HashSet()) { it.call.id })
+                scheduleSnoozeWake(pending.nextSnoozeExpiryMs())
+            }
             .stateIn(scope, SharingStarted.Eagerly, currentAsks())
 
     fun watchHosts(): Closeable {
@@ -297,6 +303,18 @@ class CallStore(
         pendingAsks(hub.snapshots.value, hub.paired.value.devices, hub.selection.value)
             .copy(loaded = hub.paired.value.loaded)
 
+    private fun scheduleSnoozeWake(nextExpiryMs: Long?) {
+        snoozeWakeJob?.cancel()
+        snoozeWakeJob = null
+        if (nextExpiryMs == null) return
+        val waitMs = (nextExpiryMs - System.currentTimeMillis()).coerceAtLeast(0L) + 1L
+        snoozeWakeJob =
+            scope.launch {
+                delay(waitMs)
+                snoozeTick.update { it + 1L }
+            }
+    }
+
     private fun pruneDrafts(openIds: Set<String>) {
         _drafts.update {
                 drafts ->
@@ -310,13 +328,20 @@ class CallStore(
 
 private fun DeviceView.answered(call: PersonCall): DeviceView =
     copy(
-        calls = calls?.map { if (it.id == call.id) it.copy(state = CallState.ANSWERED) else it },
+        calls =
+            calls?.map {
+                if (it.id == call.id) it.copy(state = CallState.ANSWERED, snoozedUntil = null) else it
+            },
         workspace =
             workspace.copy(
                 projects =
                     workspace.projects.map { project ->
                         val waiting = project.calls ?: 0L
-                        if (project.path == call.project && waiting > 0) project.copy(calls = waiting - 1) else project
+                        if (call.waiting && project.path == call.project && waiting > 0) {
+                            project.copy(calls = waiting - 1)
+                        } else {
+                            project
+                        }
                     },
             ),
     )

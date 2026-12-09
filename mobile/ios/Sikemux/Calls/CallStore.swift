@@ -2,10 +2,25 @@ import Foundation
 import Observation
 
 extension PersonCall {
+    func isWaiting(at now: Date = Date()) -> Bool {
+        let nowMs = Int(now.timeIntervalSince1970 * 1000)
+        return state == .open && forwarded == nil && (snoozedUntil == nil || (snoozedUntil ?? 0) <= nowMs)
+    }
+
+    func isSnoozed(at now: Date = Date()) -> Bool {
+        let nowMs = Int(now.timeIntervalSince1970 * 1000)
+        return state == .open && forwarded == nil && (snoozedUntil ?? 0) > nowMs
+    }
+
+    func shownInChat(_ agentId: String) -> Bool {
+        if let desks = shownIn, !desks.isEmpty { return desks.contains(agentId) }
+        return asker.agentId == agentId
+    }
+
     /// Open and waiting on the person now, not snoozed out of the asks.
-    var waiting: Bool { state == .open && snoozedUntil == nil }
+    var waiting: Bool { isWaiting() }
     /// Open but snoozed out of the asks until a time.
-    var snoozed: Bool { state == .open && snoozedUntil != nil }
+    var snoozed: Bool { isSnoozed() }
 }
 
 /// What the person has done on a call's card while it waits: the options chosen, the note or their own words, and
@@ -98,16 +113,16 @@ final class HostCalls {
     private var view: DeviceView? { Hub.shared.live(core).view }
 
     /// The calls waiting on the person, newest first, in `project` or in every project.
-    func open(in project: ProjectInfo?) -> [PersonCall] {
+    func open(in project: ProjectInfo?, now: Date = Date()) -> [PersonCall] {
         (view?.calls ?? [])
-            .filter { $0.waiting && (project == nil || $0.project == project?.path) }
+            .filter { $0.isWaiting(at: now) && (project == nil || $0.project == project?.path) }
             .sorted { $0.raisedAt > $1.raisedAt }
     }
 
     /// The calls snoozed out of the asks, soonest back first, in `project` or in every project.
-    func snoozed(in project: ProjectInfo?) -> [PersonCall] {
+    func snoozed(in project: ProjectInfo?, now: Date = Date()) -> [PersonCall] {
         (view?.calls ?? [])
-            .filter { $0.snoozed && (project == nil || $0.project == project?.path) }
+            .filter { $0.isSnoozed(at: now) && (project == nil || $0.project == project?.path) }
             .sorted { ($0.snoozedUntil ?? 0, -$0.raisedAt) < ($1.snoozedUntil ?? 0, -$1.raisedAt) }
     }
 
@@ -119,10 +134,18 @@ final class HostCalls {
     }
 
     /// Every open call agent `agentId`'s chat lists, oldest first.
-    func queue(for agentId: String) -> [PersonCall] {
+    func queue(for agentId: String, now: Date = Date()) -> [PersonCall] {
         (view?.calls ?? [])
-            .filter { $0.waiting && ($0.shownIn ?? []).contains(agentId) }
+            .filter { $0.isWaiting(at: now) && $0.shownInChat(agentId) }
             .sorted { $0.raisedAt < $1.raisedAt }
+    }
+
+    /// Earliest future snooze expiry in milliseconds for agent `agentId`'s chat.
+    func nextSnoozeExpiryMs(for agentId: String, now: Date = Date()) -> Int? {
+        (view?.calls ?? [])
+            .filter { $0.isSnoozed(at: now) && $0.shownInChat(agentId) }
+            .compactMap(\.snoozedUntil)
+            .min()
     }
 
     /// What the person has done on `call`'s card. Drafts of calls no longer open go.
@@ -191,11 +214,15 @@ final class HostCalls {
                 guard var calls = next.calls,
                     let index = calls.firstIndex(where: { $0.id == call.id && $0.state == .open })
                 else { return view }
+                let wasWaiting = calls[index].waiting
                 calls[index].state = .answered
+                calls[index].snoozedUntil = nil
                 next.calls = calls
-                if let projectIndex = next.workspace.projects.firstIndex(where: {
-                    $0.path == call.project && ($0.calls ?? 0) > 0
-                }) {
+                if wasWaiting,
+                    let projectIndex = next.workspace.projects.firstIndex(where: {
+                        $0.path == call.project && ($0.calls ?? 0) > 0
+                    })
+                {
                     next.workspace.projects[projectIndex].calls =
                         (next.workspace.projects[projectIndex].calls ?? 1) - 1
                 }

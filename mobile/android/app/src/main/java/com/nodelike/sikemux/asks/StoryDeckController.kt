@@ -297,13 +297,20 @@ class StoryDeckController(
 
 private fun DeviceView.markAnswered(call: PersonCall): DeviceView =
     copy(
-        calls = calls?.map { if (it.id == call.id) it.copy(state = CallState.ANSWERED) else it },
+        calls =
+            calls?.map {
+                if (it.id == call.id) it.copy(state = CallState.ANSWERED, snoozedUntil = null) else it
+            },
         workspace =
             workspace.copy(
                 projects =
                     workspace.projects.map { project ->
                         val waiting = project.calls ?: 0L
-                        if (project.path == call.project && waiting > 0) project.copy(calls = waiting - 1) else project
+                        if (call.waiting && project.path == call.project && waiting > 0) {
+                            project.copy(calls = waiting - 1)
+                        } else {
+                            project
+                        }
                     },
             ),
     )

@@ -705,7 +705,10 @@ fn stand_projects(
     for project in projects {
         let path = project.path.to_string_lossy();
         let open = (calls.iter()).filter(|call| {
-            call.project == path && call.state == CallState::Open && !call.snoozed()
+            call.project == path
+                && call.state == CallState::Open
+                && !call.snoozed()
+                && !call.is_forwarded()
         });
         project.calls = open.clone().count() as u32;
         project.shared = super::shares::shared_org(core, &path);

@@ -6,6 +6,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -22,6 +23,7 @@ import com.nodelike.sikemux.core.LimitsStore
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.LocalHaptics
 import com.nodelike.sikemux.updates.UpdateState
+import kotlinx.coroutines.delay
 
 @Composable
 fun HomeScreen(
@@ -183,6 +185,14 @@ private fun HomePairedContent(
     val activeEntry = selectedCore?.let { c -> hostEntries.firstOrNull { it.core == c } }
     val activePalette = rememberActiveHostPalette(activeEntry)
     val fullAccessHosts = remember(hostEntries) { hostEntries.filter { it.device.access == DeviceAccess.FULL } }
+    var snoozeTick by remember { mutableIntStateOf(0) }
+    val nextSnoozeExpiryMs =
+        remember(hostEntries, activeEntry, snoozeTick) { nextHostSnoozeExpiryMs(hostEntries, activeEntry) }
+    LaunchedEffect(nextSnoozeExpiryMs) {
+        val expiry = nextSnoozeExpiryMs ?: return@LaunchedEffect
+        delay((expiry - System.currentTimeMillis()).coerceAtLeast(0L) + 1L)
+        snoozeTick += 1
+    }
     val sidebarData =
         rememberHomeSidebarData(
             hostEntries = hostEntries,
@@ -193,6 +203,7 @@ private fun HomePairedContent(
             singleHost = singleHost,
             unifiedProjectKey = unifiedProjectKey,
             artifactRefs = artifactRefs,
+            snoozeTick = snoozeTick,
         )
     val selectedProject = sidebarData.selectedProject
     val pendingAsksCount = sidebarData.pendingAsksCount

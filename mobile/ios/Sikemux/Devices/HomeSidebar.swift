@@ -108,7 +108,8 @@ enum HomeSidebarBuilder {
                     $0.chief != true && $0.snoozedUntil == nil && $0.settledAt == nil && $0.project == project.id
                 }
                 let count = max(openAgents.count, max(0, project.agents ?? 0))
-                let asksCount = project.calls ?? calls.open(in: project).count
+                let asksCount =
+                    view.calls != nil ? calls.open(in: project).count : (project.calls ?? 0)
                 let artifactsCount = artifacts.filter { item in
                     guard let itemProject = item.project else { return false }
                     return itemProject == project.path || itemProject == project.id
@@ -164,26 +165,48 @@ enum HomeSidebarBuilder {
         return seen.count
     }
 
+    static func asksDevices(_ devices: [PairedDevice]) -> [PairedDevice] {
+        guard devices.count > 1 else { return devices }
+        let reached = devices.filter { device in
+            if case .closed = Hub.shared.live(device.core).status { return false }
+            return true
+        }
+        return reached.isEmpty ? devices : reached
+    }
+
+    static func nextSnoozeExpiryMs(
+        devices: [PairedDevice], activeCore: String?, now: Date = Date()
+    ) -> Int? {
+        let targets = activeCore.map { core in devices.filter { $0.core == core } } ?? asksDevices(devices)
+        return
+            targets
+            .flatMap { HostCalls.of($0.core).snoozed(in: nil, now: now) }
+            .compactMap(\.snoozedUntil)
+            .min()
+    }
+
     static func pendingAsksCount(
-        devices: [PairedDevice], activeCore: String?, selectedProject: SidebarProject?
+        devices: [PairedDevice], activeCore: String?, selectedProject: SidebarProject?, now: Date = Date()
     ) -> Int {
         if let activeCore {
+            let view = Hub.shared.live(activeCore).view
             let calls = HostCalls.of(activeCore)
             if let project = selectedProject?.primaryProject {
-                return project.calls ?? calls.open(in: project).count
+                return view?.calls != nil ? calls.open(in: project, now: now).count : (project.calls ?? 0)
             }
-            return calls.open(in: nil).count
+            return calls.open(in: nil, now: now).count
         }
+        let targets = asksDevices(devices)
         if let selectedProject {
-            return devices.reduce(0) { sum, device in
+            return targets.reduce(0) { sum, device in
                 let paths = selectedProject.pathsByCore[device.core] ?? []
                 let ids = selectedProject.projectIdsByCore[device.core] ?? []
                 guard !paths.isEmpty || !ids.isEmpty else { return sum }
-                let open = HostCalls.of(device.core).open(in: nil)
+                let open = HostCalls.of(device.core).open(in: nil, now: now)
                 return sum + open.filter { paths.contains($0.project) || ids.contains($0.project) }.count
             }
         }
-        return devices.reduce(0) { $0 + HostCalls.of($1.core).open(in: nil).count }
+        return targets.reduce(0) { $0 + HostCalls.of($1.core).open(in: nil, now: now).count }
     }
 
     static func artifactsCount(devices: [PairedDevice], activeCore: String?) -> Int {
@@ -448,8 +471,9 @@ enum HomeSidebarBuilder {
         groups.sort {
             ($0.rank, $0.firstHostIndex, $0.firstProjectIndex) < ($1.rank, $1.firstHostIndex, $1.firstProjectIndex)
         }
+        let asksTargets = asksDevices(devices)
         return groups.map { group in
-            let asksCount = devices.reduce(0) { sum, device in
+            let asksCount = asksTargets.reduce(0) { sum, device in
                 let paths = group.pathsByCore[device.core] ?? []
                 let ids = group.projectIdsByCore[device.core] ?? []
                 guard !paths.isEmpty || !ids.isEmpty else { return sum }

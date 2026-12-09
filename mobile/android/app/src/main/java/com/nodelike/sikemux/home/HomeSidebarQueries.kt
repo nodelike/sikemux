@@ -1,8 +1,10 @@
 package com.nodelike.sikemux.home
 
+import com.nodelike.sikemux.asks.isSnoozed
 import com.nodelike.sikemux.core.AgentShown
 import com.nodelike.sikemux.core.DeviceAccess
 import com.nodelike.sikemux.core.HostJoinState
+import com.nodelike.sikemux.core.HostPhase
 
 fun countActiveAgents(
     hostEntries: List<UnifiedHostEntry>,
@@ -28,28 +30,53 @@ fun countActiveAgents(
     return seen.size
 }
 
+fun asksHostEntries(hostEntries: List<UnifiedHostEntry>): List<UnifiedHostEntry> {
+    if (hostEntries.size <= 1) return hostEntries
+    val reached = hostEntries.filter { it.snapshot.phase !is HostPhase.Offline }
+    return reached.ifEmpty { hostEntries }
+}
+
+fun nextHostSnoozeExpiryMs(
+    hostEntries: List<UnifiedHostEntry>,
+    activeEntry: UnifiedHostEntry?,
+    nowMs: Long = System.currentTimeMillis(),
+): Long? {
+    val targets = if (activeEntry != null) listOf(activeEntry) else asksHostEntries(hostEntries)
+    return targets
+        .asSequence()
+        .flatMap { it.view?.calls.orEmpty().asSequence() }
+        .filter { it.isSnoozed(nowMs) }
+        .mapNotNull { it.snoozedUntil }
+        .minOrNull()
+}
+
 fun countPendingAsks(
     hostEntries: List<UnifiedHostEntry>,
     activeEntry: UnifiedHostEntry?,
     selectedProject: SidebarProject?,
+    nowMs: Long = System.currentTimeMillis(),
 ): Int {
     if (activeEntry != null) {
         val view = activeEntry.view ?: return 0
         val project = selectedProject?.primaryProject
-        if (project == null) return openCallsOf(view).size
-        return project.calls?.toInt()
-            ?: openCallsOf(view).count { it.project == project.path || it.project == project.id }
+        if (project == null) return openCallsOf(view, nowMs).size
+        return if (view.calls != null) {
+            openCallsOf(view, nowMs).count { it.project == project.path || it.project == project.id }
+        } else {
+            project.calls?.toInt() ?: 0
+        }
     }
+    val targets = asksHostEntries(hostEntries)
     if (selectedProject == null) {
-        return hostEntries.sumOf { openCallsOf(it.view).size }
+        return targets.sumOf { openCallsOf(it.view, nowMs).size }
     }
-    return hostEntries.sumOf { host ->
+    return targets.sumOf { host ->
         val paths = selectedProject.pathsByCore[host.core].orEmpty()
         val ids = selectedProject.projectIdsByCore[host.core].orEmpty()
         if (paths.isEmpty() && ids.isEmpty()) {
             0
         } else {
-            openCallsOf(host.view).count { it.project in paths || it.project in ids }
+            openCallsOf(host.view, nowMs).count { it.project in paths || it.project in ids }
         }
     }
 }

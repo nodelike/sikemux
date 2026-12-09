@@ -13,7 +13,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
-import com.nodelike.sikemux.asks.waiting
+import com.nodelike.sikemux.asks.chatOpenCalls
+import com.nodelike.sikemux.asks.nextChatSnoozeExpiryMs
 import com.nodelike.sikemux.chat.composer.ComposerChat
 import com.nodelike.sikemux.chat.composer.ComposerChatState
 import com.nodelike.sikemux.chat.composer.ComposerDraft
@@ -134,14 +135,17 @@ internal fun ChatHostScreen(
     val view = hostSnap.view
     val info = remember(view, agentId) { view?.chats?.firstOrNull { it.agentId == agentId } }
     val shownAgent = remember(view, agentId) { view?.inbox?.agents?.firstOrNull { it.agentId == agentId } }
+    var snoozeTick by remember(core, agentId) { mutableIntStateOf(0) }
+    val nextSnoozeExpiryMs =
+        remember(view, agentId, snoozeTick) { nextChatSnoozeExpiryMs(view, agentId) }
+    LaunchedEffect(nextSnoozeExpiryMs) {
+        val expiry = nextSnoozeExpiryMs ?: return@LaunchedEffect
+        val waitMs = (expiry - System.currentTimeMillis()).coerceAtLeast(0L) + 1L
+        delay(waitMs)
+        snoozeTick += 1
+    }
     val openCalls =
-        remember(view, agentId) {
-            view?.calls.orEmpty()
-                .filter { call ->
-                    call.waiting && (call.shownIn?.contains(agentId) ?: (call.asker.agentId == agentId))
-                }
-                .sortedByDescending { it.raisedAt }
-        }
+        remember(view, agentId, snoozeTick) { chatOpenCalls(view, agentId) }
     val askerFaceOf: (String) -> AgentFace? =
         remember(view) {
             val workspaceFaces = view?.workspace?.agents.orEmpty().associate { it.id to it.face }

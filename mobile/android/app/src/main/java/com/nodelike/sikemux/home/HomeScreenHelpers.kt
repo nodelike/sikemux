@@ -53,9 +53,10 @@ internal fun rememberHomeSidebarData(
     singleHost: Boolean,
     unifiedProjectKey: String?,
     artifactRefs: List<SidebarArtifactRef>,
+    snoozeTick: Int = 0,
 ): ResolvedSidebarState {
     val projects =
-        remember(hostEntries, activeEntry, artifactRefs) {
+        remember(hostEntries, activeEntry, artifactRefs, snoozeTick) {
             buildSidebarProjects(hostEntries, activeEntry, artifactRefs)
         }
     val selectedProjectKey =
@@ -68,16 +69,13 @@ internal fun rememberHomeSidebarData(
         remember(projects, selectedProjectKey) {
             selectedProjectKey?.let { key -> projects.firstOrNull { it.key == key } }
         }
-    val allAgentsCount =
-        remember(hostEntries, activeEntry) {
-            countActiveAgents(hostEntries, activeEntry, null)
-        }
+    val allAgentsCount = remember(hostEntries, activeEntry) { countActiveAgents(hostEntries, activeEntry, null) }
     val allAsksCount =
-        remember(hostEntries, activeEntry) {
+        remember(hostEntries, activeEntry, snoozeTick) {
             countPendingAsks(hostEntries, activeEntry, null)
         }
     val pendingAsksCount =
-        remember(hostEntries, activeEntry, selectedProject) {
+        remember(hostEntries, activeEntry, selectedProject, snoozeTick) {
             countPendingAsks(hostEntries, activeEntry, selectedProject)
         }
     val allArtifactsCount =
@@ -88,14 +86,8 @@ internal fun rememberHomeSidebarData(
         remember(hostEntries, unpaired, joinStates, selectedCore) {
             buildSidebarHosts(hostEntries, unpaired, joinStates, selectedCore)
         }
-    val searchAgents =
-        remember(hostEntries, activeEntry) {
-            buildSidebarSearchAgents(hostEntries, activeEntry)
-        }
-    val searchRecents =
-        remember(hostEntries, activeEntry) {
-            buildSidebarSearchRecents(hostEntries, activeEntry)
-        }
+    val searchAgents = remember(hostEntries, activeEntry) { buildSidebarSearchAgents(hostEntries, activeEntry) }
+    val searchRecents = remember(hostEntries, activeEntry) { buildSidebarSearchRecents(hostEntries, activeEntry) }
     val data =
         remember(
             allAgentsCount,
