@@ -128,10 +128,16 @@ enum StoryDeckRules {
         } else {
             let first = mainLines.first
             let plainLen = first.map { plainText($0).count } ?? 0
-            if let first, plainLen <= shortHeadingMaxChars {
+            let splitAt = first.flatMap(firstSentenceEnd)
+            if let first, plainLen <= shortHeadingMaxChars, splitAt == nil {
                 heading = first
                 body = mainLines.count > 1 ? mainLines[1] : nil
                 extraLines = Array(mainLines.dropFirst(2))
+            } else if let first, let end = splitAt {
+                heading = String(first[..<end]).trimmingCharacters(in: .whitespaces)
+                let rest = String(first[end...]).trimmingCharacters(in: .whitespaces)
+                body = rest.isEmpty ? (mainLines.count > 1 ? mainLines[1] : nil) : rest
+                extraLines = rest.isEmpty ? Array(mainLines.dropFirst(2)) : Array(mainLines.dropFirst())
             } else {
                 heading = nil
                 body = first
@@ -202,6 +208,29 @@ enum StoryDeckRules {
             rest = String(rest.dropFirst(2).dropLast(2))
         }
         return rest
+    }
+
+    private static func firstSentenceEnd(_ line: String) -> String.Index? {
+        var inCode = false
+        var index = line.startIndex
+        while index < line.endIndex {
+            let ch = line[index]
+            let next = line.index(after: index)
+            if ch == "`" {
+                inCode.toggle()
+            } else if !inCode && (ch == "." || ch == "?" || ch == "!") {
+                let after = line[next...]
+                let trimmed = after.drop(while: \.isWhitespace)
+                if trimmed.startIndex > after.startIndex, let first = trimmed.first {
+                    let startsSentence =
+                        (!first.isLowercase && (first.isLetter || first.isNumber))
+                        || first == "*" || first == "`" || first == "@" || first == "["
+                    if startsSentence { return next }
+                }
+            }
+            index = next
+        }
+        return nil
     }
 }
 

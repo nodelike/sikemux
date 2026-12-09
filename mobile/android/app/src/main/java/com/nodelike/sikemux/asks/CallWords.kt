@@ -2,6 +2,8 @@ package com.nodelike.sikemux.asks
 
 import com.nodelike.sikemux.core.CallPage
 import com.nodelike.sikemux.core.PersonCall
+import java.net.URI
+import java.util.Locale
 
 object CallWords {
     const val TAB_TITLE = "Asks"
@@ -82,6 +84,38 @@ object CallWords {
         return "$handle's artifact"
     }
 
+    fun frontOwnerName(
+        call: PersonCall,
+        agentId: String,
+        crew: AskCrew,
+    ): String {
+        val candidates = listOfNotNull(call.about, call.asker) + call.joined.orEmpty()
+        candidates.firstOrNull { it.agentId == agentId }?.name?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            return it.removePrefix("@")
+        }
+        crew.named.firstOrNull { it.id == agentId }?.written?.let {
+            return it.removePrefix("@")
+        }
+        return agentId
+    }
+
+    fun tabHostLabel(rawUrl: String): String {
+        val uri = runCatching { URI(rawUrl) }.getOrNull() ?: return rawUrl
+        val host = uri.host?.takeIf { it.isNotBlank() } ?: return rawUrl
+        val clean = host.removePrefix("www.")
+        return if (uri.port > 0) "$clean:${uri.port}" else clean
+    }
+
+    fun serviceMarkIcon(rawUrl: String): String? {
+        val uri = runCatching { URI(rawUrl) }.getOrNull() ?: return null
+        val scheme = uri.scheme?.lowercase(Locale.US)
+        if (scheme != "http" && scheme != "https") return null
+        val host = uri.host?.lowercase(Locale.US) ?: return null
+        return SERVICE_MARKS.firstOrNull { (domains, _) ->
+            domains.any { domain -> host == domain || host.endsWith(".$domain") }
+        }?.second
+    }
+
     fun composerHint(
         call: PersonCall,
         chosen: List<String>,
@@ -99,4 +133,20 @@ object CallWords {
     }
 
     private val HEADING_MARK = Regex("^#{1,6}\\s+")
+    private val SERVICE_MARKS =
+        listOf(
+            listOf("github.com") to "IconGithub",
+            listOf("bitbucket.org") to "IconBitbucket",
+            listOf("atlassian.net") to "IconJira",
+            listOf("gitlab.com") to "IconGitlab",
+            listOf("codeberg.org") to "IconForgejo",
+            listOf("gitea.com") to "IconGitea",
+            listOf("linear.app") to "IconLinear",
+            listOf("vercel.com", "vercel.app") to "IconVercel",
+            listOf("slack.com") to "IconSlack",
+            listOf("aws.amazon.com", "amazonaws.com") to "IconAws",
+            listOf("grok.com") to "IconGrok",
+            listOf("apple.com") to "IconApple",
+            listOf("play.google.com") to "IconGoogleplay",
+        )
 }

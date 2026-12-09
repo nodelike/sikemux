@@ -286,10 +286,10 @@ export const CHATS: DemoChat[] = [
       say(
         [
           '## Release 2.4',
-          '### What is new',
+          '### 1. What is new *(two headline fixes)*',
           '- **Faster checkout** on slow connections ([#212](https://github.com/edon/acme-shop/pull/212))',
           '- **Dark mode** in settings, from [SHOP-88](https://edon.atlassian.net/browse/SHOP-88)',
-          '### Shipping it',
+          '### 2. Shipping `v2.4.0` *(tags CI)*',
           '1. Merge the notes branch',
           '2. Tag `v2.4.0` and let CI publish',
           '```ts:src/lib/release.ts\nexport const version = "2.4.0";\nexport const notes = "notes/2.4.md";\n```',
@@ -489,6 +489,13 @@ export const CALLS: PersonCall[] = [
     id: 'call-release',
     project: `${HOME}/marketing-site`,
     asker: { agentId: 'chat-release', name: 'Birch', cli: 'hermes' },
+    front: {
+      kind: 'tab',
+      agentId: 'chat-release',
+      tabId: 'tab-release',
+      title: 'Release 2.4 Pull Requests',
+      url: 'https://github.com/edon/acme-shop/pulls',
+    },
     question: 'Should the notes call out the new prices?',
     context: 'The blog post on Thursday covers them in full.',
     options: [
@@ -505,6 +512,12 @@ export const CALLS: PersonCall[] = [
     id: 'call-ledger',
     project: `${HOME}/payments-api`,
     asker: { agentId: 'chat-team', name: 'Chief', cli: 'claude', chief: true },
+    front: {
+      kind: 'simulator',
+      agentId: 'chat-team',
+      device: 'iPhone 17 Pro',
+      named: true,
+    },
     question: 'Ship the ledger import to production?',
     options: [
       { id: 'all', label: 'Ship it to everyone' },

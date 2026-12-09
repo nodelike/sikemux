@@ -257,10 +257,10 @@ struct MarkdownView: View {
     }
 }
 
-/// Headings as the Mac's editorial reply sets them, against the text's size: ### reads as a spaced-capital label.
-private let headingScales: [CGFloat] = [1.52, 1.24, 0.72]
+/// Headings as the Mac's editorial reply sets them, against the text's size: ### is a numbered title with a quiet aside.
+private let headingScales: [CGFloat] = [1.52, 1.24, 1.1]
 /// The room above a heading that follows other blocks, against the text's size.
-private let headingRoom: [CGFloat] = [0.61, 1.5, 0.4]
+private let headingRoom: [CGFloat] = [0.61, 1.5, 1.0]
 
 struct BlockView: View, Equatable {
     let block: MdElement
@@ -336,7 +336,8 @@ struct BlockView: View, Equatable {
     }
 }
 
-/// A heading at its level's size against the text's: ## stands larger with room above, ### is a spaced-capital label.
+/// A heading at its level's size against the text's: ## stands larger with room above; ### sets a leading number in
+/// the list marker column and draws a closing italic run as a quiet aside.
 private struct HeadingBlock: View {
     @Environment(\.whyChips) private var why
     @Environment(\.crew) private var crew
@@ -349,56 +350,105 @@ private struct HeadingBlock: View {
 
     var body: some View {
         let level = heading.l
-        let label = level == 3
+        let aside = level == 3
         let scale = headingScales[safe: level - 1]
         let size = scale.map { style.size * $0 } ?? style.size
         let set = ProseStyle(
-            size: size, lineHeight: scale.map { _ in size * (label ? 1.6 : 1.3) } ?? style.lineHeight,
-            color: label ? palette.inkDim : palette.ink)
-        let tracking: CGFloat = level == 1 ? -0.33 : level == 2 ? -0.18 : label ? 1.67 : 0
-        let words = Inline(
-            palette: palette, style: set, marks: marks, cursor: marks.map { FindCursor($0.base) }, why: why,
-            crew: crew
-        )
-        .string(label ? capitals(heading.c) : heading.c).fading(fading, color: set.color)
-        Prose(text: Self.set(words, font: Theme.ui(size, .semibold), tracking: tracking), style: set)
-            .padding(.top, first ? 0 : style.size * (headingRoom[safe: level - 1] ?? 0.4))
-            .accessibilityAddTraits(.isHeader)
+            size: size, lineHeight: scale.map { _ in size * (aside ? 1.4 : 1.3) } ?? style.lineHeight,
+            color: level >= 5 ? palette.inkDim : palette.ink)
+        let tracking: CGFloat = level == 1 ? -0.33 : level == 2 ? -0.18 : aside ? -0.1 : 0
+        let section = aside ? Self.sectionNumber(in: heading.c) : nil
+        let bodyNodes = section?.nodes ?? heading.c
+        let split = aside ? Self.splitTrailingAside(bodyNodes) : (title: bodyNodes, aside: [])
+        let cursor = marks.map { FindCursor($0.base + (section?.skippedUtf16 ?? 0)) }
+        let inline = Inline(palette: palette, style: set, marks: marks, cursor: cursor, why: why, crew: crew)
+        let titleWords = Self.set(inline.string(split.title), font: Theme.ui(size, .semibold), tracking: tracking)
+        let words =
+            split.aside.isEmpty
+            ? titleWords
+            : titleWords + Self.quietAside(inline.string(split.aside), font: Theme.italic(size), ink: palette.inkDim)
+        let drawn = words.fading(fading, color: set.color)
+        Group {
+            if let number = section?.number {
+                HStack(alignment: .firstTextBaseline, spacing: 0) {
+                    Text(String(format: "%02d", number))
+                        .font(Theme.mono(12.5))
+                        .foregroundStyle(palette.accent)
+                        .frame(width: 22, alignment: .leading)
+                    Prose(text: drawn, style: set)
+                }
+            } else {
+                Prose(text: drawn, style: set)
+            }
+        }
+        .padding(.top, first ? 0 : style.size * (headingRoom[safe: level - 1] ?? 0.4))
+        .accessibilityAddTraits(.isHeader)
     }
 
     /// The heading's face and spacing on its prose; code and agent chips keep their own, and links their spacing.
     private static func set(_ words: AttributedString, font: Font, tracking: CGFloat) -> AttributedString {
         var out = words
         for run in words.runs where run[PillSpan.self] == nil && run.font != Theme.mono(12.5) {
-            out[run.range].font = font
+            if run.font == nil { out[run.range].font = font }
             if run.link == nil { out[run.range].tracking = tracking }
         }
         return out
     }
 
-    /// A label's prose in capitals; code, paths, links and `@agent` names keep their case, as the Mac's do.
-    private func capitals(_ nodes: [MdNode]) -> [MdNode] {
-        nodes.map { node in
-            switch node {
-            case .text(let text):
-                let parts = crew?.split(text) ?? [(text, nil)]
-                return .text(parts.map { $0.agent == nil ? $0.words.uppercased() : $0.words }.joined())
-            case .element(.strong(var run)):
-                run.c = capitals(run.c)
-                return .element(.strong(run))
-            case .element(.em(var run)):
-                run.c = capitals(run.c)
-                return .element(.em(run))
-            case .element(.del(var run)):
-                run.c = capitals(run.c)
-                return .element(.del(run))
-            case .element(.faint(var run)):
-                run.c = capitals(run.c)
-                return .element(.faint(run))
-            default:
-                return node
+    /// A level-three heading's closing italic words, set at regular weight in dim ink.
+    private static func quietAside(_ words: AttributedString, font: Font, ink: Color) -> AttributedString {
+        var out = words
+        for run in words.runs where run[PillSpan.self] == nil && run.font != Theme.mono(12.5) {
+            out[run.range].font = font
+            if run.foregroundColor == nil { out[run.range].foregroundColor = ink }
+        }
+        return out
+    }
+
+    /// A level-three heading's leading `1. ` or `12. ` number, stripped from its text as a list's numbers are.
+    private static func sectionNumber(in nodes: [MdNode]) -> (number: Int, nodes: [MdNode], skippedUtf16: Int)? {
+        guard case .text(let first) = nodes.first else { return nil }
+        let bytes = Array(first.utf8)
+        let digits = bytes.prefix { $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9") }.count
+        guard digits == 1 || digits == 2 else { return nil }
+        guard bytes.count >= digits + 2,
+            bytes[digits] == UInt8(ascii: "."),
+            bytes[digits + 1] == UInt8(ascii: " ")
+        else { return nil }
+        let numberText = String(decoding: bytes[..<digits], as: UTF8.self)
+        guard let number = Int(numberText) else { return nil }
+        var restStart = digits + 2
+        while restStart < bytes.count && bytes[restStart] == UInt8(ascii: " ") { restStart += 1 }
+        let title = String(decoding: bytes[restStart...], as: UTF8.self)
+        guard !title.isEmpty || nodes.count > 1 else { return nil }
+        let skippedUtf16 = first.utf16.count - title.utf16.count
+        let stripped: [MdNode] = (title.isEmpty ? [] : [.text(title)]) + Array(nodes.dropFirst())
+        return (number, stripped, skippedUtf16)
+    }
+
+    /// Splits closing italic nodes from a heading unless the whole heading is italic.
+    private static func splitTrailingAside(_ nodes: [MdNode]) -> (title: [MdNode], aside: [MdNode]) {
+        var end = nodes.count - 1
+        while end >= 0 {
+            if case .text(let text) = nodes[end], text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                end -= 1
+            } else {
+                break
             }
         }
+        guard end >= 0 else { return (nodes, []) }
+        var asideStart = end + 1
+        while asideStart > 0 {
+            if case .element(.em) = nodes[asideStart - 1] {
+                asideStart -= 1
+            } else {
+                break
+            }
+        }
+        guard asideStart <= end else { return (nodes, []) }
+        let hasTitle = visibleText(Array(nodes[..<asideStart])).contains { !$0.isWhitespace }
+        guard hasTitle else { return (nodes, []) }
+        return (Array(nodes[..<asideStart]), Array(nodes[asideStart...]))
     }
 }
 

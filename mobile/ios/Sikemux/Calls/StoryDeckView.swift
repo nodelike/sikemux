@@ -20,6 +20,7 @@ struct StoryDeckView: View {
     @State private var whyOpen = false
     @State private var snoozeOpen = false
     @State private var takeoverOpen = false
+    @State private var frontTab: CallFront.Tab?
     @State private var composerExpanded = false
     @State private var playbookCore: String?
     @State private var refused: String?
@@ -133,6 +134,7 @@ struct StoryDeckView: View {
             whyOpen = false
             snoozeOpen = false
             takeoverOpen = false
+            frontTab = nil
             composerExpanded = false
         }
         .onDisappear {
@@ -160,8 +162,18 @@ struct StoryDeckView: View {
                 PlaybookSheet(core: core, projectPath: nil) { playbookCore = nil }
             }
         }
-        .fullScreenCover(isPresented: $takeoverOpen) {
-            if let item = currentItem, let tab = item.call.tab {
+        .fullScreenCover(
+            isPresented: Binding(
+                get: { takeoverOpen || frontTab != nil },
+                set: { shown in
+                    if !shown {
+                        takeoverOpen = false
+                        frontTab = nil
+                    }
+                }
+            )
+        ) {
+            if takeoverOpen, let item = currentItem, let tab = item.call.tab {
                 BrowserTakeoverSheet(
                     core: item.core,
                     agentId: tab.agentId,
@@ -176,6 +188,14 @@ struct StoryDeckView: View {
                         )
                     },
                     onClose: { takeoverOpen = false }
+                )
+            } else if let tab = frontTab, let item = currentItem {
+                BrowserTakeoverSheet(
+                    core: item.core,
+                    agentId: tab.agentId,
+                    tabId: tab.tabId,
+                    handBack: nil,
+                    onClose: { frontTab = nil }
                 )
             }
         }
@@ -233,6 +253,7 @@ struct StoryDeckView: View {
                         explicitChoice: draft.explicitChosen,
                         canAnswer: canAnswer,
                         onTakeOverTab: { takeoverOpen = true },
+                        onOpenFrontTab: { tab in frontTab = tab },
                         onSelectOption: { optionId in
                             Haptics.select()
                             draft.chooseExplicit(optionId, in: call)

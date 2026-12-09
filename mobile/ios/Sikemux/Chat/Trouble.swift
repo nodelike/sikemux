@@ -4,6 +4,7 @@ import SwiftUI
 /// last turn failed, with what can be done about it from here. Signing in happens on the host.
 struct Trouble: View {
     @Environment(\.palette) private var palette
+    @Environment(\.openURL) private var openURL
     let session: ChatSession
     let provider: String
     let hostName: String
@@ -42,20 +43,29 @@ struct Trouble: View {
             } else if let error = head.error {
                 let network = failure?.kind == .network
                 let signIn = failure?.kind == .signIn
+                let verifyUrl = failure?.verifyAt.flatMap(TranscriptLink.openable)
                 let resumes =
                     failure?.kind == .limit
                     && (failure?.resumesAt).map { Double($0) / 1000 > now.timeIntervalSince1970 } == true
                 let moves = failure?.kind == .limit ? accounts?.others ?? [] : []
                 let carryOn = failure?.kind == .limit ? failure?.carryOnWith : nil
+                let shownError: String = {
+                    if network {
+                        return String(
+                            localized:
+                                "Lost connection to \(maker ?? String(localized: "the model provider")). Sikemux sends it again when you're back online."
+                        )
+                    }
+                    if verifyUrl != nil {
+                        return String(
+                            error.split(separator: "\n", omittingEmptySubsequences: false).first ?? Substring(error))
+                    }
+                    return error
+                }()
+                let hasTurnActions =
+                    canAct && (network || resumes || !moves.isEmpty || carryOn != nil || signIn || verifyUrl != nil)
                 VStack(alignment: .leading, spacing: 8) {
-                    said(
-                        Icons.warning,
-                        network
-                            ? String(
-                                localized:
-                                    "Lost connection to \(maker ?? String(localized: "the model provider")). Sikemux sends it again when you're back online."
-                            )
-                            : error)
+                    said(Icons.warning, shownError)
                     if network, let details = failure?.details {
                         Text(details).font(Theme.mono(11.5)).lineSpacing(3).foregroundStyle(palette.tertiary)
                             .textSelection(.enabled).padding(.leading, 22)
@@ -64,24 +74,31 @@ struct Trouble: View {
                         Text("Sign in to \(accounts?.account?.label ?? label) on \(hostName), then retry here.")
                             .font(Theme.ui(13)).lineSpacing(3).foregroundStyle(palette.tertiary).padding(.leading, 22)
                     }
-                    if canAct && (network || resumes || !moves.isEmpty || carryOn != nil || signIn) {
+                    if verifyUrl != nil || hasTurnActions {
                         actions {
-                            if network {
+                            if network && canAct {
                                 action("Retry now") { session.failedTurn(.retry) }
                                 action("Discard") { session.failedTurn(.discard) }
                             }
-                            if resumes { action("Don't resume") { session.failedTurn(.cancelResume) } }
-                            ForEach(moves, id: \.id) { other in
-                                action(String(localized: "Continue on \(other.label)")) {
-                                    session.moveToAccount(other.id)
+                            if resumes && canAct { action("Don't resume") { session.failedTurn(.cancelResume) } }
+                            if canAct {
+                                ForEach(moves, id: \.id) { other in
+                                    action(String(localized: "Continue on \(other.label)")) {
+                                        session.moveToAccount(other.id)
+                                    }
+                                }
+                                if let carryOn {
+                                    action(String(localized: "Hand to \(Catalog.label(carryOn, core: session.core))")) {
+                                        session.handOff(to: carryOn)
+                                    }
                                 }
                             }
-                            if let carryOn {
-                                action(String(localized: "Hand to \(Catalog.label(carryOn, core: session.core))")) {
-                                    session.handOff(to: carryOn)
-                                }
+                            if let verifyUrl {
+                                action("Verify account") { openURL(verifyUrl) }
                             }
-                            if signIn { action("Retry") { session.failedTurn(.retry) } }
+                            if canAct && (signIn || verifyUrl != nil) {
+                                action("Retry") { session.failedTurn(.retry) }
+                            }
                         }
                     }
                 }

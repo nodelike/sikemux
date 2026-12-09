@@ -23,9 +23,42 @@ final class HostFiles {
         if path.hasPrefix("file://") {
             guard let url = URL(string: path) else { return nil }
             path = url.path
+        } else if path.hasPrefix("/") {
+            path = decodePercentPath(path)
         }
         guard path.hasPrefix("/") else { return nil }
         return drawn.contains((path as NSString).pathExtension.lowercased()) ? path : nil
+    }
+
+    private nonisolated static func decodePercentPath(_ raw: String) -> String {
+        guard raw.contains("%") else { return raw }
+        let bytes = Array(raw.utf8)
+        var out: [UInt8] = []
+        out.reserveCapacity(bytes.count)
+        var index = 0
+        while index < bytes.count {
+            if bytes[index] == UInt8(ascii: "%"),
+                index + 2 < bytes.count,
+                let hi = hexNibble(bytes[index + 1]),
+                let lo = hexNibble(bytes[index + 2])
+            {
+                out.append((hi << 4) | lo)
+                index += 3
+            } else {
+                out.append(bytes[index])
+                index += 1
+            }
+        }
+        return String(bytes: out, encoding: .utf8) ?? raw
+    }
+
+    private nonisolated static func hexNibble(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case UInt8(ascii: "0")...UInt8(ascii: "9"): byte - UInt8(ascii: "0")
+        case UInt8(ascii: "a")...UInt8(ascii: "f"): byte - UInt8(ascii: "a") + 10
+        case UInt8(ascii: "A")...UInt8(ascii: "F"): byte - UInt8(ascii: "A") + 10
+        default: nil
+        }
     }
 
     /// Whether the phone draws `raw` as a file: a folder and an extension, or a path from the root at least two

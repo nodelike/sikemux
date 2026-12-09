@@ -30,6 +30,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.nodelike.sikemux.core.CallFront
 import com.nodelike.sikemux.core.CallOption
 import com.nodelike.sikemux.core.HostFiles
 import com.nodelike.sikemux.core.Hub
@@ -62,6 +63,7 @@ internal fun StoryDeckCardBody(
     onOpenArtifact: (pageId: String, title: String) -> Unit,
     onOpenLink: (String) -> Unit,
     onTakeOverTab: () -> Unit,
+    onOpenFrontTab: (CallFront.Tab) -> Unit,
 ) {
     val parsed = remember(call) { StoryDeckRules.parseQuestion(call) }
     val storyTap by rememberUpdatedState(onStoryTap)
@@ -89,11 +91,13 @@ internal fun StoryDeckCardBody(
                 hub = hub,
                 core = core,
                 call = call,
+                crew = crew,
                 explicitChoice = draft.explicitChosen,
                 canAnswer = canAnswer,
                 hostFiles = hostFiles,
                 onOpenArtifact = onOpenArtifact,
                 onTakeOverTab = onTakeOverTab,
+                onOpenFrontTab = onOpenFrontTab,
                 onOpenLink = onOpenLink,
                 onSelectOption = onSelectOption,
             )

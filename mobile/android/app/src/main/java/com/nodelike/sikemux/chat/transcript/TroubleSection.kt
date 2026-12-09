@@ -32,6 +32,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -237,12 +238,13 @@ private fun ErrorTurnTrouble(
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
     val isNet = failure?.kind == FailureKind.NETWORK
+    val verifyUrl = failure?.verifyAt?.let(HostFileRules::openableUrl)
     Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 10.dp)) {
         val line =
-            if (isNet) {
-                "Lost connection to the model provider. Sikemux sends it again when you're back online."
-            } else {
-                errorText
+            when {
+                isNet -> "Lost connection to the model provider. Sikemux sends it again when you're back online."
+                verifyUrl != null -> errorText.lineSequence().firstOrNull().orEmpty()
+                else -> errorText
             }
         TroubleLine(icon = PhoneIcons.Warning, text = line)
         if (isNet && failure?.details != null) {
@@ -253,10 +255,12 @@ private fun ErrorTurnTrouble(
                 modifier = Modifier.padding(start = 22.dp),
             )
         }
-        if (canAct) {
+        if (canAct || verifyUrl != null) {
             ErrorTurnActions(
                 failure = failure,
                 accounts = accounts,
+                canAct = canAct,
+                verifyUrl = verifyUrl,
                 onFailedTurn = onFailedTurn,
                 onMoveAccount = onMoveAccount,
                 onHandOff = onHandOff,
@@ -270,34 +274,76 @@ private fun ErrorTurnTrouble(
 private fun ErrorTurnActions(
     failure: ChatFailure?,
     accounts: ChatAccounts?,
+    canAct: Boolean,
+    verifyUrl: String?,
     onFailedTurn: (FailedTurnAction) -> Unit,
     onMoveAccount: (String) -> Unit,
     onHandOff: (String) -> Unit,
 ) {
-    val isNet = failure?.kind == FailureKind.NETWORK
-    val isSignIn = failure?.kind == FailureKind.SIGN_IN
-    val isLimit = failure?.kind == FailureKind.LIMIT
-    val resumes = isLimit && (failure.resumesAt ?: 0L) > System.currentTimeMillis()
-    val others = if (isLimit) accounts?.others.orEmpty() else emptyList()
-    val carryOn = if (isLimit) failure.carryOnWith else null
-    val hasRetry = isNet || resumes || isSignIn
-    val hasAlternate = others.isNotEmpty() || carryOn != null
-    if (!hasRetry && !hasAlternate) return
+    val uriHandler = LocalUriHandler.current
+    val items =
+        buildErrorActionItems(
+            failure = failure,
+            accounts = accounts,
+            canAct = canAct,
+            verifyUrl = verifyUrl,
+            onOpenUrl = { url -> runCatching { uriHandler.openUri(url) } },
+            onFailedTurn = onFailedTurn,
+            onMoveAccount = onMoveAccount,
+            onHandOff = onHandOff,
+        )
+    if (items.isEmpty()) return
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
         modifier = Modifier.padding(start = 22.dp),
     ) {
-        if (isNet) {
-            TroubleActionPill("Retry now") { onFailedTurn(FailedTurnAction.Retry) }
-            TroubleActionPill("Discard") { onFailedTurn(FailedTurnAction.Discard) }
+        items.forEach { (title, action) -> TroubleActionPill(title, action) }
+    }
+}
+
+private fun buildErrorActionItems(
+    failure: ChatFailure?,
+    accounts: ChatAccounts?,
+    canAct: Boolean,
+    verifyUrl: String?,
+    onOpenUrl: (String) -> Unit,
+    onFailedTurn: (FailedTurnAction) -> Unit,
+    onMoveAccount: (String) -> Unit,
+    onHandOff: (String) -> Unit,
+): List<Pair<String, () -> Unit>> =
+    buildList {
+        val kind = failure?.kind
+        if (canAct && kind == FailureKind.NETWORK) {
+            add("Retry now" to { onFailedTurn(FailedTurnAction.Retry) })
+            add("Discard" to { onFailedTurn(FailedTurnAction.Discard) })
         }
-        if (resumes) TroubleActionPill("Don't resume") { onFailedTurn(FailedTurnAction.CancelResume) }
-        others.forEach { other ->
-            TroubleActionPill("Continue on ${other.label}") { onMoveAccount(other.id) }
+        if (canAct && kind == FailureKind.LIMIT) {
+            addLimitActions(failure, accounts, onFailedTurn, onMoveAccount, onHandOff)
         }
-        if (carryOn != null) TroubleActionPill("Hand to $carryOn") { onHandOff(carryOn) }
-        if (isSignIn) TroubleActionPill("Retry") { onFailedTurn(FailedTurnAction.Retry) }
+        if (verifyUrl != null) {
+            add("Verify account" to { onOpenUrl(verifyUrl) })
+        }
+        if (canAct && (kind == FailureKind.SIGN_IN || verifyUrl != null)) {
+            add("Retry" to { onFailedTurn(FailedTurnAction.Retry) })
+        }
+    }
+
+private fun MutableList<Pair<String, () -> Unit>>.addLimitActions(
+    failure: ChatFailure,
+    accounts: ChatAccounts?,
+    onFailedTurn: (FailedTurnAction) -> Unit,
+    onMoveAccount: (String) -> Unit,
+    onHandOff: (String) -> Unit,
+) {
+    if ((failure.resumesAt ?: 0L) > System.currentTimeMillis()) {
+        add("Don't resume" to { onFailedTurn(FailedTurnAction.CancelResume) })
+    }
+    accounts?.others.orEmpty().forEach { other ->
+        add("Continue on ${other.label}" to { onMoveAccount(other.id) })
+    }
+    failure.carryOnWith?.let { target ->
+        add("Hand to $target" to { onHandOff(target) })
     }
 }
 

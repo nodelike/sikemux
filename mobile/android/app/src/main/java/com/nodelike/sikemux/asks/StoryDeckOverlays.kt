@@ -5,6 +5,7 @@ import androidx.compose.ui.platform.LocalUriHandler
 import com.nodelike.sikemux.browser.BrowserTakeoverSheet
 import com.nodelike.sikemux.browser.HandBack
 import com.nodelike.sikemux.core.AnswerCallParams
+import com.nodelike.sikemux.core.CallFront
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.PersonCall
 
@@ -18,9 +19,11 @@ internal fun StoryDeckOverlays(
     whyOpen: Boolean,
     snoozeOpen: Boolean,
     takeoverOpen: Boolean,
+    frontTab: CallFront.Tab?,
     onDismissWhy: () -> Unit,
     onDismissSnooze: () -> Unit,
     onDismissTakeover: () -> Unit,
+    onDismissFrontTab: () -> Unit,
     onOpenChat: (core: String, agentId: String) -> Unit,
     onOpenArtifact: (core: String, pageId: String, title: String) -> Unit,
 ) {
@@ -65,6 +68,15 @@ internal fun StoryDeckOverlays(
                     store.deck.recordImmediateDecision(core, call, "Handed back")
                     store.answer(core, call, AnswerCallParams(id = call.id, words = "Done"))
                 },
+        )
+    } else if (frontTab != null) {
+        BrowserTakeoverSheet(
+            hub = hub,
+            core = core,
+            agentId = frontTab.agentId,
+            tabId = frontTab.tabId,
+            onClose = onDismissFrontTab,
+            handBack = null,
         )
     }
 }

@@ -32,6 +32,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.nodelike.sikemux.core.CallFront
 import com.nodelike.sikemux.core.HostFiles
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.design.LocalAnimationsActive
@@ -70,6 +71,7 @@ fun StoryDeckView(
     var whyOpen by remember { mutableStateOf(false) }
     var snoozeOpen by remember { mutableStateOf(false) }
     var takeoverOpen by remember { mutableStateOf(false) }
+    var frontTab by remember { mutableStateOf<CallFront.Tab?>(null) }
     var composerExpanded by remember { mutableStateOf(false) }
 
     LaunchedEffect(initialCallId, asks) {
@@ -91,6 +93,7 @@ fun StoryDeckView(
         whyOpen = false
         snoozeOpen = false
         takeoverOpen = false
+        frontTab = null
         composerExpanded = false
     }
 
@@ -156,6 +159,7 @@ fun StoryDeckView(
             onOpenWhy = { whyOpen = true },
             onOpenSnooze = { snoozeOpen = true },
             onOpenTakeover = { takeoverOpen = true },
+            onOpenFrontTab = { frontTab = it },
             onOpenChat = onOpenChat,
             onOpenArtifact = onOpenArtifact,
             modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -184,9 +188,11 @@ fun StoryDeckView(
             whyOpen = whyOpen,
             snoozeOpen = snoozeOpen,
             takeoverOpen = takeoverOpen,
+            frontTab = frontTab,
             onDismissWhy = { whyOpen = false },
             onDismissSnooze = { snoozeOpen = false },
             onDismissTakeover = { takeoverOpen = false },
+            onDismissFrontTab = { frontTab = null },
             onOpenChat = onOpenChat,
             onOpenArtifact = onOpenArtifact,
         )
@@ -259,6 +265,7 @@ private fun DeckCardHost(
     onOpenWhy: () -> Unit,
     onOpenSnooze: () -> Unit,
     onOpenTakeover: () -> Unit,
+    onOpenFrontTab: (CallFront.Tab) -> Unit,
     onOpenChat: (core: String, agentId: String) -> Unit,
     onOpenArtifact: (core: String, pageId: String, title: String) -> Unit,
     modifier: Modifier = Modifier,
@@ -302,6 +309,7 @@ private fun DeckCardHost(
             onOpenArtifact = { pageId, title -> onOpenArtifact(core, pageId, title) },
             onOpenLink = { url -> runCatching { uriHandler.openUri(url) } },
             onTakeOverTab = onOpenTakeover,
+            onOpenFrontTab = onOpenFrontTab,
         )
     }
 }

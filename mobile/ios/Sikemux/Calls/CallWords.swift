@@ -314,6 +314,27 @@ enum CallWords {
         return String(localized: "\(handle)'s artifact")
     }
 
+    static func frontOwnerName(_ call: PersonCall, agentId: String, crew: Crew?) -> String {
+        let candidates = [call.about, call.asker].compactMap { $0 } + (call.joined ?? [])
+        if let found = candidates.first(where: { $0.agentId == agentId }) {
+            let trimmed = found.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed.hasPrefix("@") ? String(trimmed.dropFirst()) : trimmed
+            }
+        }
+        if let named = crew?.agent(agentId)?.written {
+            return named.hasPrefix("@") ? String(named.dropFirst()) : named
+        }
+        return agentId
+    }
+
+    static func tabHostLabel(_ rawUrl: String) -> String {
+        guard let url = URL(string: rawUrl), let host = url.host, !host.isEmpty else { return rawUrl }
+        let clean = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        if let port = url.port { return "\(clean):\(port)" }
+        return clean
+    }
+
     static func title(_ call: PersonCall) -> String {
         if let raw = call.title {
             let clean = plainLine(raw)

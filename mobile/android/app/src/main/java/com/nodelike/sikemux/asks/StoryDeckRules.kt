@@ -128,36 +128,7 @@ object StoryDeckRules {
         val explicitTitle =
             call.title?.trim()?.takeIf { it.isNotEmpty() }
                 ?: call.headline?.trim()?.takeIf { it.isNotEmpty() }
-        val heading: String?
-        val body: String?
-        val extraLines: List<String>
-
-        if (explicitTitle != null) {
-            val first = mainLines.firstOrNull()
-            val sameAsTitle =
-                first != null &&
-                    stripCallMarkdown(first).equals(stripCallMarkdown(explicitTitle), ignoreCase = true)
-            heading = explicitTitle
-            if (sameAsTitle) {
-                body = mainLines.getOrNull(1)
-                extraLines = mainLines.drop(2)
-            } else {
-                body = first
-                extraLines = mainLines.drop(1)
-            }
-        } else {
-            val first = mainLines.firstOrNull()
-            val plainLen = first?.let { stripCallMarkdown(it).length } ?: 0
-            if (first != null && plainLen <= SHORT_HEADING_MAX_CHARS) {
-                heading = first
-                body = mainLines.getOrNull(1)
-                extraLines = mainLines.drop(2)
-            } else {
-                heading = null
-                body = first
-                extraLines = mainLines.drop(1)
-            }
-        }
+        val (heading, body, extraLines) = splitHeadingAndBody(explicitTitle, mainLines)
 
         return StoryDeckQuestion(
             heading = heading,
@@ -166,6 +137,40 @@ object StoryDeckRules {
             inlineAgainst = againstLines.joinToString("\n").takeIf { it.isNotBlank() },
             extraLines = extraLines,
         )
+    }
+
+    private fun splitHeadingAndBody(
+        explicitTitle: String?,
+        mainLines: List<String>,
+    ): Triple<String?, String?, List<String>> {
+        val first = mainLines.firstOrNull()
+        if (explicitTitle != null) {
+            val sameAsTitle =
+                first != null &&
+                    stripCallMarkdown(first).equals(stripCallMarkdown(explicitTitle), ignoreCase = true)
+            return if (sameAsTitle) {
+                Triple(explicitTitle, mainLines.getOrNull(1), mainLines.drop(2))
+            } else {
+                Triple(explicitTitle, first, mainLines.drop(1))
+            }
+        }
+        if (first == null) return Triple(null, null, emptyList())
+        val plainLen = stripCallMarkdown(first).length
+        val splitAt = firstSentenceEnd(first)
+        return when {
+            plainLen <= SHORT_HEADING_MAX_CHARS && splitAt == null ->
+                Triple(first, mainLines.getOrNull(1), mainLines.drop(2))
+            splitAt != null -> {
+                val head = first.substring(0, splitAt).trimEnd()
+                val rest = first.substring(splitAt).trim()
+                if (rest.isEmpty()) {
+                    Triple(head, mainLines.getOrNull(1), mainLines.drop(2))
+                } else {
+                    Triple(head, rest, mainLines.drop(1))
+                }
+            }
+            else -> Triple(null, first, mainLines.drop(1))
+        }
     }
 
     fun whyPreview(
@@ -203,6 +208,32 @@ object StoryDeckRules {
             (parsed.heading != null && parsed.body != null && hasOptionTiles(call)) ||
             call.options.any { !it.detail.isNullOrBlank() || it.label.length > LONG_OPTION_LABEL_CHARS }
 
+    private fun firstSentenceEnd(line: String): Int? {
+        var inCode = false
+        for (i in line.indices) {
+            val ch = line[i]
+            if (ch == '`') {
+                inCode = !inCode
+            } else if (!inCode && ch in SENTENCE_ENDERS && hasNextSentence(line, i + 1)) {
+                return i + 1
+            }
+        }
+        return null
+    }
+
+    private fun hasNextSentence(
+        line: String,
+        afterIndex: Int,
+    ): Boolean {
+        val after = line.substring(afterIndex)
+        val next = after.trimStart()
+        if (after.length == next.length || next.isEmpty()) return false
+        val first = next[0]
+        return (!first.isLowerCase() && first.isLetterOrDigit()) || first in SENTENCE_OPENERS
+    }
+
+    private const val SENTENCE_ENDERS = ".?!"
+    private const val SENTENCE_OPENERS = "*`@["
     private const val SHORT_HEADING_MAX_CHARS = 85
     private const val TRUNCATED_BODY_HINT_CHARS = 120
     private const val LONG_OPTION_LABEL_CHARS = 52

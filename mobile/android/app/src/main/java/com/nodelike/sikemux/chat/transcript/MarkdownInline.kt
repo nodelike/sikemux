@@ -2,11 +2,8 @@ package com.nodelike.sikemux.chat.transcript
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.InlineTextContent
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -17,12 +14,10 @@ import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.BaselineShift
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -37,52 +32,9 @@ import com.nodelike.sikemux.design.InlinePillSizer
 import com.nodelike.sikemux.design.JetBrainsMonoFamily
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxPalette
-import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.design.appendInline
-import com.nodelike.sikemux.design.currentInlinePillSizer
 import com.nodelike.sikemux.design.mixedWith
 import com.nodelike.sikemux.haptics.Haptics
-
-@Composable
-fun RichProseText(
-    nodes: List<MdNode>,
-    style: ProseStyle,
-    crew: TranscriptCrew,
-    whyChips: List<WhyChip>,
-    marks: FindMarks?,
-    callbacks: MarkdownCallbacks,
-    fontWeight: FontWeight = FontWeight.Normal,
-    letterSpacingSp: Float = 0f,
-    textAlign: TextAlign = TextAlign.Start,
-    modifier: Modifier = Modifier,
-) {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
-    val pillSizer = currentInlinePillSizer()
-    val built =
-        remember(nodes, style, crew, whyChips, marks, palette, pillSizer) {
-            InlineMarkdownBuilder(crew, whyChips, marks, palette, callbacks, pillSizer, style.sizeSp).build(nodes)
-        }
-    val textStyle =
-        remember(typography.body.fontFamily, fontWeight, style, letterSpacingSp) {
-            TextStyle(
-                fontFamily = typography.body.fontFamily,
-                fontWeight = fontWeight,
-                fontStyle = if (style.italic) FontStyle.Italic else FontStyle.Normal,
-                fontSize = style.sizeSp.sp,
-                lineHeight = style.lineHeightSp.sp,
-                letterSpacing = letterSpacingSp.sp,
-                color = style.color,
-            )
-        }
-    Text(
-        text = built.annotated,
-        inlineContent = built.inlines,
-        style = textStyle,
-        textAlign = textAlign,
-        modifier = modifier.fillMaxWidth(),
-    )
-}
 
 internal data class BuiltInline(
     val annotated: AnnotatedString,
@@ -97,13 +49,29 @@ internal class InlineMarkdownBuilder(
     private val callbacks: MarkdownCallbacks,
     private val pillSizer: InlinePillSizer = InlinePillSizer.Fallback,
     private val fontSizeSp: Float = 14.5f,
+    skipFindChars: Int = 0,
 ) {
     private val inlines = LinkedHashMap<String, InlineTextContent>()
-    private val cursor = marks?.let { FindCursor(it.base) }
+    private val cursor = marks?.let { FindCursor(it.base + skipFindChars) }
     private var inlineSeq = 0
 
-    fun build(nodes: List<MdNode>): BuiltInline {
-        val annotated = buildAnnotatedString { appendNodes(nodes, allowPaths = true) }
+    fun build(
+        nodes: List<MdNode>,
+        quietAsideFrom: Int = nodes.size,
+    ): BuiltInline {
+        val annotated =
+            buildAnnotatedString {
+                if (quietAsideFrom < nodes.size) {
+                    appendNodes(nodes.subList(0, quietAsideFrom), allowPaths = true)
+                    withSpan(
+                        SpanStyle(fontWeight = FontWeight.Normal, fontStyle = FontStyle.Italic, color = palette.inkDim),
+                    ) {
+                        appendNodes(nodes.subList(quietAsideFrom, nodes.size), allowPaths = true)
+                    }
+                } else {
+                    appendNodes(nodes, allowPaths = true)
+                }
+            }
         return BuiltInline(annotated, inlines)
     }
 

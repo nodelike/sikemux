@@ -26,6 +26,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -36,9 +38,60 @@ import com.nodelike.sikemux.core.WhyChip
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.design.currentInlinePillSizer
 
-private val headingScales = floatArrayOf(1.52f, 1.24f, 0.72f)
-private val headingRoom = floatArrayOf(0.61f, 1.5f, 0.4f)
+@Composable
+fun RichProseText(
+    nodes: List<MdNode>,
+    style: ProseStyle,
+    crew: TranscriptCrew,
+    whyChips: List<WhyChip>,
+    marks: FindMarks?,
+    callbacks: MarkdownCallbacks,
+    fontWeight: FontWeight = FontWeight.Normal,
+    letterSpacingSp: Float = 0f,
+    textAlign: TextAlign = TextAlign.Start,
+    quietAsideFrom: Int = nodes.size,
+    skipFindChars: Int = 0,
+    modifier: Modifier = Modifier,
+) {
+    val palette = SikemuxTheme.palette
+    val typography = SikemuxTheme.typography
+    val pillSizer = currentInlinePillSizer()
+    val built =
+        remember(nodes, style, crew, whyChips, marks, palette, pillSizer, quietAsideFrom, skipFindChars) {
+            InlineMarkdownBuilder(crew, whyChips, marks, palette, callbacks, pillSizer, style.sizeSp, skipFindChars)
+                .build(nodes, quietAsideFrom)
+        }
+    val textStyle =
+        remember(typography.body.fontFamily, fontWeight, style, letterSpacingSp) {
+            TextStyle(
+                fontFamily = typography.body.fontFamily,
+                fontWeight = fontWeight,
+                fontStyle = if (style.italic) FontStyle.Italic else FontStyle.Normal,
+                fontSize = style.sizeSp.sp,
+                lineHeight = style.lineHeightSp.sp,
+                letterSpacing = letterSpacingSp.sp,
+                color = style.color,
+            )
+        }
+    Text(
+        text = built.annotated,
+        inlineContent = built.inlines,
+        style = textStyle,
+        textAlign = textAlign,
+        modifier = modifier.fillMaxWidth(),
+    )
+}
+
+private val headingScales = floatArrayOf(1.52f, 1.24f, 1.1f)
+private val headingRoom = floatArrayOf(0.61f, 1.5f, 1.0f)
+
+private data class HeadingSection(
+    val number: Int,
+    val nodes: List<MdNode>,
+    val skippedChars: Int,
+)
 
 @Composable
 internal fun HeadingBlock(
@@ -51,8 +104,9 @@ internal fun HeadingBlock(
     callbacks: MarkdownCallbacks,
 ) {
     val palette = SikemuxTheme.palette
+    val typography = SikemuxTheme.typography
     val level = heading.l.toInt().coerceIn(1, 6)
-    val isLabel = level == 3
+    val isAside = level == 3
     val scale = headingScales.getOrNull(level - 1) ?: 1f
     val sizeSp = style.sizeSp * scale
     val topPad = if (first) 0.dp else (style.sizeSp * (headingRoom.getOrNull(level - 1) ?: 0.4f)).dp
@@ -60,49 +114,94 @@ internal fun HeadingBlock(
         when (level) {
             1 -> (-0.33f).sp
             2 -> (-0.18f).sp
-            3 -> 1.67f.sp
+            3 -> (-0.1f).sp
             else -> 0.sp
         }
     val headingStyle =
         ProseStyle(
             sizeSp = sizeSp,
-            lineHeightSp = sizeSp * if (isLabel) 1.6f else 1.3f,
-            color = if (isLabel) palette.inkDim else palette.ink,
+            lineHeightSp = sizeSp * if (isAside) 1.4f else 1.3f,
+            color = if (level >= 5) palette.inkDim else palette.ink,
         )
-    RichProseText(
-        nodes = if (isLabel) capitals(heading.c, crew) else heading.c,
-        style = headingStyle,
-        crew = crew,
-        whyChips = whyChips,
-        marks = marks,
-        callbacks = callbacks,
-        fontWeight = FontWeight.SemiBold,
-        letterSpacingSp = tracking.value,
-        modifier = Modifier.padding(top = topPad),
-    )
+    val section = remember(heading.c, isAside) { if (isAside) parseHeadingSection(heading.c) else null }
+    val bodyNodes = section?.nodes ?: heading.c
+    val quietAsideFrom = remember(bodyNodes, isAside) { if (isAside) trailingAsideStart(bodyNodes) else bodyNodes.size }
+    val skipped = section?.skippedChars ?: 0
+    if (section != null) {
+        Row(
+            verticalAlignment = Alignment.Top,
+            modifier = Modifier.fillMaxWidth().padding(top = topPad),
+        ) {
+            Text(
+                text = "%02d".format(section.number),
+                style = typography.mono(12.5f).copy(lineHeight = headingStyle.lineHeightSp.sp),
+                color = palette.accent,
+                modifier = Modifier.width(22.dp),
+            )
+            RichProseText(
+                nodes = bodyNodes,
+                style = headingStyle,
+                crew = crew,
+                whyChips = whyChips,
+                marks = marks,
+                callbacks = callbacks,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacingSp = tracking.value,
+                quietAsideFrom = quietAsideFrom,
+                skipFindChars = skipped,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    } else {
+        RichProseText(
+            nodes = bodyNodes,
+            style = headingStyle,
+            crew = crew,
+            whyChips = whyChips,
+            marks = marks,
+            callbacks = callbacks,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacingSp = tracking.value,
+            quietAsideFrom = quietAsideFrom,
+            modifier = Modifier.padding(top = topPad),
+        )
+    }
 }
 
-/** A label's prose in capitals; code, paths, links and `@agent` names keep their case, as the Mac's do. */
-private fun capitals(
-    nodes: List<MdNode>,
-    crew: TranscriptCrew,
-): List<MdNode> =
-    nodes.map { node ->
-        when (node) {
-            is MdNode.Text -> {
-                val parts = crew.split(node.value)
-                MdNode.Text(parts.joinToString("") { if (it.agent == null) it.words.uppercase() else it.words })
-            }
-            is MdNode.Element ->
-                when (val el = node.value) {
-                    is MdElement.Strong -> MdNode.Element(el.copy(c = capitals(el.c, crew)))
-                    is MdElement.Em -> MdNode.Element(el.copy(c = capitals(el.c, crew)))
-                    is MdElement.Del -> MdNode.Element(el.copy(c = capitals(el.c, crew)))
-                    is MdElement.Faint -> MdNode.Element(el.copy(c = capitals(el.c, crew)))
-                    else -> node
-                }
+private fun parseHeadingSection(nodes: List<MdNode>): HeadingSection? {
+    val first = (nodes.firstOrNull() as? MdNode.Text)?.value ?: return null
+    val digits = first.takeWhile { it in '0'..'9' }.length
+    if (digits !in 1..2) return null
+    if (first.length < digits + 2 || first[digits] != '.' || first[digits + 1] != ' ') return null
+    val number = first.substring(0, digits).toIntOrNull() ?: return null
+    var restStart = digits + 2
+    while (restStart < first.length && first[restStart] == ' ') restStart++
+    val title = first.substring(restStart)
+    if (title.isEmpty() && nodes.size <= 1) return null
+    val stripped =
+        buildList(nodes.size) {
+            if (title.isNotEmpty()) add(MdNode.Text(title))
+            addAll(nodes.drop(1))
         }
+    return HeadingSection(number = number, nodes = stripped, skippedChars = first.length - title.length)
+}
+
+private fun trailingAsideStart(nodes: List<MdNode>): Int {
+    var end = nodes.lastIndex
+    while (end >= 0) {
+        val text = (nodes[end] as? MdNode.Text)?.value
+        if (text != null && text.isBlank()) end-- else break
     }
+    if (end < 0) return nodes.size
+    var asideStart = end + 1
+    while (asideStart > 0) {
+        val el = (nodes[asideStart - 1] as? MdNode.Element)?.value
+        if (el is MdElement.Em) asideStart-- else break
+    }
+    if (asideStart > end) return nodes.size
+    val hasTitle = FindText.words(MdElement.P(nodes.subList(0, asideStart)), false).any { !it.isWhitespace() }
+    return if (hasTitle) asideStart else nodes.size
+}
 
 @Composable
 internal fun ListBlock(
