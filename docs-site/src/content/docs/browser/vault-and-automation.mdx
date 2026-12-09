@@ -29,8 +29,8 @@ Agent context (zero plaintext)              sikemux-core (host)              Tar
 
 Key guarantees of the Vault pipeline:
 
-- **Discovery without disclosure:** `vault_list` returns entry IDs, titles, categories, field names, and domain hints, never field contents.
-- **Host-rendered intake (`vault_request`):** When an entry does not exist yet, `vault_request` opens a native card directly in the chat (blocking up to `waitMs`, default **50,000 ms**, max **55,000 ms**; `waitMs: 0` returns `status: "pending"` without cancelling). Agents may prefill non-sensitive metadata (`email`, `username`, `url`, `document_number`) or suggest a host `filePath` for a document; prefill is rejected outright for `payments` and sensitive fields.
+- **Discovery without disclosure:** `vault_list` returns entry IDs, titles, categories, field names, and domain hints, never field contents. Before interrupting you for a login, agents check signed-in desk browser profiles and the Vault (including on-host auto-TOTP), and CLI OAuth URLs route directly into Sikemux's desk browser via `$BROWSER`.
+- **Host-rendered intake (`vault_request`):** Secrets go solely through `vault_request` (never through `ask`). When an entry does not exist yet, `vault_request` opens a native card directly in the chat (blocking up to `waitMs`, default **50,000 ms**, max **55,000 ms**; `waitMs: 0` returns `status: "pending"` without cancelling). Agents may prefill non-sensitive metadata (`email`, `username`, `url`, `document_number`) or suggest a host `filePath` for a document; prefill is rejected outright for `payments` and sensitive fields.
 - **Direct reference injection:** Pass `vault:<id>.<field>` to `vault_fill`, `browser_type`, `browser_drive` (`tab.fill` / `tab.type`), or `desktop_drive`. Pass bare `vault:<id>` to `browser_upload` / `tab.upload` to blind-upload an encrypted document, or to `vault_fill` / `browser_dialog` to answer an HTTP Basic or Digest auth challenge against the challenge's host.
 - **On-host 2FA and approval gates:** TOTP 2FA codes are generated inside the host at fill time. Payment cards (whose CVC is never persisted) and first-time domain secrets require explicit Touch ID or host approval before injection.
 - **Cross-origin iframe protection:** Agents cannot inspect DOM fields inside cross-origin frames (such as embedded payment widgets or third-party login iframes), though they can focus and blind-fill at the caret.
@@ -108,7 +108,7 @@ return { heading, llmsLines: llms };
 - **Vault integration inside scripts:** `tab.fill(target, "vault:<id>.<field>")`, `tab.upload(target, ["vault:<id>"])`, and `tab.dialog("accept", "vault:<id>")` resolve strictly inside the host.
 - **Authenticated downloads:** `tab.download(url, { filename? })` performs a read-only `GET` using the tab's signed-in WebKit session and saves the file into Sikemux's downloads folder, returning `{ path, mimeType, bytes }`.
 - **Full-resolution PNG screenshots:** `browser_screenshot` and `tab.screenshot` accept an optional `path` inside the project or a temporary folder to save a lossless native-resolution PNG to disk, returning its path, dimensions and byte size alongside a compact preview.
-- **Native desktop apps:** Beyond the browser, `desktop_drive` drives macOS, Windows, and Linux apps via the `sikemux-desktop` accessibility helper, with incremental accessibility-tree diffs, background clicks, Vault blind-fill, and instant abort on `Escape`.
+- **Native desktop apps:** Beyond the browser, `desktop_drive` drives macOS, Windows, and Linux apps via the `sikemux-desktop` accessibility helper, with incremental accessibility-tree diffs, automatic macOS browser and Electron Accessibility enablement (plus actionable System Settings guidance when permission is missing), background clicks, Vault blind-fill, and instant abort on `Escape`.
 
 ## Live mobile simulator automation (`sim`)
 
@@ -116,7 +116,7 @@ Agents build, install, inspect, and drive **iOS Simulators** (via the `sikemux-s
 
 ### Exclusive device ownership and lifecycle
 
-- **One agent per device:** `sim devices` reports `inUseBy` for every simulator. Calling `sim attach` claims an available device and streams it live onto the agent's desk where you can watch and tap alongside it.
+- **One agent per device:** `sim devices` reports `inUseBy` for every simulator. Calling `sim attach` claims an available device and streams it live onto the agent's desk where you can watch and tap alongside it. When only you can complete a step on the device (such as a passkey, Face ID, or a code sent to your phone), the agent passes `tabId: "simulator"` to `ask` to send it straight to you with **Open simulator**.
 - **Queueing and leases:** Cold boots and full-host waits hold an agent's place in line as long as it polls within **60 seconds** (up to 5 minutes before asking you). Inside a turn, a device idle for **10 minutes** yields to waiting agents; once nobody holds a Sikemux-booted device, it shuts down after a **3-minute** grace period while keeping installed apps and data intact.
 
 ### All 18 `sim` actions

@@ -49,7 +49,7 @@ Every feature in Sikemux sits on one side of a hard boundary:
 | **Coordination** | Direct messages, identity separation (`LocalPerson` vs. `Agent`), reactive triggers, spend caps | Deciding whom to spawn, how to split work, and when to hand off |
 | **Git & isolation** | Worktree creation, copy-on-write cloning, port allocation, line-level edit ownership, linear landing queue | Writing code, running builds, choosing commit messages |
 | **Security** | Vault blind-fill, Lethal-Trifecta egress taint, Write-Promotion Gate, remote MCP SHA-256 manifest pinning | Calling tools through references (`vault:<id>`) and requesting approvals via `ask` |
-| **Orchestration policy** | Seeding editable Markdown skills once on first run (`sikemux-chief`, `sikemux-workflows`) | Following, adapting, or overriding workflow habits per user or project |
+| **Orchestration policy** | Seeding editable Markdown skills (`sikemux-chief`, `sikemux-workflows`) and refreshing unmodified defaults on upgrade | Following, adapting, or overriding workflow habits per user or project |
 
 Background LLM "dreamers" and automatic LLM goal summarizers are intentionally absent from the kernel: the core never spends tokens silently rewriting your history or summarizing your memory behind your back.
 
@@ -99,7 +99,7 @@ Every connected agent harness (whether [Claude Code](/each-agent/claude-code/), 
 | **11 tool families** | `browser`, `sim`, `process`, `agent`, `page`, `task`, `memory`, `trigger`, `vault`, `mod`, `theme` |
 | **15 standalone tools** | `workspace_inspect`, `setup_check`, `hold`, `ui_open`, `events_wait`, `who_wrote`, `why`, `sign_in`, `ask`, `decide`, `git_commit`, `skills`, `space`, `app_console`, `desktop_drive` |
 
-Keeping the syscall surface narrow preserves context budget across every harness and ensures that adding a new action to an existing family never bloats every agent's tool schema. See [MCP tools](/reference/mcp-tools/) for the generated reference.
+Keeping the syscall surface narrow preserves context budget across every harness and ensures that adding a new action to an existing family never bloats every agent's tool schema. Each family and standalone tool carries concise capability guidance (including all connectors on `sign_in` and a dedicated `space` guide topic). See [MCP tools](/reference/mcp-tools/) for the generated reference.
 
 ## Manifest-driven `@Chief` and editable skills
 
@@ -108,7 +108,7 @@ Orchestration behavior does not live in hardcoded Rust strings. On first launch,
 - `sikemux-chief/SKILL.md`: delegation discipline, checking existing workers before spawning duplicates, framing clear done criteria, and routing human decisions through `ask`.
 - `sikemux-workflows/SKILL.md`: durable task habits, worktree hygiene, and verification checks.
 
-Because these files are seeded once and never overwritten on upgrade, you can edit them directly or manage shared skills with the `skills` tool (`list`, `create`, `install`, `remove`) to reshape how your agents coordinate without modifying the kernel.
+Unmodified bundled defaults refresh automatically on upgrade, while any file you edited is left untouched. You can edit them directly or manage shared skills with the `skills` tool (`list`, `create`, `install`, `remove`) to reshape how your agents coordinate across harnesses (including Antigravity) without modifying the kernel.
 
 <Cards>
   <Card icon="bot" title="Worktrees and handoffs" href="/agents/worktrees-and-handoffs">
