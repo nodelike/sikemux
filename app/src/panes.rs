@@ -69,31 +69,23 @@ pub struct Panes {
 /// A desk coming out from the window's edge or going back, as a docked rail does.
 #[derive(Clone, Copy)]
 struct DeskSlide {
-    from: f32,
     open: bool,
-    since: Instant,
-    over: Duration,
+    share: motion::Sprung,
 }
 
-impl DeskSlide {
-    fn target(self) -> f32 {
-        if self.open {
-            1.
-        } else {
-            0.
-        }
-    }
+/// How near open or shut a desk comes before it rests.
+const SLIDE_RESTS_WITHIN: f32 = 0.001;
 
+impl DeskSlide {
     fn done(self, now: Instant) -> bool {
-        now - self.since >= self.over
+        self.share.settled(now, SLIDE_RESTS_WITHIN)
     }
 
     fn at(self, now: Instant) -> f32 {
-        if self.done(now) {
-            return self.target();
+        match self.done(now) {
+            true => self.share.target,
+            false => self.share.at(now).0.clamp(0., 1.),
         }
-        let t = (now - self.since).as_secs_f32() / self.over.as_secs_f32();
-        self.from + (self.target() - self.from) * motion::RAIL_DRAWER.at(t)
     }
 }
 
@@ -166,26 +158,17 @@ impl Panes {
     pub(crate) fn slide_view(&self, view: &str, open: bool) -> Duration {
         let now = Instant::now();
         let mut slides = self.slides.borrow_mut();
-        let from = match slides.get(view) {
-            Some(slide) => slide.at(now),
-            None if open => 0.,
-            None => 1.,
+        let mut share = match slides.get(view) {
+            Some(slide) => slide.share,
+            None => motion::Sprung::rest(if open { 0. } else { 1. }),
         };
-        let ease = motion::RAIL_DRAWER;
-        let over = ease
-            .duration
-            .mul_f32((f32::from(open) - from).abs())
-            .max(motion::RAIL_DRAWER_SHORTEST);
-        slides.insert(
-            view.to_owned(),
-            DeskSlide {
-                from,
-                open,
-                since: now,
-                over,
-            },
+        share.aim(
+            f32::from(u8::from(open)),
+            motion::RAIL_DRAWER.toward(open),
+            now,
         );
-        over
+        slides.insert(view.to_owned(), DeskSlide { open, share });
+        share.settles_in(SLIDE_RESTS_WITHIN)
     }
 
     pub(crate) fn shutting(&self, view: &str) -> bool {
@@ -264,6 +247,8 @@ pub struct DrawnTab<'a> {
     pub strip: &'a Strip,
     pub tab: &'a Tab,
     pub in_front: bool,
+    /// How much wider this tab's views will be once sliding rails land, so text wraps once.
+    pub lands_wider: f32,
 }
 
 pub fn tab(
@@ -624,6 +609,7 @@ fn split(
             *grow *= out;
         }
     }
+    let grown: f32 = grows.iter().sum();
     let laid = (panes.iter().zip(&grows)).zip(reach.iter().zip(&shown));
     for (at, ((child, &grow), (&(reach, toward_end), &shown))) in laid.enumerate() {
         if at > 0 {
@@ -631,7 +617,20 @@ fn split(
         }
         let mut cell = div().flex().min_w_0().min_h_0().flex_basis(px(0.));
         cell.style().flex_grow = Some(grow);
-        let child_drawn = pane(bench, drawn, child, window, cx);
+        let lands_wider = match across {
+            true => drawn.lands_wider * grow / grown.max(f32::EPSILON),
+            false => drawn.lands_wider,
+        };
+        let child_drawn = pane(
+            bench,
+            DrawnTab {
+                lands_wider,
+                ..drawn
+            },
+            child,
+            window,
+            cx,
+        );
         // A sliding desk keeps its full width and shows only what its cell has room for, and
         // the view beside it covers the gap the desk will close, so neither lays out again.
         let child_drawn = if shown < 1. {

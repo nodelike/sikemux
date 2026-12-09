@@ -60,17 +60,7 @@ pub(super) fn tasks(
     let line = div()
         .flex()
         .child(fold_toggle(&key, open, says, looks).h(px(26.)));
-    let shown = motion::follow(
-        SharedString::from(format!("{key}:shown")),
-        if open { 1. } else { 0. },
-        if open {
-            motion::UNFOLD
-        } else {
-            motion::FOLD_AWAY
-        },
-        window,
-        cx,
-    );
+    let shown = motion::fold_share(SharedString::from(format!("{key}:shown")), open, window, cx);
     let list = (shown > 0.).then(|| {
         let rows = tasks.tasks.iter().map(|task| ended(task, looks, t));
         let list = div().flex().flex_col().children(rows).into_any_element();

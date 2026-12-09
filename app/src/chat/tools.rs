@@ -454,15 +454,9 @@ pub fn run(
         .max()
         .unwrap_or(4)
         .clamp(4, 16);
-    let ease = if open {
-        motion::UNFOLD
-    } else {
-        motion::FOLD_AWAY
-    };
-    let shown = motion::follow(
+    let shown = motion::fold_share(
         ElementId::Name(format!("run-fold:{key}").into()),
-        if open { 1. } else { 0. },
-        ease,
+        open,
         window,
         cx,
     );
@@ -538,14 +532,9 @@ fn opened_detail(
     cx: &mut App,
 ) -> Option<AnyElement> {
     let id = &call.tool.tool_call_id;
-    let shown = motion::follow(
+    let shown = motion::fold_share(
         ElementId::Name(format!("call-fold:{id}").into()),
-        if open { 1. } else { 0. },
-        if open {
-            motion::UNFOLD
-        } else {
-            motion::FOLD_AWAY
-        },
+        open,
         window,
         cx,
     );

@@ -116,14 +116,9 @@ impl Label {
 fn folding(key: &str, folded: bool, rows: Vec<AnyElement>) -> AnyElement {
     let key = key.to_owned();
     motion::with_window(move |window, cx| {
-        let shown = motion::follow(
+        let shown = motion::fold_share(
             SharedString::from(format!("live-fold:{key}")),
-            if folded { 0. } else { 1. },
-            if folded {
-                motion::FOLD_AWAY
-            } else {
-                motion::UNFOLD
-            },
+            !folded,
             window,
             cx,
         );

@@ -1077,8 +1077,7 @@ impl Render for Workbench {
         ]
         .map(|(id, open)| {
             let tucked = if open { 0. } else { 1. };
-            let (ease, shortest) = (motion::RAIL_DRAWER, motion::RAIL_DRAWER_SHORTEST);
-            motion::follow_share(id, tucked, ease, shortest, window, cx)
+            motion::spring_share(id, tucked, motion::RAIL_DRAWER.toward(open), window, cx)
         });
         let t = Tokens::get(cx);
         window.set_ground(Some(crate::see_through::ground(t.surface_sunken, cx)));

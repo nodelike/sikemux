@@ -84,14 +84,9 @@ pub(super) fn row(
     } else if team.is_some() {
         0.
     } else {
-        motion::follow(
+        motion::fold_share(
             SharedString::from(format!("work-shown:{}", message.id)),
-            if folded { 0. } else { 1. },
-            if folded {
-                motion::FOLD_AWAY
-            } else {
-                motion::UNFOLD
-            },
+            !folded,
             window,
             cx,
         )
@@ -116,10 +111,9 @@ pub(super) fn row(
     let summed = if user {
         0.
     } else {
-        motion::follow(
+        motion::fold_share(
             SharedString::from(format!("work-line:{}", message.id)),
-            if opens.is_some() { 1. } else { 0. },
-            motion::UNFOLD,
+            opens.is_some(),
             window,
             cx,
         )
@@ -493,17 +487,7 @@ fn unfolding(
     cx: &mut App,
     body: impl FnOnce(&mut Window, &mut App) -> Div,
 ) -> Option<AnyElement> {
-    let shown = motion::follow(
-        SharedString::from(format!("{key}:shown")),
-        if open { 1. } else { 0. },
-        if open {
-            motion::UNFOLD
-        } else {
-            motion::FOLD_AWAY
-        },
-        window,
-        cx,
-    );
+    let shown = motion::fold_share(SharedString::from(format!("{key}:shown")), open, window, cx);
     (shown > 0.).then(|| {
         let body = body(window, cx);
         let key = SharedString::from(key.to_owned());

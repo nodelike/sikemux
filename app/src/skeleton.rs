@@ -234,6 +234,16 @@ impl Workbench {
     pub(crate) fn fit_rails(&mut self, width: f32, tucks: [f32; 2]) {
         let rails = &mut self.rails;
         rails.drawn = [rails.side_width, rails.tab_width];
+        self.fit_beside_stage(width, tucks);
+        let rails = &mut self.rails;
+        let lands = [rails.side_open, rails.tab_open].map(|open| if open { 0. } else { 1. });
+        rails.stage_lands_wider = (self.skeleton.beside_stage.iter())
+            .map(|rail| (*rail.of(&rails.drawn) + gap()) * (rail.of(&lands) - rail.of(&tucks)))
+            .sum();
+    }
+
+    fn fit_beside_stage(&mut self, width: f32, tucks: [f32; 2]) {
+        let rails = &mut self.rails;
         let beside: Vec<Rail> = (self.skeleton.beside_stage.iter().copied())
             .filter(|rail| *rail.of(&tucks) < 1.)
             .collect();

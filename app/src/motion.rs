@@ -116,12 +116,19 @@ pub const LANE_FOLD: Ease = Ease::new(90, Curve::CSS_OUT);
 
 pub const TOOLTIP_IN: Ease = Ease::new(110, Curve::CSS_OUT);
 
-/// A docked rail tucking under the stage or coming out from under it, as a drawer does.
-pub const RAIL_DRAWER: Ease = Ease::new(400, Curve::Bezier(0.25, 1., 0.5, 1.));
-pub const RAIL_DRAWER_SHORTEST: Duration = Duration::from_millis(120);
+/// A docked rail tucking under the stage or coming out from under it, as a drawer does, and a
+/// desk sliding out from the window's edge.
+pub const RAIL_DRAWER: SpringPair = SpringPair {
+    enter: Spring::new(0.32, 0.),
+    exit: Spring::new(0.26, 0.),
+};
 /// A closed rail brought out over the stage at its edge, and put away again.
-pub const PEEK_IN: Ease = Ease::new(180, Curve::Bezier(0.2, 0.8, 0.2, 1.));
-pub const PEEK_OUT: Ease = Ease::new(140, Curve::Bezier(0.4, 0., 0.8, 0.2));
+pub const PEEK: SpringPair = SpringPair {
+    enter: Spring::new(0.25, 0.),
+    exit: Spring::new(0.2, 0.),
+};
+/// What the rails' drawer took before it was a spring; a new chat's welcome still leaves on it.
+const DRAWER_EASE: Ease = Ease::new(400, Curve::Bezier(0.25, 1., 0.5, 1.));
 
 /// An agent's mark popping in as its state changes, and the two rings a mark that now needs
 /// the person sends out, the second a little after the first.
@@ -148,8 +155,10 @@ pub const ARRIVE: Ease = Ease::new(170, Curve::OUT);
 pub const ARRIVE_SLIDE: Ease = Ease::new(190, Curve::OUT);
 
 /// A run of tool calls opening onto its calls, and folding them away.
-pub const UNFOLD: Ease = Ease::new(180, Curve::OUT);
-pub const FOLD_AWAY: Ease = Ease::new(140, Curve::Bezier(0.4, 0., 1., 1.));
+pub const FOLD: SpringPair = SpringPair {
+    enter: Spring::new(0.25, 0.),
+    exit: Spring::new(0.2, 0.),
+};
 
 /// A line's words giving way to new ones, as what the agent is doing changes or a running
 /// clock settles on how long it took.
@@ -160,7 +169,7 @@ pub const TEXT_SWAP: Ease = Ease::new(140, Curve::OUT);
 pub const POP_UP: Ease = Ease::new(150, Curve::OUT);
 /// A new chat's welcome leaving once its first message is sent, at the rails' pace: the
 /// composer settling to the bottom, the welcome fading and the glow handing over to the pane field.
-pub const WELCOME_LEAVES: Ease = RAIL_DRAWER;
+pub const WELCOME_LEAVES: Ease = DRAWER_EASE;
 
 /// The angle of a fold's chevron, open or shut.
 pub fn fold_angle(open: bool) -> f32 {
@@ -187,23 +196,166 @@ pub fn follow<T: Interpolate + PartialEq + 'static>(
     follow_over(id.into(), target, ease, |_, _| ease.duration, window, cx)
 }
 
-/// A share from 0 to 1, such as how far a rail is tucked away, following `target` as `follow`
-/// does; a move turned round part way takes the share of `ease`'s time its distance is, and
-/// never less than `shortest`.
-pub fn follow_share(
+/// A share from 0 to 1, such as how far a rail is tucked away, springing to `target`. Turned
+/// round part way, it carries on from where it is at the speed it had.
+pub fn spring_share(
     id: impl Into<ElementId>,
     target: f32,
-    ease: Ease,
-    shortest: Duration,
+    spring: Spring,
     window: &mut Window,
     cx: &mut App,
 ) -> f32 {
-    let over = |from: &f32, to: &f32| {
-        ease.duration
-            .mul_f32((to - from).abs().min(1.))
-            .max(shortest)
-    };
-    follow_over(id.into(), target, ease, over, window, cx)
+    spring_to(id, target, spring, 0.001, window, cx).clamp(0., 1.)
+}
+
+/// How far open a fold is drawn, springing open or shut.
+pub fn fold_share(id: impl Into<ElementId>, open: bool, window: &mut Window, cx: &mut App) -> f32 {
+    spring_share(id, f32::from(u8::from(open)), FOLD.toward(open), window, cx)
+}
+
+/// `target` as it is drawn now, springing to it from wherever it was and at whatever speed;
+/// it rests once it is within `within` of it.
+pub fn spring_to(
+    id: impl Into<ElementId>,
+    target: f32,
+    spring: Spring,
+    within: f32,
+    window: &mut Window,
+    cx: &mut App,
+) -> f32 {
+    let now = Instant::now();
+    let state = window.use_keyed_state(id.into(), cx, |_, _| Sprung::rest(target));
+    if state.read(cx).target != target {
+        let moves = spring.moves(cx);
+        state.update(cx, |sprung, _| match moves {
+            true => sprung.aim(target, spring, now),
+            false => *sprung = Sprung::rest(target),
+        });
+    }
+    let sprung = *state.read(cx);
+    if sprung.settled(now, within) {
+        return sprung.target;
+    }
+    window.request_animation_frame();
+    sprung.at(now).0
+}
+
+/// A spring set as SwiftUI sets one: how long it takes to swing, in seconds, and how far it
+/// bounces past where it goes, from 0 for none to below 1. Its sum has a closed form, so a
+/// value springing can be read at any moment and turned round without losing its speed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spring {
+    pub duration: f32,
+    pub bounce: f32,
+}
+
+/// The spring a thing takes coming in, and the quicker one it leaves on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpringPair {
+    pub enter: Spring,
+    pub exit: Spring,
+}
+
+impl SpringPair {
+    pub fn toward(self, entering: bool) -> Spring {
+        if entering {
+            self.enter
+        } else {
+            self.exit
+        }
+    }
+}
+
+impl Spring {
+    pub const fn new(duration: f32, bounce: f32) -> Self {
+        assert!(duration > 0.);
+        assert!(bounce >= 0. && bounce < 1.);
+        Spring { duration, bounce }
+    }
+
+    /// Whether it moves now: never while macOS asks for less motion.
+    pub fn moves(self, cx: &App) -> bool {
+        !cx.reduce_motion()
+    }
+
+    /// How far from its target a value is after `t` seconds, and how fast it moves then,
+    /// from `away` and `speed` at the start.
+    pub fn sample(self, away: f32, speed: f32, t: f32) -> (f32, f32) {
+        let omega = std::f32::consts::TAU / self.duration;
+        let zeta = 1. - self.bounce;
+        let decay = (-zeta * omega * t).exp();
+        if zeta < 1. {
+            let damped = omega * (1. - zeta * zeta).sqrt();
+            let (sin, cos) = (damped * t).sin_cos();
+            let x = decay * (away * cos + (speed + zeta * omega * away) / damped * sin);
+            let v = decay
+                * (speed * cos - (omega * omega * away + zeta * omega * speed) / damped * sin);
+            (x, v)
+        } else {
+            let lead = speed + omega * away;
+            (
+                (away + lead * t) * decay,
+                (speed - omega * lead * t) * decay,
+            )
+        }
+    }
+}
+
+/// A value springing to its target: where it was and how fast it moved when last aimed.
+#[derive(Clone, Copy, Debug)]
+pub struct Sprung {
+    pub target: f32,
+    away: f32,
+    speed: f32,
+    since: Instant,
+    spring: Spring,
+}
+
+impl Sprung {
+    pub fn rest(at: f32) -> Self {
+        Sprung {
+            target: at,
+            away: 0.,
+            speed: 0.,
+            since: Instant::now(),
+            spring: RAIL_DRAWER.enter,
+        }
+    }
+
+    /// The value and its speed at `now`.
+    pub fn at(&self, now: Instant) -> (f32, f32) {
+        let t = now.saturating_duration_since(self.since).as_secs_f32();
+        let (away, speed) = self.spring.sample(self.away, self.speed, t);
+        (self.target + away, speed)
+    }
+
+    /// Sends it to `target` on `spring` from where it is now, keeping its speed.
+    pub fn aim(&mut self, target: f32, spring: Spring, now: Instant) {
+        let (value, speed) = self.at(now);
+        *self = Sprung {
+            target,
+            away: value - target,
+            speed,
+            since: now,
+            spring,
+        };
+    }
+
+    /// Whether it is within `within` of its target and all but still.
+    pub fn settled(&self, now: Instant, within: f32) -> bool {
+        let (value, speed) = self.at(now);
+        (value - self.target).abs() < within && speed.abs() < within * 10.
+    }
+
+    /// How long from `since` until it settles within `within`.
+    pub fn settles_in(&self, within: f32) -> Duration {
+        let step = Duration::from_millis(4);
+        let mut after = Duration::ZERO;
+        while after < Duration::from_secs(3) && !self.settled(self.since + after, within) {
+            after += step;
+        }
+        after
+    }
 }
 
 fn follow_over<T: Interpolate + PartialEq + 'static>(
@@ -665,7 +817,8 @@ pub fn departing(
 
 /// A selection gliding from the item it was on to the one it is on now, as tabs and the rail's
 /// agent rows do on the Mac: the list draws a copy of the chosen surface moving between the
-/// two, under its items, while the chosen item hides its own until the copy lands.
+/// two, under its items, while the chosen item hides its own until the copy lands. Chosen again
+/// mid-glide, the copy turns from where it is without stopping.
 #[derive(Default)]
 pub struct GlideTrack {
     /// Where the list's container and each item were drawn last, in the window.
@@ -673,30 +826,50 @@ pub struct GlideTrack {
     drawn: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     ids: Vec<String>,
     chosen: Option<String>,
-    glide: Option<(Bounds<Pixels>, Bounds<Pixels>, Instant)>,
+    glide: Option<[Sprung; 4]>,
 }
 
 /// A tab's or an agent row's selection moving to another.
-pub const GLIDE: Ease = Ease::new(180, Curve::OUT);
+pub const GLIDE: Spring = Spring::new(0.25, 0.);
+
+/// How near in points a gliding copy comes before it lands.
+const LANDS_WITHIN: f32 = 0.5;
+
+fn edges(bounds: Bounds<Pixels>) -> [f32; 4] {
+    [
+        bounds.origin.x.into(),
+        bounds.origin.y.into(),
+        bounds.size.width.into(),
+        bounds.size.height.into(),
+    ]
+}
 
 impl GlideTrack {
     /// Takes the chosen item, and answers whether it hides its own surface while the copy
     /// glides onto it from where the last one was drawn.
     pub fn choose(&mut self, chosen: Option<String>, reduced: bool) -> bool {
+        let now = Instant::now();
         if chosen != self.chosen && !reduced {
             let drawn = self.drawn.borrow();
             let at = |id: &Option<String>| {
                 let ix = self.ids.iter().position(|each| Some(each) == id.as_ref())?;
                 drawn.get(ix).copied()
             };
-            self.glide = at(&self.chosen)
-                .zip(at(&chosen))
-                .map(|(from, to)| (from, to, Instant::now()));
+            let start = self
+                .glide
+                .or_else(|| at(&self.chosen).map(|from| edges(from).map(Sprung::rest)));
+            self.glide = start.zip(at(&chosen)).map(|(mut springs, to)| {
+                for (sprung, edge) in springs.iter_mut().zip(edges(to)) {
+                    sprung.aim(edge, GLIDE, now);
+                }
+                springs
+            });
         }
-        if self
-            .glide
-            .is_some_and(|(_, _, since)| since.elapsed() >= GLIDE.duration)
-        {
+        if self.glide.is_some_and(|springs| {
+            springs
+                .iter()
+                .all(|sprung| sprung.settled(now, LANDS_WITHIN))
+        }) {
             self.glide = None;
         }
         self.chosen = chosen;
@@ -718,28 +891,26 @@ impl GlideTrack {
     /// The gliding copy, drawn with `surface`, to put first in the list's container; none
     /// while nothing glides.
     pub fn copy(&self, surface: impl FnOnce(Div) -> Div + 'static) -> Option<AnyElement> {
-        let (from, to, since) = self.glide?;
+        let springs = self.glide?;
         let origin = self.origin.get();
         Some(
             with_window(move |window, _| {
                 window.request_animation_frame();
-                let through = GLIDE
-                    .at((since.elapsed().as_secs_f32() / GLIDE.duration.as_secs_f32()).min(1.));
-                let at = from.interpolate(&to, through);
+                let now = Instant::now();
+                let [x, y, w, h] = springs.map(|sprung| px(sprung.at(now).0));
                 surface(
                     div()
                         .absolute()
-                        .left(at.origin.x - origin.x)
-                        .top(at.origin.y - origin.y)
-                        .w(at.size.width)
-                        .h(at.size.height),
+                        .left(x - origin.x)
+                        .top(y - origin.y)
+                        .w(w)
+                        .h(h),
                 )
                 .into_any_element()
             })
             .into_any_element(),
         )
     }
-
     /// Keeps where the list's container was drawn: give it to the `on_children_prepainted` of
     /// the element holding the container, with the container its first child.
     pub fn keep_origin(&self) -> impl Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static {

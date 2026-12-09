@@ -112,6 +112,7 @@ impl Rails {
             side_width: SIDE_RAIL.initial,
             tab_width: crate::agents::TAB_RAIL.initial,
             drawn: [SIDE_RAIL.initial, crate::agents::TAB_RAIL.initial],
+            stage_lands_wider: 0.,
             resizers: [cx.focus_handle(), cx.focus_handle()],
             peeking: None,
             unpeek: None,
@@ -181,6 +182,8 @@ pub struct Rails {
     pub(crate) tab_width: f32,
     /// How wide each rail was last drawn, by [`Rail`]: as kept, unless the window is narrow.
     pub(crate) drawn: [f32; 2],
+    /// How much wider the stage will be once sliding rails land: less than zero while one opens.
+    pub(crate) stage_lands_wider: f32,
     /// The handles beside the rails, which arrow keys move once focused.
     pub(crate) resizers: [gpui_kit::FocusHandle; 2],
     pub(crate) peeking: Option<Rail>,
@@ -804,17 +807,13 @@ impl Workbench {
         let width = self.kept_width(rail);
         let edge = self.skeleton.peek_edge(rail);
         let peeking = self.rails.peeking == Some(rail);
-        let shown = motion::follow(
+        let shown = motion::spring_share(
             match rail {
                 Rail::Side => "peek-side-shown",
                 Rail::Agents => "peek-agents-shown",
             },
             if peeking { 1. } else { 0. },
-            if peeking {
-                motion::PEEK_IN
-            } else {
-                motion::PEEK_OUT
-            },
+            motion::PEEK.toward(peeking),
             window,
             cx,
         );

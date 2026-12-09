@@ -1940,11 +1940,35 @@ const TOP_FADE: f32 = 16.;
 
 /// The chat in the stage: its rows, with a scrollbar over their right edge, or before its
 /// first message `welcome`; under them what waits on the person, then the composer.
+/// Lays `rows` out at the width they will have once sliding rails land, centred in the room
+/// they have now, so their text wraps once as a rail starts to move rather than every frame.
+fn at_landing_width(rows: impl IntoElement, lands_wider: f32) -> AnyElement {
+    if lands_wider.abs() < 0.5 {
+        return div().size_full().child(rows).into_any_element();
+    }
+    let reach = px(-lands_wider / 2.);
+    div()
+        .relative()
+        .size_full()
+        .overflow_hidden()
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(reach)
+                .right(reach)
+                .child(rows),
+        )
+        .into_any_element()
+}
+
 pub fn pane(
     bench: &Workbench,
     agent: &AgentRow,
     chat: &Chat,
     welcome: Option<AnyElement>,
+    lands_wider: f32,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
     if let Some(saved) = bench.view_at(&agent.place).and_then(|view| {
@@ -1984,11 +2008,15 @@ pub fn pane(
         .min_h_0()
         .relative()
         .child(
-            div().size_full().fade_edges(px(TOP_FADE), px(0.)).child(
-                chat.transcript
-                    .clone()
-                    .cached(StyleRefinement::default().size_full()),
-            ),
+            div()
+                .size_full()
+                .fade_edges(px(TOP_FADE), px(0.))
+                .child(at_landing_width(
+                    chat.transcript
+                        .clone()
+                        .cached(StyleRefinement::default().size_full()),
+                    lands_wider,
+                )),
         )
         .children(scrollbar)
         .children(chat.finding.as_ref().map(|finding| {

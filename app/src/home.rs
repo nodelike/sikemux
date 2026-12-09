@@ -95,7 +95,7 @@ pub fn agent_view(
         .zip(project)
         .map(|(agent, project)| pane_header(bench, project, agent, drawn.tab, view, cx));
     let glow = welcoming(bench, agent.as_ref(), cx);
-    let shown = agent_shown(bench, project, agent.as_ref(), cx);
+    let shown = agent_shown(bench, project, agent.as_ref(), drawn.lands_wider, cx);
     under_header(
         agent.as_ref().map(|agent| agent.id.as_str()),
         header,
@@ -125,6 +125,7 @@ fn agent_shown(
     bench: &Workbench,
     project: Option<&ProjectInfo>,
     agent: Option<&AgentRow>,
+    lands_wider: f32,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
     if let Some((place, session)) =
@@ -152,7 +153,7 @@ fn agent_shown(
             chat::status::connection_note(agent, chat, resumes, cx)
                 .unwrap_or_else(|| welcome_for(project, 1. - gone, cx).into_any_element())
         });
-        return chat::pane(bench, agent, chat, welcome, cx).into_any_element();
+        return chat::pane(bench, agent, chat, welcome, lands_wider, cx).into_any_element();
     }
     if agent.is_some_and(|agent| agent.lead.is_some()) {
         return div().size_full().into_any_element();
