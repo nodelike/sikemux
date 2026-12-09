@@ -769,6 +769,12 @@ export function openDatabase(url: string, log: Logger): Database {
   pool.on("error", (error) =>
     log.error({ err: error }, "an idle database connection failed"),
   );
+  const onCheckedOutError = (error: Error) =>
+    log.error({ err: error }, "a database connection failed while in use");
+  pool.on("acquire", (client) => client.on("error", onCheckedOutError));
+  pool.on("release", (_error, client) =>
+    client.removeListener("error", onCheckedOutError),
+  );
   const db = new Kysely<Tables>({ dialect: new PostgresDialect({ pool }) });
 
   return {
