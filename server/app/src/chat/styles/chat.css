@@ -1,6 +1,5 @@
 @import "./chat/surface.css";
 @import "./chat/transcript.css";
-@import "./chat/questions.css";
 @import "./chat/tools.css";
 @import "./chat/subagent.css";
 @import "./chat/live-stack.css";
