@@ -1,17 +1,18 @@
 //! The one clock every moving view keeps time by. A view drawn since the last tick is drawn
 //! again in place on the next, so all that moves costs one small frame together and never
-//! draws the rows around it again. Views hold still while the window is behind others or out
-//! of sight, and start again when it comes back.
+//! draws the rows around it again. Frames tick with the display, at 120 a second on a
+//! ProMotion screen, and only while something moving was drawn. Views hold still while the
+//! window is behind others or out of sight, and start again when it comes back.
 
+use std::collections::HashMap;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, AnyWeakEntity, App, Bounds, Context, Element, ElementId, Entity, Global,
     GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, Render, Task, Window,
+    WindowId,
 };
-
-const FRAMES_PER_SECOND: u64 = 30;
 
 static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
 
@@ -31,12 +32,29 @@ pub fn follow<V: 'static>(window: &mut Window, cx: &mut Context<V>) {
 /// Has the clock draw the view `cx` draws again on its next tick, or once the window is back
 /// when it is behind others or out of sight; answers whether the view moves now.
 pub fn tick<V: 'static>(window: &Window, cx: &mut Context<V>) -> bool {
-    beat(
-        window,
-        cx,
-        |clock| &mut clock.frames,
-        Duration::from_millis(1000 / FRAMES_PER_SECOND),
-    )
+    let view = AnyWeakEntity::from(cx.weak_entity());
+    let clock = cx.default_global::<Clock>();
+    if !(window.is_window_active() && window.is_visible()) {
+        add(&mut clock.resting, view);
+        return false;
+    }
+    let id = window.window_handle().window_id();
+    let frame = clock.frames.entry(id).or_default();
+    add(&mut frame.drawn, view);
+    if !frame.asked {
+        frame.asked = true;
+        window.on_next_frame(move |_, cx| {
+            let Some(frame) = cx.default_global::<Clock>().frames.get_mut(&id) else {
+                return;
+            };
+            frame.asked = false;
+            let drawn = std::mem::take(&mut frame.drawn);
+            for view in drawn.iter().filter_map(AnyWeakEntity::upgrade) {
+                cx.repaint(view.entity_id());
+            }
+        });
+    }
+    true
 }
 
 /// As `tick`, for a view that changes once a second, such as a count of seconds.
@@ -81,13 +99,19 @@ fn beat<V: 'static>(
     true
 }
 
-/// The views resting until the window is back, and for each pace, the views drawn since it
-/// last moved them and its next move.
+/// The views resting until the window is back; for each window, the views drawn since its
+/// last frame and whether the next is asked for; and the views drawn since the last second.
 #[derive(Default)]
 struct Clock {
-    frames: Beat,
+    frames: HashMap<WindowId, Frame>,
     seconds: Beat,
     resting: Vec<AnyWeakEntity>,
+}
+
+#[derive(Default)]
+struct Frame {
+    drawn: Vec<AnyWeakEntity>,
+    asked: bool,
 }
 
 #[derive(Default)]
