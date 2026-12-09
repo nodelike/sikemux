@@ -3653,7 +3653,7 @@ export const schema = {
       description:
         "A web client is the web app in a browser, which may only read its hosts' look.",
       type: "string",
-      enum: ["macos", "linux", "ios", "android", "web"],
+      enum: ["macos", "linux", "windows", "ios", "android", "web"],
     },
     PluginId: {
       description: "The connector a sign-in is for, such as sikemux.github.",
