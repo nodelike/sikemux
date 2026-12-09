@@ -312,6 +312,7 @@ fn failure_of(message: &Value) -> Option<Failure> {
             title: title("The Claude account has no available quota."),
             details: None,
             resets_at: limit_resets_at(message, &said),
+            verify_at: None,
         });
     }
     let error = text(message, "error")?;
@@ -329,6 +330,7 @@ fn failure_of(message: &Value) -> Option<Failure> {
         resets_at: (kind == FailureKind::Limit)
             .then(|| limit_resets_at(message, &said))
             .flatten(),
+        verify_at: None,
     })
 }
 
@@ -1419,6 +1421,7 @@ impl Reader {
                     title: said,
                     details: None,
                     resets_at: None,
+                    verify_at: None,
                 }),
                 response: Some(turn_answer(StopReason::EndTurn)),
             }

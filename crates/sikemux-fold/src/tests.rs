@@ -1735,6 +1735,7 @@ mod reducer {
                 account: Some("personal".into()),
                 resumes_at: None,
                 carry_on_with: None,
+                verify_at: None,
             })
         );
         chat.status("starting");
@@ -1944,6 +1945,7 @@ mod acp_events {
                 account: Some("Work".into()),
                 resumes_at: None,
                 carry_on_with: None,
+                verify_at: None,
             })
         );
     }

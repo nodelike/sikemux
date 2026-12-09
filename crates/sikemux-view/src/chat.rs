@@ -532,6 +532,9 @@ pub struct ChatFailure {
     /// usage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carry_on_with: Option<String>,
+    /// The page the provider asks the person to open to confirm the account is theirs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_at: Option<String>,
 }
 
 /// How full the session's context window is, as the agent last reported it.

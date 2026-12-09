@@ -28,7 +28,9 @@ use super::session::Sink;
 use crate::acp::failure::{sounds_offline, Failure, FailureKind};
 use crate::launch::tools::TOOLS_SERVER;
 use crate::launch::PermissionMode;
-use crate::sessions::antigravity::{subagent_log, subagent_run, subagent_started, SubagentRun};
+use crate::sessions::antigravity::{
+    subagent_log, subagent_run, subagent_started, SubagentRun, TurnError,
+};
 
 const PRINTED: &str = "Command output:\n";
 const MAX_GATEWAY_CALLS: usize = 256;
@@ -779,6 +781,19 @@ fn trim_head(text: &mut Value) {
         .split_once(PRINTED)
         .map_or(said, |(_, printed)| printed);
     *text = json!(printed.replace("\r\n", "\n"));
+}
+
+/// The failure an error step ends a turn with. Google sometimes stops an account's requests until
+/// the person confirms in a browser that it is theirs; the step then carries that page.
+pub(super) fn step_failure(error: TurnError) -> Failure {
+    match error.verify_at {
+        Some(url) => Failure {
+            details: Some(error.said),
+            verify_at: Some(url),
+            ..Failure::other("Google wants to confirm this account is yours")
+        },
+        None => turn_failure(error.said),
+    }
 }
 
 /// The failure an error step names, such as `RESOURCE_EXHAUSTED (code 429): …` or

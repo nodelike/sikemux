@@ -112,6 +112,7 @@ pub fn failure(said: &str) -> Failure {
         title: said.to_owned(),
         details: None,
         resets_at: None,
+        verify_at: None,
     }
 }
 

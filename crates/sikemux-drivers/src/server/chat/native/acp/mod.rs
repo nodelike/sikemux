@@ -1162,7 +1162,7 @@ impl Driver {
                     tokio::spawn(async move {
                         let failure = tokio::task::spawn_blocking(move || {
                             sessions::antigravity::turn_error(&session, before)
-                                .map(antigravity::turn_failure)
+                                .map(antigravity::step_failure)
                         })
                         .await
                         .ok()

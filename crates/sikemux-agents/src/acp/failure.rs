@@ -83,6 +83,8 @@ pub struct Failure {
     /// When the account can be used again, in Unix milliseconds, when the
     /// agent says.
     pub resets_at: Option<u64>,
+    /// The page the provider asks the person to open to confirm the account is theirs.
+    pub verify_at: Option<String>,
 }
 
 impl Failure {
@@ -92,6 +94,7 @@ impl Failure {
             title: title.into(),
             details: None,
             resets_at: None,
+            verify_at: None,
         }
     }
 
@@ -101,6 +104,7 @@ impl Failure {
             title: title.into(),
             details: None,
             resets_at: None,
+            verify_at: None,
         }
     }
 
@@ -112,6 +116,7 @@ impl Failure {
             title: LOST_CONNECTION.into(),
             details: Some(said.into()).filter(|said: &String| !said.trim().is_empty()),
             resets_at: None,
+            verify_at: None,
         }
     }
 
@@ -128,6 +133,10 @@ impl Failure {
             }
             _ => self.title.clone(),
         };
+        let message = match &self.verify_at {
+            Some(url) => format!("{message}\nVerify the account at {url}"),
+            None => message,
+        };
         json!({
             "message": message,
             "failure": {
@@ -135,6 +144,7 @@ impl Failure {
                 "title": self.title,
                 "details": self.details,
                 "account": account,
+                "verifyAt": self.verify_at,
             },
         })
     }
@@ -179,6 +189,7 @@ mod tests {
             title: "Limit reached".into(),
             details: Some("Resets at 3pm".into()),
             resets_at: None,
+            verify_at: None,
         };
         let payload = failure.payload(Some("work"));
         assert_eq!(payload["message"], "Limit reached\nResets at 3pm");

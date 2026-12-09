@@ -712,6 +712,7 @@ fn failure_of(payload: &Value) -> Option<ChatFailure> {
         account: text_of(failure.get("account")).map(str::to_owned),
         resumes_at: None,
         carry_on_with: None,
+        verify_at: text_of(failure.get("verifyAt")).map(str::to_owned),
     })
 }
 

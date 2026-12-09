@@ -241,9 +241,17 @@ pub fn last_step(session: &str) -> i64 {
         .unwrap_or(-1)
 }
 
+/// What ended a turn in error: the error's own line, and the page Google asks the person to open
+/// when it wants to confirm the account is theirs before it answers again.
+#[derive(Debug, PartialEq)]
+pub struct TurnError {
+    pub said: String,
+    pub verify_at: Option<String>,
+}
+
 /// The error that ended conversation `session`'s turn, when its last step after step `after`
 /// is one. Antigravity answers such a turn as ended normally, its error said only as text.
-pub fn turn_error(session: &str, after: i64) -> Option<String> {
+pub fn turn_error(session: &str, after: i64) -> Option<TurnError> {
     let conn = steps_db(session)?;
     let (kind, payload) = conn
         .query_row(
@@ -253,7 +261,10 @@ pub fn turn_error(session: &str, after: i64) -> Option<String> {
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
         )
         .ok()?;
-    (kind == ERROR_STEP).then(|| error_line(&payload))
+    (kind == ERROR_STEP).then(|| TurnError {
+        said: error_line(&payload),
+        verify_at: verify_url(&payload),
+    })
 }
 
 /// Extracts the error message from an Antigravity `ERROR_STEP` protobuf payload without
@@ -273,6 +284,22 @@ fn error_line(payload: &[u8]) -> String {
         .or_else(|| strings.iter().find(|line| line.contains("error")))
         .cloned()
         .unwrap_or_else(|| "Antigravity stopped this turn because of an error.".to_owned())
+}
+
+/// `validation_url` of the `google.rpc.ErrorInfo` Google sends with reason `VALIDATION_REQUIRED`,
+/// kept in the error's `details` (field 10) as JSON.
+fn verify_url(payload: &[u8]) -> Option<String> {
+    error_fields(payload)
+        .into_iter()
+        .filter(|(field, _)| *field == 10)
+        .find_map(|(_, detail)| {
+            let info: serde_json::Value = serde_json::from_slice(detail).ok()?;
+            if info.get("reason")?.as_str()? != "VALIDATION_REQUIRED" {
+                return None;
+            }
+            let url = info.pointer("/metadata/validation_url")?.as_str()?;
+            url.starts_with("https://").then(|| url.to_owned())
+        })
 }
 
 fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
@@ -330,9 +357,9 @@ fn next_proto_field<'a>(buf: &'a [u8], pos: &mut usize) -> Option<(u64, ProtoVal
     }
 }
 
-/// Decodes `CortexStep.error_message` (field 24) -> `error` (field 3) ->
-/// `user_error_message` (field 9) / `full_error` (field 2) / `short_error` (field 1).
-fn error_detail_message(payload: &[u8]) -> Option<String> {
+/// The complete text fields of `CortexStep.error_message` (field 24) -> `error` (field 3).
+fn error_fields(payload: &[u8]) -> Vec<(u64, &[u8])> {
+    let mut fields = Vec::new();
     let mut pos = 0;
     while let Some((field, value)) = next_proto_field(payload, &mut pos) {
         let ProtoValue::Bytes(error_step, _) = value else {
@@ -349,32 +376,29 @@ fn error_detail_message(payload: &[u8]) -> Option<String> {
             if inner_field != 3 {
                 continue;
             }
-            let (mut short_err, mut full_err, mut user_err) = (None, None, None);
             let mut detail_pos = 0;
-            while let Some((df, dv)) = next_proto_field(detail, &mut detail_pos) {
-                let ProtoValue::Bytes(bytes, true) = dv else {
-                    continue;
-                };
-                let Ok(text) = std::str::from_utf8(bytes) else {
-                    continue;
-                };
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    continue;
+            while let Some((field, value)) = next_proto_field(detail, &mut detail_pos) {
+                if let ProtoValue::Bytes(bytes, true) = value {
+                    fields.push((field, bytes));
                 }
-                match df {
-                    1 => short_err = Some(trimmed.to_owned()),
-                    2 => full_err = Some(trimmed.to_owned()),
-                    9 => user_err = Some(trimmed.to_owned()),
-                    _ => {}
-                }
-            }
-            if let Some(found) = user_err.or(full_err).or(short_err) {
-                return Some(found);
             }
         }
     }
-    None
+    fields
+}
+
+/// `user_error_message` (field 9), else `full_error` (field 2), else `short_error` (field 1).
+fn error_detail_message(payload: &[u8]) -> Option<String> {
+    let fields = error_fields(payload);
+    [9, 2, 1].into_iter().find_map(|wanted| {
+        fields
+            .iter()
+            .filter(|(field, _)| *field == wanted)
+            .filter_map(|(_, bytes)| std::str::from_utf8(bytes).ok())
+            .map(str::trim)
+            .find(|text| !text.is_empty())
+            .map(str::to_owned)
+    })
 }
 
 fn is_complete_proto_message(buf: &[u8]) -> bool {
@@ -834,5 +858,34 @@ mod tests {
         // Fallback when Antigravity changes outer field numbers still skips wire framing.
         let fallback_payload = pb_bytes(30, &pb_bytes(5, invalid_arg.as_bytes()));
         assert_eq!(error_line(&fallback_payload), invalid_arg);
+    }
+
+    #[test]
+    fn a_verification_required_error_keeps_googles_verify_link() {
+        let said = "PERMISSION_DENIED (code 403): Verify your account to continue.";
+        let url = "https://accounts.google.com/v3/signin/continue?plt=REDACTED&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini&sarp=1&scc=1&flowName=GlifWebSignIn&authuser";
+        let info = format!(
+            r#"{{"@type":"type.googleapis.com/google.rpc.ErrorInfo", "reason":"VALIDATION_REQUIRED", "domain":"cloudcode-pa.googleapis.com", "metadata":{{"validation_error_message":"Verify your account to continue.", "validation_learn_more_url":"https://support.google.com/accounts?p=al_alert", "validation_url":"{url}", "validation_url_link_text":"Verify your account"}}}}"#
+        );
+        let help = format!(
+            r#"{{"@type":"type.googleapis.com/google.rpc.Help", "links":[{{"description":"Verify your account", "url":"{url}"}}]}}"#
+        );
+        let mut detail = Vec::new();
+        detail.extend(pb_bytes(1, b"Verification Required"));
+        detail.extend(pb_bytes(2, said.as_bytes()));
+        detail.extend(pb_bytes(
+            3,
+            b"HTTP 403 Forbidden\nSherlog: \nTraceID: 0x40a43060192fcd54",
+        ));
+        detail.extend(pb_bytes(9, said.as_bytes()));
+        detail.extend(pb_bytes(10, info.as_bytes()));
+        detail.extend(pb_bytes(10, help.as_bytes()));
+        let payload = pb_bytes(24, &pb_bytes(3, &detail));
+
+        assert_eq!(error_line(&payload), said);
+        assert_eq!(verify_url(&payload).as_deref(), Some(url));
+
+        let other = pb_bytes(24, &pb_bytes(3, &pb_bytes(10, help.as_bytes())));
+        assert_eq!(verify_url(&other), None);
     }
 }

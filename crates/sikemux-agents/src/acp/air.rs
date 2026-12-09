@@ -142,6 +142,7 @@ pub fn failure(meta: &Value) -> Option<Failure> {
         title,
         details,
         resets_at: failure.get("resetsAt").and_then(Value::as_u64),
+        verify_at: None,
     })
 }
 
