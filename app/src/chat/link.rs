@@ -160,18 +160,28 @@ mod tests {
             local_path("/tmp/chart.png"),
             Some(PathBuf::from("/tmp/chart.png"))
         );
-        assert_eq!(
-            local_path("file:///tmp/chart.png"),
-            Some(PathBuf::from("/tmp/chart.png"))
-        );
-        assert_eq!(
-            local_path("file://localhost/tmp/chart.png"),
-            Some(PathBuf::from("/tmp/chart.png"))
-        );
-        assert_eq!(
-            local_path("file:///Users/foo/Screenshot%202026.png"),
-            Some(PathBuf::from("/Users/foo/Screenshot 2026.png"))
-        );
+        let file_uris = if cfg!(windows) {
+            [
+                ("file:///C:/tmp/chart.png", r"C:\tmp\chart.png"),
+                ("file://localhost/C:/tmp/chart.png", r"C:\tmp\chart.png"),
+                (
+                    "file:///C:/Users/foo/Screenshot%202026.png",
+                    r"C:\Users\foo\Screenshot 2026.png",
+                ),
+            ]
+        } else {
+            [
+                ("file:///tmp/chart.png", "/tmp/chart.png"),
+                ("file://localhost/tmp/chart.png", "/tmp/chart.png"),
+                (
+                    "file:///Users/foo/Screenshot%202026.png",
+                    "/Users/foo/Screenshot 2026.png",
+                ),
+            ]
+        };
+        for (uri, expected) in file_uris {
+            assert_eq!(local_path(uri), Some(PathBuf::from(expected)));
+        }
         assert_eq!(
             local_path("/Users/foo/Screenshot%202026.png"),
             Some(PathBuf::from("/Users/foo/Screenshot 2026.png"))
