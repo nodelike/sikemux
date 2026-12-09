@@ -360,10 +360,6 @@ pub struct VaultEntrySummary {
     #[serde(default)]
     pub domains: Vec<String>,
     #[serde(default)]
-    pub approved_domains: Vec<String>,
-    #[serde(default)]
-    pub require_approval: bool,
-    #[serde(default)]
     pub fields: Vec<VaultFieldSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub document: Option<VaultDocumentSummary>,
@@ -421,8 +417,6 @@ pub struct VaultUpsertParams {
     pub delivery_mode: Option<VaultDeliveryMode>,
     #[serde(default)]
     pub domains: Vec<String>,
-    #[serde(default)]
-    pub require_approval: bool,
     #[serde(default)]
     pub fields: Vec<VaultFieldInput>,
     #[serde(default)]
@@ -550,13 +544,9 @@ pub struct VaultRequestSubmitParams {
     #[serde(default)]
     pub domains: Vec<String>,
     #[serde(default)]
-    pub require_approval: bool,
-    #[serde(default)]
     pub fields: Vec<VaultFieldInput>,
     #[serde(default)]
     pub document: Option<VaultDocumentInput>,
-    #[serde(default)]
-    pub approve_domain: bool,
     #[serde(default)]
     pub ephemeral: bool,
 }
@@ -595,7 +585,6 @@ pub struct VaultPendingApproval {
     pub domain: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub masked_summary: Option<String>,
-    pub requires_biometric: bool,
     pub reason: String,
     pub created_at: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -614,8 +603,6 @@ pub struct VaultApprovalsParams {
 pub struct VaultApprovalAnswerParams {
     pub id: String,
     pub approved: bool,
-    #[serde(default)]
-    pub remember_domain: bool,
     #[serde(default)]
     pub ephemeral_values: std::collections::BTreeMap<String, String>,
 }

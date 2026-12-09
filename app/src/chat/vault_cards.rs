@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, AnyElement, App, AppContext, Context, Entity, Focusable, FontWeight,
@@ -79,7 +78,6 @@ fn field_uses_mask(category: VaultCategory, kind: VaultFieldKind, sensitive: boo
 
 struct RequestForm {
     source_onepassword: bool,
-    approve_domain: bool,
     op_ref: Entity<InputState>,
     fields: Vec<CardField>,
     doc_path: Option<PathBuf>,
@@ -90,7 +88,6 @@ struct RequestForm {
 }
 
 struct ApprovalForm {
-    remember_domain: bool,
     cvc: Option<Entity<InputState>>,
     busy: bool,
     error: Option<SharedString>,
@@ -209,7 +206,6 @@ pub fn sync(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workben
             req.id,
             RequestForm {
                 source_onepassword: false,
-                approve_domain: req.category != VaultCategory::Payments,
                 op_ref,
                 fields,
                 doc_path,
@@ -227,9 +223,8 @@ pub fn sync(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workben
         }
         changed = true;
         let subs = Vec::new();
-        let needs_cvc = app.category == VaultCategory::Payments
-            && (app.field_keys.iter().any(|k| k == "cvc" || k == "cvv")
-                || app.field_keys.is_empty());
+        let needs_cvc =
+            app.field_keys.iter().any(|k| k == "cvc" || k == "cvv") || app.field_keys.is_empty();
         let cvc = needs_cvc.then(|| {
             cx.new(|cx| {
                 InputState::new(window, cx)
@@ -240,7 +235,6 @@ pub fn sync(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workben
         bench.vault_cards.approvals.insert(
             app.id,
             ApprovalForm {
-                remember_domain: false,
                 cvc,
                 busy: false,
                 error: None,
@@ -428,13 +422,8 @@ fn submit_request_card(
             scope: Some(req.scope.clone()),
             source,
             domains: req.domain.clone().into_iter().collect(),
-            require_approval: matches!(
-                req.category,
-                VaultCategory::Secrets | VaultCategory::Payments | VaultCategory::Documents
-            ),
             fields,
             document,
-            approve_domain: form.approve_domain,
             ephemeral,
         })
     })();
@@ -556,7 +545,7 @@ fn answer_approval_card(
     else {
         return;
     };
-    let (remember_domain, ephemeral_values) = {
+    let ephemeral_values = {
         let Some(form) = bench.vault_cards.approvals.get(&approval_id) else {
             return;
         };
@@ -569,7 +558,7 @@ fn answer_approval_card(
                 }
             }
         }
-        (form.remember_domain, ephemeral)
+        ephemeral
     };
     if let Some(form) = bench.vault_cards.approvals.get_mut(&approval_id) {
         form.busy = true;
@@ -581,7 +570,6 @@ fn answer_approval_card(
     let asked = target.request_typed::<call::VaultApprovalAnswer>(VaultApprovalAnswerParams {
         id: approval_id.clone(),
         approved,
-        remember_domain,
         ephemeral_values,
     });
     let title = app.entry_title.clone();
@@ -1169,16 +1157,14 @@ fn render_approval_card(
     };
 
     let masked_hint = app.masked_summary.as_deref().unwrap_or("••••");
-    let card_badge = (app.category == VaultCategory::Payments).then(|| {
-        vault_ui::dark_glass_card(
-            CardBrand::detect(masked_hint, &app.entry_title),
-            &vault_ui::mask_card_last4(masked_hint),
-            &app.entry_title,
-            "••/••",
-            Some(&domain),
-            cx,
-        )
-    });
+    let card_badge = vault_ui::dark_glass_card(
+        CardBrand::detect(masked_hint, &app.entry_title),
+        &vault_ui::mask_card_last4(masked_hint),
+        &app.entry_title,
+        "••/••",
+        Some(&domain),
+        cx,
+    );
 
     let cvc_row = form.cvc.as_ref().map(|input| {
         div()
@@ -1192,36 +1178,6 @@ fn render_approval_card(
             ))
             .child(ui::Field::new(input).mono().small())
     });
-
-    let remember_row =
-        (app.category != VaultCategory::Payments && !app.domain.is_empty()).then(|| {
-            let id = app_id.clone();
-            let bench = handle.clone();
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(SPACE_2)
-                .child(
-                    div()
-                        .text_size(theme::ui_text(TEXT_XS))
-                        .text_color(t.text_secondary)
-                        .child(t!("Always allow on {domain}", domain = domain.clone())),
-                )
-                .child(
-                    Switch::new(SharedString::from(format!("vapp-rem-{id}")))
-                        .checked(form.remember_domain)
-                        .on_change(move |on: &bool, _, cx| {
-                            let on = *on;
-                            let _ = bench.update(cx, |bench, cx| {
-                                if let Some(form) = bench.vault_cards.approvals.get_mut(&id) {
-                                    form.remember_domain = on;
-                                }
-                                bench.vault_cards.notify(cx);
-                            });
-                        }),
-                )
-        });
 
     let fields_line = (!app.field_keys.is_empty()).then(|| {
         div()
@@ -1292,9 +1248,8 @@ fn render_approval_card(
         .flex_col()
         .gap(SPACE_3)
         .child(head)
-        .children(card_badge)
+        .child(card_badge)
         .children(cvc_row)
-        .children(remember_row)
         .children(form.error.clone().map(|err| {
             div()
                 .text_size(theme::ui_text(TEXT_XS))
@@ -1306,16 +1261,8 @@ fn render_approval_card(
     let approve_id = app_id.clone();
     let bench_deny = handle.clone();
     let bench_approve = handle;
-    let approve_label = if app.requires_biometric {
-        t!("Approve with Touch ID")
-    } else {
-        t!("Approve blind-fill")
-    };
-    let approve_icon = if app.requires_biometric {
-        Icon::Fingerprint
-    } else {
-        Icon::ShieldCheck
-    };
+    let approve_label = t!("Approve with Touch ID");
+    let approve_icon = Icon::Fingerprint;
     let trust_tip = t!(
         "Host injects directly into {domain} · {who} never sees the secret",
         domain = domain,

@@ -22,12 +22,11 @@ use crate::server::workspace_state::WorkspaceParts;
 use crate::server::{Core, CoreError, CoreResult};
 
 use super::crypto::{
-    domain_matches, generate_totp, mask_value, normalize_domain, parse_op_ref, parse_vault_ref,
-    redaction_tokens,
+    generate_totp, mask_value, normalize_domain, parse_op_ref, parse_vault_ref, redaction_tokens,
 };
 use super::store::StoredEntry;
 
-const ONE_TIME_GRANT_TTL_MS: u64 = 600_000;
+const EPHEMERAL_ENTRY_TTL_MS: u64 = 600_000;
 const PAYMENT_LEASE_TTL_MS: u64 = 120_000;
 const APPROVAL_WAIT: Duration = Duration::from_secs(50);
 
@@ -62,13 +61,12 @@ pub(crate) struct OpenApproval {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct OneTimeGrant {
+pub(crate) struct PaymentLease {
     pub(crate) agent_id: String,
     pub(crate) entry_id: String,
     pub(crate) domain: String,
     pub(crate) expires_at: u64,
     pub(crate) ephemeral_values: BTreeMap<String, String>,
-    pub(crate) reusable: bool,
 }
 
 pub(crate) fn notify_wait_changed(core: &Core) {
@@ -185,13 +183,6 @@ pub(crate) async fn submit_request(
         .filter(|id| !id.is_empty())
     {
         let mut store = core.agent_vault().store.locked();
-        if params.approve_domain {
-            if let Some(ref domain) = open.view.domain {
-                store
-                    .approve_domain(existing_id, domain)
-                    .map_err(CoreError::from)?;
-            }
-        }
         store
             .entry(existing_id)
             .map_err(CoreError::from)?
@@ -232,28 +223,17 @@ pub(crate) async fn submit_request(
             source: params.source,
             delivery_mode: None,
             domains,
-            require_approval: params.require_approval,
             fields: params.fields,
             document,
             subtitle: None,
         };
         let mut store = core.agent_vault().store.locked();
         if params.ephemeral {
-            let approved = params
-                .approve_domain
-                .then_some(open.view.domain.as_deref())
-                .flatten();
             store
-                .upsert_ephemeral(upsert, approved, ONE_TIME_GRANT_TTL_MS)
+                .upsert_ephemeral(upsert, EPHEMERAL_ENTRY_TTL_MS)
                 .map_err(CoreError::from)?
         } else {
-            let saved = store.upsert(upsert, "person").map_err(CoreError::from)?;
-            if params.approve_domain {
-                if let Some(ref domain) = open.view.domain {
-                    let _ = store.approve_domain(&saved.id, domain);
-                }
-            }
-            saved
+            store.upsert(upsert, "person").map_err(CoreError::from)?
         }
     };
 
@@ -329,15 +309,18 @@ pub(crate) async fn answer_approval(
     peer: &crate::server::access::Peer,
     params: VaultApprovalAnswerParams,
 ) -> CoreResult<()> {
-    let requires_biometric = {
-        let flows = core.agent_vault().flows.locked();
-        flows
-            .approvals
-            .get(&params.id)
-            .map(|open| open.view.requires_biometric)
-            .ok_or_else(|| CoreError::from("that vault fill approval is no longer open"))?
-    };
-    if params.approved && requires_biometric {
+    if !core
+        .agent_vault()
+        .flows
+        .locked()
+        .approvals
+        .contains_key(&params.id)
+    {
+        return Err(CoreError::from(
+            "that vault fill approval is no longer open",
+        ));
+    }
+    if params.approved {
         core.remote()
             .sign(
                 peer,
@@ -354,12 +337,6 @@ pub(crate) async fn answer_approval(
     };
     {
         let mut store = core.agent_vault().store.locked();
-        if params.approved
-            && params.remember_domain
-            && open.view.category != VaultCategory::Payments
-        {
-            let _ = store.approve_domain(&open.view.entry_id, &open.view.domain);
-        }
         store.record_audit(
             &open.view.entry_id,
             &open.view.entry_title,
@@ -368,13 +345,7 @@ pub(crate) async fn answer_approval(
             &open.view.agent_name,
             Some(open.view.domain.clone()),
             "vault.approval",
-            if open.view.category == VaultCategory::Documents
-                && open.view.field_keys.as_slice() == ["document"]
-            {
-                VaultDeliveryMode::PrivateTempFile
-            } else {
-                VaultDeliveryMode::BlindFill
-            },
+            VaultDeliveryMode::BlindFill,
             if params.approved {
                 VaultAuditStatus::Approved
             } else {
@@ -388,32 +359,20 @@ pub(crate) async fn answer_approval(
     };
     let delivered_inline = open.waiter.is_some_and(|tx| tx.send(resolution).is_ok());
     if params.approved {
-        let is_payment_lease = open.view.category == VaultCategory::Payments;
-        if is_payment_lease || !delivered_inline {
-            let norm_domain = normalize_domain(&open.view.domain);
-            let ttl = if is_payment_lease {
-                PAYMENT_LEASE_TTL_MS
-            } else {
-                ONE_TIME_GRANT_TTL_MS
-            };
-            let mut flows = core.agent_vault().flows.locked();
-            if is_payment_lease {
-                flows.one_time_grants.retain(|g| {
-                    !(g.reusable
-                        && g.agent_id == open.view.agent_id
-                        && g.entry_id == open.view.entry_id
-                        && g.domain == norm_domain)
-                });
-            }
-            flows.one_time_grants.push(OneTimeGrant {
-                agent_id: open.view.agent_id.clone(),
-                entry_id: open.view.entry_id.clone(),
-                domain: norm_domain,
-                expires_at: epoch_ms().saturating_add(ttl),
-                ephemeral_values: params.ephemeral_values,
-                reusable: is_payment_lease,
-            });
-        }
+        let norm_domain = normalize_domain(&open.view.domain);
+        let mut flows = core.agent_vault().flows.locked();
+        flows.payment_leases.retain(|lease| {
+            !(lease.agent_id == open.view.agent_id
+                && lease.entry_id == open.view.entry_id
+                && lease.domain == norm_domain)
+        });
+        flows.payment_leases.push(PaymentLease {
+            agent_id: open.view.agent_id.clone(),
+            entry_id: open.view.entry_id.clone(),
+            domain: norm_domain,
+            expires_at: epoch_ms().saturating_add(PAYMENT_LEASE_TTL_MS),
+            ephemeral_values: params.ephemeral_values,
+        });
     }
     core.changed(What::Read(Topic::Vault));
     notify_wait_changed(core);
@@ -454,97 +413,16 @@ pub(crate) fn targets_document_file(entry: &StoredEntry, field_key: Option<&str>
     }
 }
 
-pub(crate) fn needs_approval(
-    entry: &StoredEntry,
-    field_sensitive: bool,
-    domain: &str,
-    is_upload: bool,
-) -> Option<(bool, String)> {
-    let norm = normalize_domain(domain);
-    match entry.category {
-        VaultCategory::Payments => Some((
-            true,
-            format!(
-                "Approve payment fill '{}' on {}",
-                entry.title,
-                if norm.is_empty() { "this page" } else { &norm }
-            ),
-        )),
-        VaultCategory::Secrets => {
-            let domain_approved = !norm.is_empty()
-                && entry
-                    .approved_domains
-                    .iter()
-                    .any(|d| domain_matches(d, &norm));
-            if entry.require_approval || !domain_approved {
-                let bound_mismatch = !entry.domains.is_empty()
-                    && !norm.is_empty()
-                    && !entry.domains.iter().any(|d| domain_matches(d, &norm));
-                let reason = if bound_mismatch {
-                    format!(
-                        "'{}' is bound to [{}], not {}. Approve filling here?",
-                        entry.title,
-                        entry.domains.join(", "),
-                        norm
-                    )
-                } else {
-                    format!(
-                        "Approve first-time secret fill '{}' on {}",
-                        entry.title,
-                        if norm.is_empty() { "this page" } else { &norm }
-                    )
-                };
-                Some((false, reason))
-            } else {
-                None
-            }
-        }
-        VaultCategory::Documents => {
-            let domain_approved = !norm.is_empty()
-                && entry
-                    .approved_domains
-                    .iter()
-                    .any(|d| domain_matches(d, &norm));
-            if entry.require_approval || !domain_approved {
-                let target = if norm.is_empty() { "this page" } else { &norm };
-                let reason = if is_upload {
-                    format!(
-                        "Approve uploading encrypted document '{}' to {target}",
-                        entry.title
-                    )
-                } else {
-                    format!(
-                        "Approve filling fields from document '{}' on {target}",
-                        entry.title
-                    )
-                };
-                Some((false, reason))
-            } else {
-                None
-            }
-        }
-        VaultCategory::Details => {
-            if entry.require_approval
-                || (field_sensitive
-                    && (norm.is_empty()
-                        || !entry
-                            .approved_domains
-                            .iter()
-                            .any(|d| domain_matches(d, &norm))))
-            {
-                Some((
-                    false,
-                    format!(
-                        "Approve filling sensitive detail '{}' on {}",
-                        entry.title,
-                        if norm.is_empty() { "this page" } else { &norm }
-                    ),
-                ))
-            } else {
-                None
-            }
-        }
+pub(crate) fn approval_reason(entry: &StoredEntry, domain: &str) -> Option<String> {
+    if entry.category != VaultCategory::Payments {
+        return None;
     }
+    let norm = normalize_domain(domain);
+    Some(format!(
+        "Approve payment fill '{}' on {}",
+        entry.title,
+        if norm.is_empty() { "this page" } else { &norm }
+    ))
 }
 
 pub(crate) async fn resolve_for_browser(
@@ -621,8 +499,6 @@ pub(crate) async fn resolve_for_browser(
             &actor,
             &norm_domain,
             vec!["document".to_owned()],
-            true,
-            true,
         )
         .await?;
         let staged = {
@@ -715,8 +591,6 @@ pub(crate) async fn resolve_for_browser(
         &actor,
         &norm_domain,
         vec![field.key.clone()],
-        is_sensitive,
-        false,
     )
     .await?;
 
@@ -877,8 +751,6 @@ async fn resolve_credentials_for_browser(
         actor,
         norm_domain,
         field_keys.clone(),
-        true,
-        false,
     )
     .await?;
 
@@ -962,12 +834,8 @@ async fn gate_fill(
     actor: &str,
     norm_domain: &str,
     field_keys: Vec<String>,
-    field_sensitive: bool,
-    is_upload: bool,
 ) -> CoreResult<BTreeMap<String, String>> {
-    let Some((requires_biometric, reason)) =
-        needs_approval(entry, field_sensitive, norm_domain, is_upload)
-    else {
+    let Some(reason) = approval_reason(entry, norm_domain) else {
         return Ok(BTreeMap::new());
     };
 
@@ -975,24 +843,11 @@ async fn gate_fill(
     let id = {
         let mut flows = core.agent_vault().flows.locked();
         let now = epoch_ms();
-        flows.one_time_grants.retain(|grant| grant.expires_at > now);
-        if let Some(pos) = flows.one_time_grants.iter().position(|grant| {
-            grant.agent_id == agent_id && grant.entry_id == entry.id && grant.domain == norm_domain
+        flows.payment_leases.retain(|lease| lease.expires_at > now);
+        if let Some(lease) = flows.payment_leases.iter().find(|lease| {
+            lease.agent_id == agent_id && lease.entry_id == entry.id && lease.domain == norm_domain
         }) {
-            let reusable = flows
-                .one_time_grants
-                .get(pos)
-                .is_some_and(|grant| grant.reusable);
-            let ephemeral = if reusable {
-                flows
-                    .one_time_grants
-                    .get(pos)
-                    .map(|grant| grant.ephemeral_values.clone())
-                    .unwrap_or_default()
-            } else {
-                flows.one_time_grants.remove(pos).ephemeral_values
-            };
-            return Ok(ephemeral);
+            return Ok(lease.ephemeral_values.clone());
         }
         if let Some((existing_id, open)) = flows.approvals.iter_mut().find(|(_, open)| {
             open.view.agent_id == agent_id
@@ -1015,7 +870,6 @@ async fn gate_fill(
                 field_keys,
                 domain: norm_domain.to_owned(),
                 masked_summary: entry.subtitle.clone(),
-                requires_biometric,
                 reason: reason.clone(),
                 created_at: now,
                 shown_in: Vec::new(),

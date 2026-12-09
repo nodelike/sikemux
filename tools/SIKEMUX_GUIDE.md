@@ -484,8 +484,7 @@ topic for full details):
 - `vault_fill` (or passing `vault:<id>.<field>` to `browser_type` / `tab.fill`
   / `tab.type`, or `vault:<id>` to `browser_upload` / `tab.upload`) resolves
   the value inside the host and injects it directly into the page without
-  returning plaintext; payments and first-time domain secrets prompt the person
-  for approval first.
+  returning plaintext; only payments prompt the person for approval first.
 
 An open alert, confirm, prompt or HTTP Basic/Digest auth challenge shows under
 `dialog` and pauses the page: non-dialog browser tools fail immediately with
@@ -662,8 +661,8 @@ encrypted documents instead of asking for raw secrets in chat.
   needs human takeover. You can also pass `vault:<id>.<field>` directly to
   `browser_type` / `tab.fill` / `tab.type`, `vault:<id>` (or
   `vault:<id>.username` + `vault:<id>.password`) to `browser_dialog` /
-  `tab.dialog`, or `vault:<id>` to `browser_upload` / `tab.upload`. Payments
-  and first-time domain secrets prompt the person for approval first.
+  `tab.dialog`, or `vault:<id>` to `browser_upload` / `tab.upload`. Only
+  payments prompt the person for approval first.
 
 ## simulator: Driving the iOS Simulator and Android devices
 
