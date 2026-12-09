@@ -265,6 +265,17 @@ pub enum Piece {
     Block(usize),
 }
 
+/// A stretch of a list item: its own words between nested lists, as ranges of its pieces and
+/// children, and whether they hold anything to reply to; or one of its nested lists.
+pub(crate) enum Stretch {
+    Own {
+        pieces: Range<usize>,
+        children: Range<usize>,
+        part: bool,
+    },
+    List(usize),
+}
+
 impl Node {
     /// The table written back as markdown, so it pastes into a doc or another agent as a
     /// table; none for a node that is not one.
@@ -304,25 +315,79 @@ impl Node {
                 .map(|item| format!("- {}", item.quoted()))
                 .collect::<Vec<_>>()
                 .join("\n"),
-            Kind::Paragraph | Kind::Item(_) | Kind::Quote => {
-                let mut lines: Vec<String> = Vec::new();
-                let mut inline = String::new();
-                for child in &self.children {
-                    if child.kind.is_inline() {
-                        inline.push_str(&child.written(false));
-                        continue;
-                    }
-                    if !inline.trim().is_empty() {
-                        lines.push(std::mem::take(&mut inline).trim().to_owned());
-                    }
-                    lines.push(child.quoted());
-                }
-                if !inline.trim().is_empty() {
-                    lines.push(inline.trim().to_owned());
-                }
-                lines.join("\n")
-            }
+            Kind::Paragraph | Kind::Item(_) | Kind::Quote => Self::quoted_all(&self.children),
             _ => self.written(false),
+        }
+    }
+
+    /// Nodes side by side written back as markdown, their inline runs joined into lines.
+    pub(crate) fn quoted_all(nodes: &[Node]) -> String {
+        let mut lines: Vec<String> = Vec::new();
+        let mut inline = String::new();
+        for child in nodes {
+            if child.kind.is_inline() {
+                inline.push_str(&child.written(false));
+                continue;
+            }
+            if !inline.trim().is_empty() {
+                lines.push(std::mem::take(&mut inline).trim().to_owned());
+            }
+            lines.push(child.quoted());
+        }
+        if !inline.trim().is_empty() {
+            lines.push(inline.trim().to_owned());
+        }
+        lines.join("\n")
+    }
+
+    /// A list item cut where its nested lists stand, so each stretch of its own words is one
+    /// part a reply quotes and each nested item is another.
+    pub(crate) fn stretches(&self) -> Vec<Stretch> {
+        let flow = self.flow();
+        let mut stretches = Vec::new();
+        let own = |stretches: &mut Vec<Stretch>, pieces: Range<usize>, children: Range<usize>| {
+            if pieces.is_empty() {
+                return;
+            }
+            let part = (self
+                .children
+                .get(children.clone())
+                .unwrap_or_default()
+                .iter())
+            .any(|child| !child.is_blank());
+            stretches.push(Stretch::Own {
+                pieces,
+                children,
+                part,
+            });
+        };
+        let (mut piece_start, mut child_start) = (0, 0);
+        for (at, piece) in flow.iter().enumerate() {
+            let Piece::Block(ix) = *piece else {
+                continue;
+            };
+            let nested = (self.children.get(ix))
+                .is_some_and(|child| matches!(child.kind, Kind::Bullets | Kind::Numbers(_)));
+            if !nested {
+                continue;
+            }
+            own(&mut stretches, piece_start..at, child_start..ix);
+            stretches.push(Stretch::List(ix));
+            (piece_start, child_start) = (at + 1, ix + 1);
+        }
+        own(
+            &mut stretches,
+            piece_start..flow.len(),
+            child_start..self.children.len(),
+        );
+        stretches
+    }
+
+    fn is_blank(&self) -> bool {
+        match self.kind {
+            Kind::Text => self.text.trim().is_empty(),
+            Kind::Break => true,
+            _ => false,
         }
     }
 
@@ -387,7 +452,14 @@ impl Node {
     pub(crate) fn parts_count(&self) -> usize {
         match self.kind {
             Kind::Paragraph => usize::from(!self.is_only_pictures()),
-            Kind::Bullets | Kind::Numbers(_) => self.children.len(),
+            Kind::Bullets | Kind::Numbers(_) => (self.children.iter())
+                .flat_map(|item| {
+                    item.stretches().into_iter().map(|stretch| match stretch {
+                        Stretch::Own { part, .. } => usize::from(part),
+                        Stretch::List(ix) => item.children.get(ix).map_or(0, Node::parts_count),
+                    })
+                })
+                .sum(),
             _ => self.children.iter().map(Node::parts_count).sum(),
         }
     }

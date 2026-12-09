@@ -20,7 +20,7 @@ use gpui::{
 };
 
 use crate::markdown::{
-    superscript, CodeMetrics, Kind, Markdown, Marks, Node, Picture, Piece, Prefixes, Rich,
+    superscript, CodeMetrics, Kind, Markdown, Marks, Node, Picture, Piece, Prefixes, Rich, Stretch,
 };
 use crate::select::{edge_step, Key, Mark, Selecting, Shown};
 
@@ -499,6 +499,7 @@ impl Blocks {
             tasks,
             parts,
             underlined: false,
+            quoting: false,
             align: TextAlign::Left,
             aside: false,
             text_scale: 1.,
@@ -924,6 +925,8 @@ struct Draw<'a> {
     parts: usize,
     /// The text being drawn is underlined, as the part whose reply button the pointer is on.
     underlined: bool,
+    /// The text being drawn is inside a part a reply quotes, so nothing in it is a part of its own.
+    quoting: bool,
     /// The side the blocks being drawn line up to.
     align: TextAlign,
     /// The text is a heading whose code and closing italic words are drawn at regular weight,
@@ -1083,33 +1086,40 @@ impl Draw<'_> {
                 Some(pictures) => self.pictures(pictures, window, cx),
                 None if style.editorial && self.leads(node, ix) => {
                     let size = style.text_size * 1.07;
-                    self.quotable(node, 0, window, cx, move |draw, window, cx| {
-                        let outer_scale = std::mem::replace(&mut draw.text_scale, 1.07);
-                        let content = draw.flow(node, window, cx);
-                        draw.text_scale = outer_scale;
-                        div().text_size(size).child(content).into_any_element()
-                    })
+                    self.quotable(
+                        || node.quoted(),
+                        window,
+                        cx,
+                        move |draw, window, cx| {
+                            let outer_scale = std::mem::replace(&mut draw.text_scale, 1.07);
+                            let content = draw.flow(node, window, cx);
+                            draw.text_scale = outer_scale;
+                            div().text_size(size).child(content).into_any_element()
+                        },
+                    )
                 }
-                None => self.quotable(node, 0, window, cx, |draw, window, cx| {
-                    draw.flow(node, window, cx)
-                }),
+                None => self.quotable(
+                    || node.quoted(),
+                    window,
+                    cx,
+                    |draw, window, cx| draw.flow(node, window, cx),
+                ),
             },
             _ => self.flow(node, window, cx),
         }
     }
 
-    /// A paragraph or top-level list item, with a reply button in the gutter while the pointer
+    /// A paragraph or a list item's own words, with a reply button in the gutter while the pointer
     /// is over it or the reader chose it, and its words underlined while the pointer is on that button.
     fn quotable(
         &mut self,
-        node: &Node,
-        depth: usize,
+        quote: impl FnOnce() -> String,
         window: &mut Window,
         cx: &mut App,
         draw: impl FnOnce(&mut Self, &mut Window, &mut App) -> AnyElement,
     ) -> AnyElement {
         let reply = match &self.on.style.reply {
-            Some(reply) if self.depth == depth => reply.clone(),
+            Some(reply) if !self.quoting => reply.clone(),
             _ => return draw(self, window, cx),
         };
         let place = self.parts;
@@ -1117,10 +1127,12 @@ impl Draw<'_> {
         let hovered = reply.hovered == Some(place);
         let chosen = reply.chosen.contains(&place);
         let outer = std::mem::replace(&mut self.underlined, hovered && reply.pointed);
+        self.quoting = true;
         let drawn = draw(self, window, cx);
+        self.quoting = false;
         self.underlined = outer;
         let button =
-            (hovered || chosen).then(|| (reply.button)(place, node.quoted(), chosen, window, cx));
+            (hovered || chosen).then(|| (reply.button)(place, quote(), chosen, window, cx));
         let line = self.on.style.text_size * self.on.style.line_height;
         let on_hover = reply.on_hover.clone();
         let on_point = reply.on_point.clone();
@@ -1172,7 +1184,16 @@ impl Draw<'_> {
     }
 
     fn flow(&mut self, node: &Node, window: &mut Window, cx: &mut App) -> AnyElement {
-        let pieces = node.flow();
+        self.pieces(node, node.flow(), window, cx)
+    }
+
+    fn pieces(
+        &mut self,
+        node: &Node,
+        pieces: &[Piece],
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
         if let [Piece::Text(rich)] = pieces {
             return self.rich(rich, cx);
         }
@@ -1693,13 +1714,13 @@ impl Draw<'_> {
                         .into_any_element(),
                     _ => div().pl(px(6.)).child(bullet).into_any_element(),
                 };
-                self.quotable(item, 1, window, cx, move |draw, window, cx| {
-                    div()
-                        .flex()
-                        .child(div().w(px(22.)).flex_none().child(marker))
-                        .child(div().flex_1().min_w_0().child(draw.flow(item, window, cx)))
-                        .into_any_element()
-                })
+                match self.on.style.reply.is_some() && !self.quoting {
+                    true => self.item(item, marker, window, cx),
+                    false => {
+                        let content = self.flow(item, window, cx);
+                        marked(Some(marker), content)
+                    }
+                }
             })
             .collect();
         self.depth -= 1;
@@ -1708,6 +1729,59 @@ impl Draw<'_> {
             .flex_col()
             .gap(px(if editorial { 5. } else { 2. }))
             .children(items)
+            .into_any_element()
+    }
+
+    /// A list item whose own words between nested lists are each one part a reply quotes, apart
+    /// from the nested items, which are parts of their own.
+    fn item(
+        &mut self,
+        item: &Node,
+        marker: AnyElement,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let mut marker = Some(marker);
+        let mut drawn = Vec::new();
+        for stretch in item.stretches() {
+            let element = match stretch {
+                Stretch::Own {
+                    pieces,
+                    children,
+                    part,
+                } => {
+                    let pieces = item.flow().get(pieces).unwrap_or_default();
+                    let marker = marker.take();
+                    let draw = move |draw: &mut Self, window: &mut Window, cx: &mut App| {
+                        marked(marker, draw.pieces(item, pieces, window, cx))
+                    };
+                    match part {
+                        true => {
+                            let words = item.children.get(children).unwrap_or_default();
+                            self.quotable(|| Node::quoted_all(words), window, cx, draw)
+                        }
+                        false => draw(self, window, cx),
+                    }
+                }
+                Stretch::List(ix) => {
+                    let Some(list) = item.children.get(ix) else {
+                        continue;
+                    };
+                    let content = self.block(list, ix, window, cx);
+                    marked(marker.take(), content)
+                }
+            };
+            drawn.push(element);
+        }
+        if let Some(marker) = marker {
+            drawn.push(marked(Some(marker), div().into_any_element()));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(self.on.style.gap)
+            .min_w_0()
+            .children(drawn)
             .into_any_element()
     }
 
@@ -2902,6 +2976,15 @@ impl Element for LazyImage {
             cx.decoded_image_drawn::<ImgResourceLoader>(&self.resource, data);
         }
     }
+}
+
+/// A list item's content beside its marker, or set in under the marker of the stretch above.
+fn marked(marker: Option<AnyElement>, content: AnyElement) -> AnyElement {
+    div()
+        .flex()
+        .child(div().w(px(22.)).flex_none().children(marker))
+        .child(div().flex_1().min_w_0().child(content))
+        .into_any_element()
 }
 
 #[cfg(test)]
