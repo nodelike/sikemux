@@ -15,6 +15,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window,
 };
 use sikemux_calls::call;
+use sikemux_calls::harness::{PageParams, SharePageParams};
 use sikemux_calls::send_teammate::{
     CancelSendParams, ContinueReceivedChatParams, ForwardAskParams, ReclaimAskParams,
     SendArtifactParams, SendBackAskParams, SendChatParams, SendScreenshotParams, SendTargetsParams,
@@ -258,7 +259,16 @@ pub struct SendToTeammate {
     chosen: Option<String>,
     sending_member: Option<String>,
     error: Option<String>,
+    link: Option<LinkWork>,
     _typing: Subscription,
+}
+
+/// What the artifact's public link is doing from the modal's foot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkWork {
+    Making,
+    Stopping,
+    Copied,
 }
 
 impl SendToTeammate {
@@ -372,6 +382,7 @@ impl Workbench {
             only,
             sending_member: None,
             error: None,
+            link: None,
             _typing: typing,
         });
         cx.notify();
@@ -759,6 +770,169 @@ fn subject_head(subject: &SendSubject, bench: &Workbench) -> (Icon, &'static str
     }
 }
 
+/// A quiet button on the modal's foot.
+fn foot_action(id: &'static str, t: &Tokens) -> BaseButton {
+    let (hover, ink) = (t.surface_hover, t.text_primary);
+    BaseButton::new(id)
+        .h(px(28.))
+        .px(SPACE_2)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(SPACE_1H)
+        .rounded(radius_2())
+        .text_size(ui_text(TEXT_XS))
+        .text_color(t.text_secondary)
+        .hover(move |s| s.bg(hover).text_color(ink))
+}
+
+/// The artifact's public link on the modal's foot: one click makes it if needed and copies it;
+/// while it is shared, who can open it and a way to stop.
+fn artifact_link(
+    bench: &Workbench,
+    page_id: &str,
+    work: Option<LinkWork>,
+    t: &Tokens,
+    cx: &mut Context<Workbench>,
+) -> Vec<AnyElement> {
+    let shared = bench.pages.share_of(page_id).is_some();
+    let busy = matches!(work, Some(LinkWork::Making | LinkWork::Stopping));
+    let (mark, label) = match work {
+        Some(LinkWork::Making) => (ui::working(12., t.text_tertiary), t!("Making link…")),
+        Some(LinkWork::Copied) => (
+            ui::icon(Icon::Check, 13.)
+                .text_color(t.live)
+                .into_any_element(),
+            t!("Copied"),
+        ),
+        _ => (
+            ui::icon(Icon::Link, 13.)
+                .text_color(t.text_tertiary)
+                .into_any_element(),
+            t!("Copy public link"),
+        ),
+    };
+    let id = page_id.to_owned();
+    let copy = foot_action("send-tm-copy-art-link", t)
+        .disabled(busy)
+        .on_click(cx.listener(move |bench, _, window, cx| bench.copy_public_link(&id, window, cx)))
+        .child(mark)
+        .child(label);
+    let mut row = vec![copy.into_any_element()];
+    if shared {
+        let id = page_id.to_owned();
+        let stop_label = match work {
+            Some(LinkWork::Stopping) => t!("Stopping…"),
+            _ => t!("Stop sharing"),
+        };
+        row.push(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(ui_text(TEXT_2XS))
+                .text_color(t.text_tertiary)
+                .child(t!("Anyone with the link · title and name visible"))
+                .into_any_element(),
+        );
+        row.push(
+            foot_action("send-tm-stop-art-link", t)
+                .disabled(busy)
+                .on_click(
+                    cx.listener(move |bench, _, window, cx| {
+                        bench.stop_public_link(&id, window, cx)
+                    }),
+                )
+                .child(stop_label)
+                .into_any_element(),
+        );
+    }
+    row
+}
+
+impl Workbench {
+    /// Copies page `id`'s public link, making it first when the page is not shared yet.
+    fn copy_public_link(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.public_link_busy() {
+            return;
+        }
+        if let Some(url) = self.pages.share_of(id).map(|share| share.url.clone()) {
+            self.public_link_copied(url, cx);
+            return;
+        }
+        let asked = self
+            .target()
+            .request_typed::<call::SharePage>(SharePageParams {
+                id: id.to_owned(),
+                lifetime_ms: 0,
+                anyone: true,
+                told: true,
+                theme: String::new(),
+            });
+        self.set_link_work(Some(LinkWork::Making), cx);
+        let id = id.to_owned();
+        cx.spawn_in(window, async move |bench, cx| {
+            let answer = asked.await;
+            let _ = bench.update(cx, |bench, cx| {
+                bench.set_link_work(None, cx);
+                match answer {
+                    Ok(share) => {
+                        let url = share.url.clone();
+                        bench.pages.shared_now(&id, Some(share));
+                        bench.public_link_copied(url, cx);
+                    }
+                    Err(error) => bench.notify(toast::error(error), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn stop_public_link(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.public_link_busy() {
+            return;
+        }
+        let stopped = self
+            .target()
+            .request_typed::<call::StopPageShare>(PageParams::new(id));
+        self.set_link_work(Some(LinkWork::Stopping), cx);
+        let id = id.to_owned();
+        cx.spawn_in(window, async move |bench, cx| {
+            let answer = stopped.await;
+            let _ = bench.update(cx, |bench, cx| {
+                bench.set_link_work(None, cx);
+                match answer {
+                    Ok(()) => {
+                        bench.pages.shared_now(&id, None);
+                        bench.notify(toast::success(t!("Stopped sharing")), cx);
+                    }
+                    Err(error) => bench.notify(toast::error(error), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn public_link_busy(&self) -> bool {
+        (self.overlays.sending_teammate.as_ref())
+            .is_some_and(|state| matches!(state.link, Some(LinkWork::Making | LinkWork::Stopping)))
+    }
+
+    fn set_link_work(&mut self, work: Option<LinkWork>, cx: &mut Context<Self>) {
+        if let Some(state) = self.overlays.sending_teammate.as_mut() {
+            state.link = work;
+            cx.notify();
+        }
+    }
+
+    /// Puts `url` on the clipboard and shows it was copied, on the foot and in a toast.
+    fn public_link_copied(&mut self, url: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(url));
+        self.notify(toast::success(t!("Public link copied")), cx);
+        self.set_link_work(Some(LinkWork::Copied), cx);
+    }
+}
+
 /// A teammate's photo, or their initials on a quiet tint of their own hue.
 fn avatar(person: &Teammate, size: f32, bench: &Workbench, cx: &App) -> AnyElement {
     if person.picture.is_some() {
@@ -808,7 +982,6 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
     let state = bench.overlays.sending_teammate.as_ref()?;
     let t = Tokens::get(cx).clone();
     let hover = t.surface_hover;
-    let ink = t.text_primary;
     let busy = state.sending_member.is_some();
 
     let (mark, kind, title) = subject_head(&state.subject, bench);
@@ -1015,39 +1188,14 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
     });
 
     let secondary_action = |id: &'static str, icon: Icon, label: &'static str| {
-        BaseButton::new(id)
-            .h(px(28.))
-            .px(SPACE_2)
-            .flex()
-            .items_center()
-            .gap(SPACE_1H)
-            .rounded(radius_2())
-            .text_size(ui_text(TEXT_XS))
-            .text_color(t.text_secondary)
-            .hover(move |s| s.bg(hover).text_color(ink))
+        foot_action(id, &t)
             .child(ui::icon(icon, 13.).text_color(t.text_tertiary))
             .child(label)
     };
 
     let secondary_actions: Vec<AnyElement> = match &state.subject {
         SendSubject::Ask { .. } => Vec::new(),
-        SendSubject::Artifact { page_id, title, .. } => {
-            let (id, title) = (page_id.clone(), title.clone());
-            let existing_url = bench.pages.share_of(page_id).map(|s| s.url.clone());
-            vec![
-                secondary_action("send-tm-copy-art-link", Icon::Link, t!("Copy public link"))
-                    .on_click(cx.listener(move |bench, _, _, cx| {
-                        bench.close_send_to_teammate(cx);
-                        if let Some(url) = &existing_url {
-                            cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
-                            bench.notify(toast::success(t!("Public link copied")), cx);
-                        } else {
-                            bench.open_page_share(&id, &title, cx);
-                        }
-                    }))
-                    .into_any_element(),
-            ]
-        }
+        SendSubject::Artifact { page_id, .. } => artifact_link(bench, page_id, state.link, &t, cx),
         SendSubject::Chat { agent_id, .. } => {
             let agent = agent_id.clone();
             let existing_url = bench.share_of(agent_id).map(|s| s.url.clone());

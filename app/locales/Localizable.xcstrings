@@ -15653,58 +15653,7 @@
         }
       }
     },
-    "Anyone with the link can view this artifact, without signing in.": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Toute personne ayant le lien peut voir cet artefact, sans se connecter."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Cualquiera que tenga el enlace puede ver este artefacto, sin iniciar sesión."
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Jeder mit dem Link kann dieses Artefakt ansehen, ohne sich anzumelden."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "任何拿到链接的人都可以查看此工件，无需登录。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "リンクを知っている人は、サインインなしでこのアーティファクトを表示できます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "링크가 있는 사람은 누구나 로그인 없이 이 아티팩트를 볼 수 있습니다."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Любой, у кого есть ссылка, может открыть этот артефакт без входа."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Qualquer pessoa com o link pode ver este artefato, sem entrar."
-          }
-        }
-      }
-    },
+    "Anyone with the link · title and name visible": {},
     "App": {
       "localizations": {
         "fr": {
@@ -65001,58 +64950,6 @@
         }
       }
     },
-    "Its title and your name are not sealed: our server and chat apps can read them, for the link's preview.": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Son titre et votre nom ne sont pas scellés : notre serveur et les applis de messagerie peuvent les lire, pour l'aperçu du lien."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Su título y tu nombre no van sellados: nuestro servidor y las apps de chat pueden leerlos para la vista previa del enlace."
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Titel und dein Name sind nicht versiegelt: Unser Server und Chat-Apps können sie für die Linkvorschau lesen."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "它的标题和你的名字不加密：我们的服务器和聊天应用可以读取它们，用于链接预览。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "タイトルとあなたの名前は封印されません。リンクのプレビューのため、当社のサーバーとチャットアプリが読み取れます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "제목과 이름은 봉인되지 않습니다. 링크 미리보기를 위해 서버와 채팅 앱이 읽을 수 있습니다."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Название и ваше имя не запечатаны: наш сервер и мессенджеры могут их прочитать для превью ссылки."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "O título e o seu nome não são selados: nosso servidor e apps de chat podem lê-los para a prévia do link."
-          }
-        }
-      }
-    },
     "Its unsaved changes are lost.": {
       "localizations": {
         "fr": {
@@ -72229,6 +72126,7 @@
         }
       }
     },
+    "Making link…": {},
     "Manage": {
       "localizations": {
         "fr": {
@@ -124437,58 +124335,6 @@
         }
       }
     },
-    "Share this artifact": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Partager cet artefact"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Compartir este artefacto"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Dieses Artefakt teilen"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "分享此工件"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "このアーティファクトを共有"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "이 아티팩트 공유"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Поделиться артефактом"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Compartilhar este artefato"
-          }
-        }
-      }
-    },
     "Share this chat read-only": {
       "localizations": {
         "fr": {
@@ -135721,58 +135567,6 @@
         }
       }
     },
-    "Stays shared until you stop sharing": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Reste partagé jusqu'à ce que vous arrêtiez le partage"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Sigue compartido hasta que dejes de compartirlo"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Bleibt geteilt, bis du das Teilen beendest"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "在你停止分享前保持分享"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "共有を停止するまで共有されたままです"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "공유를 중지할 때까지 공유됩니다"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Остаётся общим, пока вы не прекратите общий доступ"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Fica compartilhado até você parar de compartilhar"
-          }
-        }
-      }
-    },
     "Steer": {
       "localizations": {
         "fr": {
@@ -142737,58 +142531,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "A última atualização foi desfeita: {reason}"
-          }
-        }
-      }
-    },
-    "The link shows the artifact's latest version and stays shared until you stop sharing. It is sealed on this Mac with the key in the link, so our server cannot read it.": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Le lien montre la dernière version de l'artefact et reste partagé jusqu'à ce que vous arrêtiez le partage. Il est chiffré sur ce Mac avec la clé du lien : notre serveur ne peut pas le lire."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "El enlace muestra la última versión del artefacto y sigue compartido hasta que dejes de compartirlo. Se cifra en este Mac con la clave del enlace, así que nuestro servidor no puede leerlo."
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Der Link zeigt die neueste Version des Artefakts und bleibt geteilt, bis du das Teilen beendest. Es wird auf diesem Mac mit dem Schlüssel im Link versiegelt, daher kann unser Server es nicht lesen."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "链接显示工件的最新版本，并在你停止分享前保持分享。它在这台 Mac 上用链接中的密钥加密，因此我们的服务器无法读取。"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "リンクにはアーティファクトの最新版が表示され、共有を停止するまで共有されたままです。この Mac でリンク内の鍵により暗号化されるため、当社のサーバーでは読めません。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "링크에는 아티팩트의 최신 버전이 표시되며, 공유를 중지할 때까지 공유됩니다. 링크에 든 키로 이 Mac에서 봉인되므로 서버에서는 읽을 수 없습니다."
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ссылка показывает последнюю версию артефакта и остаётся открытой, пока вы не прекратите общий доступ. Он запечатан на этом Mac ключом из ссылки, поэтому наш сервер не может его прочитать."
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "O link mostra a versão mais recente do artefato e fica compartilhado até você parar de compartilhar. Ele é lacrado neste Mac com a chave do link, então nosso servidor não consegue lê-lo."
           }
         }
       }
