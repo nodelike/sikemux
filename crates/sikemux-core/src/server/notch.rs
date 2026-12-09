@@ -27,8 +27,8 @@ pub(crate) fn follow(core: &Core) {
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use sikemux_process::command::Stdio;
     use std::fs::OpenOptions;
+    use std::os::fd::AsFd;
     use std::os::unix::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -126,26 +126,15 @@ mod mac {
                 .arg("--app-pid")
                 .arg(std::process::id().to_string());
         }
-        command
-            .stdin(Stdio::null())
-            .stdout(log.try_clone()?)
-            .stderr(log);
-        // SAFETY: the hook runs in the forked child before exec and calls only
-        // fork, setsid and _exit, which are async-signal-safe. The helper is never
-        // the core's child, so it outlives the core and is never left a zombie.
-        unsafe {
-            command.pre_exec(|| match libc::fork() {
-                -1 => Err(std::io::Error::last_os_error()),
-                0 => {
-                    if libc::setsid() == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                }
-                _ => libc::_exit(0),
-            });
-        }
-        command.spawn()?.wait()?;
+        sikemux_process::detached::spawn(
+            &command,
+            sikemux_process::detached::Detached {
+                stdout: Some(log.as_fd()),
+                stderr: Some(log.as_fd()),
+                own_session: true,
+                responsible_for_itself: false,
+            },
+        )?;
         STARTED.store(true, Ordering::Release);
         Ok(())
     }

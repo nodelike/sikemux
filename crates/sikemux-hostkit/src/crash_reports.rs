@@ -139,7 +139,11 @@ fn start_sending_to(
                     command.env(SESSION_VARIABLE, session);
                 }
             }
-            #[cfg(unix)]
+            // On the Mac, std forks for a pre_exec hook, and a child forked from a process
+            // with many threads can be killed before exec. The reporter closes the files it
+            // inherits as it starts instead.
+            #[cfg(all(unix, not(target_os = "macos")))]
+            #[allow(clippy::disallowed_methods)]
             {
                 let close_limit = highest_open_fd().max(1024).saturating_add(512);
                 // SAFETY: `mark_fds_cloexec` calls only async-signal-safe syscalls.
@@ -574,7 +578,7 @@ fn fd_dir() -> &'static str {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn highest_open_fd() -> libc::c_int {
     let Ok(entries) = std::fs::read_dir(fd_dir()) else {
         return 4096;
@@ -586,7 +590,7 @@ fn highest_open_fd() -> libc::c_int {
         .unwrap_or(256)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn mark_fds_cloexec(limit: libc::c_int) {
     #[cfg(target_os = "linux")]
     {
