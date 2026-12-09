@@ -10,7 +10,9 @@ use gpui_kit::{
     InteractiveElement, IntoElement, ObjectFit, ParentElement, SharedString, Styled, StyledImage,
     WeakEntity, Window,
 };
-use sikemux_view::calls::{CallAnswer, CallClient, CallResult, CallTab, CallWhy, PersonCall};
+use sikemux_view::calls::{
+    CallAnswer, CallClient, CallFront, CallResult, CallTab, CallWhy, PersonCall,
+};
 
 use super::popover::{snooze_control, snoozed_pill, teammate_chip};
 use super::prose;
@@ -147,7 +149,62 @@ pub(super) fn profile_badge(name: String, t: &Tokens) -> gpui_kit::Div {
         .child(name)
 }
 
-/// Option A live tab tile shared by the Calls page and the title-bar popover card.
+/// The name of `agent_id` as a call about its work shows it.
+fn owner_name(call: &PersonCall, agent_id: &str, bench: Option<&Workbench>) -> String {
+    (call.about.iter().chain([&call.asker]).chain(&call.joined))
+        .find(|asker| asker.agent_id == agent_id)
+        .map(|asker| asker.name.clone())
+        .or_else(|| {
+            let handle = bench?.agent_handle(agent_id)?;
+            Some(handle.trim_start_matches('@').to_owned())
+        })
+        .unwrap_or_else(|| agent_id.to_owned())
+}
+
+fn status_line(state: &TabTakeoverState, t: &Tokens) -> AnyElement {
+    let line = div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .text_size(theme::ui_text(12.))
+        .text_color(t.text_secondary);
+    let dot = |color| div().size(px(6.)).rounded_full().bg(color);
+    match state {
+        TabTakeoverState::Waiting => line.child(dot(t.warn)).child(t!("Waiting")),
+        TabTakeoverState::Projected => line.child(dot(t.live)).child(t!("On your desk now")),
+        TabTakeoverState::Remote(host_name, kind) => line
+            .text_color(t.text_tertiary)
+            .child(ui::icon(crate::hosts::host_icon(*kind), 11.).text_color(t.text_tertiary))
+            .child(t!("On {host}", host = host_name)),
+    }
+    .into_any_element()
+}
+
+fn thumb_icon(icon: Icon, t: &Tokens) -> AnyElement {
+    ui::icon(icon, 18.)
+        .text_color(t.text_tertiary)
+        .into_any_element()
+}
+
+/// What a click on a call's row does: closes the popover that held it, if `dismiss` is how,
+/// then `act` on the window.
+fn row_opens(
+    through: Through,
+    dismiss: Option<&crate::ui::list_picker::Dismiss>,
+    act: impl Fn(&mut Workbench, &mut Context<Workbench>) + 'static,
+) -> crate::chat::page::Opens {
+    let (bench, dismiss) = (through.bench.clone(), dismiss.cloned());
+    std::rc::Rc::new(move |window, cx| {
+        if let Some(dismiss) = &dismiss {
+            dismiss(window, cx);
+        }
+        let _ = bench.update(cx, |bench, cx| act(bench, cx));
+    })
+}
+
+/// The live tab handed over with a call, as the row a page shows in: Take over projects it onto
+/// the person's desk.
 pub(super) fn tab_tile(
     id: SharedString,
     call: &PersonCall,
@@ -157,136 +214,133 @@ pub(super) fn tab_tile(
     t: &Tokens,
     cx: &App,
 ) -> AnyElement {
-    let (state, title, url, profile) = through
-        .bench
-        .upgrade()
-        .map(|workbench| {
-            let bench = workbench.read(cx);
-            let state = tab_takeover_state(bench, through.target.place(), tab, cx);
-            let live = matches!(through.target.place(), Place::This)
-                .then(|| bench.desks.read(cx).live_tab(&tab.agent_id, &tab.tab_id))
-                .flatten();
-            let url = live
-                .map(|live| live.url.clone())
+    let workbench = through.bench.upgrade();
+    let bench = workbench.as_ref().map(|workbench| workbench.read(cx));
+    let here = matches!(through.target.place(), Place::This);
+    let state = bench.map_or(TabTakeoverState::Waiting, |bench| {
+        tab_takeover_state(bench, through.target.place(), tab, cx)
+    });
+    let live = (bench.filter(|_| here))
+        .and_then(|bench| bench.desks.read(cx).live_tab(&tab.agent_id, &tab.tab_id));
+    let url = (live.map(|live| live.url.clone()))
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| tab.url.clone());
+    let title = (live.map(|live| live.title.clone()))
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| tab_host_label(&url));
+    let profile_id =
+        (live.and_then(|live| live.profile_id.as_deref())).or(tab.profile_id.as_deref());
+    let profile = bench.and_then(|bench| bench.non_default_profile_name(profile_id));
+    let name = owner_name(call, &tab.agent_id, bench);
+    let meta = match profile {
+        Some(profile) => t!(
+            "@{name}'s browser tab · {host} · {profile}",
+            name = name,
+            host = tab_host_label(&url),
+            profile = profile
+        ),
+        None => t!(
+            "@{name}'s browser tab · {host}",
+            name = name,
+            host = tab_host_label(&url)
+        ),
+    };
+    let mark = crate::chat::link::service_mark(&url).unwrap_or(Icon::Globe);
+    let waiting = matches!(state, TabTakeoverState::Waiting);
+    let call_id = call.id.clone();
+    let open = (!matches!(state, TabTakeoverState::Remote(..))).then(|| {
+        row_opens(through, dismiss, move |bench, cx| {
+            bench.take_over_call_tab(&call_id, cx)
+        })
+    });
+    let row = crate::chat::page::Row {
+        id: format!("{id}-row").into(),
+        thumb: thumb_icon(mark, t),
+        title: title.into(),
+        meta: meta.into(),
+        status: Some(status_line(&state, t)),
+        button: waiting.then(|| (t!("Take over").into(), Icon::Hand)),
+        below_another: false,
+        open,
+        open_pinned: None,
+    };
+    crate::chat::page::tab_frame(id, vec![row.render(cx)], cx)
+}
+
+/// What the agent a call is about had in front on its desk, its browser tab or its simulator,
+/// as the row a page shows in: a click brings it to the person on that agent's desk.
+pub(super) fn front_row(
+    id: SharedString,
+    call: &PersonCall,
+    dismiss: Option<&crate::ui::list_picker::Dismiss>,
+    through: Through,
+    t: &Tokens,
+    cx: &App,
+) -> Option<AnyElement> {
+    let front = call.front.as_ref()?;
+    let workbench = through.bench.upgrade();
+    let bench = workbench.as_ref().map(|workbench| workbench.read(cx));
+    let name = owner_name(call, front.agent_id(), bench);
+    let remote = match through.target.place() {
+        Place::This => None,
+        Place::Account(host) => bench.map(|bench| {
+            TabTakeoverState::Remote(
+                bench.host_name(host).to_string(),
+                bench.host_kind_by_key(host),
+            )
+        }),
+    };
+    let (thumb, title, meta, status, button) = match front {
+        CallFront::Tab {
+            agent_id,
+            tab_id,
+            title,
+            url,
+        } => {
+            let live = (bench.filter(|_| remote.is_none()))
+                .and_then(|bench| bench.desks.read(cx).live_tab(agent_id, tab_id));
+            let url = (live.map(|live| live.url.clone()))
                 .filter(|url| !url.is_empty())
-                .unwrap_or_else(|| tab.url.clone());
-            let title = live
-                .map(|live| live.title.clone())
+                .unwrap_or_else(|| url.clone());
+            let title = (live.map(|live| live.title.clone()))
+                .or_else(|| Some(title.clone()))
                 .filter(|title| !title.is_empty())
                 .unwrap_or_else(|| tab_host_label(&url));
-            let profile_id = live
-                .and_then(|live| live.profile_id.as_deref())
-                .or(tab.profile_id.as_deref());
-            let profile = bench.non_default_profile_name(profile_id);
-            (state, title, url, profile)
-        })
-        .unwrap_or_else(|| {
-            (
-                TabTakeoverState::Waiting,
-                tab_host_label(&tab.url),
-                tab.url.clone(),
-                None,
-            )
-        });
-    let host = tab_host_label(&url);
-    let show_host = host != title;
-    let mark = crate::chat::link::service_mark(&url).unwrap_or(Icon::Globe);
-    let status = match &state {
-        TabTakeoverState::Waiting => div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .text_size(theme::ui_text(11.5))
-            .text_color(t.text_tertiary)
-            .child(div().size(px(6.)).rounded_full().bg(t.warn))
-            .child(t!("Waiting"))
-            .into_any_element(),
-        TabTakeoverState::Projected => div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .text_size(theme::ui_text(11.5))
-            .text_color(t.text_secondary)
-            .child(div().size(px(6.)).rounded_full().bg(t.live))
-            .child(t!("On your desk now"))
-            .into_any_element(),
-        TabTakeoverState::Remote(host_name, kind) => div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .text_size(theme::ui_text(11.5))
-            .text_color(t.text_tertiary)
-            .child(ui::icon(crate::hosts::host_icon(*kind), 11.).text_color(t.text_tertiary))
-            .child(t!("On {host}", host = host_name))
-            .into_any_element(),
+            let mark = crate::chat::link::service_mark(&url).unwrap_or(Icon::Globe);
+            let meta = t!(
+                "@{name}'s browser tab · {host}",
+                name = name,
+                host = tab_host_label(&url)
+            );
+            (mark, title, meta, None, (t!("Open"), Icon::Globe))
+        }
+        CallFront::Simulator { device, named, .. } => (
+            Icon::Phone,
+            device.clone(),
+            t!("@{name}'s simulator", name = name).to_owned(),
+            named.then_some(TabTakeoverState::Waiting),
+            (t!("Open"), Icon::Phone),
+        ),
     };
-    let row = div()
-        .w_full()
-        .min_h(px(40.))
-        .px(px(12.))
-        .py(px(8.))
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .rounded(theme::radius_3())
-        .border(crate::theme::border())
-        .border_color(t.border)
-        .bg(t.surface_composer)
-        .child(ui::icon(mark, 14.).text_color(t.text_secondary).flex_none())
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_baseline()
-                .gap(SPACE_2)
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(theme::ui_text(13.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.text_primary)
-                        .child(title),
-                )
-                .when(show_host, |row| {
-                    row.child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(theme::ui_text(11.5))
-                            .text_color(t.text_tertiary)
-                            .child(host),
-                    )
-                }),
-        )
-        .children(profile.map(|name| profile_badge(name, t)))
-        .child(status);
-    if matches!(state, TabTakeoverState::Remote(..)) {
-        return row.into_any_element();
-    }
-    let hover = t.surface_hover;
-    let bench = through.bench.clone();
+    let status = remote.clone().or(status);
     let call_id = call.id.clone();
-    let dismiss = dismiss.cloned();
-    BaseButton::new(id)
-        .w_full()
-        .rounded(theme::radius_3())
-        .hover(move |style| style.bg(hover))
-        .on_click(move |_, window, cx| {
-            cx.stop_propagation();
-            if let Some(dismiss) = &dismiss {
-                dismiss(window, cx);
-            }
-            bench
-                .update(cx, |bench, cx| bench.take_over_call_tab(&call_id, cx))
-                .ok();
+    let open = remote.is_none().then(|| {
+        row_opens(through, dismiss, move |bench, cx| {
+            bench.open_call_front(&call_id, cx)
         })
-        .child(row)
-        .into_any_element()
+    });
+    let row = crate::chat::page::Row {
+        id: format!("{id}-row").into(),
+        thumb: thumb_icon(thumb, t),
+        title: title.into(),
+        meta: meta.into(),
+        status: status.map(|state| status_line(&state, t)),
+        button: open.is_some().then(|| (button.0.into(), button.1)),
+        below_another: false,
+        open,
+        open_pinned: None,
+    };
+    Some(crate::chat::page::tab_frame(id, vec![row.render(cx)], cx))
 }
 
 /// The pages a call names, as the rows a chat shows for pages, framed under `id`: a click opens
@@ -412,6 +466,15 @@ pub(super) fn card(
             cx,
         ))
     });
+    let front_row = front_row(
+        SharedString::from(format!("call-front-{}", call.id)),
+        call,
+        Some(&dismiss),
+        through,
+        &t,
+        cx,
+    )
+    .map(|row| div().mt(SPACE_2).child(row));
     let context = prose.rendered.context.as_ref().map(|context| {
         prose
             .selectable(prose::block(
@@ -652,6 +715,7 @@ pub(super) fn card(
         .child(who)
         .child(question)
         .children(tab_row)
+        .children(front_row)
         .children(context)
         .children(page)
         .children(evidence_lines)

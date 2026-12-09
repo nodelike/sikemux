@@ -30,7 +30,8 @@ use sikemux_process::sync::Locked;
 use crate::cli::protocol::HarnessRequest;
 use crate::text::{clipped, clipped_line};
 use sikemux_view::calls::{
-    CallAsker, CallLink, CallOpened, CallOption, CallPage, CallState, CallTab, PersonCall,
+    CallAsker, CallFront, CallLink, CallOpened, CallOption, CallPage, CallState, CallTab,
+    PersonCall,
 };
 use sikemux_view::questions::{AgentQuestion, QuestionChoice, QuestionState};
 use sikemux_wire::protocol::WindowCall;
@@ -354,7 +355,11 @@ fn open(
     let questions: Vec<Question> = asked
         .into_iter()
         .map(|asked| Question {
-            stage: if asked.approval.is_some() || asked.dialog.is_some() || asked.tab.is_some() {
+            stage: if asked.approval.is_some()
+                || asked.dialog.is_some()
+                || asked.tab.is_some()
+                || matches!(asked.front, Some(CallFront::Simulator { named: true, .. }))
+            {
                 Stage::Person { lead: None }
             } else {
                 stage.clone()
@@ -372,6 +377,7 @@ fn open(
             more_pages: asked.pages.iter().skip(1).cloned().collect(),
             link: asked.link,
             tab: asked.tab,
+            front: asked.front,
             id: format!("question-{}", uuid::Uuid::new_v4().simple()),
             agent_id: agent_id.to_owned(),
             name: name.clone(),
@@ -537,6 +543,8 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
     let blocked = flag("blocked")?.unwrap_or(true);
     let link = link_param(params.get("link"))?;
     let tab_id_param = text_param(params, "tabId", 128)?;
+    let simulator_named = tab_id_param.as_deref() == Some(sikemux_view::goals::SIMULATOR_TAB);
+    let tab_id_param = tab_id_param.filter(|_| !simulator_named);
     let pages_wanted = pages_param(params)?;
     if let Some(pick) = params.get("pick").and_then(Value::as_str) {
         mark_pick(pick, &mut choices);
@@ -570,6 +578,18 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
     } else {
         None
     };
+    let front = if tab.is_some() {
+        None
+    } else {
+        let front = std::iter::once(about.as_ref().map(|about| about.agent_id.as_str()))
+            .chain([Some(agent_id.as_str())])
+            .flatten()
+            .find_map(|agent| super::goals::desk_front_of(core, agent, simulator_named));
+        if simulator_named && front.is_none() {
+            return Err("no simulator is attached on your desk or the desk of the agent this is about; attach one with sim attach first".into());
+        }
+        front
+    };
     let (pages, unknown_pages): (Vec<_>, Vec<_>) = (pages_wanted.iter())
         .map(|id| page_of(core, id).ok_or(id.clone()))
         .partition(Result::is_ok);
@@ -591,6 +611,7 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             pages,
             link,
             tab: tab.clone(),
+            front,
             approval: None,
             dialog: None,
         }],
@@ -959,6 +980,7 @@ pub(crate) fn put_to_person(
             pages: Vec::new(),
             link: None,
             tab: None,
+            front: None,
             approval: Some(approval),
             dialog: None,
         }],
@@ -993,6 +1015,7 @@ pub(crate) fn ask_for_dialog(
             pages: Vec::new(),
             link: None,
             tab: None,
+            front: None,
             approval: None,
             dialog: Some(dialog),
         }],
@@ -1058,6 +1081,7 @@ pub(crate) fn ask_from_cli(core: &Arc<Core>, agent_id: &str, input: &Value) -> S
                 pages: Vec::new(),
                 link: None,
                 tab: None,
+                front: None,
                 approval: None,
                 dialog: None,
             })

@@ -242,6 +242,11 @@ impl Page {
                     let _ = self
                         .bench
                         .update(cx, |bench, cx| bench.take_over_call_tab(&id, cx));
+                } else if names_simulator(open) && self.cards.read(cx).chosen(open).is_empty() {
+                    let id = open.id.clone();
+                    let _ = self
+                        .bench
+                        .update(cx, |bench, cx| bench.open_call_front(&id, cx));
                 } else if !open.options.is_empty() {
                     let id = open.id.clone();
                     let _ = self
@@ -1885,17 +1890,33 @@ fn hero_preview(
         )));
     }
 
-    if let Some(page) = linked_page(
+    let front = front_row(
+        SharedString::from(format!("call-page-front-{}", call.id)),
+        call,
+        None,
+        through,
+        t,
+        cx,
+    );
+    let page = linked_page(
         SharedString::from(format!("call-page-pages-{}", call.id)),
         call,
         None,
         through,
         cx,
-    ) {
-        return Some(div().mt(px(14.)).child(page));
+    );
+    if front.is_none() && page.is_none() {
+        return None;
     }
-
-    None
+    Some(
+        div()
+            .mt(px(14.))
+            .flex()
+            .flex_col()
+            .gap(SPACE_2)
+            .children(front)
+            .children(page),
+    )
 }
 
 fn format_option_label(ix: usize, label: &str) -> String {
@@ -2361,6 +2382,21 @@ fn deck_actions(
                 )
             }
         }
+    } else if names_simulator(call) && chosen.is_empty() {
+        let (bench_open, id_open) = (bench.clone(), call.id.clone());
+        Some(
+            accent_deck_button(
+                SharedString::from(format!("call-deck-simulator-{}", call.id)),
+                t!("Open simulator").to_owned(),
+                Some("⏎"),
+                sending,
+                t,
+            )
+            .on_click(move |_, _, cx| {
+                let _ = bench_open.update(cx, |bench, cx| bench.open_call_front(&id_open, cx));
+            })
+            .into_any_element(),
+        )
     } else if let Some(opt) = active_opt.as_ref() {
         let short = short_option_label(opt);
         let (bench_go, id_go) = (bench.clone(), call.id.clone());
@@ -2396,6 +2432,13 @@ fn deck_actions(
         .gap(px(8.))
         .children(later)
         .children(main_btn)
+}
+
+fn names_simulator(call: &PersonCall) -> bool {
+    matches!(
+        call.front,
+        Some(sikemux_view::calls::CallFront::Simulator { named: true, .. })
+    )
 }
 
 fn accent_deck_button(

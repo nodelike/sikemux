@@ -7,6 +7,7 @@ use gpui_kit::{App, ClipboardItem, Context, Task, Window};
 use sikemux_base::pages::page_id_of;
 use sikemux_browser::{BrowserManager, BrowserSnapshot};
 use sikemux_calls::call;
+use sikemux_view::calls::CallFront;
 use sikemux_view::layout::PaneKind;
 
 use super::engine::{run, runtime};
@@ -882,6 +883,44 @@ impl Workbench {
             toast::info(t!("Opened in a new tab — original tab had closed")),
             cx,
         );
+    }
+
+    /// Brings forward what the agent `call_id` is about had in front when it asked, its tab or its
+    /// simulator, on that agent's own desk.
+    pub(crate) fn open_call_front(&mut self, call_id: &str, cx: &mut Context<Self>) {
+        let Some((place, call)) = self.call_at(call_id) else {
+            return;
+        };
+        if place != crate::hosts::Place::This {
+            return;
+        }
+        let Some(front) = call.front.clone() else {
+            return;
+        };
+        match front {
+            CallFront::Simulator { agent_id, .. } => {
+                self.open_agent(&agent_id, cx);
+                self.show_simulator(&agent_id, cx);
+            }
+            CallFront::Tab {
+                agent_id,
+                tab_id,
+                url,
+                ..
+            } => {
+                let open = self.desks.read(cx).live_tab(&agent_id, &tab_id).is_some();
+                self.bring_pages_forward(&agent_id, cx);
+                self.ensure_desk_open(&agent_id, cx);
+                if open {
+                    self.with_engine(cx, |engine| engine.switch_tab(&agent_id, &tab_id));
+                } else if self.show_on_desk(&agent_id, &url, cx) {
+                    self.notify(
+                        toast::info(t!("That tab had closed, so it opened again")),
+                        cx,
+                    );
+                }
+            }
+        }
     }
 
     /// Resolves the open takeover ask for `tab_id` as done, releases projection and person locks,

@@ -301,7 +301,7 @@ const PAGE_TAB: &str = "page:";
 const FILE_TAB: &str = "file:";
 const TERMINAL_TAB: &str = "terminal:";
 const MOD_TAB: &str = "mod:";
-const SIM_TAB: &str = "simulator";
+const SIM_TAB: &str = sikemux_view::goals::SIMULATOR_TAB;
 
 /// How many site icons the desks keep decoded.
 const MAX_FAVICONS: usize = 64;
@@ -960,6 +960,21 @@ impl Desks {
             if let Some(device) = sims.device_name(agent) {
                 held.entry(agent.clone()).or_default().simulator = Some(device.to_owned());
             }
+        }
+        for (agent, desk) in &mut held {
+            let simulator = desk.simulator.as_ref().map(|_| SIM_TAB.to_owned());
+            let showing_simulator = matches!(self.kinds.get(agent), Some(DeskKind::Simulator));
+            let active_page = || {
+                (self.front_item(agent).is_none())
+                    .then(|| self.strips.get(agent))
+                    .flatten()
+                    .and_then(|strip| strip.tabs.iter().find(|tab| tab.active && !idle_blank(tab)))
+                    .map(|tab| tab.id.clone())
+            };
+            desk.front = match simulator {
+                Some(simulator) if showing_simulator => Some(simulator),
+                simulator => active_page().or(simulator),
+            };
         }
         held.retain(|_, desk| *desk != AgentDesk::default());
         held

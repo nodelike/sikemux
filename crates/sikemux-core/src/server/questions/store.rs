@@ -48,6 +48,9 @@ pub(super) struct Question {
     /// Live browser tab attached to a do call for zero-reload human takeover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) tab: Option<CallTab>,
+    /// What the agent it is about, else the asker, had in front on its desk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) front: Option<CallFront>,
     /// What the asker, or the agent it is about, opened for the person just before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) opened: Vec<CallOpened>,
@@ -151,6 +154,7 @@ impl Question {
             shown_in: Vec::new(),
             link: self.link.clone(),
             tab: self.tab.clone(),
+            front: self.front.clone(),
             question: self.text.clone(),
             headline: String::new(),
             context: None,
@@ -320,6 +324,7 @@ pub(super) struct Asked {
     pub(super) pages: Vec<CallPage>,
     pub(super) link: Option<CallLink>,
     pub(super) tab: Option<CallTab>,
+    pub(super) front: Option<CallFront>,
     pub(super) approval: Option<Approval>,
     pub(super) dialog: Option<String>,
 }
@@ -749,6 +754,7 @@ mod store_tests {
             more_pages: Vec::new(),
             link: None,
             tab: None,
+            front: None,
             opened: Vec::new(),
             at,
             stage: Stage::Person { lead: None },

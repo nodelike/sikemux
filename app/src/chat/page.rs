@@ -134,44 +134,74 @@ pub(crate) fn tab_row_with_pin(
     cx: &App,
 ) -> AnyElement {
     let t = Tokens::get(cx);
-    let thumb = div()
-        .flex_none()
-        .w(px(THUMB_WIDTH))
-        .h(px(THUMB_WIDTH / THUMB_KEPT_SHAPE))
-        .rounded(px(6.))
-        .overflow_hidden()
-        .border(crate::theme::border())
-        .border_color(t.border)
-        .bg(t.surface)
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(match picture {
-            Some(picture) => img(picture)
-                .size_full()
-                .rounded(px(6.))
-                .object_fit(ObjectFit::Cover)
-                .into_any_element(),
-            None => ui::icon(Icon::Presentation, 16.)
-                .text_color(t.text_tertiary)
-                .into_any_element(),
-        });
-    let place = ui::meta(place, cx).truncate();
-    div()
-        .id(SharedString::from(format!("page-card-{}", page.id)))
-        .h(px(ROW_HEIGHT))
-        .flex()
-        .items_center()
-        .gap(px(14.))
-        .pl(px(8.))
-        .pr(px(14.))
-        .when(below_another, |row| {
-            row.border_t(crate::theme::border()).border_color(t.border)
-        })
-        .hover(|row| row.bg(t.surface_hover))
-        .clicks({
-            let (open, open_pinned) = (open.clone(), open_pinned.clone());
-            move |event: &gpui_kit::ClickEvent, window, cx| {
+    let thumb = match picture {
+        Some(picture) => img(picture)
+            .size_full()
+            .rounded(px(6.))
+            .object_fit(ObjectFit::Cover)
+            .into_any_element(),
+        None => ui::icon(Icon::Presentation, 16.)
+            .text_color(t.text_tertiary)
+            .into_any_element(),
+    };
+    Row {
+        id: format!("page-card-{}", page.id).into(),
+        thumb,
+        title: page.title.clone().into(),
+        meta: place,
+        status: None,
+        button: Some((t!("Open").into(), Icon::Presentation)),
+        below_another,
+        open: Some(open),
+        open_pinned,
+    }
+    .render(cx)
+}
+
+/// A row in the look of a page's: `thumb` framed at the left, `title` over `meta`, then
+/// `status` and `button`, which runs `open`, as a click anywhere on the row does. With no
+/// `open`, the row only shows.
+pub(crate) struct Row {
+    pub id: SharedString,
+    pub thumb: AnyElement,
+    pub title: SharedString,
+    pub meta: SharedString,
+    pub status: Option<AnyElement>,
+    pub button: Option<(SharedString, Icon)>,
+    pub below_another: bool,
+    pub open: Option<Opens>,
+    pub open_pinned: Option<Opens>,
+}
+
+impl Row {
+    pub(crate) fn render(self, cx: &App) -> AnyElement {
+        let t = Tokens::get(cx);
+        let Row {
+            id,
+            thumb,
+            title,
+            meta,
+            status,
+            button,
+            below_another,
+            open,
+            open_pinned,
+        } = self;
+        let thumb = div()
+            .flex_none()
+            .w(px(THUMB_WIDTH))
+            .h(px(THUMB_WIDTH / THUMB_KEPT_SHAPE))
+            .rounded(px(6.))
+            .overflow_hidden()
+            .border(crate::theme::border())
+            .border_color(t.border)
+            .bg(t.surface)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(thumb);
+        let runs = |open: Opens, open_pinned: Option<Opens>| {
+            move |event: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut App| {
                 let pin = event.modifiers().platform || event.modifiers().control;
                 if pin {
                     if let Some(pinned) = &open_pinned {
@@ -180,50 +210,70 @@ pub(crate) fn tab_row_with_pin(
                 }
                 open(window, cx)
             }
-        })
-        .when_some(open_pinned.clone(), |row, pinned| {
-            row.on_mouse_down(MouseButton::Middle, move |_, window, cx| {
-                cx.stop_propagation();
-                pinned(window, cx);
-            })
-        })
-        .children(ui::spot(|| format!("page-card-{}", page.id)))
-        .child(thumb)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(
-                    ui::text(page.title.clone(), 14., FontWeight::MEDIUM)
-                        .whitespace_normal()
-                        .line_clamp(2)
-                        .text_ellipsis(),
-                )
-                .child(place),
-        )
-        .child(
+        };
+        let button = (button.zip(open.clone())).map(|((label, icon), open)| {
+            let run = runs(open, open_pinned.clone());
             ui::Button::new(
-                SharedString::from(format!("page-card-open-{}", page.id)),
-                t!("Open"),
+                SharedString::from(format!("{id}-open")),
+                label,
                 ui::Variant::Outline,
             )
-            .icon(Icon::Presentation)
+            .icon(icon)
             .sized(24., 10., 11.5)
             .on_click(move |event, window, cx| {
                 cx.stop_propagation();
-                let pin = event.modifiers().platform || event.modifiers().control;
-                if pin {
-                    if let Some(pinned) = &open_pinned {
-                        return pinned(window, cx);
-                    }
-                }
-                open(window, cx)
-            }),
-        )
-        .into_any_element()
+                run(event, window, cx)
+            })
+        });
+        div()
+            .id(id.clone())
+            .h(px(ROW_HEIGHT))
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .pl(px(8.))
+            .pr(px(14.))
+            .when(below_another, |row| {
+                row.border_t(crate::theme::border()).border_color(t.border)
+            })
+            .when_some(open.clone(), |row, open| {
+                row.hover(|row| row.bg(t.surface_hover))
+                    .clicks(runs(open, open_pinned.clone()))
+            })
+            .when_some(open_pinned, |row, pinned| {
+                row.on_mouse_down(MouseButton::Middle, move |_, window, cx| {
+                    cx.stop_propagation();
+                    pinned(window, cx);
+                })
+            })
+            .children(ui::spot(|| id.to_string()))
+            .child(thumb)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        ui::text(title, 14., FontWeight::MEDIUM)
+                            .whitespace_normal()
+                            .line_clamp(2)
+                            .text_ellipsis(),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(ui::meta(meta, cx).min_w_0().truncate())
+                            .children(status),
+                    ),
+            )
+            .children(button)
+            .into_any_element()
+    }
 }
 
 /// Opens page `id` on the desk of the chat that `looks` draws.

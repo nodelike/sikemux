@@ -2275,7 +2275,7 @@
         "blocked": {"description": "Default true: wait for answer", "type": "boolean"},
         "title": {"description": "2-4 words naming it", "type": "string", "minLength": 1, "maxLength": 30},
         "link": {"type": "object", "additionalProperties": false, "properties": {"label": {"type": "string", "maxLength": 80}, "url": {"type": "string", "minLength": 1, "maxLength": 2048}}, "required": ["url"]},
-        "tabId": {"description": "Browser tab to hand over to the person", "type": "string", "minLength": 1, "maxLength": 128},
+        "tabId": {"description": "Browser tab to hand over to the person, or \"simulator\"", "type": "string", "minLength": 1, "maxLength": 128},
         "pick": {"description": "The choice you recommend", "type": "string", "minLength": 1, "maxLength": 200},
         "about": {"description": "Agent whose work it is, when not yours", "type": "string", "minLength": 1, "maxLength": 200},
         "page": {"description": "Page id picturing it", "type": "string", "minLength": 32, "maxLength": 32},

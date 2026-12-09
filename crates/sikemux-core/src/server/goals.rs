@@ -119,6 +119,42 @@ pub(crate) fn desk_page_of(core: &Core, agent_id: &str, tab_id: Option<&str>) ->
     }
 }
 
+/// What `agent_id`'s desk shows in front, a browser tab or its simulator, as a call shows it.
+/// With `simulator` it is that desk's simulator or nothing.
+pub(crate) fn desk_front_of(
+    core: &Core,
+    agent_id: &str,
+    simulator: bool,
+) -> Option<sikemux_view::calls::CallFront> {
+    use sikemux_view::calls::CallFront;
+    use sikemux_view::goals::SIMULATOR_TAB;
+    let kept = core.goals().desks.locked();
+    let desk = kept.as_ref()?.1.get(agent_id)?;
+    let device = desk.simulator.clone();
+    if simulator {
+        return device.map(|device| CallFront::Simulator {
+            agent_id: agent_id.to_owned(),
+            device,
+            named: true,
+        });
+    }
+    match desk.front.as_deref()? {
+        SIMULATOR_TAB => device.map(|device| CallFront::Simulator {
+            agent_id: agent_id.to_owned(),
+            device,
+            named: false,
+        }),
+        tab_id => (desk.pages.iter())
+            .find(|page| page.id == tab_id && page.url != "about:blank")
+            .map(|page| CallFront::Tab {
+                agent_id: agent_id.to_owned(),
+                tab_id: page.id.clone(),
+                title: page.title.clone(),
+                url: page.url.clone(),
+            }),
+    }
+}
+
 #[cfg(test)]
 impl Goals {
     pub(crate) fn expire_grace_for_test(&self) {

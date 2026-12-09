@@ -5,13 +5,14 @@ use gpui_kit::{
     div, px, Anchor, AnyElement, App, FontWeight, InteractiveElement, IntoElement, ParentElement,
     SharedString, Styled, WeakEntity,
 };
-use sikemux_view::calls::PersonCall;
+use sikemux_view::calls::{CallFront, PersonCall};
 
 use super::{
     asker_mark, profile_badge, prose, snooze_menu_items, snoozed_disclosure, tab_takeover_state,
     teammate_chip, TabTakeoverState,
 };
 use crate::core::Target;
+use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::theme::{self, radius_2, Tokens, SPACE_2};
 use crate::ui::{self, Button, Clicks, Variant};
@@ -530,7 +531,9 @@ fn tab_row_controls_in(
     t: &Tokens,
     cx: &App,
 ) -> Option<(Option<gpui_kit::Div>, AnyElement)> {
-    let tab = call.tab.as_ref()?;
+    let Some(tab) = call.tab.as_ref() else {
+        return front_control(call, target, bench, id_prefix);
+    };
     let state = tab_takeover_state(bench_read, target.place(), tab, cx);
     let profile = bench_read
         .non_default_profile_name(tab.profile_id.as_deref())
@@ -590,4 +593,39 @@ fn tab_row_controls_in(
             .into_any_element(),
     };
     Some((profile, action))
+}
+
+fn front_control(
+    call: &PersonCall,
+    target: &Target,
+    bench: &WeakEntity<Workbench>,
+    id_prefix: &str,
+) -> Option<(Option<gpui_kit::Div>, AnyElement)> {
+    let front = call.front.as_ref()?;
+    if !matches!(target.place(), Place::This) {
+        return None;
+    }
+    let (label, icon, variant) = match front {
+        CallFront::Tab { .. } => (t!("Open tab"), Icon::Globe, Variant::Outline),
+        CallFront::Simulator { named: true, .. } => {
+            (t!("Open simulator"), Icon::Phone, Variant::Primary)
+        }
+        CallFront::Simulator { .. } => (t!("Open simulator"), Icon::Phone, Variant::Outline),
+    };
+    let (bench, id) = (bench.clone(), call.id.clone());
+    let button = Button::new(
+        SharedString::from(format!("{id_prefix}-front-{}", call.id)),
+        label,
+        variant,
+    )
+    .icon(icon)
+    .sized(22., 8., 11.5)
+    .on_click(move |_, _, cx| {
+        cx.stop_propagation();
+        bench
+            .update(cx, |bench, cx| bench.open_call_front(&id, cx))
+            .ok();
+    })
+    .into_any_element();
+    Some((None, button))
 }

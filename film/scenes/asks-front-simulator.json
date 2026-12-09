@@ -1,0 +1,10 @@
+[
+  {
+    "when": "sign in on the phone",
+    "steps": [
+      {"tool": "mcp__sikemux-tools__sim", "call": "sim.attach", "input": {}, "ms": 2000},
+      {"tool": "mcp__sikemux-tools__ask", "call": "agent.ask", "input": {"title": "Face ID on the phone", "question": "The storefront app is at its sign in screen and wants Face ID, which only you can give.\n\nSign in with Face ID on the simulator, then come back here.", "tabId": "simulator"}, "ms": 400},
+      {"say": "Over to you on the phone."}
+    ]
+  }
+]

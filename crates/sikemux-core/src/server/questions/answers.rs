@@ -519,6 +519,7 @@ mod answer_integrity_tests {
                 label: "External link".into(),
             }),
             tab: None,
+            front: None,
             opened: Vec::new(),
             about: None,
             holds: Vec::new(),

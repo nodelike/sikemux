@@ -80,6 +80,39 @@ pub struct CallTab {
     pub url: String,
 }
 
+/// What the agent a call is about had in front on its desk when it was asked, which a click
+/// brings to the person's desk.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "kind"
+)]
+pub enum CallFront {
+    /// A browser tab, left with its agent: only a `tab` on the call is handed over.
+    Tab {
+        agent_id: String,
+        tab_id: String,
+        title: String,
+        url: String,
+    },
+    Simulator {
+        agent_id: String,
+        device: String,
+        /// The asker named it, so opening it is what the call asks for.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        named: bool,
+    },
+}
+
+impl CallFront {
+    pub fn agent_id(&self) -> &str {
+        match self {
+            Self::Tab { agent_id, .. } | Self::Simulator { agent_id, .. } => agent_id,
+        }
+    }
+}
+
 /// A file or diff the asker opened for the person before asking, as it stood then.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
@@ -296,6 +329,8 @@ pub struct PersonCall {
     /// Live browser tab held for human takeover on a do call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab: Option<CallTab>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub front: Option<CallFront>,
     /// The decision, in one line; on a do call, what to do; on a look call, what to look at.
     pub question: String,
     /// The question where one line shows: its first words, without what marks them up.

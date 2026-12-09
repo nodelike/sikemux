@@ -1,0 +1,21 @@
+# An ask carries the tab its agent had in front, as a row that brings that tab forward.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+replies asks-front-tab.json
+project storefront shop-site
+chat Kai
+title "Storefront"
+say "Check the cart page."
+front Kai
+settle 14
+snap chat
+click "Asks"
+settle 2
+snap bell
+key escape
+settle 1
+click 500,664
+settle 4
+snap detail

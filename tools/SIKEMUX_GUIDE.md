@@ -530,7 +530,9 @@ waiting for them to find your tab: raise `ask` with a short `title` and `tabId`
 (from `browser_state` or `browser_navigate`), then end your turn. That pins the
 live tab across turn end and memory pressure, routes it straight to the person,
 and hands it back with zero wait once they finish. Leads can also pass a
-teammate's `tabId` directly to `ask`.
+teammate's `tabId` directly to `ask`. Without `tabId`, the ask still shows the
+person what you, or the agent it is `about`, have in front (a browser tab or
+the simulator) as a row they can click to open, without handing it over.
 
 Use `browser_handoff` to transfer a live signed-in tab to another agent (`to: "@Worker"`)
 or claim a teammate's live tab (`from: "@Worker"`) without reloading or stealing focus
@@ -681,7 +683,9 @@ waits its turn. Nothing on it is lost (the app installed and its data), but it
 shuts down three minutes after nobody holds it, and element numbers and log
 cursors start over. Inside a turn, a device idle for ten minutes goes to an
 agent waiting for room; `sim detach` one you are done with. A device the person
-picked on your desk stays there when your turn ends. For pictures of an app,
+picked on your desk stays there when your turn ends. When only the person can
+do a step on the device (a passkey, Face ID, a code sent to their phone), raise
+`ask` with `tabId: "simulator"`: it goes straight to them with Open simulator. For pictures of an app,
 use a build that runs on its own data, as the project's AGENTS.md says, rather
 than a device signed in to the person's account; never ask them to sign one in
 for a picture.
