@@ -16,12 +16,14 @@ use gpui_kit::{
 };
 use gpui_native_view::native_view;
 use sikemux_base::pages::page_id_of;
+use sikemux_browser::find::Step;
 use sikemux_browser::ProjectedTab;
 use sikemux_view::layout::{Pane, PaneKind};
 
 use super::address;
 use super::artifact_bar;
 use super::dialog;
+use super::find;
 use super::tabs::{
     frame, pill, pill_with_options, tab_menu, tab_pin_button, tab_row, tab_strip, ArtifactTabMenu,
     DeskTab,
@@ -30,6 +32,7 @@ use super::width;
 use super::{DeskItem, DeskKind, DisplayedPage, Page, BLIND_FILL_BADGE_TTL, PAGE_TAB, SIM_TAB};
 use crate::icons::Icon;
 use crate::theme::{radius_2, radius_3, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, TEXT_XS};
+use crate::ui::find_bar::{FindNext, FindPrevious};
 use crate::ui::{self, Clicks, IconButton};
 use crate::workbench::Workbench;
 
@@ -1069,6 +1072,18 @@ fn pages_desk(
         .mb(px(1.))
         .relative()
         .key_context("BrowserPage")
+        .on_action(cx.listener({
+            let agent = agent.to_owned();
+            move |bench, _: &find::FindInPage, window, cx| bench.open_page_find(&agent, window, cx)
+        }))
+        .on_action(cx.listener({
+            let agent = agent.to_owned();
+            move |bench, _: &FindNext, _, cx| bench.find_on_page(&agent, Step::Next, cx)
+        }))
+        .on_action(cx.listener({
+            let agent = agent.to_owned();
+            move |bench, _: &FindPrevious, _, cx| bench.find_on_page(&agent, Step::Previous, cx)
+        }))
         .when(opening.is_some(), |body| {
             body.child(artifact_loading(page.map(|page| &page.focus), cx))
         })
@@ -1104,6 +1119,7 @@ fn pages_desk(
             .when(no_pages, |body| body.child(on_this_desk(bench, agent, cx)))
         })
         .children(foot)
+        .children(find::bar(bench, agent, cx))
         .children(address::overlay(bench, agent, cx));
     let dialog_bar = dialog::banner(bench, front_owner, shown_front, cx);
     div()
