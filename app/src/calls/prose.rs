@@ -427,10 +427,9 @@ pub(super) fn question_parts(call: &PersonCall) -> (String, Option<String>) {
         };
         let trimmed = line.trim();
         if !trimmed.is_empty() {
-            let headline = strip_heading_prefix(trimmed).to_owned();
-            let body = trim_blank_lines(call.question.get(next..).unwrap_or_default());
-            let body = (!body.is_empty()).then(|| body.to_owned());
-            return (headline, body);
+            let headline = strip_heading_prefix(trimmed);
+            let rest = trim_blank_lines(call.question.get(next..).unwrap_or_default());
+            return split_long_headline(call, headline, rest);
         }
         if next == offset {
             break;
@@ -438,6 +437,62 @@ pub(super) fn question_parts(call: &PersonCall) -> (String, Option<String>) {
         offset = next;
     }
     (String::new(), None)
+}
+
+const HEADLINE_MAX_CHARS: usize = 120;
+
+/// Keeps the headline to one short sentence: a long or many-sentence first line gives way to the
+/// call's title, else to its first sentence, and the rest moves into the body.
+fn split_long_headline(call: &PersonCall, headline: &str, rest: &str) -> (String, Option<String>) {
+    let join = |first: &str, rest: &str| {
+        let body = match (first.is_empty(), rest.is_empty()) {
+            (true, _) => rest.to_owned(),
+            (false, true) => first.to_owned(),
+            (false, false) => format!("{first}\n\n{rest}"),
+        };
+        (!body.is_empty()).then_some(body)
+    };
+    let sentence_end = first_sentence_end(headline);
+    let long = headline.chars().count() > HEADLINE_MAX_CHARS || sentence_end.is_some();
+    if !long {
+        return (headline.to_owned(), join("", rest));
+    }
+    let title = (call.title.as_deref().map(str::trim)).filter(|title| !title.is_empty());
+    if let Some(title) = title {
+        return (title.to_owned(), join(headline, rest));
+    }
+    match sentence_end {
+        Some(end) => {
+            let (first, more) = headline.split_at(end);
+            (first.trim_end().to_owned(), join(more.trim(), rest))
+        }
+        None => (headline.to_owned(), join("", rest)),
+    }
+}
+
+/// Where the first sentence of `line` ends when another sentence follows it, outside inline code.
+fn first_sentence_end(line: &str) -> Option<usize> {
+    let mut in_code = false;
+    for (at, ch) in line.char_indices() {
+        match ch {
+            '`' => in_code = !in_code,
+            '.' | '?' | '!' if !in_code => {
+                let end = at + ch.len_utf8();
+                let after = line.get(end..).unwrap_or_default();
+                let next = after.trim_start();
+                let spaced = after.len() > next.len();
+                let starts_sentence = next.chars().next().is_some_and(|first| {
+                    !first.is_lowercase() && first.is_alphanumeric()
+                        || matches!(first, '*' | '`' | '@' | '[')
+                });
+                if spaced && starts_sentence {
+                    return Some(end);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The first line of `text` with markdown syntax stripped, for single-line ask previews.
@@ -530,5 +585,37 @@ mod tests {
 
         let titled = call_with("**Pick:** Use `redis`", "", Some("**Cache** `store`"));
         assert_eq!(plain_name(&titled), "Cache store");
+    }
+
+    const ACCESSIBILITY_ASK: &str = "Apple blocks web PLA acceptance (/enroll/ forces Developer.app). Developer.app is already open and signed in as Kishore Gunalan, but Sikemux needs macOS Accessibility to click through it. Pick: grant Accessibility (toggle off/on if already listed) so @Suguha accepts the PLA up to the $99 button. Strongest point against: granting Accessibility lets Sikemux drive macOS app UIs.";
+
+    #[test]
+    fn long_single_paragraph_ask_takes_its_title_as_headline() {
+        let call = call_with(ACCESSIBILITY_ASK, "", Some("Accessibility for Developer"));
+        let (headline, body) = question_parts(&call);
+        assert_eq!(headline, "Accessibility for Developer");
+        assert_eq!(body.as_deref(), Some(ACCESSIBILITY_ASK));
+    }
+
+    #[test]
+    fn long_single_paragraph_ask_without_title_splits_after_first_sentence() {
+        let call = call_with(&format!("{ACCESSIBILITY_ASK}\n\nMore below."), "", None);
+        let (headline, body) = question_parts(&call);
+        assert_eq!(
+            headline,
+            "Apple blocks web PLA acceptance (/enroll/ forces Developer.app)."
+        );
+        let body = body.unwrap();
+        assert!(body.starts_with("Developer.app is already open"));
+        assert!(body.ends_with("drive macOS app UIs.\n\nMore below."));
+    }
+
+    #[test]
+    fn short_single_sentence_ask_keeps_its_line() {
+        let call = call_with("Ship `v0.3.1` to stable now?", "", Some("Stable release"));
+        assert_eq!(
+            question_parts(&call),
+            ("Ship `v0.3.1` to stable now?".to_owned(), None)
+        );
     }
 }
