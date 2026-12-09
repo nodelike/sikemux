@@ -258,7 +258,7 @@ pub(super) fn tab_pin_button(
         .items_center()
         .justify_center()
         .rounded(radius_2())
-        .text_color(t.text_tertiary)
+        .text_color(t.text_secondary)
         .hover(move |style| style.text_color(t.text_primary).bg(t.surface_hover))
         .on_click(move |event, window, cx| {
             cx.stop_propagation();
@@ -266,7 +266,7 @@ pub(super) fn tab_pin_button(
         })
         .child(
             ui::icon(glyph, 11.)
-                .text_color(t.text_tertiary)
+                .text_color(t.text_secondary)
                 .group_hover("tab-pin", move |style| style.text_color(t.text_primary)),
         )
 }
@@ -288,6 +288,7 @@ fn pill_face(
     let room = hover_room.filter(|_| at_work.is_none());
     let rest = t.text_primary.opacity(0.05);
     let tinted = at_work.as_ref().map(|(tint, _)| *tint);
+    let name_id = SharedString::from(format!("{id}-name"));
     div()
         .id(id)
         .group(DESK_PILL)
@@ -321,7 +322,9 @@ fn pill_face(
         })
         .child(mark)
         .child(
+            // Only an element with an id sees its group's hover while laid out, so the room takes.
             ui::text(label, TEXT_XS, FontWeight::NORMAL)
+                .id(name_id)
                 .flex_1()
                 .min_w_0()
                 .overflow_hidden()
