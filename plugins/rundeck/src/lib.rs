@@ -104,6 +104,7 @@ impl Plugin for Rundeck {
                 "agentImport" => answer(definition::import(session, params(input)?)).await,
                 "agentCreate" => answer(definition::create(session, params(input)?)).await,
                 "agentEdit" => answer(definition::edit(session, params(input)?)).await,
+                "agentDelete" => answer(definition::delete(session, params(input)?)).await,
                 "agentExecutions" => {
                     answer(agent::history(session, params(input)?, branch_options)).await
                 }

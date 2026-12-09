@@ -1988,6 +1988,17 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         },
     ),
     (
+        "rundeck_delete",
+        Spec {
+            verb: "delete",
+            kind: "delete",
+            icon: "close",
+            target: &["{job}"],
+            detail: &["{project}"],
+            plugin: Some("sikemux.rundeck"),
+        },
+    ),
+    (
         "rundeck_executions",
         Spec {
             verb: "list",

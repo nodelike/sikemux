@@ -9,7 +9,8 @@ use sikemux_plugin_api::cut;
 
 use crate::agent::{self, resolve};
 use crate::client::{
-    get_json_at_version, post_json_at_version, seg, Session, JOB_DEFINITION_API_VERSION,
+    delete_empty, get_json_at_version, post_json_at_version, seg, Session,
+    JOB_DEFINITION_API_VERSION,
 };
 use crate::error::{RundeckError, RundeckResult};
 use crate::jobs::{self, JobDetail};
@@ -239,6 +240,31 @@ pub async fn create(session: &Session, ask: CreateAsk) -> RundeckResult<Created>
         name: job.name,
         group: job.group,
         permalink: field("permalink"),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteAsk {
+    job: String,
+    project: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Deleted {
+    project: String,
+    path: String,
+    id: String,
+}
+
+pub async fn delete(session: &Session, ask: DeleteAsk) -> RundeckResult<Deleted> {
+    let detail = resolve(session, &ask.job, ask.project.as_deref()).await?;
+    delete_empty(session, &format!("/job/{}", seg(&detail.id)?)).await?;
+    let path = agent::path_of(&detail);
+    Ok(Deleted {
+        project: detail.project,
+        path,
+        id: detail.id,
     })
 }
 
@@ -534,6 +560,12 @@ mod tests {
         }
         let mut body = vec![0; length];
         reader.read_exact(&mut body).unwrap();
+        if first.starts_with("DELETE ") {
+            *job.lock().unwrap() = Value::Null;
+            let head = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+            stream.write_all(head.as_bytes()).unwrap();
+            return;
+        }
         let answer = if first.starts_with("POST ") {
             let sent: Value = serde_json::from_slice(&body).unwrap();
             *job.lock().unwrap() = sent[0].clone();
@@ -574,6 +606,13 @@ mod tests {
         async fn edit(&self, revision: &str, changes: Value) -> Result<Edited, String> {
             let ask = json!({ "job": JOB, "revision": revision, "changes": changes });
             edit(&self.session, serde_json::from_value(ask).unwrap())
+                .await
+                .map_err(|error| error.to_string())
+        }
+
+        async fn delete(&self) -> Result<Deleted, String> {
+            let ask = json!({ "job": JOB });
+            delete(&self.session, serde_json::from_value(ask).unwrap())
                 .await
                 .map_err(|error| error.to_string())
         }
@@ -651,5 +690,15 @@ mod tests {
             rundeck.edit(&read, changes).await.unwrap_err();
         }
         assert_eq!(rundeck.holds(), before);
+    }
+
+    #[tokio::test]
+    async fn delete_removes_a_job_on_204() {
+        let rundeck = stand_in();
+        let gone = rundeck.delete().await.unwrap();
+        assert_eq!(gone.project, "toys");
+        assert_eq!(gone.path, "demo/greet");
+        assert_eq!(gone.id, JOB);
+        assert_eq!(rundeck.holds(), Value::Null);
     }
 }
