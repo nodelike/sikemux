@@ -792,9 +792,20 @@ pub(super) fn step_failure(error: TurnError) -> Failure {
             verify_at: Some(url),
             ..Failure::other("Google wants to confirm this account is yours")
         },
+        None if error.after_answer => Failure {
+            details: Some(error.said),
+            ..Failure::other(DROPPED_ANSWER)
+        },
         None => turn_failure(error.said),
     }
 }
+
+/// What the person reads when Google's server cut off an answer it had already given in full.
+pub(super) const DROPPED_ANSWER: &str =
+    "Google's server dropped Antigravity's answer at the last moment, so nothing in it ran";
+
+/// What Antigravity is told when its answer was dropped that way, so it gives it once more.
+pub(super) const ANSWER_AGAIN: &str = "Google's server dropped your last answer at the end of its reply, so none of its tool calls ran. Give that answer again.";
 
 /// The failure an error step names, such as `RESOURCE_EXHAUSTED (code 429): …` or
 /// `Error 502, Message: …, Status: …`, titled by its message and kept whole in the details.

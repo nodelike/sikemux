@@ -247,24 +247,73 @@ pub fn last_step(session: &str) -> i64 {
 pub struct TurnError {
     pub said: String,
     pub verify_at: Option<String>,
+    /// Google had already accepted the request and streamed the whole answer when its stream
+    /// ended in the error, so the request was sound and none of the answer's tool calls ran.
+    pub after_answer: bool,
 }
 
 /// The error that ended conversation `session`'s turn, when its last step after step `after`
 /// is one. Antigravity answers such a turn as ended normally, its error said only as text.
 pub fn turn_error(session: &str, after: i64) -> Option<TurnError> {
-    let conn = steps_db(session)?;
-    let (kind, payload) = conn
+    turn_error_in(&steps_db(session)?, after)
+}
+
+fn turn_error_in(conn: &Connection, after: i64) -> Option<TurnError> {
+    let (idx, kind, payload) = conn
         .query_row(
-            "SELECT step_type, substr(step_payload, 1, 65536) FROM steps \
+            "SELECT idx, step_type, substr(step_payload, 1, 65536) FROM steps \
              WHERE idx > ?1 ORDER BY idx DESC LIMIT 1",
             [after],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            },
         )
         .ok()?;
-    (kind == ERROR_STEP).then(|| TurnError {
+    if kind != ERROR_STEP {
+        return None;
+    }
+    let answer = conn
+        .query_row(
+            "SELECT step_type, metadata FROM steps WHERE idx = ?1",
+            [idx - 1],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<Vec<u8>>>(1)?)),
+        )
+        .ok();
+    let after_answer = matches!(
+        answer,
+        Some((PLANNER_STEP, Some(metadata))) if streamed_answer(&metadata)
+    );
+    Some(TurnError {
         said: error_line(&payload),
         verify_at: verify_url(&payload),
+        after_answer,
     })
+}
+
+/// Whether a planner step's metadata holds Google's response id (`usage` field 9 -> 7) and
+/// output tokens (9 -> 3), which Google gives only to a request it accepted and answered.
+fn streamed_answer(metadata: &[u8]) -> bool {
+    let mut pos = 0;
+    while let Some((field, value)) = next_proto_field(metadata, &mut pos) {
+        let (9, ProtoValue::Bytes(usage, true)) = (field, value) else {
+            continue;
+        };
+        let (mut response_id, mut output_tokens) = (false, 0);
+        let mut usage_pos = 0;
+        while let Some((field, value)) = next_proto_field(usage, &mut usage_pos) {
+            match (field, value) {
+                (7, ProtoValue::Bytes(id, true)) => response_id |= !id.is_empty(),
+                (3, ProtoValue::Varint(tokens)) => output_tokens = tokens,
+                _ => {}
+            }
+        }
+        return response_id && output_tokens > 0;
+    }
+    false
 }
 
 /// Extracts the error message from an Antigravity `ERROR_STEP` protobuf payload without
@@ -319,6 +368,7 @@ fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
 
 enum ProtoValue<'a> {
     Bytes(&'a [u8], bool),
+    Varint(u64),
     Other,
 }
 
@@ -332,10 +382,7 @@ fn next_proto_field<'a>(buf: &'a [u8], pos: &mut usize) -> Option<(u64, ProtoVal
         return None;
     }
     match tag & 7 {
-        0 => {
-            read_varint(buf, pos)?;
-            Some((field, ProtoValue::Other))
-        }
+        0 => Some((field, ProtoValue::Varint(read_varint(buf, pos)?))),
         1 => {
             *pos = pos.checked_add(8).filter(|&end| end <= buf.len())?;
             Some((field, ProtoValue::Other))
@@ -887,5 +934,67 @@ mod tests {
 
         let other = pb_bytes(24, &pb_bytes(3, &pb_bytes(10, help.as_bytes())));
         assert_eq!(verify_url(&other), None);
+    }
+
+    fn write_turn(conn: &Connection, rows: &[(i64, i64, &[u8], &[u8])]) {
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS steps (
+                idx INTEGER PRIMARY KEY,
+                step_type INTEGER NOT NULL,
+                metadata BLOB,
+                step_payload BLOB
+            )",
+            [],
+        )
+        .expect("create steps");
+        conn.execute("DELETE FROM steps", []).expect("clear steps");
+        for &(idx, step_type, metadata, payload) in rows {
+            conn.execute(
+                "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![idx, step_type, metadata, payload],
+            )
+            .expect("insert step");
+        }
+    }
+
+    /// Steps 8554 and 8555 of the chat that failed on 2026-12-09 at 13:24:46 UTC: Google streamed
+    /// a 5,578-token answer with six tool calls, then ended the stream in a 400.
+    #[test]
+    fn a_400_after_google_streamed_the_answer_reads_as_a_dropped_answer() {
+        let metadata = include_bytes!("testdata/antigravity-dropped-answer-metadata.bin");
+        let error = include_bytes!("testdata/antigravity-dropped-answer-error.bin");
+        let conn = Connection::open_in_memory().expect("db");
+
+        write_turn(
+            &conn,
+            &[
+                (8553, 14, b"", b""),
+                (8554, PLANNER_STEP, metadata, b""),
+                (8555, ERROR_STEP, b"", error),
+            ],
+        );
+        let dropped = turn_error_in(&conn, 8553).expect("error step");
+        assert_eq!(
+            dropped.said,
+            "INVALID_ARGUMENT (code 400): Request contains an invalid argument."
+        );
+        assert!(dropped.after_answer);
+
+        let refused_before_answering = pb_bytes(9, &pb_bytes(8, &pb_bytes(1, b"sessionID")));
+        write_turn(
+            &conn,
+            &[
+                (8553, 14, b"", b""),
+                (8554, PLANNER_STEP, &refused_before_answering, b""),
+                (8555, ERROR_STEP, b"", error),
+            ],
+        );
+        assert!(!turn_error_in(&conn, 8553).expect("error step").after_answer);
+
+        write_turn(
+            &conn,
+            &[(8553, 14, b"", b""), (8555, ERROR_STEP, b"", error)],
+        );
+        assert!(!turn_error_in(&conn, 8553).expect("error step").after_answer);
     }
 }

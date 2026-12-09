@@ -357,6 +357,9 @@ struct Turns {
     /// prompted, so its end can tell an error it recorded since.
     #[serde(skip)]
     log: Option<(String, i64)>,
+    /// The turn last asked to give again an answer Google's server dropped.
+    #[serde(skip)]
+    answered_again: Option<u64>,
     #[serde(default)]
     session_id: String,
     #[serde(default)]
@@ -1158,15 +1161,25 @@ impl Driver {
                         response: Some(response),
                     }
                 } else if let Some((session, before)) = self.turns.locked().log.take() {
-                    let sink = self.sink.clone();
+                    let driver = self.clone();
                     tokio::spawn(async move {
-                        let failure = tokio::task::spawn_blocking(move || {
-                            sessions::antigravity::turn_error(&session, before)
-                                .map(antigravity::step_failure)
+                        let read = tokio::task::spawn_blocking(move || {
+                            let error = sessions::antigravity::turn_error(&session, before)?;
+                            let last = sessions::antigravity::last_step(&session);
+                            Some((error, (session, last)))
                         })
                         .await
                         .ok()
                         .flatten();
+                        let failure = match read {
+                            Some((error, log)) => {
+                                if error.after_answer && driver.answer_again(turn, log) {
+                                    return;
+                                }
+                                Some(antigravity::step_failure(error))
+                            }
+                            None => None,
+                        };
                         let end = match failure {
                             Some(failure) => TurnEnd::Failed {
                                 failure,
@@ -1174,7 +1187,7 @@ impl Driver {
                             },
                             None => TurnEnd::Completed(response),
                         };
-                        sink.end_turn(turn, end);
+                        driver.sink.end_turn(turn, end);
                     });
                     return;
                 } else {
@@ -1218,6 +1231,41 @@ impl Driver {
             }
         };
         self.sink.end_turn(turn, end);
+    }
+
+    /// Asks Antigravity once per turn to give again an answer Google's server dropped after
+    /// sending it whole, which ran none of its tool calls. `log` is where its steps stand now.
+    fn answer_again(&self, turn: u64, log: (String, i64)) -> bool {
+        let request = {
+            let mut turns = self.turns.locked();
+            if turns.answered_again == Some(turn)
+                || turns.prompted != turn
+                || turns.cancelled == turn
+                || turns.gone
+                || turns.session_id.is_empty()
+            {
+                return false;
+            }
+            let request = prompt_blocks(
+                antigravity::ANSWER_AGAIN.to_owned(),
+                Vec::new(),
+                Vec::new(),
+                turns.embedded_context,
+            )
+            .and_then(|blocks| params(PromptRequest::new(turns.session_id.clone(), blocks)));
+            let Ok(request) = request else {
+                return false;
+            };
+            turns.answered_again = Some(turn);
+            turns.unanswered = 1;
+            turns.log = Some(log);
+            request
+        };
+        if self.send_prompt(turn, request).is_err() {
+            self.turns.locked().unanswered = 0;
+            return false;
+        }
+        true
     }
 
     fn ask(&self, id: Value, mut request: Value) {
@@ -3839,5 +3887,39 @@ mod tests {
             .expect("turn completes after flushed steer");
         assert_eq!(turn, 1);
         assert!(matches!(end, TurnEnd::Completed(_)));
+    }
+
+    #[tokio::test]
+    async fn antigravity_gives_a_dropped_answer_again_once_per_turn() {
+        let (driver, _sink, mut rx) = test_driver();
+        {
+            let mut turns = driver.turns.locked();
+            turns.prompted = 4;
+            turns.session_id = "ses-1".to_owned();
+        }
+        assert!(driver.answer_again(4, ("ses-1".to_owned(), 8555)));
+        let again = rx.recv().await.expect("prompt sent again");
+        assert_eq!(again["method"], AGENT_METHOD_NAMES.session_prompt);
+        assert_eq!(
+            again["params"]["prompt"][0]["text"],
+            antigravity::ANSWER_AGAIN
+        );
+        assert_eq!(driver.turns.locked().log, Some(("ses-1".to_owned(), 8555)));
+
+        assert!(!driver.answer_again(4, ("ses-1".to_owned(), 8557)));
+        assert!(tokio::time::timeout(Duration::from_millis(50), rx.recv())
+            .await
+            .is_err());
+
+        let failure = antigravity::step_failure(sessions::antigravity::TurnError {
+            said: "INVALID_ARGUMENT (code 400): Request contains an invalid argument.".to_owned(),
+            verify_at: None,
+            after_answer: true,
+        });
+        assert_eq!(failure.title, antigravity::DROPPED_ANSWER);
+        assert_eq!(
+            failure.details.as_deref(),
+            Some("INVALID_ARGUMENT (code 400): Request contains an invalid argument.")
+        );
     }
 }
