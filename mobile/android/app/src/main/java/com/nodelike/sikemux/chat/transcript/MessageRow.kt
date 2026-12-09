@@ -245,7 +245,7 @@ private fun SinglePartView(
             is ChatPart.AgentNotice -> AgentNoticeRow(part.notice, ctx)
             is ChatPart.Account -> AccountMoveRow(part.move)
             is ChatPart.ContextHandoff -> ContextHandoffRow(part.handoff)
-            is ChatPart.Tool -> SentToolPartView(part, rowCrew, ctx, mdCallbacks)
+            is ChatPart.Tool -> part.gif?.let { GifPartView(it) } ?: SentToolPartView(part, rowCrew, ctx, mdCallbacks)
             is ChatPart.Rotation, is ChatPart.Unknown -> Unit
         }
     }

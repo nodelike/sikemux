@@ -483,7 +483,11 @@ private struct PartView: View {
         case .rotation:
             EmptyView()
         case .tool(let tool):
-            if let sent = tool.sent { SentLine(id: tool.id, row: tool.tool.row, sent: sent) }
+            if let gif = tool.gif {
+                GifView(gif: gif)
+            } else if let sent = tool.sent {
+                SentLine(id: tool.id, row: tool.tool.row, sent: sent)
+            }
         case .unknown:
             EmptyView()
         }
