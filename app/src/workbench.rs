@@ -244,6 +244,7 @@ impl Workbench {
     pub fn new(link: Link, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let Link { mut updates, asks } = link;
         crate::chat::clip::preload(cx);
+        crate::motion::keep_time_by(cx.background_executor().clone());
         cx.defer_in(window, |bench, _, cx| crate::accounts::read(bench, cx));
         cx.set_decoded_image_budget(PICTURE_BUDGET);
         // The window's close button hides the app as ⌘H does, so the Dock, a link or

@@ -5,7 +5,6 @@
 //! window is behind others or out of sight, and start again when it comes back.
 
 use std::collections::HashMap;
-use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -14,11 +13,16 @@ use gpui::{
     WindowId,
 };
 
-static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
-
 /// How long the clock has run, which every moving view reads where it is from.
 pub fn seconds() -> f32 {
-    STARTED.elapsed().as_secs_f32()
+    thread_local! {
+        static STARTED: Instant = crate::motion::now();
+    }
+    STARTED.with(|started| {
+        crate::motion::now()
+            .saturating_duration_since(*started)
+            .as_secs_f32()
+    })
 }
 
 /// Starts what moves again when the window comes back to the front or into sight.

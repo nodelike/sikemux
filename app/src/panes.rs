@@ -156,7 +156,7 @@ struct Divider {
 impl Panes {
     /// Slides `view` open or shut from wherever it shows now, answering how long that takes.
     pub(crate) fn slide_view(&self, view: &str, open: bool) -> Duration {
-        let now = Instant::now();
+        let now = crate::motion::now();
         let mut slides = self.slides.borrow_mut();
         let mut share = match slides.get(view) {
             Some(slide) => slide.share,
@@ -180,7 +180,7 @@ impl Panes {
 
     /// How far out the view `id` is drawn: below 1 only for a desk sliding open or shut.
     fn shown(&self, id: &str, window: &Window) -> f32 {
-        let now = Instant::now();
+        let now = crate::motion::now();
         let mut slides = self.slides.borrow_mut();
         let Some(slide) = slides.get(id).copied() else {
             return 1.;
@@ -211,7 +211,7 @@ impl Panes {
                 self.slide_view(desk, true);
             }
         }
-        let now = Instant::now();
+        let now = crate::motion::now();
         let held: Vec<&str> = views(&tab.pane).map(|view| view.id.as_str()).collect();
         self.slides
             .borrow_mut()

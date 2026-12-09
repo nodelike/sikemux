@@ -18,6 +18,26 @@ use gpui_kit::{
 };
 use sikemux_view::prefs::Motion;
 
+thread_local! {
+    static CLOCK: std::cell::OnceCell<gpui_kit::BackgroundExecutor> = const { std::cell::OnceCell::new() };
+}
+
+/// Times all motion by the app's own clock, which a film steps a frame at a time.
+pub fn keep_time_by(executor: gpui_kit::BackgroundExecutor) {
+    CLOCK.with(|clock| {
+        clock.get_or_init(|| executor);
+    });
+}
+
+/// Now, as everything that moves reads it.
+pub fn now() -> Instant {
+    CLOCK.with(|clock| {
+        clock
+            .get()
+            .map_or_else(Instant::now, |executor| executor.now())
+    })
+}
+
 /// The person's Motion choice in Appearance, over macOS's own.
 struct Chosen(Motion);
 
@@ -223,7 +243,7 @@ pub fn spring_to(
     window: &mut Window,
     cx: &mut App,
 ) -> f32 {
-    let now = Instant::now();
+    let now = now();
     let state = window.use_keyed_state(id.into(), cx, |_, _| Sprung::rest(target));
     if state.read(cx).target != target {
         let moves = spring.moves(cx);
@@ -317,7 +337,7 @@ impl Sprung {
             target: at,
             away: 0.,
             speed: 0.,
-            since: Instant::now(),
+            since: now(),
             spring: RAIL_DRAWER.enter,
         }
     }
@@ -366,7 +386,7 @@ fn follow_over<T: Interpolate + PartialEq + 'static>(
     window: &mut Window,
     cx: &mut App,
 ) -> T {
-    let now = Instant::now();
+    let now = now();
     let state = window.use_keyed_state(id, cx, |_, _| Following {
         from: target.clone(),
         to: target.clone(),
@@ -565,11 +585,12 @@ impl<K: PartialEq + Clone + 'static> Element for Replay<K> {
         let state = window.use_keyed_state(self.id.clone(), cx, |_, _| (kept, None::<Instant>));
         if state.read(cx).0 != key {
             let moves = ease.moves(cx);
-            let since = moves.then(Instant::now);
+            let since = moves.then(now);
             state.update(cx, |state, _| *state = (key, since));
         }
         let through = state.read(cx).1.map_or(1., |since| {
-            (since.elapsed().as_secs_f32() / ease.duration.as_secs_f32()).min(1.)
+            (now().saturating_duration_since(since).as_secs_f32() / ease.duration.as_secs_f32())
+                .min(1.)
         });
         if through < 1. {
             window.request_animation_frame();
@@ -750,9 +771,9 @@ pub fn arriving(
     let id: ElementId = id.into();
     with_window(move |window, cx| {
         let born = *window
-            .use_keyed_state(id.clone(), cx, |_, _| Instant::now())
+            .use_keyed_state(id.clone(), cx, |_, _| now())
             .read(cx);
-        let age = born.elapsed();
+        let age = now().saturating_duration_since(born);
         if cx.reduce_motion() || age >= arrival.lasts() {
             return body.into_any_element();
         }
@@ -789,7 +810,7 @@ pub fn departing(
 ) -> WithWindow {
     let id: ElementId = id.into();
     with_window(move |window, cx| {
-        let age = since.elapsed().as_secs_f32();
+        let age = now().saturating_duration_since(since).as_secs_f32();
         let through = |ease: Ease| ease.at((age / ease.duration.as_secs_f32()).min(1.));
         if cx.reduce_motion() || through(departure.close) >= 1. {
             return div().into_any_element();
@@ -848,7 +869,7 @@ impl GlideTrack {
     /// Takes the chosen item, and answers whether it hides its own surface while the copy
     /// glides onto it from where the last one was drawn.
     pub fn choose(&mut self, chosen: Option<String>, reduced: bool) -> bool {
-        let now = Instant::now();
+        let now = now();
         if chosen != self.chosen && !reduced {
             let drawn = self.drawn.borrow();
             let at = |id: &Option<String>| {
@@ -896,7 +917,7 @@ impl GlideTrack {
         Some(
             with_window(move |window, _| {
                 window.request_animation_frame();
-                let now = Instant::now();
+                let now = now();
                 let [x, y, w, h] = springs.map(|sprung| px(sprung.at(now).0));
                 surface(
                     div()
@@ -972,8 +993,10 @@ impl<T: Clone> ListMemory<T> {
         most: usize,
         lasting: Duration,
     ) -> (Vec<String>, &[Left<T>]) {
-        self.arrived.retain(|(_, at)| at.elapsed() < lasting);
-        self.left.retain(|left| left.since.elapsed() < lasting);
+        self.arrived
+            .retain(|(_, at)| now().saturating_duration_since(*at) < lasting);
+        self.left
+            .retain(|left| now().saturating_duration_since(left.since) < lasting);
         let was: std::collections::HashSet<&str> =
             self.shown.iter().map(|(id, _)| id.as_str()).collect();
         let now: std::collections::HashSet<&str> =
@@ -984,7 +1007,7 @@ impl<T: Clone> ListMemory<T> {
         let same =
             view == self.view && added <= most && removed <= most && (kept > 0 || was.is_empty());
         if same {
-            let at = Instant::now();
+            let at = self::now();
             let fresh: Vec<String> = now.difference(&was).map(|id| (*id).to_owned()).collect();
             self.arrived.extend(fresh.into_iter().map(|id| (id, at)));
             for (ix, (id, item)) in self.shown.iter().enumerate() {
