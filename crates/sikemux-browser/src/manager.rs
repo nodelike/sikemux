@@ -2607,6 +2607,25 @@ impl BrowserManager {
         self.history_tab(agent_id, &tab_id, delta)
     }
 
+    /// Finds `query` on the tab's page, marking every place and moving by `step`.
+    pub async fn find_in_tab(
+        &self,
+        agent_id: &str,
+        tab_id: &str,
+        query: &crate::find::Query<'_>,
+        step: crate::find::Step,
+    ) -> BrowserResult<crate::find::Found> {
+        let (_, view) = self.tab_view(agent_id, Some(tab_id))?;
+        let answer = (view.eval(&crate::find::script(query, step)).await).map_err(Error::Other)?;
+        serde_json::from_str(&answer).map_err(|_| Error::Other("the page did not answer".into()))
+    }
+
+    pub async fn end_find(&self, agent_id: &str, tab_id: &str) -> BrowserResult<()> {
+        let (_, view) = self.tab_view(agent_id, Some(tab_id))?;
+        view.eval(crate::find::END).await.map_err(Error::Other)?;
+        Ok(())
+    }
+
     pub fn history_tab(&self, agent_id: &str, tab_id: &str, delta: i32) -> BrowserResult<()> {
         let (_, view) = self.tab_view(agent_id, Some(tab_id))?;
         view.run(move |webview| page::history(webview, delta));

@@ -55,6 +55,10 @@ name = "eval_navigation"
 harness = false
 
 [[test]]
+name = "page_find"
+harness = false
+
+[[test]]
 name = "background_dialog"
 harness = false
 

@@ -7,6 +7,7 @@ mod discard;
 pub mod documents;
 pub mod downloads;
 mod favicon;
+pub mod find;
 mod handover;
 pub mod history;
 mod host;

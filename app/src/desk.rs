@@ -6,6 +6,7 @@ mod artifact_bar;
 mod dialog;
 mod downloads;
 mod engine;
+mod find;
 mod pages;
 mod pins;
 mod render;
@@ -109,6 +110,7 @@ pub struct Desks {
     /// The agent whose desk should open with a blank browser page once its tab appears.
     new_page_wanted: Option<(String, Instant)>,
     pub(crate) floating: Option<address::Floating>,
+    pub(crate) finding: Option<find::PageFind>,
     pub(crate) dialog_prompts: HashMap<String, dialog::PromptField>,
     pub(crate) dialog_auth: HashMap<String, dialog::AuthFields>,
     /// How each desk's tab strip is scrolled.
@@ -478,6 +480,7 @@ impl Desks {
             page_wanted: None,
             new_page_wanted: None,
             floating: None,
+            finding: None,
             dialog_prompts: HashMap::new(),
             dialog_auth: HashMap::new(),
             tab_scrolls: Default::default(),
@@ -975,6 +978,7 @@ impl Desks {
 
 pub fn install(cx: &mut App) {
     address::install(cx);
+    find::install(cx);
 }
 
 #[cfg(test)]
