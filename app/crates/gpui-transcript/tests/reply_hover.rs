@@ -172,6 +172,7 @@ fn build_harness(
                 on_hover,
                 on_point,
                 button,
+                copy: Rc::new(|id, _, _, _| div().id(id).size(px(24.)).into_any_element()),
             }),
             ..(*pen.style()).clone()
         });

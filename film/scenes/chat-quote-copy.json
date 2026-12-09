@@ -1,0 +1,10 @@
+[
+  {
+    "when": "draft the launch posts",
+    "steps": [
+      {
+        "say": "**Main post:**\n\n> Audited Qwen4-35B-A3B pure BF16 (RTX PRO 6000 96GB) vs 3-bit oQ3e-mtp + affine8 KV (M5 32GB MacBook) across 300 sandbox-verified tasks (Python/Rust/C/SQLite, 16K to 128K repo retrieval, stateful tool recovery, multi-function synthesis):\n>\n> - Overall: 65.7% (BF16) vs 66.0% (oQ3e-mtp)\n> - 128K repo retrieval: 92.2% vs 94.8%\n> - Hidden churn: 37/300 (12.3%) tasks flip pass/fail despite tied overall score\n>\n> Released all 2,632 sandbox-verified tasks open on Hugging Face.\n\n**Quiet reply:**\n\n> Dataset: https://huggingface.co/datasets/nodelike/QuantCliff-128K\n> Eval harness & 5-gate verifier: https://github.com/nodelike/QuantCliff-128K\n\nMeanwhile the next run is still going.\n"
+      }
+    ]
+  }
+]

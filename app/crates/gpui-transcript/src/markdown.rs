@@ -340,6 +340,94 @@ impl Node {
         lines.join("\n")
     }
 
+    /// The words as a reader pastes them elsewhere: no markdown marks, paragraphs a blank line
+    /// apart, list items on lines of their own, and every link's address written out.
+    pub fn plain(&self) -> String {
+        match &self.kind {
+            kind if kind.is_inline() => self.plain_inline(),
+            Kind::Bullets | Kind::Numbers(_) => (self.children.iter().enumerate())
+                .map(|(ix, item)| {
+                    let marker = match self.kind {
+                        Kind::Numbers(start) => format!("{}. ", start + ix as u64),
+                        _ => "- ".to_owned(),
+                    };
+                    let indent = " ".repeat(marker.len());
+                    let body = Self::plain_all(&item.children, "\n");
+                    let mut lines = body.lines();
+                    let first = format!("{marker}{}", lines.next().unwrap_or_default());
+                    std::iter::once(first)
+                        .chain(lines.map(|line| match line.is_empty() {
+                            true => String::new(),
+                            false => format!("{indent}{line}"),
+                        }))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Kind::Code(..) => self.text.trim_end_matches('\n').to_owned(),
+            Kind::Table(_) => self.table_source().unwrap_or_default(),
+            Kind::Rule => String::new(),
+            Kind::Image { alt, .. } => alt.to_string(),
+            _ => Self::plain_all(&self.children, "\n\n"),
+        }
+    }
+
+    fn plain_all(nodes: &[Node], between: &str) -> String {
+        let mut blocks: Vec<String> = Vec::new();
+        let mut inline = String::new();
+        let end_line = |inline: &mut String, blocks: &mut Vec<String>| {
+            let line = std::mem::take(inline);
+            if !line.trim().is_empty() {
+                blocks.push(line.trim().to_owned());
+            }
+        };
+        for child in nodes {
+            if child.kind.is_inline() {
+                inline.push_str(&child.plain_inline());
+                continue;
+            }
+            end_line(&mut inline, &mut blocks);
+            let block = child.plain();
+            if !block.is_empty() {
+                blocks.push(block);
+            }
+        }
+        end_line(&mut inline, &mut blocks);
+        blocks.join(between)
+    }
+
+    fn plain_inline(&self) -> String {
+        let inner = || {
+            (self.children.iter())
+                .map(Node::plain_inline)
+                .collect::<String>()
+        };
+        match &self.kind {
+            Kind::Text | Kind::InlineCode => self.text.to_string(),
+            Kind::Math => (crate::math_text::runs(&self.text).into_iter())
+                .map(|(text, _)| text)
+                .collect(),
+            Kind::Break => "\n".to_owned(),
+            Kind::FootnoteRef(n) => superscript(*n),
+            Kind::Image { alt, .. } => alt.to_string(),
+            Kind::Link(href) => {
+                let words = inner();
+                let bare = ["https://", "http://", "mailto:"]
+                    .iter()
+                    .fold(href.as_ref(), |href, scheme| {
+                        href.strip_prefix(scheme).unwrap_or(href)
+                    });
+                match words.trim() {
+                    "" => href.to_string(),
+                    shown if shown == href.as_ref() || shown == bare => href.to_string(),
+                    _ => format!("{words} ({href})"),
+                }
+            }
+            _ => inner(),
+        }
+    }
+
     /// A list item cut where its nested lists stand, so each stretch of its own words is one
     /// part a reply quotes and each nested item is another.
     pub(crate) fn stretches(&self) -> Vec<Stretch> {

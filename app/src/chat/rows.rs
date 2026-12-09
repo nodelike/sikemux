@@ -2010,6 +2010,16 @@ fn with_reply(
             on_hover,
             on_point,
             button,
+            copy: Rc::new(|id, copied, _, _| {
+                let (icon, label) = match copied {
+                    true => (Icon::Check, t!("Copied")),
+                    false => (Icon::Copy, t!("Copy")),
+                };
+                IconButton::new(id, icon, label)
+                    .glyph(13.)
+                    .width(REPLY_BUTTON)
+                    .into_any_element()
+            }),
         }),
         ..(*look).clone()
     })

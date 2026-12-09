@@ -75,6 +75,8 @@ pub struct Reply {
     pub on_hover: OnPartHover,
     pub on_point: OnButtonHover,
     pub button: PartButton,
+    /// Draws the Copy button a quote shows in the gutter while the pointer is over it.
+    pub copy: CopyButton,
 }
 
 /// Hears the pointer come onto a part, or leave it.
@@ -83,6 +85,8 @@ pub type OnPartHover = Rc<dyn Fn(usize, bool, &mut Window, &mut App)>;
 pub type OnButtonHover = Rc<dyn Fn(usize, bool, &mut Window, &mut App)>;
 /// Draws a part's button from its place, its words as markdown, and whether it is chosen.
 pub type PartButton = Rc<dyn Fn(usize, String, bool, &mut Window, &mut App) -> AnyElement>;
+/// Draws a Copy button from its id and whether it has just copied; a click on it copies.
+pub type CopyButton = Rc<dyn Fn(ElementId, bool, &mut Window, &mut App) -> AnyElement>;
 /// Styled runs over a code block's text, in bytes from its start.
 pub type CodeRuns = Rc<[(Range<usize>, HighlightStyle)]>;
 /// A fenced code block's colours from its language and text, once the host has them.
@@ -134,6 +138,9 @@ pub struct Chip {
     pub width: Pixels,
     pub draw: DrawChip,
 }
+
+/// The room a quote keeps right of its parts' reply gutter for its Copy button.
+const QUOTE_COPY: Pixels = px(28.);
 
 /// A file's icon beside its name, in ems of the text it sits in, and the space after it.
 const FILE_ICON_EMS: f32 = 0.95;
@@ -1031,15 +1038,25 @@ impl Draw<'_> {
                     })
                     .into_any_element()
             }
-            Kind::Quote => div()
-                .pl(px(if style.editorial { 16. } else { 12. }))
-                .border_l_2()
-                .map(|quote| match style.editorial {
-                    true => quote.border_color(style.accent).italic(),
-                    false => quote.border_color(style.line).text_color(style.ink_dim),
-                })
-                .child(self.flow(node, window, cx))
-                .into_any_element(),
+            Kind::Quote => {
+                let first_part = self.parts;
+                let quote = div()
+                    .pl(px(if style.editorial { 16. } else { 12. }))
+                    .border_l_2()
+                    .map(|quote| match style.editorial {
+                        true => quote.border_color(style.accent).italic(),
+                        false => quote.border_color(style.line).text_color(style.ink_dim),
+                    })
+                    .child(self.flow(node, window, cx));
+                match &style.reply {
+                    Some(reply) if !self.quoting => {
+                        let parts = first_part..self.parts;
+                        let held = reply.hovered.is_some_and(|place| parts.contains(&place));
+                        self.copyable_quote(node, quote, reply, held, window, cx)
+                    }
+                    _ => quote.into_any_element(),
+                }
+            }
             Kind::Bullets | Kind::Numbers(_) => self.list(node, window, cx),
             Kind::Code(lang, name) => self.fence(node, lang.clone(), name.clone(), window, cx),
             Kind::Rule => div().h(px(1.)).my(px(4.)).bg(style.line).into_any_element(),
@@ -1167,6 +1184,54 @@ impl Draw<'_> {
                             .child(button),
                     )
             }))
+            .into_any_element()
+    }
+
+    /// A quote with a Copy button at its first line's right, beside the gutter its parts' reply
+    /// buttons sit in, shown while the pointer is over the quote, or `held` over one of its parts.
+    fn copyable_quote(
+        &mut self,
+        node: &Node,
+        quote: Div,
+        reply: &Reply,
+        held: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let outset = reply.outset.clamp(px(0.), reply.gutter);
+        let line = self.on.style.text_size * self.on.style.line_height;
+        let look_id = self.id("quote-copy");
+        let draw = reply.copy.clone();
+        let copy = self.copy(
+            node.plain().into(),
+            window,
+            cx,
+            |_, id, copied, window, cx| {
+                div()
+                    .id(id)
+                    .block_mouse_except_scroll()
+                    .when(!copied && !held, |copy| copy.invisible())
+                    .group_hover("quote", |copy| copy.visible())
+                    .child(draw(look_id, copied, window, cx))
+            },
+        );
+        div()
+            .group("quote")
+            .relative()
+            .min_w_0()
+            .mr(-outset)
+            .pr(outset + QUOTE_COPY)
+            .child(quote)
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .h(line)
+                    .flex()
+                    .items_center()
+                    .child(copy),
+            )
             .into_any_element()
     }
 
@@ -2057,12 +2122,12 @@ impl Draw<'_> {
         text: SharedString,
         window: &mut Window,
         cx: &mut App,
-        button: impl FnOnce(&Self, ElementId, bool) -> Stateful<Div>,
+        button: impl FnOnce(&Self, ElementId, bool, &mut Window, &mut App) -> Stateful<Div>,
     ) -> Stateful<Div> {
         let id = self.id("copy");
         let copied = window.use_keyed_state(id.clone(), cx, |_, _| false);
         let shown = *copied.read(cx);
-        button(self, id, shown).clicks(move |_, _, cx| {
+        button(self, id, shown, window, cx).clicks(move |_, _, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
             copied.update(cx, |shown, cx| {
                 *shown = true;
@@ -2085,7 +2150,7 @@ impl Draw<'_> {
     }
 
     fn copy_button(&mut self, text: SharedString, window: &mut Window, cx: &mut App) -> AnyElement {
-        self.copy(text, window, cx, |draw, id, copied| {
+        self.copy(text, window, cx, |draw, id, copied, _, _| {
             let card = &draw.on.style.card;
             let icon = if copied { &card.copied } else { &card.copy };
             draw.button(id, icon.clone(), copied)
@@ -2095,7 +2160,7 @@ impl Draw<'_> {
 
     /// The Copy pill in a code block's head, its icon and word, ticking once it has copied.
     fn copy_pill(&mut self, text: SharedString, window: &mut Window, cx: &mut App) -> AnyElement {
-        self.copy(text, window, cx, |draw, id, copied| {
+        self.copy(text, window, cx, |draw, id, copied, _, _| {
             let style = &draw.on.style;
             let card = &style.card;
             let icon = if copied { &card.copied } else { &card.copy };
@@ -2193,7 +2258,7 @@ impl Draw<'_> {
         let source = node.table_source().unwrap_or_default().into();
         let ink = style.ink;
         let copy = self
-            .copy(source, window, cx, |_, id, copied| {
+            .copy(source, window, cx, |_, id, copied, _, _| {
                 div()
                     .id(id)
                     .cursor_pointer()
