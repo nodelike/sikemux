@@ -44,6 +44,16 @@
       </array>
     </dict>
   </array>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>Sikemux runs your agents and terminals in the projects you keep on your Desktop.</string>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>Sikemux runs your agents and terminals in the projects you keep in Documents.</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>Sikemux runs your agents and terminals in the projects you keep in Downloads.</string>
+  <key>NSRemovableVolumesUsageDescription</key>
+  <string>Sikemux runs your agents and terminals in the projects you keep on external drives.</string>
+  <key>NSNetworkVolumesUsageDescription</key>
+  <string>Sikemux runs your agents and terminals in the projects you keep on network drives.</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>Sikemux lets the phones you allow reach this computer's terminals and agents directly on your network.</string>
   <key>NSMicrophoneUsageDescription</key>

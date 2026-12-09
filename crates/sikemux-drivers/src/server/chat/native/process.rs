@@ -112,6 +112,10 @@ impl Process {
         args: impl IntoIterator<Item = String>,
         env: impl IntoIterator<Item = (String, String)>,
     ) -> Result<(Self, Writer, Lines), String> {
+        #[cfg(target_os = "macos")]
+        if let Some(refusal) = kept_out_by_macos(&launch.cwd) {
+            return Err(refusal);
+        }
         git_guard::shim::stand_in_for_heavy(&launch.cwd);
         let extra_env: Vec<(String, String)> = env.into_iter().collect();
         let preserve_browser =
@@ -368,6 +372,21 @@ async fn keep_tail(
         }
     }
     stop.await.ok().map(|()| pipe)
+}
+
+/// The agent runs as Sikemux Core in macOS's privacy settings, so a folder macOS keeps it out
+/// of, such as Desktop, Documents or Downloads, stops it before its first message.
+#[cfg(target_os = "macos")]
+fn kept_out_by_macos(folder: &std::path::Path) -> Option<String> {
+    let refused = std::fs::read_dir(folder).err()?.raw_os_error() == Some(libc::EPERM);
+    refused.then(|| {
+        format!(
+            "macOS does not let Sikemux read {}. Turn on Sikemux Core in System Settings > \
+             Privacy & Security > Files and Folders, or add it under Full Disk Access, then \
+             start the chat again. If it is already on, run `sikemux restart` in a terminal.",
+            folder.display()
+        )
+    })
 }
 
 fn exit_words(code: Option<i32>) -> String {
