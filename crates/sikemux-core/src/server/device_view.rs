@@ -342,7 +342,7 @@ impl DeviceViewCore for Core {
         workspace::sort_projects(
             &mut workspace.projects,
             preferences.project_sort,
-            &self.workspaces().last_active(),
+            &self.workspaces().last_active(self.seen()),
         );
         self.hosts().copies.fold(self, &mut workspace);
         workspace

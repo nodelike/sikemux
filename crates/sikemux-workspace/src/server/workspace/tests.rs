@@ -800,7 +800,56 @@ fn an_agents_chat_in_a_nested_projects_checkout_counts_for_the_agents_project() 
     chat.active_at = 5_000;
     workspaces.set_recent(vec![chat], HashMap::new(), HashMap::new());
 
-    let last = workspaces.last_active();
+    let last = workspaces.last_active(&crate::server::seen::Seen::default());
     assert_eq!(last.get("parent"), Some(&5_000));
     assert_eq!(last.get("nested"), None);
+}
+
+#[test]
+fn a_new_turn_in_an_old_chat_puts_its_project_first_under_recent() {
+    let workspaces = Workspaces::new(None, None);
+    let busy = PathBuf::from(PROJECT_PATH);
+    let untouched = busy.with_file_name("untouched");
+    workspaces
+        .add_project(busy, None, Some("busy".into()), None)
+        .unwrap();
+    workspaces
+        .add_project(untouched.clone(), None, Some("untouched".into()), None)
+        .unwrap();
+    workspaces
+        .put_agent_draft(
+            serde_json::json!({
+                "id": "agent-chief",
+                "provider": "claude",
+                "project": "busy",
+                "cwd": PROJECT_PATH,
+                "title": "Chief",
+                "permissionMode": "bypass",
+                "createdAt": 1,
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .unwrap();
+    let mut chat = recent("s-other", &untouched.to_string_lossy());
+    chat.active_at = 5_000;
+    workspaces.set_recent(vec![chat], HashMap::new(), HashMap::new());
+    let projects = |seen: &crate::server::seen::Seen| {
+        let mut projects = ["untouched", "busy"].map(|id| ProjectInfo {
+            id: id.into(),
+            ..project()
+        });
+        sort_projects(
+            &mut projects,
+            ProjectSort::Recent,
+            &workspaces.last_active(seen),
+        );
+        projects.map(|project| project.id)
+    };
+
+    let seen = crate::server::seen::Seen::default();
+    assert_eq!(projects(&seen), ["untouched", "busy"]);
+    seen.started("agent-chief");
+    assert_eq!(projects(&seen), ["busy", "untouched"]);
 }
