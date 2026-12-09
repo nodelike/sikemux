@@ -12325,6 +12325,7 @@
         }
       }
     },
+    "All hosts": {},
     "All projects": {
       "localizations": {
         "fr": {
@@ -50286,6 +50287,7 @@
         }
       }
     },
+    "Find in page": {},
     "Find in terminal": {
       "localizations": {
         "fr": {
@@ -173475,6 +173477,7 @@
         }
       }
     },
+    "no hosts": {},
     "no hosts in ~/.ssh/config match": {
       "localizations": {
         "fr": {

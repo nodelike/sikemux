@@ -18,7 +18,7 @@ use sikemux_view::prefs::{PreferenceChange, Preferences, ProjectSort, TabRailPag
 
 pub(crate) use account::avatar;
 use account::{account, add_account_bar};
-use hosts::host_band;
+use hosts::host_list;
 pub(crate) use hosts::{account_host_menu, project_glyph, this_host_menu, with_menu};
 use projects::{actions, masthead, project_sort, project_tree};
 use spaces::space_chief_row;
@@ -134,7 +134,7 @@ impl Rails {
             slide: crate::track::Slide::default(),
             spaces: crate::track::Slide::default(),
             host_filter: false,
-            host_band: Default::default(),
+            host_list: Default::default(),
             project_menu: Default::default(),
             keyed,
         }
@@ -224,7 +224,7 @@ pub struct Rails {
     pub(crate) spaces: crate::track::Slide<Option<String>>,
     /// The side rail lists only the chosen host's projects, rather than every host's.
     pub(crate) host_filter: bool,
-    pub(crate) host_band: hosts::HostBand,
+    pub(crate) host_list: hosts::HostList,
     /// The project whose right-click menu is open, so its row's tooltip stays off the menu.
     pub(crate) project_menu: Rc<RefCell<Option<String>>>,
 }
@@ -241,7 +241,7 @@ pub fn side_rail(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoEle
         .flex_none();
     keyed_rail(rail, Rail::Side, bench, cx)
         .child(masthead(bench, cx))
-        .child(host_band(bench, cx))
+        .child(host_list(bench, cx))
         .child(crate::track::workspaces(bench, projects_page, cx))
         .children(crate::updates::rail_chip(bench, cx))
         .children(add_account_bar(bench, cx))

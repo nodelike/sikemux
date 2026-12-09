@@ -1,6 +1,5 @@
 //! Host rows, host status indicators, and host context menus in the side rail.
 
-use gpui_kit::TestSupportExt as _;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -8,8 +7,8 @@ use gpui_kit::component::button::{Button as KitButton, ButtonVariants};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, Anchor, AnyElement, App, Context, DismissEvent, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
+    div, px, Anchor, AnyElement, App, Context, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
 };
 use sikemux_calls::hosts::{Found as HostFound, HostRow, Reach as HostReach};
 use sikemux_view::host_stats::AlertLevel;
@@ -19,8 +18,8 @@ use crate::hosts::install_pane::{SetUp, Words};
 use crate::hosts::HostChoice;
 use crate::icons::Icon;
 use crate::keymap;
-use crate::theme::{radius_2, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, TEXT_XS};
-use crate::ui::{self, Clicks, Row, Tone};
+use crate::theme::{radius_2, Tokens, SPACE_2, SPACE_2H};
+use crate::ui::{self, Group, Row, Tone};
 use crate::workbench::actions as wb_actions;
 use crate::workbench::Workbench;
 
@@ -135,114 +134,115 @@ fn approval_item(
         })
 }
 
-type PillMenu = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+type HostMenu = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
-/// One pill of the host band: every host when `choice` is none, else that host.
-struct Pill {
+/// One row of the host list: every host when `choice` is none, else that host.
+struct HostEntry {
     key: String,
     choice: Option<HostChoice>,
     label: SharedString,
-    glyph: Option<AnyElement>,
-    /// The corner dot over the glyph, while the host is not plainly there.
-    dot: Option<Tone>,
+    glyph: AnyElement,
+    detail: Option<String>,
     tip: Option<String>,
-    menu: Option<PillMenu>,
+    tone: Option<Tone>,
+    menu: Option<HostMenu>,
 }
 
-/// The band under the masthead: every host as a pill, lighting the one the rail shows.
-pub(super) fn host_band(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
+/// The most rows the host list shows before it scrolls.
+const SHOWN_ROWS: f32 = 5.;
+
+/// The list under the masthead: every host as a row, lighting the one the rail shows.
+pub(super) fn host_list(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
     let t = Tokens::get(cx).clone();
     let shown = bench.rails.host_filter.then(|| bench.chosen_host());
-    let pills: Vec<Pill> = [all_pill(), this_host_pill(bench, cx)]
+    let entries: Vec<HostEntry> = [all_entry(cx), this_host_entry(bench, cx)]
         .into_iter()
         .chain(
             bench
                 .reads
                 .hosts
                 .iter()
-                .map(|host| host_pill(bench, host, cx)),
+                .map(|host| host_entry(bench, host, cx)),
         )
         .collect();
-    let lit = pills
+    let lit = entries
         .iter()
-        .position(|pill| pill.choice == shown)
+        .position(|entry| entry.choice == shown)
         .unwrap_or(0);
-    let band = &bench.rails.host_band;
-    let scroll = &band.scroll;
-    if band.brought_into_view.replace(Some(lit)) != Some(lit) {
+    let list = &bench.rails.host_list;
+    let scroll = &list.scroll;
+    if list.brought_into_view.replace(Some(lit)) != Some(lit) {
         scroll.scroll_to_item(lit);
     }
+    let row_height = crate::theme::dense(27.);
     div()
         .flex_none()
-        .flex()
-        .items_center()
-        .h(px(38.))
-        .pl(SPACE_2H)
-        .pr(SPACE_1H)
-        .gap(SPACE_1)
+        .pt(SPACE_2H)
+        .px(SPACE_2H)
+        .pb(SPACE_2)
         .border_b(crate::theme::border())
         .border_color(t.border)
         .child(
-            div()
-                .id("host-band")
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .flex()
-                .items_center()
-                .gap(SPACE_1)
-                .overflow_x_scroll()
-                .track_scroll(scroll)
-                .children(
-                    pills
-                        .into_iter()
-                        .enumerate()
-                        .map(|(at, pill)| draw_pill(pill, at == lit, &band.menu_open, &t, cx)),
+            Group::new(t!("Hosts"), t!("no hosts"))
+                .first()
+                .actions(add_host_button(cx.weak_entity()))
+                .child(
+                    div()
+                        .id("host-list")
+                        .flex()
+                        .flex_col()
+                        .max_h(px(row_height * SHOWN_ROWS))
+                        .overflow_y_scroll()
+                        .track_scroll(scroll)
+                        .children(
+                            entries
+                                .into_iter()
+                                .enumerate()
+                                .map(|(at, entry)| draw_entry(entry, at == lit, cx)),
+                        ),
                 ),
-        )
-        .child(
-            div()
-                .flex_none()
-                .size(px(24.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(radius_2())
-                .border_1()
-                .border_color(t.border)
-                .hover(|style| style.border_color(t.border_strong))
-                .child(add_host_button(cx.weak_entity())),
         )
 }
 
-fn all_pill() -> Pill {
-    Pill {
+fn all_entry(cx: &App) -> HostEntry {
+    HostEntry {
         key: "all".into(),
         choice: None,
-        label: t!("All").into(),
-        glyph: None,
-        dot: None,
+        label: t!("All hosts").into(),
+        glyph: ui::icon(Icon::Globe, crate::theme::ROW_GLYPH)
+            .text_color(Tokens::get(cx).text_secondary)
+            .into_any_element(),
+        detail: None,
         tip: Some(t!("Every host's projects").into()),
+        tone: None,
         menu: None,
     }
 }
 
-fn this_host_pill(bench: &Workbench, cx: &mut Context<Workbench>) -> Pill {
+fn this_host_entry(bench: &Workbench, cx: &mut Context<Workbench>) -> HostEntry {
     let t = Tokens::get(cx);
     let danger = bench
         .host_alert(None, true)
         .is_some_and(|alert| alert.level == AlertLevel::Danger);
-    Pill {
+    let agents = bench
+        .this_view()
+        .map_or(0, |view| view.workspace.agents.len());
+    HostEntry {
         key: "this".into(),
         choice: Some(HostChoice::This),
         label: t!("This host").into(),
-        glyph: Some(
-            ui::icon(crate::hosts::host_icon(bench.this_host_kind()), 13.)
-                .text_color(t.text_secondary)
-                .into_any_element(),
-        ),
-        dot: danger.then_some(Tone::Failed),
+        glyph: ui::icon(
+            crate::hosts::host_icon(bench.this_host_kind()),
+            crate::theme::ROW_GLYPH,
+        )
+        .text_color(t.text_secondary)
+        .into_any_element(),
+        detail: (agents > 0).then(|| match agents {
+            1 => t!("1 agent").to_owned(),
+            agents => t!("{count} agents", count = agents),
+        }),
         tip: None,
+        tone: Some(if danger { Tone::Failed } else { Tone::Ok }),
         menu: Some(Rc::new(this_host_menu(
             cx.weak_entity(),
             bench.feeds.this.approval,
@@ -251,8 +251,8 @@ fn this_host_pill(bench: &Workbench, cx: &mut Context<Workbench>) -> Pill {
     }
 }
 
-/// An account host's pill, or an SSH host's.
-fn host_pill(bench: &Workbench, host: &HostRow, cx: &mut Context<Workbench>) -> Pill {
+/// An account host's row, or an SSH host's.
+fn host_entry(bench: &Workbench, host: &HostRow, cx: &mut Context<Workbench>) -> HostEntry {
     let linked = host.id.is_some();
     let reach = crate::hosts::reach(bench, host);
     let connected = reach == HostReach::Connected;
@@ -265,35 +265,27 @@ fn host_pill(bench: &Workbench, host: &HostRow, cx: &mut Context<Workbench>) -> 
     let danger = (host.id.as_deref())
         .and_then(|key| bench.host_alert(Some(key), connected))
         .is_some_and(|alert| alert.level == AlertLevel::Danger);
-    let attention = matches!(
-        host.found,
-        Some(HostFound::SignedOut | HostFound::Other | HostFound::Stopped | HostFound::Outdated)
-    );
-    let dot = match reach {
-        _ if danger || problem.is_some() => Some(Tone::Failed),
-        HostReach::Failed => Some(Tone::Failed),
-        HostReach::Connecting => Some(Tone::Pending),
-        _ if attention => Some(Tone::Pending),
-        HostReach::Away if linked || host.unanswered.is_some() => Some(Tone::Idle),
-        _ => None,
+    let tone = match reach {
+        _ if danger => Tone::Failed,
+        HostReach::Connected => Tone::Ok,
+        HostReach::Connecting => Tone::Pending,
+        HostReach::Failed => Tone::Failed,
+        HostReach::Away => Tone::Idle,
     };
-    let detail = host_row_detail(host, reach, agents, bench.feeds.unavailable.is_some());
-    let said = match (problem, &host.unanswered, &host.ssh) {
+    let detail: Vec<String> = [
+        host_row_detail(host, reach, agents, bench.feeds.unavailable.is_some()),
+        updates.as_ref().and_then(crate::hosts::updates_label),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let tip = match (problem, &host.unanswered, &host.ssh) {
         (Some(problem), _, _) => Some(t!("Not set up: {problem}", problem = problem)),
         (None, Some(unanswered), Some(alias)) => Some(crate::hosts::install_pane::unanswered_says(
             unanswered, alias,
         )),
         _ => None,
     };
-    let tip: Vec<String> = [
-        Some(host.name.to_string()),
-        detail,
-        updates.as_ref().and_then(crate::hosts::updates_label),
-        said,
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
     let key = (host.id.clone())
         .or_else(|| host.ssh.as_ref().map(|alias| format!("ssh:{alias}")))
         .unwrap_or_else(|| host.name.to_string());
@@ -303,17 +295,18 @@ fn host_pill(bench: &Workbench, host: &HostRow, cx: &mut Context<Workbench>) -> 
         (None, None) => None,
     };
     let kind = (host.id.as_deref()).map_or(host.kind, |key| bench.host_kind_by_key(key));
-    let menu: Option<PillMenu> = match account_host_menu(bench, host, true, cx) {
+    let menu: Option<HostMenu> = match account_host_menu(bench, host, true, cx) {
         Some(menu) => Some(Rc::new(menu)),
         None => ssh_host_menu(bench, host, cx),
     };
-    Pill {
+    HostEntry {
         key,
         choice,
         label: host.name.clone().into(),
-        glyph: Some(host_glyph(13., kind, linked, cx).into_any_element()),
-        dot,
-        tip: Some(tip.join(" · ")),
+        glyph: host_glyph(crate::theme::ROW_GLYPH, kind, linked, cx).into_any_element(),
+        detail: (!detail.is_empty()).then(|| detail.join(" · ")),
+        tip,
+        tone: Some(tone),
         menu,
     }
 }
@@ -323,7 +316,7 @@ fn ssh_host_menu(
     bench: &Workbench,
     host: &HostRow,
     cx: &mut Context<Workbench>,
-) -> Option<PillMenu> {
+) -> Option<HostMenu> {
     let alias = host.ssh.clone()?;
     let set_up_item = set_up_offer(bench, host);
     let dismiss_item = dismiss_offer(host);
@@ -361,161 +354,47 @@ fn ssh_host_menu(
     ))
 }
 
-/// The host band's scroll, the pill it last brought into view, and whether a pill's menu is
-/// open, so that pill's tooltip stays off the menu.
+/// The host list's scroll and the row it last brought into view.
 #[derive(Default)]
-pub(crate) struct HostBand {
+pub(crate) struct HostList {
     scroll: gpui_kit::ScrollHandle,
     brought_into_view: Cell<Option<usize>>,
-    menu_open: Rc<Cell<bool>>,
 }
 
-/// The hover group of a host pill's ⋯ slot, which brightens its glyph.
-const MORE: &str = "host-pill-more";
-
-fn draw_pill(
-    pill: Pill,
-    lit: bool,
-    menu_open: &Rc<Cell<bool>>,
-    t: &Tokens,
-    cx: &mut Context<Workbench>,
-) -> AnyElement {
-    let id = format!("host-pill-{}", pill.key);
-    let choice = pill.choice.clone();
-    let (fill, edge, ink) = match lit {
-        true => (t.surface_chosen, t.border_strong, t.text_primary),
-        false => (gpui_kit::transparent_black(), t.border, t.text_secondary),
-    };
-    let (hover_fill, hover_edge, hover_ink) = match lit {
-        true => (t.surface_chosen, t.border_strong, t.text_primary),
-        false => (t.surface_hover, t.border_strong, t.text_primary),
-    };
-    let glyph = pill.glyph.map(|glyph| {
-        div()
-            .relative()
-            .flex_none()
-            .flex()
-            .child(glyph)
-            .children(pill.dot.map(|tone| corner_dot(tone, t)))
-    });
-    let has_menu = pill.menu.is_some();
-    let body = div()
-        .id(SharedString::from(id.clone()))
-        .aria_label(pill.label.clone())
-        .test_support()
-        .flex_none()
-        .h_full()
-        .flex()
-        .items_center()
-        .gap(px(5.))
-        .pl(SPACE_2)
-        .pr(if has_menu { px(2.) } else { SPACE_2 })
-        .children(glyph)
-        .child(div().max_w(px(120.)).truncate().child(pill.label))
-        .when_some(pill.tip.filter(|_| !menu_open.get()), |body, tip| {
-            body.tooltip(ui::tooltip(tip))
-        })
-        .clicks(cx.listener(move |bench, _, _, cx| bench.show_host(choice.clone(), cx)));
-    let frame = div()
-        .id(SharedString::from(format!("{id}-frame")))
-        .flex_none()
-        .flex()
-        .items_center()
-        .h(px(24.))
-        .rounded(radius_2())
-        .border_1()
-        .border_color(edge)
-        .bg(fill)
-        .text_size(crate::theme::ui_text(TEXT_XS))
-        .whitespace_nowrap()
-        .text_color(ink)
-        .hover(move |style| {
-            style
-                .bg(hover_fill)
-                .border_color(hover_edge)
-                .text_color(hover_ink)
-        })
-        .child(body);
-    let Some(menu) = pill.menu else {
-        return frame.into_any_element();
-    };
-    let menu: PillMenu = {
-        let menu_open = menu_open.clone();
-        let bench = cx.weak_entity();
-        Rc::new(move |popup, window, cx| {
-            let set_open = {
-                let (menu_open, bench) = (menu_open.clone(), bench.clone());
-                move |open: bool, cx: &mut Context<PopupMenu>| {
-                    menu_open.set(open);
-                    bench.update(cx, |_, cx| cx.notify()).ok();
-                }
-            };
-            set_open(true, cx);
-            cx.subscribe_self(move |_, _: &DismissEvent, cx| set_open(false, cx))
-                .detach();
-            menu(popup, window, cx)
-        })
-    };
-    let more = menu.clone();
-    frame
-        .context_menu(ui::menu(move |popup, window, cx| menu(popup, window, cx)))
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .pr(px(3.))
-                .group(MORE)
-                .child(
-                    KitButton::new(SharedString::from(format!("{id}-more")))
-                        .ghost()
-                        .compact()
-                        .w(px(18.))
-                        .h(px(18.))
-                        .rounded(px(4.))
-                        .child(
-                            ui::icon(Icon::More, 12.)
-                                .text_color(t.text_secondary)
-                                .group_hover(MORE, |glyph| glyph.text_color(hover_ink)),
-                        )
-                        .dropdown_menu_with_anchor(
-                            Anchor::TopLeft,
-                            ui::menu(move |popup, window, cx| more(popup, window, cx)),
-                        ),
-                ),
-        )
-        .into_any_element()
+fn draw_entry(entry: HostEntry, lit: bool, cx: &mut Context<Workbench>) -> AnyElement {
+    let choice = entry.choice.clone();
+    let row = Row::new(
+        SharedString::from(format!("host-{}", entry.key)),
+        entry.label,
+    )
+    .mark(16., entry.glyph)
+    .quiet()
+    .compact(true)
+    .chosen(lit)
+    .when_some(entry.tip, |row, tip| match entry.detail.is_some() {
+        true => row.detail_tip(tip),
+        false => row.tip(Some(tip)),
+    })
+    .when_some(entry.detail, |row, detail| row.detail(detail))
+    .status(entry.tone.map(|tone| ui::dot(tone, cx)))
+    .on_click(cx.listener(move |bench, _, _, cx| bench.show_host(choice.clone(), cx)));
+    match entry.menu {
+        Some(menu) => with_menu(
+            SharedString::from(format!("host-menu-{}", entry.key)),
+            move |popup, window, cx| menu(popup, window, cx),
+            row,
+            cx,
+        ),
+        None => row.into_any_element(),
+    }
 }
 
-/// The small dot on a host's glyph, rimmed in the rail's colour so it reads apart from it.
-fn corner_dot(tone: Tone, t: &Tokens) -> gpui_kit::Div {
-    let color = match tone {
-        Tone::Ok => t.live,
-        Tone::Pending => t.warn,
-        Tone::Idle => t.text_tertiary,
-        Tone::Failed => t.danger,
-    };
-    div()
-        .absolute()
-        .right(px(-2.))
-        .bottom(px(-1.))
-        .size(px(6.))
-        .rounded_full()
-        .bg(color)
-        .border(px(1.))
-        .border_color(t.surface)
-}
-
-/// The band's `+`: finding a host, editing ~/.ssh/config, and every host's overview.
+/// The list's `+`: finding a host, editing ~/.ssh/config, and every host's overview.
 fn add_host_button(bench: WeakEntity<Workbench>) -> impl IntoElement {
     ui::menu_button(
         "host-actions",
         Anchor::TopRight,
-        crate::ui::IconButton::new("host-actions-button", Icon::Plus, t!("Hosts"))
-            .small()
-            .width(22.)
-            .height(22.)
-            .radius(px(5.)),
+        crate::ui::IconButton::new("host-actions-button", Icon::Plus, t!("Hosts")),
         move |popup, _, cx| {
             let bench = bench.clone();
             let find = keymap::hint(wb_actions::OpenHost::ID, cx);
