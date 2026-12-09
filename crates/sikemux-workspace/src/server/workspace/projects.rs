@@ -361,9 +361,9 @@ impl Workspaces {
         });
     }
 
-    /// When each project was last worked in, by id: its newest saved chat, or the last time one
-    /// of its agents started or worked. An agent's chat counts for the agent's project, even
-    /// when it ran in a checkout of another project.
+    /// When each project was last worked in, by id: its newest saved chat, when the person
+    /// opened it, or the last discrete turn boundary of any of its agents. An agent's chat
+    /// counts for the agent's project, even when it ran in a checkout of another project.
     pub fn last_active(&self, seen: &crate::server::seen::Seen) -> HashMap<String, u64> {
         let published = self.published.locked();
         let saved = &published.saved;
@@ -372,24 +372,38 @@ impl Workspaces {
             let kept = last.entry(project.to_owned()).or_default();
             *kept = (*kept).max(at);
         };
+        for project in &saved.projects {
+            if let Some(opened_at) = seen.project_opened_at(&project.id) {
+                note(&project.id, opened_at);
+            }
+        }
         for chat in &published.recent {
             let held_by = saved.agents.iter().find(|kept| {
                 kept.agent.provider == chat.provider
                     && kept.agent.resume_id.as_deref() == Some(chat.session_id.as_str())
             });
-            let project = match held_by {
-                Some(kept) => Some(kept.agent.project.as_str()),
-                None => (saved.projects.iter())
-                    .find(|project| project.path == chat.project)
-                    .map(|project| project.id.as_str()),
-            };
-            if let Some(project) = project {
-                note(project, chat.active_at);
+            match held_by {
+                Some(kept) => {
+                    // Once seen tracks this agent's discrete boundaries, ignore disk mtime polls
+                    // so mid-turn session writes cannot reorder concurrently working projects.
+                    if seen.boundary_at(&kept.agent.id).is_none() {
+                        note(&kept.agent.project, chat.active_at);
+                    }
+                }
+                None => {
+                    if let Some(project) = saved
+                        .projects
+                        .iter()
+                        .find(|project| project.path == chat.project)
+                    {
+                        note(&project.id, chat.active_at);
+                    }
+                }
             }
         }
         for kept in &saved.agents {
-            let worked_at = seen.active_at(&kept.agent.id).unwrap_or(0);
-            note(&kept.agent.project, kept.agent.created_at.max(worked_at));
+            let boundary_at = seen.boundary_at(&kept.agent.id).unwrap_or(0);
+            note(&kept.agent.project, kept.agent.created_at.max(boundary_at));
         }
         last
     }
@@ -752,9 +766,15 @@ pub fn sort_projects(
 ) {
     match sort {
         ProjectSort::Manual => {}
-        ProjectSort::Created => projects.sort_by_key(|project| project.added_at),
-        ProjectSort::Recent => projects.sort_by_key(|project| {
-            std::cmp::Reverse(last_active.get(&project.id).copied().unwrap_or(0))
+        ProjectSort::Created => {
+            projects.sort_by(|a, b| a.added_at.cmp(&b.added_at).then_with(|| a.id.cmp(&b.id)))
+        }
+        ProjectSort::Recent => projects.sort_by(|a, b| {
+            let a_at = last_active.get(&a.id).copied().unwrap_or(0);
+            let b_at = last_active.get(&b.id).copied().unwrap_or(0);
+            b_at.cmp(&a_at)
+                .then_with(|| b.added_at.cmp(&a.added_at))
+                .then_with(|| a.id.cmp(&b.id))
         }),
     }
 }

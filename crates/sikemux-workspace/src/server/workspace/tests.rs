@@ -853,3 +853,106 @@ fn a_new_turn_in_an_old_chat_puts_its_project_first_under_recent() {
     seen.started("agent-chief");
     assert_eq!(projects(&seen), ["busy", "untouched"]);
 }
+
+#[test]
+fn working_projects_stay_frozen_mid_turn_and_only_move_on_discrete_boundaries() {
+    let workspaces = Workspaces::new(None, None);
+    let sikemux_path = PathBuf::from(PROJECT_PATH);
+    let benchnode_path = sikemux_path.with_file_name("benchnode");
+    workspaces
+        .add_project(sikemux_path.clone(), None, Some("sikemux".into()), None)
+        .unwrap();
+    workspaces
+        .add_project(benchnode_path.clone(), None, Some("benchnode".into()), None)
+        .unwrap();
+    for (id, project_id, path, session) in [
+        ("agent-sikemux", "sikemux", &sikemux_path, "s-sikemux"),
+        (
+            "agent-benchnode",
+            "benchnode",
+            &benchnode_path,
+            "s-benchnode",
+        ),
+    ] {
+        workspaces
+            .put_agent_draft(
+                serde_json::json!({
+                    "id": id,
+                    "provider": "claude",
+                    "project": project_id,
+                    "cwd": path,
+                    "title": id,
+                    "resumeId": session,
+                    "permissionMode": "bypass",
+                    "createdAt": 1,
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            )
+            .unwrap();
+    }
+    let ordered = |seen: &crate::server::seen::Seen| {
+        let mut projects = ["sikemux", "benchnode"].map(|id| ProjectInfo {
+            id: id.into(),
+            ..project()
+        });
+        sort_projects(
+            &mut projects,
+            ProjectSort::Recent,
+            &workspaces.last_active(seen),
+        );
+        projects.map(|project| project.id)
+    };
+
+    let seen = crate::server::seen::Seen::default();
+    seen.started("agent-sikemux");
+    seen.started("agent-benchnode");
+    assert_eq!(ordered(&seen), ["benchnode", "sikemux"]);
+
+    for _ in 0..3 {
+        seen.used_tool("agent-sikemux");
+        assert_eq!(ordered(&seen), ["benchnode", "sikemux"]);
+        seen.working("agent-sikemux");
+        assert_eq!(ordered(&seen), ["benchnode", "sikemux"]);
+        seen.active("agent-sikemux");
+        assert_eq!(ordered(&seen), ["benchnode", "sikemux"]);
+
+        seen.used_tool("agent-benchnode");
+        assert_eq!(ordered(&seen), ["benchnode", "sikemux"]);
+        seen.working("agent-benchnode");
+        assert_eq!(ordered(&seen), ["benchnode", "sikemux"]);
+    }
+
+    let mut flushed = recent("s-sikemux", &sikemux_path.to_string_lossy());
+    flushed.active_at = u64::MAX / 2;
+    workspaces.set_recent(vec![flushed], HashMap::new(), HashMap::new());
+    assert_eq!(ordered(&seen), ["benchnode", "sikemux"]);
+
+    seen.turn_ended("agent-sikemux");
+    assert_eq!(ordered(&seen), ["sikemux", "benchnode"]);
+
+    seen.wants_a_look("agent-benchnode");
+    assert_eq!(ordered(&seen), ["benchnode", "sikemux"]);
+
+    seen.person_wrote("agent-sikemux");
+    assert_eq!(ordered(&seen), ["sikemux", "benchnode"]);
+
+    seen.project_opened("benchnode");
+    assert_eq!(ordered(&seen), ["benchnode", "sikemux"]);
+
+    let mut ab = ["alpha", "beta"].map(|id| ProjectInfo {
+        id: id.into(),
+        added_at: 100,
+        ..project()
+    });
+    let mut ba = ["beta", "alpha"].map(|id| ProjectInfo {
+        id: id.into(),
+        added_at: 100,
+        ..project()
+    });
+    let tied = HashMap::from([("alpha".into(), 500), ("beta".into(), 500)]);
+    sort_projects(&mut ab, ProjectSort::Recent, &tied);
+    sort_projects(&mut ba, ProjectSort::Recent, &tied);
+    assert_eq!(ab.map(|project| project.id), ba.map(|project| project.id));
+}

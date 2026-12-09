@@ -1341,11 +1341,14 @@ async fn owning_project(core: &Arc<Core>, path: &Path, root: &str) -> CoreResult
 }
 
 pub(crate) fn activate_project(core: &Core, params: ActivateProjectParams) -> CoreResult<()> {
-    edit(core, |layout| {
+    edit_silent(core, |layout| {
         strip(layout, &params.project)?;
         bring_forward(layout, &At::project(&params.project));
         Ok(())
-    })
+    })?;
+    core.seen().project_opened(&params.project);
+    notify_changed(core);
+    Ok(())
 }
 
 /// Puts a view beside one of a tab's views: a new view of `kind` showing

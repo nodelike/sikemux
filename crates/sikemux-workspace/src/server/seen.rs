@@ -35,12 +35,21 @@ struct State {
     called_at: HashMap<String, u64>,
     person_at: HashMap<String, u64>,
     tool_at: HashMap<String, u64>,
+    boundary_at: HashMap<String, u64>,
+    project_opened_at: HashMap<String, u64>,
+    last_boundary: u64,
     /// The clients drawing this host's own window while it is in front.
     windows_in_front: HashSet<ClientId>,
     window_left_at: Option<u64>,
 }
 
 impl State {
+    fn next_boundary(&mut self) -> u64 {
+        let now = epoch_ms().max(self.last_boundary.saturating_add(1));
+        self.last_boundary = now;
+        now
+    }
+
     fn viewed(&self, agent_id: &str) -> bool {
         self.views
             .values()
@@ -94,10 +103,11 @@ impl Seen {
 
     pub fn started(&self, agent_id: &str) {
         let mut state = self.state.locked();
-        let now = epoch_ms();
+        let now = state.next_boundary();
         state.unread.remove(agent_id);
         state.active_at.insert(agent_id.to_owned(), now);
         state.started_at.insert(agent_id.to_owned(), now);
+        state.boundary_at.insert(agent_id.to_owned(), now);
     }
 
     /// The agent did something that leaves nothing new to look at.
@@ -109,16 +119,18 @@ impl Seen {
     }
 
     pub fn turn_ended(&self, agent_id: &str) {
-        self.state
-            .locked()
-            .rested_at
-            .insert(agent_id.to_owned(), epoch_ms());
+        let mut state = self.state.locked();
+        let now = state.next_boundary();
+        state.rested_at.insert(agent_id.to_owned(), now);
+        state.boundary_at.insert(agent_id.to_owned(), now);
     }
 
     /// The agent finished a turn or is waiting on the person.
     pub fn wants_a_look(&self, agent_id: &str) {
         let mut state = self.state.locked();
-        state.active_at.insert(agent_id.to_owned(), epoch_ms());
+        let now = state.next_boundary();
+        state.active_at.insert(agent_id.to_owned(), now);
+        state.boundary_at.insert(agent_id.to_owned(), now);
         if !state.looked_at(agent_id) {
             state.unread.insert(agent_id.to_owned());
         }
@@ -205,9 +217,29 @@ impl Seen {
     /// The person wrote to the agent themselves.
     pub fn person_wrote(&self, agent_id: &str) {
         let mut state = self.state.locked();
-        let now = epoch_ms();
+        let now = state.next_boundary();
         state.person_at.insert(agent_id.to_owned(), now);
         state.active_at.insert(agent_id.to_owned(), now);
+        state.boundary_at.insert(agent_id.to_owned(), now);
+    }
+
+    pub fn project_opened(&self, project_id: &str) {
+        let mut state = self.state.locked();
+        let now = state.next_boundary();
+        state.project_opened_at.insert(project_id.to_owned(), now);
+    }
+
+    /// Last discrete boundary for `agent_id` (turn start/end, ask, or person message).
+    pub fn boundary_at(&self, agent_id: &str) -> Option<u64> {
+        self.state.locked().boundary_at.get(agent_id).copied()
+    }
+
+    pub fn project_opened_at(&self, project_id: &str) -> Option<u64> {
+        self.state
+            .locked()
+            .project_opened_at
+            .get(project_id)
+            .copied()
     }
 
     pub fn person_at(&self, agent_id: &str) -> Option<u64> {
