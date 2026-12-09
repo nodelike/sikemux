@@ -77,6 +77,7 @@ impl Workbench {
                 self.read_strips(cx);
                 self.desks.read(cx).rearm_snips();
                 self.show_pins(cx);
+                self.sync_page_find(cx);
             }
             Heard::Pinned(agent, tab, pin) => self.pinned(&agent, tab, pin, cx),
             Heard::DraftPinned(agent, tab, pin) => self.draft_pinned(&agent, tab, pin, cx),
@@ -99,8 +100,13 @@ impl Workbench {
                 }
             }
             Heard::Shortcut(shortcut) => {
+                let primary = if cfg!(target_os = "macos") {
+                    "Meta"
+                } else {
+                    "Ctrl"
+                };
                 let shift = if shortcut.shift { "Shift+" } else { "" };
-                let keys = crate::keymap::keystroke(&format!("Meta+{shift}{}", shortcut.code));
+                let keys = crate::keymap::keystroke(&format!("{primary}+{shift}{}", shortcut.code));
                 if let Some(keystroke) = keys
                     .and_then(|keys| Keystroke::parse_with_os(&keys, cx.platform_info().os).ok())
                 {
@@ -1170,11 +1176,15 @@ impl Workbench {
 
     /// The agent whose desk holds the keys.
     pub(super) fn focused_desk(&self, window: &Window, cx: &App) -> Option<String> {
-        let floating = (self.desks.read(cx).floating.as_ref())
+        let desks = self.desks.read(cx);
+        let floating = (desks.floating.as_ref())
             .filter(|floating| floating.input.read(cx).focus_handle(cx).is_focused(window))
             .map(|floating| floating.agent.clone());
-        floating.or_else(|| {
-            self.desks.read(cx).pages.iter().find_map(|(agent, page)| {
+        let finding = (desks.finding.as_ref())
+            .filter(|finding| finding.input.read(cx).focus_handle(cx).is_focused(window))
+            .map(|finding| finding.agent.clone());
+        floating.or(finding).or_else(|| {
+            desks.pages.iter().find_map(|(agent, page)| {
                 let address = page.address.read(cx).focus_handle(cx);
                 (page.focus.is_focused(window) || address.is_focused(window)).then(|| agent.clone())
             })

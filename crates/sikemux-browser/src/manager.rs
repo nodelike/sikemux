@@ -2608,21 +2608,29 @@ impl BrowserManager {
     }
 
     /// Finds `query` on the tab's page, marking every place and moving by `step`.
+    /// Returns `Ok(None)` when `token` is older than a search or clear already applied.
     pub async fn find_in_tab(
         &self,
         agent_id: &str,
         tab_id: &str,
         query: &crate::find::Query<'_>,
         step: crate::find::Step,
-    ) -> BrowserResult<crate::find::Found> {
+        token: u64,
+    ) -> BrowserResult<Option<crate::find::Found>> {
         let (_, view) = self.tab_view(agent_id, Some(tab_id))?;
-        let answer = (view.eval(&crate::find::script(query, step)).await).map_err(Error::Other)?;
+        let body = crate::find::helper_script(query, step, token);
+        let answer = crate::native::run_helper(&view, &body)
+            .await
+            .map_err(Error::Other)?;
         serde_json::from_str(&answer).map_err(|_| Error::Other("the page did not answer".into()))
     }
 
-    pub async fn end_find(&self, agent_id: &str, tab_id: &str) -> BrowserResult<()> {
+    pub async fn end_find(&self, agent_id: &str, tab_id: &str, token: u64) -> BrowserResult<()> {
         let (_, view) = self.tab_view(agent_id, Some(tab_id))?;
-        view.eval(crate::find::END).await.map_err(Error::Other)?;
+        let body = crate::find::helper_end_script(token);
+        crate::native::run_helper(&view, &body)
+            .await
+            .map_err(Error::Other)?;
         Ok(())
     }
 

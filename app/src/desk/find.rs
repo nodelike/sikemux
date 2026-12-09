@@ -1,19 +1,26 @@
 //! ⌘F on a desk's page: a find bar over the page's top right corner, which marks every
 //! place it finds on the page and steps between them.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
     actions, AnyElement, App, AppContext, Context, Entity, Focusable, IntoElement, KeyBinding,
     Subscription, Window,
 };
 use sikemux_browser::find::{Found, Query, Step};
+use sikemux_browser::BrowserManager;
 
 use super::engine::runtime;
+use super::{DeskKind, Desks};
 use crate::ui::find_bar::{FindNext, FindPrevious};
 use crate::ui::FindBar;
 use crate::workbench::Workbench;
 
 actions!(browser_find, [FindInPage]);
+
+static ASKED: AtomicU64 = AtomicU64::new(1);
 
 pub fn install(cx: &mut App) {
     let (find, next, previous) = if cfg!(target_os = "macos") {
@@ -31,14 +38,52 @@ pub fn install(cx: &mut App) {
 
 /// The find bar over one desk's page, while it is open.
 pub(crate) struct PageFind {
-    agent: String,
-    input: Entity<InputState>,
+    pub(super) agent: String,
+    pub(super) input: Entity<InputState>,
+    owner: String,
+    tab: String,
+    url: String,
+    was_loading: bool,
     match_case: bool,
     whole_word: bool,
     found: Option<Found>,
     /// Which search the bar last asked for, so an answer to an older one is let go.
     asked: u64,
     _typed: Subscription,
+}
+
+impl PageFind {
+    pub(super) fn clear_marks(self, engine: Option<Arc<BrowserManager>>) {
+        let Some(engine) = engine else {
+            return;
+        };
+        let token = ASKED.fetch_add(1, Ordering::Relaxed);
+        let (owner, tab) = (self.owner, self.tab);
+        runtime().spawn(async move {
+            let _ = engine.end_find(&owner, &tab, token).await;
+        });
+    }
+}
+
+fn url_without_fragment(url: &str) -> &str {
+    url.split('#').next().unwrap_or(url)
+}
+
+fn live_target(desks: &Desks, agent: &str) -> Option<(String, String, String, bool)> {
+    if desks.kind_of(agent) != DeskKind::Pages || desks.opening_artifacts.contains_key(agent) {
+        return None;
+    }
+    let page = desks.displayed_page(agent)?;
+    let tab = page.tab();
+    if desks.projected_to(&tab.id).is_some() {
+        return None;
+    }
+    Some((
+        page.owner(agent).to_owned(),
+        tab.id.clone(),
+        url_without_fragment(&tab.url).to_owned(),
+        tab.loading,
+    ))
 }
 
 impl Workbench {
@@ -49,8 +94,13 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some((owner, tab, url, loading)) = live_target(self.desks.read(cx), agent) else {
+            return;
+        };
         let open = (self.desks.read(cx).finding.as_ref())
-            .filter(|finding| finding.agent == agent)
+            .filter(|finding| {
+                finding.agent == agent && finding.owner == owner && finding.tab == tab
+            })
             .map(|finding| finding.input.clone());
         let input = open.unwrap_or_else(|| {
             self.end_page_find(cx);
@@ -66,6 +116,10 @@ impl Workbench {
             let finding = PageFind {
                 agent: agent.to_owned(),
                 input: input.clone(),
+                owner,
+                tab,
+                url,
+                was_loading: loading,
                 match_case: false,
                 whole_word: false,
                 found: None,
@@ -84,24 +138,37 @@ impl Workbench {
 
     /// Looks for what the bar over `agent`'s page holds, moving to the place `step` says.
     pub(super) fn find_on_page(&mut self, agent: &str, step: Step, cx: &mut Context<Self>) {
-        let desks = self.desks.read(cx);
-        let (Some(engine), Some(finding), Some(page)) = (
-            desks.engine.clone(),
-            (desks.finding.as_ref()).filter(|finding| finding.agent == agent),
-            desks.displayed_page(agent),
-        ) else {
-            return;
+        let (engine, owner, tab, text, match_case, whole_word) = {
+            let desks = self.desks.read(cx);
+            let (Some(engine), Some(finding)) = (
+                desks.engine.clone(),
+                (desks.finding.as_ref()).filter(|finding| finding.agent == agent),
+            ) else {
+                return;
+            };
+            if live_target(desks, agent)
+                .is_none_or(|(owner, tab, _, _)| owner != finding.owner || tab != finding.tab)
+            {
+                return;
+            }
+            (
+                engine,
+                finding.owner.clone(),
+                finding.tab.clone(),
+                finding.input.read(cx).value().to_string(),
+                finding.match_case,
+                finding.whole_word,
+            )
         };
-        let (owner, tab) = (page.owner(agent).to_owned(), page.tab().id.clone());
-        let (text, match_case, whole_word) = (
-            finding.input.read(cx).value().to_string(),
-            finding.match_case,
-            finding.whole_word,
-        );
-        let asked = self.desks.update(cx, |desks, _| {
-            let finding = desks.finding.as_mut()?;
-            finding.asked += 1;
-            Some(finding.asked)
+        let asked = ASKED.fetch_add(1, Ordering::Relaxed);
+        self.desks.update(cx, |desks, cx| {
+            if let Some(finding) = desks.finding.as_mut().filter(|f| f.agent == agent) {
+                finding.asked = asked;
+                if text.is_empty() {
+                    finding.found = None;
+                }
+                cx.notify();
+            }
         });
         let found = runtime().spawn(async move {
             let query = Query {
@@ -109,17 +176,28 @@ impl Workbench {
                 match_case,
                 whole_word,
             };
-            engine.find_in_tab(&owner, &tab, &query, step).await.ok()
+            engine.find_in_tab(&owner, &tab, &query, step, asked).await
         });
+        let agent = agent.to_owned();
         cx.spawn(async move |bench, cx| {
-            let found = found.await.ok().flatten();
+            let result = found.await.ok();
             let _ = bench.update(cx, |bench, cx| {
                 bench.desks.update(cx, |desks, cx| {
-                    let finding =
-                        (desks.finding.as_mut()).filter(|finding| Some(finding.asked) == asked);
-                    if let Some(finding) = finding {
-                        finding.found = found;
-                        cx.notify();
+                    let Some(finding) = (desks.finding.as_mut())
+                        .filter(|finding| finding.agent == agent && finding.asked == asked)
+                    else {
+                        return;
+                    };
+                    match result {
+                        Some(Ok(Some(found))) => {
+                            finding.found = Some(found);
+                            cx.notify();
+                        }
+                        Some(Ok(None)) => {}
+                        Some(Err(_)) | None => {
+                            finding.found = Some(Found::default());
+                            cx.notify();
+                        }
                     }
                 })
             });
@@ -127,9 +205,49 @@ impl Workbench {
         .detach();
     }
 
+    /// Closes the find bar when its tab switches, navigates, or goes away, and re-runs it
+    /// after a same-URL reload finishes.
+    pub(super) fn sync_page_find(&mut self, cx: &mut Context<Self>) {
+        enum Action {
+            Keep,
+            Close,
+            Reloaded(String),
+        }
+        let action = self.desks.update(cx, |desks, cx| {
+            let Some(finding) = desks.finding.as_ref() else {
+                return Action::Keep;
+            };
+            let agent = finding.agent.clone();
+            let Some((owner, tab, url, loading)) = live_target(desks, &agent) else {
+                return Action::Close;
+            };
+            if owner != finding.owner || tab != finding.tab || url != finding.url {
+                return Action::Close;
+            }
+            let Some(finding) = desks.finding.as_mut() else {
+                return Action::Keep;
+            };
+            let was_loading = std::mem::replace(&mut finding.was_loading, loading);
+            if loading && !was_loading {
+                finding.found = None;
+                cx.notify();
+            } else if !loading && was_loading && !finding.input.read(cx).value().is_empty() {
+                return Action::Reloaded(agent);
+            }
+            Action::Keep
+        });
+        match action {
+            Action::Keep => {}
+            Action::Close => {
+                self.end_page_find(cx);
+            }
+            Action::Reloaded(agent) => self.find_on_page(&agent, Step::Again, cx),
+        }
+    }
+
     fn flip_page_find(&mut self, agent: &str, flip: fn(&mut PageFind), cx: &mut Context<Self>) {
         self.desks.update(cx, |desks, _| {
-            if let Some(finding) = desks.finding.as_mut() {
+            if let Some(finding) = desks.finding.as_mut().filter(|f| f.agent == agent) {
                 flip(finding);
             }
         });
@@ -138,19 +256,14 @@ impl Workbench {
 
     /// Closes the find bar, wherever it is, and takes its marks off the page.
     fn end_page_find(&mut self, cx: &mut Context<Self>) -> Option<String> {
-        let finding = self.desks.update(cx, |desks, cx| {
+        let (finding, engine) = self.desks.update(cx, |desks, cx| {
+            let finding = desks.finding.take()?;
             cx.notify();
-            desks.finding.take()
+            Some((finding, desks.engine.clone()))
         })?;
-        let desks = self.desks.read(cx);
-        let page = desks.displayed_page(&finding.agent);
-        if let (Some(engine), Some(page)) = (desks.engine.clone(), page) {
-            let (owner, tab) = (page.owner(&finding.agent).to_owned(), page.tab().id.clone());
-            runtime().spawn(async move {
-                let _ = engine.end_find(&owner, &tab).await;
-            });
-        }
-        Some(finding.agent)
+        let agent = finding.agent.clone();
+        finding.clear_marks(engine);
+        Some(agent)
     }
 
     /// Closes the find bar and gives the keys back to its page.
@@ -170,12 +283,13 @@ pub(super) fn bar(
     agent: &str,
     cx: &mut Context<Workbench>,
 ) -> Option<AnyElement> {
-    let finding =
-        (bench.desks.read(cx).finding.as_ref()).filter(|finding| finding.agent == agent)?;
+    let desks = bench.desks.read(cx);
+    let finding = (desks.finding.as_ref()).filter(|finding| finding.agent == agent)?;
     let label = match finding.found {
-        Some(Found { at, count }) if count > 0 => format!("{}/{count}", at + 1),
         _ if finding.input.read(cx).value().is_empty() => "0/0".to_owned(),
-        _ => t!("No results").to_owned(),
+        Some(Found { at, count }) if count > 0 => format!("{}/{count}", at + 1),
+        Some(_) => t!("No results").to_owned(),
+        None => String::new(),
     };
     let (input, match_case, whole_word) = (
         finding.input.clone(),

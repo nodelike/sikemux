@@ -538,7 +538,20 @@ impl Desks {
         }
     }
 
+    fn close_find_for(&mut self, agent: &str) {
+        if self
+            .finding
+            .as_ref()
+            .is_some_and(|finding| finding.agent == agent)
+        {
+            if let Some(finding) = self.finding.take() {
+                finding.clear_marks(self.engine.clone());
+            }
+        }
+    }
+
     fn forget(&mut self, agent: &str) {
+        self.close_find_for(agent);
         self.strips.remove(agent);
         self.projected.remove(agent);
         self.borrowed_to.retain(|_, target| target != agent);
@@ -610,6 +623,7 @@ impl Desks {
         title: Option<String>,
         cx: &mut Context<Self>,
     ) -> u64 {
+        self.close_find_for(agent);
         self.opening_seq = self.opening_seq.wrapping_add(1);
         let seq = self.opening_seq;
         self.opening_artifacts.insert(
@@ -649,6 +663,9 @@ impl Desks {
     }
 
     fn show_kind(&mut self, agent: &str, kind: DeskKind, cx: &mut Context<Self>) {
+        if kind != DeskKind::Pages {
+            self.close_find_for(agent);
+        }
         if kind == DeskKind::Simulator && self.sim_tabs.insert(agent.to_owned()) {
             self.arrived(agent, SIM_TAB.to_owned());
         }
@@ -844,6 +861,7 @@ impl Desks {
 
     /// Shows `item` in front of the agent's pages, remembered as its kind's last.
     fn bring_front(&mut self, agent: &str, item: DeskItem, cx: &mut Context<Self>) {
+        self.close_find_for(agent);
         self.last_front
             .insert((agent.to_owned(), item.kind()), item.clone());
         self.front.insert(agent.to_owned(), item);

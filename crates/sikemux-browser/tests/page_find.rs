@@ -33,8 +33,8 @@ fn main() {
     use objc2_app_kit::{NSApplication, NSBackingStoreType, NSWindow, NSWindowStyleMask};
     use objc2_foundation::{NSDate, NSPoint, NSRect, NSRunLoop, NSSize};
 
-    use sikemux_browser::find::{script, Found, Query, Step, END};
-    use sikemux_browser::macos::{evaluate, forget, open, Parent, Start};
+    use sikemux_browser::find::{end_script, script, Found, Query, Step};
+    use sikemux_browser::macos::{call_async, evaluate, forget, open, Parent, Start, World};
     use sikemux_browser::{DocumentEvent, Opener, PageDialog, PageLoad, Tab, TabEvents, TabStall};
 
     struct TestEvents;
@@ -69,8 +69,11 @@ fn main() {
             let mut buf = [0u8; 1024];
             let _ = stream.read(&mut buf);
             let body = "<!doctype html><html><body><p>Apple pie</p>\
-                <p>an apple tree and a pineapple</p>\
+                <p>an <b>apple</b> tree and a pineapple</p>\
+                <p>Hello <b>world</b></p>\
                 <p style='display:none'>a hidden apple</p>\
+                <p style='visibility:hidden'>an invisible apple</p>\
+                <div id='box' style='height:40px;overflow:auto'><div style='height:400px'></div><p>deepmatch</p></div>\
                 <script>const apple = 1;</script></body></html>";
             let reply = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -151,14 +154,44 @@ fn main() {
         let answered = answer.lock().expect("lock").take().expect("answer");
         answered
     };
-    let find = |text: &str, match_case: bool, whole_word: bool, step: Step| -> Found {
-        let query = Query {
-            text,
-            match_case,
-            whole_word,
+    let run_helper = |body: &str| -> String {
+        let answer: Arc<Mutex<Option<Result<String, String>>>> = Arc::default();
+        let sink = Arc::clone(&answer);
+        call_async(
+            &webview,
+            body,
+            World::Helper,
+            Box::new(move |res| *sink.lock().expect("lock") = Some(res)),
+        );
+        assert!(
+            spin(
+                &|| answer.lock().expect("lock").is_some(),
+                Duration::from_secs(5)
+            ),
+            "the helper did not answer {body}"
+        );
+        let answered = answer
+            .lock()
+            .expect("lock")
+            .take()
+            .expect("answer")
+            .expect("helper script failed");
+        answered
+    };
+    let find_token =
+        |text: &str, match_case: bool, whole_word: bool, step: Step, token: u64| -> Option<Found> {
+            let query = Query {
+                text,
+                match_case,
+                whole_word,
+            };
+            let body = format!("return JSON.stringify({});", script(&query, step, token));
+            let answer = run_helper(&body);
+            serde_json::from_str(&answer)
+                .unwrap_or_else(|_| panic!("not a find answer: {answer:?}"))
         };
-        let answer = run(&script(&query, step));
-        serde_json::from_str(&answer).unwrap_or_else(|_| panic!("not a find answer: {answer:?}"))
+    let find = |text: &str, match_case: bool, whole_word: bool, step: Step| -> Found {
+        find_token(text, match_case, whole_word, step, 0).expect("find answer")
     };
     let found = |at, count| Found { at, count };
 
@@ -166,15 +199,34 @@ fn main() {
     assert_eq!(find("apple", true, false, Step::Again), found(0, 2));
     assert_eq!(find("apple", false, true, Step::Again), found(0, 2));
     assert_eq!(find("pear", false, false, Step::Again), found(0, 0));
+    assert_eq!(find("Hello world", false, false, Step::Again), found(0, 1));
 
     assert_eq!(find("apple", false, false, Step::Again), found(0, 3));
     assert_eq!(find("apple", false, false, Step::Next), found(1, 3));
     assert_eq!(find("apple", false, false, Step::Next), found(2, 3));
     assert_eq!(find("apple", false, false, Step::Next), found(0, 3));
     assert_eq!(find("apple", false, false, Step::Previous), found(2, 3));
-    assert_eq!(run("CSS.highlights.get('sikemux-find').size"), "3");
+    assert_eq!(
+        run_helper("return String(CSS.highlights.get('sikemux-find')?.size ?? 0);"),
+        "3"
+    );
+    assert_eq!(run("CSS.highlights.get('sikemux-find')?.size ?? 0"), "3");
+    assert_eq!(run("typeof window.__sikemuxFind"), "\"undefined\"");
+    assert_eq!(run("document.adoptedStyleSheets.length"), "1");
 
-    run(END);
+    run("document.querySelector('p').remove()");
+    assert_eq!(find("apple", false, false, Step::Next), found(0, 2));
+
+    assert_eq!(find("deepmatch", false, false, Step::Again), found(0, 1));
+    let box_scroll: f64 = run("document.getElementById('box').scrollTop")
+        .parse()
+        .expect("scrollTop");
+    assert!(box_scroll > 0.0, "inner scroll container did not scroll");
+
+    run_helper(&format!("{}; return '';", end_script(10)));
+    assert_eq!(run("CSS.highlights.has('sikemux-find')"), "false");
+    assert_eq!(run("document.adoptedStyleSheets.length"), "0");
+    assert_eq!(find_token("apple", false, false, Step::Again, 9), None);
     assert_eq!(run("CSS.highlights.has('sikemux-find')"), "false");
 
     forget(&tab_id);
