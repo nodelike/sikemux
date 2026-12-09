@@ -1940,13 +1940,9 @@ const TOP_FADE: f32 = 16.;
 
 /// The chat in the stage: its rows, with a scrollbar over their right edge, or before its
 /// first message `welcome`; under them what waits on the person, then the composer.
-/// Lays `rows` out at the width they will have once sliding rails land, centred in the room
-/// they have now, so their text wraps once as a rail starts to move rather than every frame.
-fn at_landing_width(rows: impl IntoElement, lands_wider: f32) -> AnyElement {
-    if lands_wider.abs() < 0.5 {
-        return div().size_full().child(rows).into_any_element();
-    }
-    let reach = px(-lands_wider / 2.);
+/// Lays `rows` out at the width they will have once what slides beside them lands, so their
+/// text wraps once as it starts to move rather than every frame.
+fn at_landing_width(rows: impl IntoElement, [before, after]: [f32; 2]) -> AnyElement {
     div()
         .relative()
         .size_full()
@@ -1956,8 +1952,8 @@ fn at_landing_width(rows: impl IntoElement, lands_wider: f32) -> AnyElement {
                 .absolute()
                 .top_0()
                 .bottom_0()
-                .left(reach)
-                .right(reach)
+                .left(px(-before))
+                .right(px(-after))
                 .child(rows),
         )
         .into_any_element()
@@ -1968,7 +1964,7 @@ pub fn pane(
     agent: &AgentRow,
     chat: &Chat,
     welcome: Option<AnyElement>,
-    lands_wider: f32,
+    lands_wider: [f32; 2],
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
     if let Some(saved) = bench.view_at(&agent.place).and_then(|view| {

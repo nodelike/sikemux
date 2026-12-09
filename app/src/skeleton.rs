@@ -231,15 +231,22 @@ fn stage_row(node: &Node, found: &mut Vec<Rail>) {
 impl Workbench {
     /// How wide each rail is drawn: as kept, unless the window is too narrow for the stage to
     /// keep its least room beside them, when each gives way toward its own least width.
-    pub(crate) fn fit_rails(&mut self, width: f32, tucks: [f32; 2]) {
+    /// Every width lands on whole device pixels, so the stage's width at landing is exact.
+    pub(crate) fn fit_rails(&mut self, width: f32, tucks: [f32; 2], scale: f32) {
+        let snap = |length: f32| crate::theme::on_pixels(length, scale);
         let rails = &mut self.rails;
-        rails.drawn = [rails.side_width, rails.tab_width];
+        rails.drawn = [rails.side_width, rails.tab_width].map(snap);
         self.fit_beside_stage(width, tucks);
         let rails = &mut self.rails;
+        let room = [Rail::Side, Rail::Agents].map(|rail| snap(*rail.of(&rails.drawn) + gap()));
+        rails.drawers =
+            [Rail::Side, Rail::Agents].map(|rail| snap(rail.of(&room) * (1. - rail.of(&tucks))));
         let lands = [rails.side_open, rails.tab_open].map(|open| if open { 0. } else { 1. });
-        rails.stage_lands_wider = (self.skeleton.beside_stage.iter())
-            .map(|rail| (*rail.of(&rails.drawn) + gap()) * (rail.of(&lands) - rail.of(&tucks)))
+        let wider: f32 = (self.skeleton.beside_stage.iter())
+            .map(|rail| rail.of(&rails.drawers) - rail.of(&room) * (1. - rail.of(&lands)))
             .sum();
+        let before = snap(wider / 2.);
+        rails.stage_lands_wider = [before, wider - before];
     }
 
     fn fit_beside_stage(&mut self, width: f32, tucks: [f32; 2]) {
@@ -312,7 +319,7 @@ impl Workbench {
             Node::Part(Part::Stage) => {
                 return sized(owed.pad(self.part(Part::Stage, tucks, cx)))
                     .min_w(px(STAGE_MIN.0))
-                    .min_h(px(STAGE_MIN.1))
+                    .min_h(px(STAGE_MIN.1));
             }
             Node::Part(part) if part.is_bar() => return sized(self.part(*part, tucks, cx)),
             Node::Part(part) => return sized(owed.pad(self.part(*part, tucks, cx))),

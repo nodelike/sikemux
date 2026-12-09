@@ -125,7 +125,7 @@ fn agent_shown(
     bench: &Workbench,
     project: Option<&ProjectInfo>,
     agent: Option<&AgentRow>,
-    lands_wider: f32,
+    lands_wider: [f32; 2],
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
     if let Some((place, session)) =
