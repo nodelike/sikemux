@@ -1692,10 +1692,11 @@ export const schema = {
       properties: {
         macos: { $ref: "#/$defs/ChannelVersions" },
         linux: { $ref: "#/$defs/ChannelVersions" },
+        windows: { $ref: "#/$defs/ChannelVersions" },
         ios: { $ref: "#/$defs/ChannelVersions" },
         android: { $ref: "#/$defs/ChannelVersions" },
       },
-      required: ["macos", "linux", "ios", "android"],
+      required: ["macos", "linux", "windows", "ios", "android"],
       additionalProperties: false,
     },
     ModConflict: {

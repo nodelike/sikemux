@@ -653,6 +653,7 @@ fn platform_name(platform: &str) -> &str {
         "android" => "Android",
         "macos" => "macOS",
         "linux" => "Linux",
+        "windows" => "Windows",
         "web" => "Web",
         other => other,
     }

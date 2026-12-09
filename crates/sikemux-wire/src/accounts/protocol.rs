@@ -54,6 +54,7 @@ pub struct JoinTicket {
 pub struct MinimumVersions {
     pub macos: ChannelVersions,
     pub linux: ChannelVersions,
+    pub windows: ChannelVersions,
     pub ios: ChannelVersions,
     pub android: ChannelVersions,
 }

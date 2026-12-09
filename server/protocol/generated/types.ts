@@ -931,6 +931,7 @@ export type MemberName = string;
 export interface MinimumVersions {
   macos: ChannelVersions;
   linux: ChannelVersions;
+  windows: ChannelVersions;
   ios: ChannelVersions;
   android: ChannelVersions;
 }
