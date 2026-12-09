@@ -697,7 +697,10 @@ fn lane(
 
 /// Settles any swipe still held when focus leaves the window.
 pub(crate) fn cancel_active(cx: &mut App) {
-    finish_active(TouchPhase::Cancelled, cx);
+    let Some(active) = ACTIVE.with(|slot| slot.borrow_mut().take()) else {
+        return;
+    };
+    cx.defer(move |cx| finish(active, TouchPhase::Cancelled, cx));
 }
 
 fn active_owner() -> Option<usize> {
@@ -737,6 +740,10 @@ fn finish_active(phase: TouchPhase, cx: &mut App) {
     let Some(active) = ACTIVE.with(|slot| slot.borrow_mut().take()) else {
         return;
     };
+    finish(active, phase, cx);
+}
+
+fn finish(active: ActiveSwipe, phase: TouchPhase, cx: &mut App) {
     let event = ScrollEvent {
         position: Point::default(),
         delta: ScrollDelta::Pixels(Point::default()),
@@ -1098,11 +1105,12 @@ mod tests {
         let (view, cx) = cx.add_window_view(|_, _| SwipeHarness::new());
         cx.run_until_parked();
 
-        // Missed Ended (e.g. macOS Cancelled or swallowed by WKWebView) settled by cancel_active.
+        // Missed Ended (e.g. macOS Cancelled or swallowed by WKWebView) settled by cancel_active,
+        // including when called while the swipe's owning view is being updated (window deactivation).
         cx.simulate_event(scroll(200., 0., TouchPhase::Started));
         cx.simulate_event(scroll(200., -40., TouchPhase::Moved));
         view.read_with(cx, |view, _| assert!(view.slide.swipe.held()));
-        cx.update(|_, cx| cancel_active(cx));
+        view.update(cx, |_, cx| cancel_active(cx));
         view.read_with(cx, |view, _| {
             assert!(!view.slide.swipe.held());
             assert_eq!(view.slide.swipe.offset, 0.);
