@@ -110,6 +110,76 @@ const QUIET_DANGER: &str = "menu-quiet-danger";
 
 type Mark = Rc<dyn Fn(&App) -> AnyElement>;
 
+/// How far Kit's icon column, and the gap after it, push a row's content in from its padding.
+pub fn icon_gutter(window: &Window) -> gpui_kit::Pixels {
+    window.rem_size() * (ICON_SLOT + ICON_GAP)
+}
+
+/// The room Kit's end-of-row tick and its margin take on a ticked row.
+fn tick_room(window: &Window) -> gpui_kit::Pixels {
+    window.rem_size() * 1.5
+}
+
+/// A heading over the menu's rows after it, its words flush with their icons.
+pub fn menu_label(label: impl Into<SharedString>) -> PopupMenuItem {
+    let label = label.into();
+    PopupMenuItem::element(move |window, _| {
+        div()
+            .flex_1()
+            .min_w_0()
+            .ml(-icon_gutter(window))
+            .child(label.clone())
+    })
+    .icon(gpui_kit::component::Icon::empty())
+    .disabled(true)
+}
+
+/// A row of our own drawn with `mark` in Kit's icon column, so it lines up with every other
+/// row's icon in the menu. A chosen row gets the chosen surface across it instead of a tick.
+pub fn marked_item(
+    mark: impl Fn(&App) -> AnyElement + 'static,
+    chosen: bool,
+    row: impl Fn(&mut Window, &mut App) -> AnyElement + 'static,
+) -> PopupMenuItem {
+    PopupMenuItem::element(move |window, cx| {
+        let gutter = icon_gutter(window);
+        let ground = Tokens::get(cx).surface_chosen;
+        div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .when(chosen, |row| {
+                row.h(px(crate::theme::dense(ROW_HEIGHT))).child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(-(ROW_PADDING + gutter))
+                        .right(-ROW_PADDING)
+                        .rounded(radius_2())
+                        .bg(ground),
+                )
+            })
+            .child(mark_slot(mark(cx), window).left(-gutter))
+            .child(row(window, cx))
+    })
+    .icon(gpui_kit::component::Icon::empty())
+}
+
+fn mark_slot(mark: AnyElement, window: &Window) -> Div {
+    div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .w(window.rem_size() * ICON_SLOT)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(mark)
+}
+
 /// A menu row with what Kit's own rows lack: a mark in its own colours where the icon goes,
 /// words at its end, and the danger colour for a choice that deletes or discards. A row can
 /// also say what its choice means on a quieter line under its name, with its icon in a tile.
@@ -244,10 +314,9 @@ impl MenuRow {
                 let hint_ink = t.text_tertiary;
                 // Kit lays a row out as its padding, the icon and a gap, this element, then the
                 // tick and its margin; the chosen ground reaches across all of them.
-                let rem = window.rem_size();
-                let gutter = rem * (ICON_SLOT + ICON_GAP);
+                let gutter = icon_gutter(window);
                 let before = ROW_PADDING + if has_icon { gutter } else { px(0.) };
-                let after = ROW_PADDING + rem * 1.5;
+                let after = ROW_PADDING + tick_room(window);
                 let ground = t.surface_chosen;
                 div()
                     .id(ElementId::Name(label.clone()))
@@ -280,15 +349,7 @@ impl MenuRow {
                             .pr(ROW_PADDING)
                     })
                     .children(mark.as_ref().map(|mark| {
-                        let slot = div()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .w(rem * ICON_SLOT)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(mark(cx));
+                        let slot = mark_slot(mark(cx), window);
                         match quiet_danger {
                             true => slot.left(ROW_PADDING),
                             false => slot.left(-gutter),

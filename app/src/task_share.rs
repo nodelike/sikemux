@@ -14,9 +14,8 @@ use sikemux_calls::board::{
 };
 use sikemux_calls::call;
 use sikemux_view::teammates::{ProjectSharing, RepoAllowStatus, SuggestionReason, Teammate};
-use tokio::sync::mpsc::UnboundedSender;
 
-use crate::core::{Ask, Target};
+use crate::core::Target;
 use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::theme::{self, Tokens};
@@ -147,21 +146,26 @@ pub(crate) fn button(
             };
             if !sharing.shareable && sharing.shared.is_none() {
                 popup = popup
-                    .label(t!("Connect this board to"))
+                    .item(ui::menu_label(t!("Connect this board to")))
                     .item(PopupMenuItem::element(|_, cx| unshareable_note(cx)).disabled(true));
                 return popup;
             }
             match &sharing.shared {
                 Some(shared) => {
-                    popup = popup.label(match shared.on {
+                    popup = popup.item(ui::menu_label(match shared.on {
                         true => t!("Connected to {org}", org = shared.name),
                         false => t!("{org} paused", org = shared.name),
-                    });
+                    }));
                     for person in &shared.people {
-                        let (person, asks) = (person.clone(), asks.clone());
+                        let (face, asks) = (person.clone(), asks.clone());
+                        let person = person.clone();
                         popup = popup.item(
-                            PopupMenuItem::element(move |_, cx| person_row(&person, &asks, cx))
-                                .disabled(true),
+                            ui::marked_item(
+                                move |cx| crate::task_list::face(&face, 16., &asks, cx),
+                                false,
+                                move |_, cx| person_row(&person, cx),
+                            )
+                            .disabled(true),
                         );
                     }
                     if !sharing.children.is_empty() {
@@ -171,7 +175,9 @@ pub(crate) fn button(
                             .filter(|child| child.checked)
                             .map(|child| child.rel_path.clone())
                             .collect();
-                        popup = popup.separator().label(t!("Connected repositories"));
+                        popup = popup
+                            .separator()
+                            .item(ui::menu_label(t!("Connected repositories")));
                         for child in &sharing.children {
                             let mut row = ui::MenuRow::new(child.name.clone());
                             if let Some(conflict) = &child.conflict_org {
@@ -282,7 +288,7 @@ pub(crate) fn button(
                         })
                         .collect();
                     if !detected_suggestions.is_empty() {
-                        popup = popup.label(t!("Detected in your org"));
+                        popup = popup.item(ui::menu_label(t!("Detected in your org")));
                         for suggestion in detected_suggestions {
                             let hint = match &suggestion.reason {
                                 SuggestionReason::TeammateShared { teammates } => {
@@ -308,12 +314,14 @@ pub(crate) fn button(
                         }
                         popup = popup.separator();
                     }
-                    popup = popup.label(t!("Connect this board to")).item(
-                        ui::MenuRow::new(t!("Only you"))
-                            .item(cx)
-                            .checked(true)
-                            .on_click(choose(None, None)),
-                    );
+                    popup = popup
+                        .item(ui::menu_label(t!("Connect this board to")))
+                        .item(
+                            ui::MenuRow::new(t!("Only you"))
+                                .item(cx)
+                                .checked(true)
+                                .on_click(choose(None, None)),
+                        );
                     for org in &sharing.orgs {
                         let item = match org.allow_status {
                             RepoAllowStatus::Allowed => {
@@ -347,7 +355,9 @@ pub(crate) fn button(
                         popup = popup.item(item);
                     }
                     if !sharing.children.is_empty() {
-                        popup = popup.separator().label(t!("Repositories in this folder"));
+                        popup = popup
+                            .separator()
+                            .item(ui::menu_label(t!("Repositories in this folder")));
                         for child in &sharing.children {
                             let mut row = ui::MenuRow::new(child.name.clone());
                             if let Some(conflict) = &child.conflict_org {
@@ -421,18 +431,14 @@ pub(crate) fn button(
     Some(room.into_any_element())
 }
 
-fn person_row(person: &Teammate, asks: &UnboundedSender<Ask>, cx: &App) -> AnyElement {
+fn person_row(person: &Teammate, cx: &App) -> AnyElement {
     let t = Tokens::get(cx);
     let name = match person.you {
         true => t!("{name} (you)", name = person.name),
         false => person.name.clone(),
     };
     div()
-        .flex()
-        .items_center()
-        .gap(px(8.))
         .text_color(t.text_primary)
-        .child(crate::task_list::face(person, 16., asks, cx))
         .child(name)
         .into_any_element()
 }

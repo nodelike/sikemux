@@ -1101,13 +1101,12 @@ fn picker(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
         .letter_spacing(-0.015)
         .text_color(t.text_primary);
     let this = cx.entity();
-    ui::menu_button(
+    let menu = ui::menu_button(
         "agent-picker",
         Anchor::TopLeft,
         BaseButton::new("agent-picker-button")
             .accessibility_label(t!("Agent provider"))
             .h(px(28.))
-            .ml(px(-6.))
             .px(SPACE_1H)
             .flex()
             .items_center()
@@ -1146,8 +1145,8 @@ fn picker(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
             let now = Harnesses::of(this.read(cx));
             harness_items(popup, &now, &this, cx)
         },
-    )
-    .into_any_element()
+    );
+    div().ml(px(-6.)).child(menu).into_any_element()
 }
 
 /// The agent's own name, such as "Claude", whichever account it starts on.
@@ -1271,42 +1270,50 @@ fn harness_items(
             });
         })
     };
-    let item = |row: ui::MenuRow, choice: Option<String>| {
-        let choose = choose.clone();
-        row.item(cx)
-            .checked(choice == harnesses.chosen)
-            .on_click(move |_, _, cx| choose(&choice, cx))
-    };
     let glyph_ink = t.text_secondary;
-    popup = popup.item(item(
-        ui::MenuRow::new(t!("All harnesses"))
-            .mark(move || ui::icon(Icon::Inbox, 14.).text_color(glyph_ink)),
-        None,
-    ));
+    popup = popup.item(
+        ui::marked_item(
+            move |_| {
+                ui::icon(Icon::Inbox, 12.)
+                    .text_color(glyph_ink)
+                    .into_any_element()
+            },
+            harnesses.chosen.is_none(),
+            |_, _| {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(t!("All harnesses"))
+                    .into_any_element()
+            },
+        )
+        .on_click({
+            let choose = choose.clone();
+            move |_, _, cx| choose(&None, cx)
+        }),
+    );
     for harness in &harnesses.installed {
         let label = harness.label.clone();
         let (kind, upkeep, peak) = (harness.kind.clone(), harness.upkeep, harness.peak);
+        let ticked = harnesses.chosen.as_ref() == Some(&harness.kind);
         let update = upkeep_action(bench, &harnesses.place, &kind, |bench, place, kind, cx| {
             crate::agents::setup::update(bench, place, vec![kind], cx)
         });
+        let mark_kind = kind.clone();
         popup = popup.item(
-            PopupMenuItem::element(move |_, cx| {
-                let t = Tokens::get(cx);
-                let tail = match upkeep {
-                    Upkeep::Running => busy(&kind, t!("Updating"), cx),
-                    Upkeep::Behind => chip(&kind, t!("Update"), true, update.clone(), cx),
-                    Upkeep::Idle | Upkeep::Failed => div().into_any_element(),
-                };
-                harness_row(&kind, &label, cx)
-                    .child(tail)
-                    .children(peak.map(|peak| {
-                        ui::text(format!("{peak}%"), TEXT_2XS, FontWeight::MEDIUM)
-                            .flex_none()
-                            .font_features(theme::tabular())
-                            .text_color(t.text_secondary)
-                    }))
-            })
-            .checked(harnesses.chosen.as_ref() == Some(&harness.kind))
+            ui::marked_item(
+                move |cx| ui::mark(&mark_kind, 14., cx).into_any_element(),
+                ticked,
+                move |_, cx| {
+                    let action = match upkeep {
+                        Upkeep::Running => Some(busy(&kind, t!("Updating"), cx)),
+                        Upkeep::Behind => Some(chip(&kind, t!("Update"), true, update.clone(), cx)),
+                        Upkeep::Idle | Upkeep::Failed => None,
+                    };
+                    harness_row(&label, peak, action, cx).into_any_element()
+                },
+            )
             .on_click({
                 let (choose, choice) = (choose.clone(), Some(harness.kind.clone()));
                 move |_, _, cx| choose(&choice, cx)
@@ -1317,7 +1324,7 @@ fn harness_items(
         return popup;
     }
     popup = popup.item(
-        PopupMenuItem::element(|_, cx| {
+        PopupMenuItem::element(|window, cx| {
             let t = Tokens::get(cx);
             div()
                 .flex_1()
@@ -1325,8 +1332,14 @@ fn harness_items(
                 .flex_col()
                 .gap(SPACE_1H)
                 .pt(SPACE_1)
-                .child(div().h(px(1.)).mx(px(-8.)).bg(t.border))
-                .child(ui::caps(t!("Not installed"), cx))
+                .child(
+                    div()
+                        .h(px(1.))
+                        .ml(-(px(8.) + ui::icon_gutter(window)))
+                        .mr(px(-8.))
+                        .bg(t.border),
+                )
+                .child(ui::caps(t!("Not installed"), cx).ml(-ui::icon_gutter(window)))
         })
         .disabled(true),
     );
@@ -1339,35 +1352,41 @@ fn harness_items(
             &kind,
             crate::agents::setup::install,
         );
-        popup = popup.item(PopupMenuItem::element(move |_, cx| {
-            let t = Tokens::get(cx);
-            let tail = match upkeep {
-                Upkeep::Running => busy(&kind, t!("Installing"), cx),
-                Upkeep::Failed => div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(SPACE_1H)
-                    .child(
-                        ui::text(t!("Failed"), TEXT_2XS, FontWeight::MEDIUM).text_color(t.danger),
-                    )
-                    .child(chip(&kind, t!("Retry"), false, install.clone(), cx))
-                    .into_any_element(),
-                Upkeep::Idle | Upkeep::Behind => {
-                    chip(&kind, t!("Install"), false, install.clone(), cx)
-                }
-            };
-            let act = install.clone();
-            harness_row(&kind, &label, cx)
-                .id(SharedString::from(format!("harness-missing-{kind}")))
-                .clicks(move |_, _, cx| {
-                    cx.stop_propagation();
-                    if upkeep != Upkeep::Running {
-                        act(cx);
+        let mark_kind = kind.clone();
+        popup = popup.item(ui::marked_item(
+            move |cx| ui::mark(&mark_kind, 14., cx).into_any_element(),
+            false,
+            move |_, cx| {
+                let t = Tokens::get(cx);
+                let action = match upkeep {
+                    Upkeep::Running => busy(&kind, t!("Installing"), cx),
+                    Upkeep::Failed => div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(SPACE_1H)
+                        .child(
+                            ui::text(t!("Failed"), TEXT_2XS, FontWeight::MEDIUM)
+                                .text_color(t.danger),
+                        )
+                        .child(chip(&kind, t!("Retry"), false, install.clone(), cx))
+                        .into_any_element(),
+                    Upkeep::Idle | Upkeep::Behind => {
+                        chip(&kind, t!("Install"), false, install.clone(), cx)
                     }
-                })
-                .child(tail)
-        }));
+                };
+                let act = install.clone();
+                harness_row(&label, None, Some(action), cx)
+                    .id(SharedString::from(format!("harness-missing-{kind}")))
+                    .clicks(move |_, _, cx| {
+                        cx.stop_propagation();
+                        if upkeep != Upkeep::Running {
+                            act(cx);
+                        }
+                    })
+                    .into_any_element()
+            },
+        ));
     }
     popup
 }
@@ -1386,8 +1405,13 @@ fn upkeep_action(
     })
 }
 
-/// A harness's brand mark and name, flush left, with room for what follows on the right.
-fn harness_row(kind: &str, label: &str, cx: &App) -> gpui_kit::Div {
+/// A harness's name with its plan use beside it, then its install or update flush right.
+fn harness_row(
+    label: &str,
+    peak: Option<u32>,
+    action: Option<AnyElement>,
+    cx: &App,
+) -> gpui_kit::Div {
     let t = Tokens::get(cx);
     div()
         .flex_1()
@@ -1395,45 +1419,63 @@ fn harness_row(kind: &str, label: &str, cx: &App) -> gpui_kit::Div {
         .flex()
         .items_center()
         .gap(SPACE_2)
-        .child(ui::mark(kind, 14., cx))
         .child(
             div()
-                .flex_1()
                 .min_w_0()
-                .truncate()
-                .text_color(t.text_primary)
-                .child(label.to_owned()),
+                .flex()
+                .items_baseline()
+                .gap(SPACE_1H)
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(t.text_primary)
+                        .child(label.to_owned()),
+                )
+                .children(peak.map(|peak| {
+                    ui::text(format!("{peak}%"), TEXT_2XS, FontWeight::MEDIUM)
+                        .flex_none()
+                        .font_features(theme::tabular())
+                        .text_color(t.text_tertiary)
+                })),
         )
+        .child(div().flex_1())
+        .children(action)
 }
 
-/// A small pill that acts on its harness without closing the picker; `filled` is the accent's.
+/// A small chip that acts on its harness without closing the picker; `accent` tints it in the
+/// accent, for an update waiting.
 fn chip(
     kind: &str,
     word: &'static str,
-    filled: bool,
+    accent: bool,
     act: Rc<dyn Fn(&mut App)>,
     cx: &App,
 ) -> AnyElement {
     let t = Tokens::get(cx);
-    let (ground, ink, edge, hover) = match filled {
+    let (ground, ink, hover) = match accent {
         true => (
+            Hsla {
+                a: 0.14,
+                ..t.accent
+            },
             t.accent,
-            t.on_accent,
-            t.accent,
-            theme::mix(t.accent, t.text_primary, 0.85),
+            Hsla {
+                a: 0.24,
+                ..t.accent
+            },
         ),
-        false => (t.surface, t.text_primary, t.border_strong, t.surface_hover),
+        false => (t.surface_hover, t.text_primary, t.surface_active),
     };
     div()
         .id(SharedString::from(format!("harness-{word}-{kind}")))
         .flex_none()
         .h(px(18.))
-        .px(px(7.))
+        .w(px(50.))
         .flex()
         .items_center()
-        .rounded_full()
-        .border_1()
-        .border_color(edge)
+        .justify_center()
+        .rounded(theme::radius_1())
         .bg(ground)
         .hover(move |style| style.bg(hover))
         .child(ui::text(word, TEXT_2XS, FontWeight::MEDIUM).text_color(ink))

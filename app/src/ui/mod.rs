@@ -37,7 +37,8 @@ pub use dock::{shell as dock_shell, DockMenu, DockRow, DockScope};
 pub use file_card::{file_head, Opens};
 pub use find_bar::FindBar;
 pub use floats::{
-    card_tooltip, float, menu, menu_button, tooltip, MenuRow, FLOAT_INSET, PANEL_INSET,
+    card_tooltip, float, icon_gutter, marked_item, menu, menu_button, menu_label, tooltip, MenuRow,
+    FLOAT_INSET, PANEL_INSET,
 };
 pub use gpui_clicks::Clicks;
 pub(crate) use lists::relist;
