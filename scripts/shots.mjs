@@ -465,7 +465,7 @@ function compare() {
     .replace(/[<&]/g, "");
   writeFileSync(
     join(out, "compare.html"),
-    `<!doctype html><meta charset="utf-8"><title>Before and after</title>
+    `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Before and after</title>
 <style>body{margin:24px;background:#111;color:#ddd;font:14px system-ui}img{width:100%;display:block}h2{margin-top:40px}h3{color:#999;font-weight:500}</style>
 <h1>${title}</h1>\n${pairs}\n`,
   );
@@ -521,7 +521,7 @@ function trimTarget() {
   if (line && !line.startsWith("Freed 0.0 GB")) say(line);
 }
 
-if (options.compare) {
+if (options.compare && platform !== "mac") {
   compare();
   say(`wrote ${join(out, "compare.html")}`);
   process.exit(0);
