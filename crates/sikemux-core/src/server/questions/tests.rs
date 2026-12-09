@@ -1154,3 +1154,346 @@ async fn read_only_audit_offer_does_not_nudge_unrelated_grok_rule() {
         .collect();
     assert_eq!(matched_commit, vec![commit_rule.to_owned()]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ask_never_auto_attaches_artifact_tabs_or_leftover_tabs_when_pages_are_given() {
+    use crate::cli::protocol::HarnessRequest;
+    use crate::server::goals::{first_live_page, set_desks};
+    use crate::server::person_calls;
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::{Core, ServerCore};
+    use sikemux_view::calls::CallFront;
+    use sikemux_view::goals::{AgentDesk, DeskPage, DesksParams, SIMULATOR_TAB};
+
+    let data = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(data.path())).unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let project =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(repo.path().to_owned()))
+            .await
+            .expect("project");
+    let project_path = project.path.to_string_lossy().into_owned();
+    for (agent, name) in [("chief", "Chief"), ("worker", "Riehlvelt")] {
+        let draft: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "id": agent,
+                "provider": "claude",
+                "project": project.id,
+                "cwd": repo.path(),
+                "title": name,
+                "permissionMode": "auto",
+            }))
+            .expect("draft");
+        core.workspaces().put_agent_draft(draft).expect("agent");
+        let adopted = crate::server::names::Adopted {
+            agent_id: agent,
+            name,
+            project: project_path.clone(),
+            parent: None,
+            provider: "claude",
+            reports: false,
+            task: None,
+        };
+        core.names().adopt(adopted, [agent.to_owned()].into());
+    }
+
+    let pages_dir = data.path().join(crate::pages::FOLDER);
+    let source = repo.path().join("wave1.html");
+    std::fs::write(
+        &source,
+        "<!doctype html><title>Wave 1: 120Hz feel</title><h1>Wave 1</h1>",
+    )
+    .unwrap();
+    let published = crate::pages::publish(&pages_dir, &source, "Wave 1: 120Hz feel").unwrap();
+
+    let make_req = |id: &str, params: serde_json::Value| HarnessRequest {
+        id: id.into(),
+        project: project_path.clone(),
+        agent_id: Some("chief".into()),
+        method: "agent.ask".into(),
+        params,
+    };
+    let fetch_call = |id: &str| {
+        super::settle(&core);
+        person_calls::shown(&core)
+            .into_iter()
+            .find(|call| call.id == id)
+            .expect("call shown")
+    };
+
+    // 1. Artifact/page desk tabs (both loopback 127.0.0.1/<token>/... URLs and artifact: true)
+    // must never auto-attach as front/tab, with or without an explicit page.
+    let artifact_loopback =
+        "http://127.0.0.1:54321/72f8d15b37dc49a18e05e89abcdef012/caa94d955d1b41af97d9ce4ccf0daba9.html";
+    set_desks(
+        &core,
+        1,
+        DesksParams {
+            desks: [(
+                "chief".to_owned(),
+                AgentDesk {
+                    pages: vec![DeskPage {
+                        id: "tab-artifact-url".into(),
+                        title: "Harness picker: round 3".into(),
+                        url: artifact_loopback.into(),
+                        artifact: false,
+                    }],
+                    front: Some("tab-artifact-url".into()),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+        },
+    );
+    assert_eq!(first_live_page(&core, "chief"), None);
+
+    let with_page = super::ask(
+        &core,
+        &make_req(
+            "r1",
+            serde_json::json!({
+                "title": "Wave 1 video",
+                "question": "Ship Wave 1 as-is?",
+                "about": "@Riehlvelt",
+                "page": published.id,
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    let call = fetch_call(with_page["questionId"].as_str().unwrap());
+    assert_eq!(
+        call.page.as_ref().map(|p| p.id.as_str()),
+        Some(published.id.as_str())
+    );
+    assert_eq!(call.front, None);
+    assert_eq!(call.tab, None);
+
+    let without_page = super::ask(
+        &core,
+        &make_req(
+            "r2",
+            serde_json::json!({
+                "title": "No page ask",
+                "question": "Proceed with deploy?",
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    let call = fetch_call(without_page["questionId"].as_str().unwrap());
+    assert_eq!(call.front, None);
+    assert_eq!(call.tab, None);
+
+    // Same check when a tab is explicitly flagged as artifact: true regardless of URL.
+    set_desks(
+        &core,
+        1,
+        DesksParams {
+            desks: [(
+                "chief".to_owned(),
+                AgentDesk {
+                    pages: vec![DeskPage {
+                        id: "tab-artifact-flag".into(),
+                        title: "Preview".into(),
+                        url: "http://localhost:9999/preview".into(),
+                        artifact: true,
+                    }],
+                    front: Some("tab-artifact-flag".into()),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+        },
+    );
+    assert_eq!(first_live_page(&core, "chief"), None);
+    let flagged_ask = super::ask(
+        &core,
+        &make_req(
+            "r3",
+            serde_json::json!({
+                "title": "Flagged artifact ask",
+                "question": "Ready to ship?",
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    let call = fetch_call(flagged_ask["questionId"].as_str().unwrap());
+    assert_eq!(call.front, None);
+    assert_eq!(call.tab, None);
+
+    // 2. External browser tab open on desk: Ask with `page` or `pages` and NO `tabId` must attach
+    // only the page(s), never the unrelated leftover browser tab.
+    set_desks(
+        &core,
+        1,
+        DesksParams {
+            desks: [(
+                "chief".to_owned(),
+                AgentDesk {
+                    pages: vec![DeskPage {
+                        id: "tab-ext".into(),
+                        title: "Storefront Cart".into(),
+                        url: "https://shop.example.com/cart".into(),
+                        artifact: false,
+                    }],
+                    simulator: Some("iPhone 16 Pro".into()),
+                    front: Some("tab-ext".into()),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+        },
+    );
+    assert_eq!(
+        first_live_page(&core, "chief").map(|p| p.id),
+        Some("tab-ext".to_owned())
+    );
+
+    let page_only = super::ask(
+        &core,
+        &make_req(
+            "r4",
+            serde_json::json!({
+                "title": "Wave 1 with external tab",
+                "question": "Approve Wave 1?",
+                "about": "@Riehlvelt",
+                "page": published.id,
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    let call = fetch_call(page_only["questionId"].as_str().unwrap());
+    assert_eq!(
+        call.page.as_ref().map(|p| p.id.as_str()),
+        Some(published.id.as_str())
+    );
+    assert_eq!(call.front, None);
+    assert_eq!(call.tab, None);
+
+    let pages_only = super::ask(
+        &core,
+        &make_req(
+            "r5",
+            serde_json::json!({
+                "title": "Pages list ask",
+                "question": "Approve Wave 1 list?",
+                "pages": [published.id],
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    let call = fetch_call(pages_only["questionId"].as_str().unwrap());
+    assert_eq!(
+        call.page.as_ref().map(|p| p.id.as_str()),
+        Some(published.id.as_str())
+    );
+    assert_eq!(call.front, None);
+    assert_eq!(call.tab, None);
+
+    // 3. External browser tab open on desk: Ask with NO `page` still auto-attaches `front`;
+    // editing it later to add `page` drops the auto-attached `front`.
+    let browser_ask = super::ask(
+        &core,
+        &make_req(
+            "r6",
+            serde_json::json!({
+                "title": "Free shipping banner",
+                "question": "Keep the free shipping banner on the cart?",
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    let browser_ask_id = browser_ask["questionId"].as_str().unwrap().to_owned();
+    let call = fetch_call(&browser_ask_id);
+    assert_eq!(
+        call.front,
+        Some(CallFront::Tab {
+            agent_id: "chief".into(),
+            tab_id: "tab-ext".into(),
+            title: "Storefront Cart".into(),
+            url: "https://shop.example.com/cart".into(),
+        })
+    );
+
+    super::ask(
+        &core,
+        &make_req(
+            "r6-edit",
+            serde_json::json!({
+                "edit": browser_ask_id,
+                "page": published.id,
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    let call = fetch_call(&browser_ask_id);
+    assert_eq!(
+        call.page.as_ref().map(|p| p.id.as_str()),
+        Some(published.id.as_str())
+    );
+    assert_eq!(call.front, None);
+
+    // Explicit `tabId` (browser tab or "simulator") continues to work even when `page` is given.
+    let explicit_tab = super::ask(
+        &core,
+        &make_req(
+            "r7",
+            serde_json::json!({
+                "title": "Explicit browser takeover",
+                "question": "Complete login in this tab.",
+                "page": published.id,
+                "tabId": "tab-ext",
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    let call = fetch_call(explicit_tab["questionId"].as_str().unwrap());
+    assert_eq!(
+        call.page.as_ref().map(|p| p.id.as_str()),
+        Some(published.id.as_str())
+    );
+    assert_eq!(
+        call.tab.as_ref().map(|t| t.tab_id.as_str()),
+        Some("tab-ext")
+    );
+    assert_eq!(call.front, None);
+
+    let explicit_sim = super::ask(
+        &core,
+        &make_req(
+            "r8",
+            serde_json::json!({
+                "title": "Explicit simulator handoff",
+                "question": "Approve Face ID on simulator.",
+                "page": published.id,
+                "tabId": SIMULATOR_TAB,
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    let call = fetch_call(explicit_sim["questionId"].as_str().unwrap());
+    assert_eq!(
+        call.page.as_ref().map(|p| p.id.as_str()),
+        Some(published.id.as_str())
+    );
+    assert_eq!(
+        call.front,
+        Some(CallFront::Simulator {
+            agent_id: "chief".into(),
+            device: "iPhone 16 Pro".into(),
+            named: true,
+        })
+    );
+}

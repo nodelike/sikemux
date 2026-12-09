@@ -578,7 +578,16 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
     } else {
         None
     };
-    let front = if tab.is_some() {
+    let (pages, unknown_pages): (Vec<_>, Vec<_>) = (pages_wanted.iter())
+        .map(|id| page_of(core, id).ok_or(id.clone()))
+        .partition(Result::is_ok);
+    let mut pages: Vec<CallPage> = pages.into_iter().flatten().collect();
+    if pages_wanted.is_empty() {
+        pages.extend((about.as_ref()).and_then(|about| last_page_of(core, &about.agent_id)));
+    }
+    let unknown_pages: Vec<String> = unknown_pages.into_iter().filter_map(Result::err).collect();
+    let has_pages = !pages_wanted.is_empty() || !pages.is_empty();
+    let front = if tab.is_some() || (!simulator_named && has_pages) {
         None
     } else {
         let front = std::iter::once(about.as_ref().map(|about| about.agent_id.as_str()))
@@ -590,14 +599,6 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         }
         front
     };
-    let (pages, unknown_pages): (Vec<_>, Vec<_>) = (pages_wanted.iter())
-        .map(|id| page_of(core, id).ok_or(id.clone()))
-        .partition(Result::is_ok);
-    let mut pages: Vec<CallPage> = pages.into_iter().flatten().collect();
-    if pages_wanted.is_empty() {
-        pages.extend((about.as_ref()).and_then(|about| last_page_of(core, &about.agent_id)));
-    }
-    let unknown_pages: Vec<String> = unknown_pages.into_iter().filter_map(Result::err).collect();
     let opened = open(
         core,
         &agent_id,
@@ -728,6 +729,12 @@ async fn edit(
             if !pages.is_empty() {
                 question.page = pages.first().cloned();
                 question.more_pages = pages.into_iter().skip(1).collect();
+                if !matches!(
+                    question.front,
+                    Some(CallFront::Simulator { named: true, .. })
+                ) {
+                    question.front = None;
+                }
             }
             if link.is_some() {
                 question.link = link;
@@ -1172,7 +1179,12 @@ async fn resolve_and_pin_tab(
     }
     for candidate in &allowed_agents {
         if let Some(page) = super::goals::desk_page_of(core, candidate, requested_tab_id) {
-            if page.url != "about:blank" {
+            let valid = if requested_tab_id.is_some() {
+                page.url != "about:blank"
+            } else {
+                super::goals::is_attachable_browser_tab(&page)
+            };
+            if valid {
                 return Ok(Some(CallTab {
                     agent_id: candidate.clone(),
                     tab_id: page.id,

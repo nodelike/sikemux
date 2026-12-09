@@ -920,6 +920,7 @@ impl Desks {
                     id: tab.id.clone(),
                     title: tab.title.clone(),
                     url: tab.url.clone(),
+                    artifact: tab.is_artifact(),
                 });
             let desk = held.entry(agent.clone()).or_default();
             desk.pages.extend(pages);
@@ -950,8 +951,7 @@ impl Desks {
                 (self.front_item(agent).is_none())
                     .then(|| self.strips.get(agent))
                     .flatten()
-                    .and_then(|strip| strip.tabs.iter().find(|tab| tab.active && !idle_blank(tab)))
-                    .map(|tab| tab.id.clone())
+                    .and_then(|strip| front_browser_tab(strip))
             };
             desk.front = match simulator {
                 Some(simulator) if showing_simulator => Some(simulator),
@@ -968,6 +968,19 @@ impl Desks {
             DeskItem::Terminal { .. } | DeskItem::Mod(_) => None,
         })
     }
+}
+
+fn front_browser_tab(strip: &BrowserSnapshot) -> Option<String> {
+    strip
+        .tabs
+        .iter()
+        .find(|tab| {
+            tab.active
+                && !idle_blank(tab)
+                && !tab.is_artifact()
+                && !sikemux_base::pages::is_internal_page_url(&tab.url)
+        })
+        .map(|tab| tab.id.clone())
 }
 
 pub fn install(cx: &mut App) {
@@ -1157,5 +1170,34 @@ mod tests {
         assert_eq!(handover_tooltip(Some("Gabi")), "Handed over by @Gabi");
         assert_eq!(handover_actor(None), "an agent");
         assert_eq!(handover_tooltip(None), "Handed over by an agent");
+    }
+
+    #[test]
+    fn front_browser_tab_ignores_artifact_and_internal_loopback_tabs() {
+        let mut preview = tab("art-1", "http://localhost:5173/cart.html", true);
+        preview.preview = true;
+        let strip = BrowserSnapshot {
+            tabs: vec![preview],
+            active_tab_id: Some("art-1".into()),
+        };
+        assert_eq!(front_browser_tab(&strip), None);
+
+        let loopback = tab(
+            "art-2",
+            "http://127.0.0.1:54321/72f8d15b37dc49a18e05e89abcdef012/caa94d955d1b41af97d9ce4ccf0daba9.html",
+            true,
+        );
+        let strip = BrowserSnapshot {
+            tabs: vec![loopback],
+            active_tab_id: Some("art-2".into()),
+        };
+        assert_eq!(front_browser_tab(&strip), None);
+
+        let external = tab("ext-1", "http://localhost:5173/cart.html", true);
+        let strip = BrowserSnapshot {
+            tabs: vec![external],
+            active_tab_id: Some("ext-1".into()),
+        };
+        assert_eq!(front_browser_tab(&strip), Some("ext-1".into()));
     }
 }

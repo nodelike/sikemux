@@ -302,6 +302,11 @@ pub(super) fn front_row(
             let url = (live.map(|live| live.url.clone()))
                 .filter(|url| !url.is_empty())
                 .unwrap_or_else(|| url.clone());
+            if live.is_some_and(sikemux_browser::BrowserTab::is_artifact)
+                || sikemux_base::pages::is_internal_page_url(&url)
+            {
+                return None;
+            }
             let title = (live.map(|live| live.title.clone()))
                 .or_else(|| Some(title.clone()))
                 .filter(|title| !title.is_empty())

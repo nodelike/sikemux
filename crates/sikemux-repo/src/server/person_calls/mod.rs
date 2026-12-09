@@ -387,6 +387,7 @@ fn apply_with(book: &mut Book, entry: Entry, prune: bool) {
             call.page = edited.page;
             call.more_pages = edited.more_pages;
             call.link = edited.link;
+            call.front = edited.front;
             call.snoozed_until = None;
         }
         Entry::Snoozed { until, .. } => {
@@ -447,6 +448,7 @@ fn edited(call: &PersonCall, now: &PersonCall) -> bool {
         &call.page,
         &call.more_pages,
         &call.link,
+        &call.front,
     ) != (
         &now.title,
         &now.question,
@@ -455,6 +457,7 @@ fn edited(call: &PersonCall, now: &PersonCall) -> bool {
         &now.page,
         &now.more_pages,
         &now.link,
+        &now.front,
     )
 }
 

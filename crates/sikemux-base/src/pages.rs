@@ -118,6 +118,28 @@ pub fn is_page_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+pub fn is_internal_page_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() == "file" {
+        return parsed
+            .to_file_path()
+            .ok()
+            .is_some_and(|path| page_id_of(&path).is_some());
+    }
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    if !matches!(parsed.host_str(), Some("127.0.0.1" | "localhost")) {
+        return false;
+    }
+    parsed
+        .path_segments()
+        .and_then(|mut segments| segments.next())
+        .is_some_and(is_page_id)
+}
+
 /// The id of the page kept in `file`, whose name is that id (with `.html` or `.html.zst`).
 pub fn page_id_of(file: &Path) -> Option<&str> {
     let name = file.file_name()?.to_str()?;
@@ -2249,5 +2271,33 @@ mod tests {
             "<!doctype html><html><head><meta name=viewport content=\"width=device-width, initial-scale=1\"></head><body><p>Hi</p></body></html>",
         );
         assert!(!custom_vp.contains("data-sikemux-auto"));
+    }
+
+    #[test]
+    fn internal_page_url_matches_loopback_shares_and_excludes_dev_servers_and_external_sites() {
+        for internal in [
+            "http://127.0.0.1:54321/72f8d15b37dc49a18e05e89abcdef012/caa94d955d1b41af97d9ce4ccf0daba9.html",
+            "http://127.0.0.1:54321/72f8d15b37dc49a18e05e89abcdef012/caa94d955d1b41af97d9ce4ccf0daba9.html.zst",
+            "http://127.0.0.1:54321/72f8d15b37dc49a18e05e89abcdef012/preview-chief.html",
+            "http://127.0.0.1/72f8d15b37dc49a18e05e89abcdef012/index.html",
+            "http://localhost:54321/72f8d15b37dc49a18e05e89abcdef012/index.html",
+            "file:///tmp/pages/caa94d955d1b41af97d9ce4ccf0daba9.html",
+        ] {
+            assert!(is_internal_page_url(internal), "expected internal: {internal}");
+        }
+        for external in [
+            "https://example.com/dashboard",
+            "https://127.0.0.1:8443/72f8d15b37dc49a18e05e89abcdef012/index.html",
+            "http://localhost:5173/cart.html",
+            "http://127.0.0.1:3000/",
+            "http://127.0.0.1:8080/items/72f8d15b37dc49a18e05e89abcdef012",
+            "about:blank",
+            "",
+        ] {
+            assert!(
+                !is_internal_page_url(external),
+                "expected external: {external}"
+            );
+        }
     }
 }

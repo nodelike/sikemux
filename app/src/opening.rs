@@ -931,7 +931,8 @@ impl Workbench {
                 let page = engine.page(&agent_id, &tab_id)?;
                 let valid = !page.url.is_empty()
                     && page.url != sikemux_browser::BLANK_URL
-                    && !engine.is_artifact_page(&page);
+                    && !engine.is_artifact_page(&page)
+                    && !sikemux_base::pages::is_internal_page_url(&page.url);
                 valid.then_some((agent_id, tab_id, page))
             }),
         };
