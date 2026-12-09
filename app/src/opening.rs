@@ -791,7 +791,7 @@ impl Workbench {
     }
 
     /// Opens a page an agent kept in a tab on its desk (reusing the preview slot), or captures
-    /// its card thumbnail offscreen without spawning a tab on quiet/shut/guarded desks.
+    /// its card thumbnail offscreen without spawning a tab on quiet or shut desks.
     pub(crate) fn show_page(
         &self,
         request: HarnessRequest,
@@ -852,24 +852,15 @@ impl Workbench {
                         sikemux_browser::ArtifactOpen {
                             url: &url,
                             title: &resolved_title,
-                            group: group.clone(),
+                            group,
                             front,
                             pin: false,
-                            respect_read_guard: picture,
                             update_existing_only,
                         },
                     )
                     .await
                     .map_err(|error| error.to_string())?;
-                let guarded = matches!(outcome, sikemux_browser::ArtifactOutcome::Guarded { .. });
-                if guarded {
-                    let _ = told.send(crate::desk::Heard::ArtifactGuarded {
-                        agent: agent.clone(),
-                        id: id.clone(),
-                        title: resolved_title,
-                        group,
-                    });
-                } else if !update_existing_only
+                if !update_existing_only
                     && matches!(outcome, sikemux_browser::ArtifactOutcome::Shown { .. })
                 {
                     let _ = told.send(crate::desk::Heard::ArtifactShown {
@@ -879,11 +870,11 @@ impl Workbench {
                 }
                 let shut = shut || matches!(outcome, sikemux_browser::ArtifactOutcome::Skipped);
                 if !picture {
-                    return Ok(json!({ "shut": shut, "guarded": guarded }));
+                    return Ok(json!({ "shut": shut }));
                 }
                 let taken = engine.artifact_picture(&agent, &url).await.ok();
                 let picture = taken.and_then(|taken| crate::chat::page::thumbnail(&taken));
-                Ok(json!({ "picture": picture, "shut": shut, "guarded": guarded }))
+                Ok(json!({ "picture": picture, "shut": shut }))
             };
             answer(shown.await);
         });

@@ -356,16 +356,12 @@ fn head(
             cx.listener(move |bench, event: &gpui_kit::ClickEvent, _, cx| {
                 bench.desks.update(cx, |desks, cx| {
                     desks.cancel_opening_artifact(&switch_agent, cx);
-                    desks.clear_pending_artifact(&switch_agent, cx);
                     desks.turn_to_pages(&switch_agent, cx);
                 });
                 if event.click_count() >= 2 && is_preview {
                     bench.set_tab_pinned(&switch_agent, &switch_tab, &switch_title, true, cx);
                 }
-                bench.with_engine(cx, |engine| {
-                    engine.note_tab_interacted(&switch_tab);
-                    engine.switch_tab(&switch_agent, &switch_tab)
-                });
+                bench.with_engine(cx, |engine| engine.switch_tab(&switch_agent, &switch_tab));
             }),
         )
         .context_menu(ui::menu(tab_menu(
@@ -414,13 +410,9 @@ fn head(
         .clicks(cx.listener(move |bench, _, _, cx| {
             bench.desks.update(cx, |desks, cx| {
                 desks.cancel_opening_artifact(&switch_agent, cx);
-                desks.clear_pending_artifact(&switch_agent, cx);
                 desks.turn_to_pages(&switch_agent, cx);
             });
-            bench.with_engine(cx, |engine| {
-                engine.note_tab_interacted(&switch_tab);
-                engine.switch_tab(&switch_agent, &switch_tab)
-            });
+            bench.with_engine(cx, |engine| engine.switch_tab(&switch_agent, &switch_tab));
         }))
         .context_menu(ui::menu(tab_menu(
             cx.weak_entity(),
@@ -939,22 +931,17 @@ fn pages_desk(
     let artifact = opening
         .as_ref()
         .map(|pending| {
-            let listed = bench.pages.page(&pending.id);
-            let title = listed
+            let title = (bench.pages.page(&pending.id))
                 .map(|page| page.title.clone())
                 .or_else(|| pending.title.clone())
                 .filter(|title| !title.is_empty())
                 .unwrap_or_else(|| t!("Artifact").to_owned());
-            let group = listed
-                .filter(|page| !page.title.is_empty())
-                .map(|page| (page.agent_id.clone(), page.title.clone()));
-            (pending.id.clone(), title, group, None)
+            (pending.id.clone(), title, None)
         })
         .or_else(|| {
             front.and_then(|tab| {
                 let id = page_id_of(tab.local_file.as_deref()?)?;
-                let listed = bench.pages.page(id);
-                let title = listed
+                let title = (bench.pages.page(id))
                     .map(|page| page.title.clone())
                     .unwrap_or_else(|| tab.title.clone());
                 let title = if title.is_empty() {
@@ -962,12 +949,7 @@ fn pages_desk(
                 } else {
                     title
                 };
-                let group = tab.artifact_group.clone().or_else(|| {
-                    listed
-                        .filter(|page| !page.title.is_empty())
-                        .map(|page| (page.agent_id.clone(), page.title.clone()))
-                });
-                Some((id.to_owned(), title, group, Some(tab.id.clone())))
+                Some((id.to_owned(), title, Some(tab.id.clone())))
             })
         });
     let shown = opening
@@ -991,14 +973,13 @@ fn pages_desk(
     let is_projected = projected_front.is_some();
     let bar = second_row(cx)
         .map(|bar| match artifact {
-            Some((id, title, group, tab_id)) => artifact_bar::populate(
+            Some((id, title, tab_id)) => artifact_bar::populate(
                 bar,
                 bench,
                 agent,
                 artifact_bar::ArtifactBarInput {
                     id,
                     title,
-                    group,
                     owner: front_owner.to_owned(),
                     tab_id,
                     asked_call_id: asked.map(|call| call.id),

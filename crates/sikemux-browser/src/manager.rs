@@ -108,14 +108,12 @@ pub struct ArtifactOpen<'a> {
     pub group: Option<(String, String)>,
     pub front: bool,
     pub pin: bool,
-    pub respect_read_guard: bool,
     pub update_existing_only: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ArtifactOutcome {
     Shown { tab_id: String, replaced: bool },
-    Guarded { active_tab_id: String },
     Skipped,
 }
 
@@ -2191,14 +2189,6 @@ impl BrowserManager {
         Ok(closed)
     }
 
-    pub fn note_tab_interacted(&self, tab_id: &str) {
-        crate::person::interacted(tab_id);
-    }
-
-    pub fn is_reading(&self, agent_id: &str, tab_id: &str) -> bool {
-        self.shown(agent_id, tab_id) && crate::person::interacted_lately(tab_id).is_some()
-    }
-
     pub async fn open_artifact(
         &self,
         agent_id: &str,
@@ -2215,7 +2205,6 @@ impl BrowserManager {
                 same_doc: bool,
             },
             CreateNew,
-            Guarded(String),
             Skipped,
         }
 
@@ -2231,21 +2220,6 @@ impl BrowserManager {
                     }
                 }
                 Some(agent) => {
-                    let visible = agent
-                        .bounds
-                        .as_ref()
-                        .is_some_and(|area| area.clip_left + area.clip_right < area.width);
-                    let reading_active = if req.respect_read_guard && visible {
-                        agent
-                            .strip
-                            .active
-                            .as_ref()
-                            .filter(|id| crate::person::interacted_lately(id).is_some())
-                            .cloned()
-                    } else {
-                        None
-                    };
-
                     let exact_tab = agent.strip.order.iter().find(|id| {
                         agent.strip.pages.get(*id).is_some_and(|page| {
                             page.url == req.url
@@ -2264,11 +2238,6 @@ impl BrowserManager {
                     } else if req.update_existing_only {
                         None
                     } else if !req.pin {
-                        if let Some(active) = reading_active.clone() {
-                            return Ok(ArtifactOutcome::Guarded {
-                                active_tab_id: active,
-                            });
-                        }
                         agent.strip.preview_tab().map(|id| (id, false))
                     } else {
                         None
@@ -2276,56 +2245,39 @@ impl BrowserManager {
 
                     match target {
                         None if req.update_existing_only => Action::Skipped,
-                        None => {
-                            if !req.pin {
-                                if let Some(active) = reading_active {
-                                    return Ok(ArtifactOutcome::Guarded {
-                                        active_tab_id: active,
-                                    });
+                        None => Action::CreateNew,
+                        Some((tab_id, same_doc)) => {
+                            if let Some(page) = agent.strip.pages.get_mut(&tab_id) {
+                                page.url = req.url.to_owned();
+                                if !req.title.is_empty() {
+                                    page.title = req.title.to_owned();
+                                }
+                                if req.group.is_some() {
+                                    page.artifact_group = req.group.clone();
+                                }
+                                if req.pin {
+                                    page.pinned = true;
+                                    page.preview = false;
+                                    agent.strip.kept.insert(tab_id.clone());
+                                }
+                                if !same_doc {
+                                    page.favicon = None;
+                                    page.can_go_back = false;
+                                    page.can_go_forward = false;
+                                    if agent.views.contains_key(&tab_id) {
+                                        page.loading = true;
+                                    }
+                                    agent.scroll_y.remove(&tab_id);
                                 }
                             }
-                            Action::CreateNew
-                        }
-                        Some((tab_id, same_doc)) => {
-                            if reading_active.as_deref() == Some(tab_id.as_str()) && !same_doc {
-                                Action::Guarded(tab_id)
-                            } else {
-                                if let Some(page) = agent.strip.pages.get_mut(&tab_id) {
-                                    page.url = req.url.to_owned();
-                                    if !req.title.is_empty() {
-                                        page.title = req.title.to_owned();
-                                    }
-                                    if req.group.is_some() {
-                                        page.artifact_group = req.group.clone();
-                                    }
-                                    if req.pin {
-                                        page.pinned = true;
-                                        page.preview = false;
-                                        agent.strip.kept.insert(tab_id.clone());
-                                    }
-                                    if !same_doc {
-                                        page.favicon = None;
-                                        page.can_go_back = false;
-                                        page.can_go_forward = false;
-                                        if agent.views.contains_key(&tab_id) {
-                                            page.loading = true;
-                                        }
-                                        agent.scroll_y.remove(&tab_id);
-                                        crate::person::clear_interacted(&tab_id);
-                                    }
-                                }
-                                let activate = req.front
-                                    && !req.update_existing_only
-                                    && reading_active.is_none();
-                                if activate {
-                                    agent.strip.activate(&tab_id);
-                                }
-                                let view = agent.views.get(&tab_id).cloned();
-                                Action::UpdateInPlace {
-                                    tab_id,
-                                    view,
-                                    same_doc,
-                                }
+                            if req.front && !req.update_existing_only {
+                                agent.strip.activate(&tab_id);
+                            }
+                            let view = agent.views.get(&tab_id).cloned();
+                            Action::UpdateInPlace {
+                                tab_id,
+                                view,
+                                same_doc,
                             }
                         }
                     }
@@ -2335,7 +2287,6 @@ impl BrowserManager {
 
         match action {
             Action::Skipped => Ok(ArtifactOutcome::Skipped),
-            Action::Guarded(active_tab_id) => Ok(ArtifactOutcome::Guarded { active_tab_id }),
             Action::UpdateInPlace {
                 tab_id,
                 view,

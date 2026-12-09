@@ -527,16 +527,13 @@ impl Workbench {
         let Some(engine) = self.desks.read(cx).engine.clone() else {
             return Task::ready(Err("this window has no browser".to_owned()));
         };
-        self.desks.update(cx, |desks, cx| {
-            desks.clear_pending_artifact(agent, cx);
-        });
         self.bring_pages_forward(agent, cx);
         self.ensure_desk_open(agent, cx);
         cx.notify();
         let (agent, url) = (agent.to_owned(), url(&engine));
         let shown = runtime().spawn(async move {
             let url = url.await?;
-            let outcome = engine
+            engine
                 .open_artifact(
                     &agent,
                     sikemux_browser::ArtifactOpen {
@@ -545,15 +542,11 @@ impl Workbench {
                         group,
                         front: true,
                         pin,
-                        respect_read_guard: false,
                         update_existing_only: false,
                     },
                 )
                 .await
                 .map_err(|error| error.to_string())?;
-            if let sikemux_browser::ArtifactOutcome::Shown { tab_id, .. } = outcome {
-                engine.note_tab_interacted(&tab_id);
-            }
             Ok(())
         });
         cx.background_executor()
@@ -837,7 +830,6 @@ impl Workbench {
             self.open_agent(&desk, cx);
             self.desks.update(cx, |desks, cx| {
                 desks.cancel_opening_artifact(&desk, cx);
-                desks.clear_pending_artifact(&desk, cx);
                 desks.turn_to_pages(&desk, cx);
                 desks.want_page_focused(&desk);
             });
@@ -862,7 +854,6 @@ impl Workbench {
         self.open_agent(&desk, cx);
         self.desks.update(cx, |desks, cx| {
             desks.cancel_opening_artifact(&desk, cx);
-            desks.clear_pending_artifact(&desk, cx);
             desks.turn_to_pages(&desk, cx);
             desks.want_page_focused(&desk);
         });

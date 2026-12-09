@@ -26,7 +26,6 @@ const UPLOAD_BACKOFF: Backoff = Backoff {
     cap: Duration::from_secs(5 * 60),
 };
 const PAGE_ON_SHUT_DESK: &str = "The person did not start this turn, so your reply shows a card for the page without opening a desk tab. To have them look, raise a call with ask and this page's id in page.";
-const PAGE_GUARDED: &str = "The person is reading another page on your desk, so their view was left where it is and your reply shows a card for this page. Do not describe or restate it; write only what it does not already say.";
 pub(super) const PAGE_NO_WINDOW: &str = "No Sikemux window is open to show it on your desk.";
 
 /// Coordinates background retries and direct share/stop calls so two versions never cross and a
@@ -184,7 +183,6 @@ pub(super) async fn show_page(
             .is_some_and(|agent_id| super::is_quiet_page_agent(core, agent_id));
     let mut on_desk = false;
     let mut shut = false;
-    let mut guarded = false;
     if core.window().is_open() {
         request.params = json!({
             "id": page.id,
@@ -196,7 +194,6 @@ pub(super) async fn show_page(
         let shown = forward(core, request).await;
         on_desk = shown.is_ok();
         shut = (shown.as_ref().ok()).is_some_and(|shown| shown["shut"] == true);
-        guarded = (shown.as_ref().ok()).is_some_and(|shown| shown["guarded"] == true);
         if let Some(picture) = shown
             .as_ref()
             .ok()
@@ -209,7 +206,6 @@ pub(super) async fn show_page(
         shown_by(core, agent_id, &page);
     }
     let note = match (on_desk, in_chat) {
-        (true, true) if guarded => PAGE_GUARDED,
         (true, true) if shut => PAGE_ON_SHUT_DESK,
         (true, true) => PAGE_IN_TAB,
         (true, false) => PAGE_ON_DESK,
@@ -1629,7 +1625,7 @@ mod tests {
                             window_id,
                             call_id,
                             WindowAnswer::Value {
-                                value: json!({ "shut": quiet, "guarded": false }),
+                                value: json!({ "shut": quiet }),
                             },
                         );
                         if seen.len() == 4 {

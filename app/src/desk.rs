@@ -128,7 +128,6 @@ pub struct Desks {
     pins_shown: pins::PinsShown,
     opening_artifacts: HashMap<String, OpeningArtifact>,
     opening_seq: u64,
-    pending_artifacts: HashMap<String, PendingArtifact>,
     bar_narrow: std::cell::RefCell<HashMap<String, bool>>,
     strips_revision: u64,
     _theming: Subscription,
@@ -139,16 +138,6 @@ pub(crate) struct OpeningArtifact {
     pub(crate) seq: u64,
     pub(crate) id: String,
     pub(crate) title: Option<String>,
-}
-
-/// A newly arrived artifact held back by the active read-guard so the header bar can offer a
-/// quiet switch pill without interrupting the person's current read.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PendingArtifact {
-    pub(crate) id: String,
-    pub(crate) title: String,
-    pub(crate) group: Option<(String, String)>,
-    pub(crate) arrived_at: Instant,
 }
 
 /// How a strip of tabs is scrolled, with the tab it last brought into view and how wide it
@@ -398,12 +387,6 @@ pub(crate) enum Heard {
         label: String,
         upload: bool,
     },
-    ArtifactGuarded {
-        agent: String,
-        id: String,
-        title: String,
-        group: Option<(String, String)>,
-    },
     ArtifactShown {
         agent: String,
         turn_to_pages: bool,
@@ -492,7 +475,6 @@ impl Desks {
             pins_shown: pins::PinsShown::default(),
             opening_artifacts: HashMap::new(),
             opening_seq: 0,
-            pending_artifacts: HashMap::new(),
             bar_narrow: Default::default(),
             strips_revision: 0,
             _theming: theming,
@@ -577,7 +559,6 @@ impl Desks {
         self.placed_runs.retain(|_, owner| owner != agent);
         self.pins_shown.forget(agent);
         self.opening_artifacts.remove(agent);
-        self.pending_artifacts.remove(agent);
         self.bar_narrow.borrow_mut().remove(agent);
         self.strips_revision = self.strips_revision.wrapping_add(1);
     }
@@ -594,26 +575,6 @@ impl Desks {
         let mut map = self.bar_narrow.borrow_mut();
         let prev = map.insert(agent.to_owned(), narrow);
         prev != Some(narrow)
-    }
-
-    pub(crate) fn pending_artifact(&self, agent: &str) -> Option<&PendingArtifact> {
-        self.pending_artifacts.get(agent)
-    }
-
-    pub(crate) fn set_pending_artifact(
-        &mut self,
-        agent: &str,
-        pending: PendingArtifact,
-        cx: &mut Context<Self>,
-    ) {
-        self.pending_artifacts.insert(agent.to_owned(), pending);
-        cx.notify();
-    }
-
-    pub(crate) fn clear_pending_artifact(&mut self, agent: &str, cx: &mut Context<Self>) {
-        if self.pending_artifacts.remove(agent).is_some() {
-            cx.notify();
-        }
     }
 
     pub(crate) fn begin_opening_artifact(

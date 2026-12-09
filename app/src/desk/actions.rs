@@ -23,8 +23,8 @@ use super::downloads::downloaded;
 use super::engine::DeskPage;
 use super::render::{idle_blank, shown_address, view_of};
 use super::{
-    listen, BlindFillBadge, DeskEars, DeskItem, DeskKind, Desks, Heard, Page, PendingArtifact,
-    PlacedAgent, WantedMod, BLIND_FILL_BADGE_TTL, DESKS_SETTLE, SIM_TAB,
+    listen, BlindFillBadge, DeskEars, DeskItem, DeskKind, Desks, Heard, Page, PlacedAgent,
+    WantedMod, BLIND_FILL_BADGE_TTL, DESKS_SETTLE, SIM_TAB,
 };
 use crate::agents::rows::AgentRow;
 use crate::core::{Ask, Target, TerminalAsk};
@@ -128,33 +128,12 @@ impl Workbench {
                     }
                 }
             }
-            Heard::ArtifactGuarded {
-                agent,
-                id,
-                title,
-                group,
-            } => {
-                self.desks.update(cx, |desks, cx| {
-                    desks.set_pending_artifact(
-                        &agent,
-                        PendingArtifact {
-                            id,
-                            title,
-                            group,
-                            arrived_at: Instant::now(),
-                        },
-                        cx,
-                    );
-                });
-                self.parts.redraw_stage(cx);
-            }
             Heard::ArtifactShown {
                 agent,
                 turn_to_pages,
             } => {
                 if turn_to_pages {
                     self.desks.update(cx, |desks, cx| {
-                        desks.clear_pending_artifact(&agent, cx);
                         desks.turn_to_pages(&agent, cx);
                     });
                 }

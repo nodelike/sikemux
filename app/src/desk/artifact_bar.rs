@@ -25,7 +25,6 @@ const NARROW_BAR: f32 = 640.;
 pub(super) struct ArtifactBarInput {
     pub(super) id: String,
     pub(super) title: String,
-    pub(super) group: Option<(String, String)>,
     pub(super) owner: String,
     pub(super) tab_id: Option<String>,
     pub(super) asked_call_id: Option<String>,
@@ -64,10 +63,6 @@ pub(super) fn populate(
     let narrow = desks.bar_narrow(agent);
     let pinning = desks.pinning(agent);
     let draft_pins = desks.draft_pin_count(agent);
-    let pending = desks
-        .pending_artifact(agent)
-        .filter(|pending| pending.id != input.id)
-        .cloned();
 
     let versions = bench
         .pages
@@ -89,11 +84,6 @@ pub(super) fn populate(
         narrow,
         cx,
     );
-
-    let quiet_pill = pending.map(|pending| {
-        let is_revision = pending.group.is_some() && pending.group == input.group;
-        quiet_update_pill(agent, pending, is_revision, narrow, cx)
-    });
 
     let review_controls = review_cluster(agent, pinning, draft_pins, narrow, cx);
 
@@ -136,7 +126,6 @@ pub(super) fn populate(
         .child(width_watch)
         .children(back_to_ask)
         .child(title_cluster)
-        .children(quiet_pill)
         .child(review_controls)
         .when(export_control.is_some() || share.is_some(), |row| {
             row.child(hairline(&t))
@@ -431,11 +420,6 @@ fn switcher_menu(
     };
     let read = workbench.read(cx);
     let items = read.session_artifacts(agent, cx);
-    let pending_id = read
-        .desks
-        .read(cx)
-        .pending_artifact(agent)
-        .map(|pending| pending.id.clone());
     let (has_unpinned, other_tabs) = read.desk_artifact_tab_counts(agent, active_tab_id, cx);
     let count = items.len();
 
@@ -466,7 +450,6 @@ fn switcher_menu(
     } else {
         for (index, item) in items.into_iter().enumerate() {
             let chosen = item.id == current_id || item.is_active;
-            let is_pending = pending_id.as_deref() == Some(item.id.as_str());
             let is_pinned = item.is_pinned;
             let num = format!("{}", index + 1);
             let row_title: SharedString = if item.title.is_empty() {
@@ -530,9 +513,6 @@ fn switcher_menu(
                                 .items_center()
                                 .justify_end()
                                 .gap(px(5.))
-                                .when(is_pending, |marks| {
-                                    marks.child(div().size(px(6.)).rounded_full().bg(t.accent))
-                                })
                                 .when(is_pinned, |marks| {
                                     marks.child(ui::icon(Icon::Pin, 11.).text_color(t.accent))
                                 }),
@@ -578,112 +558,6 @@ fn switcher_menu(
                     });
                 }),
         )
-}
-
-fn quiet_update_pill(
-    agent: &str,
-    pending: super::PendingArtifact,
-    is_revision: bool,
-    narrow: bool,
-    cx: &Context<Workbench>,
-) -> AnyElement {
-    let t = Tokens::get(cx).clone();
-    let label = if is_revision {
-        t!("Updated · {title}", title = pending.title)
-    } else {
-        t!("New · {title}", title = pending.title)
-    };
-    let action_label = if is_revision {
-        t!("Reload")
-    } else {
-        t!("View")
-    };
-    let (view_agent, view_id) = (agent.to_owned(), pending.id.clone());
-    let dismiss_agent = agent.to_owned();
-    let hover_bg = Hsla {
-        a: 0.26,
-        ..t.accent
-    };
-    let dim_bg = Hsla {
-        a: 0.16,
-        ..t.accent
-    };
-
-    div()
-        .id(SharedString::from(format!("artifact-quiet-pill-{agent}")))
-        .flex_none()
-        .h(px(22.))
-        .max_w(px(if narrow { 150. } else { 240. }))
-        .pl(SPACE_2)
-        .pr(SPACE_1)
-        .flex()
-        .items_center()
-        .gap(SPACE_1H)
-        .rounded(px(11.))
-        .bg(t.accent.opacity(0.10))
-        .border(crate::theme::border())
-        .border_color(t.accent.opacity(0.30))
-        .tooltip(ui::tooltip(label.clone()))
-        .child(
-            div()
-                .min_w_0()
-                .flex_shrink(1.)
-                .truncate()
-                .text_size(ui_text(TEXT_2XS))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.accent)
-                .child(label),
-        )
-        .child(
-            div()
-                .id(SharedString::from(format!("artifact-quiet-view-{agent}")))
-                .flex_none()
-                .h(px(16.))
-                .px(SPACE_1H)
-                .rounded(px(8.))
-                .flex()
-                .items_center()
-                .bg(dim_bg)
-                .hover(move |btn| btn.bg(hover_bg))
-                .cursor_pointer()
-                .text_size(ui_text(TEXT_3XS_H))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.accent)
-                .child(action_label)
-                .clicks(
-                    cx.listener(move |bench, event: &gpui_kit::ClickEvent, _, cx| {
-                        let pin = event.modifiers().platform || event.modifiers().control;
-                        bench.desks.update(cx, |desks, cx| {
-                            desks.clear_pending_artifact(&view_agent, cx);
-                        });
-                        let target = bench.chat_target(&view_agent);
-                        bench.open_page_with(&view_id, Some(&view_agent), target, pin, cx);
-                    }),
-                ),
-        )
-        .child(
-            div()
-                .id(SharedString::from(format!(
-                    "artifact-quiet-dismiss-{agent}"
-                )))
-                .flex_none()
-                .size(px(16.))
-                .rounded(px(8.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(move |btn| btn.bg(dim_bg))
-                .tooltip(ui::tooltip(t!("Dismiss")))
-                .child(ui::icon(Icon::Close, 10.).text_color(t.accent.opacity(0.75)))
-                .clicks(cx.listener(move |bench, _, _, cx| {
-                    bench.desks.update(cx, |desks, cx| {
-                        desks.clear_pending_artifact(&dismiss_agent, cx);
-                    });
-                    bench.parts.redraw_stage(cx);
-                })),
-        )
-        .into_any_element()
 }
 
 fn back_to_ask_button(id: String, agent: &str, cx: &Context<Workbench>) -> IconButton {
