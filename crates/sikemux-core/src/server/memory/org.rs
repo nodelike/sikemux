@@ -631,7 +631,7 @@ fn forget_org(core: &Core, state: &mut State, key: &str, kept_for: Option<KeptFo
         }
         core.memory().save(state, &to);
     }
-    core.memory().forget(state, key);
+    core.memory().forget(key);
 }
 
 /// Brings the vault's entry into the project's org store here, keeping the changes made here

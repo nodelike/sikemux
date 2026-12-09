@@ -30,13 +30,13 @@ use super::access::Peer;
 use super::board::goal::learned;
 use super::board::project_at;
 use super::changed::Topic;
-use super::kept::{self, Kept};
 use super::wake::Wake;
 use super::Core;
 
 mod anchor;
 mod brief;
 mod check;
+mod db;
 pub(crate) mod index;
 pub(crate) mod moving;
 mod now_check;
@@ -87,6 +87,7 @@ use {
     tools::{params, words_match_person_turn, ToolAdd},
 };
 const FOLDER: &str = "memory";
+const SEEDING_FOLDER: &str = "memory-seeding";
 const MAX_STORES: usize = 256;
 const PERSONAL: &str = "personal";
 const SPACE_PREFIX: &str = "space:";
@@ -304,7 +305,6 @@ struct State {
     space_overlaps: HashMap<String, Vec<String>>,
     /// Project folders that are core-managed Space entourage homes.
     space_homes: HashSet<String>,
-    files: HashMap<String, Arc<Kept>>,
     /// Knowledge being tested now.
     checking: HashSet<u64>,
     /// Knowledge a brief carried on a test that was not fresh, to test soon.
@@ -561,7 +561,9 @@ impl State {
 
 pub(crate) struct Memory {
     state: Mutex<State>,
-    folder: Option<PathBuf>,
+    db: Mutex<db::Db>,
+    /// Where the model is asked for a project's rules.
+    seeding: Option<PathBuf>,
     /// Held while a rule is promoted, one at a time, so two never write
     /// AGENTS.md over each other.
     promotes: Mutex<()>,
@@ -581,19 +583,12 @@ pub(crate) struct Memory {
     rev: AtomicU64,
     /// Recent compact change log used to emit cache-safe `memory-delta` updates mid-session.
     changes: Mutex<VecDeque<MemoryChange>>,
-    /// In-memory SQLite FTS5/BM25 index over Rules, Knowledge, and Standing Decisions.
-    index: index::MemoryIndex,
 }
 
 impl Memory {
     pub(crate) fn new(data_dir: Option<&Path>) -> Self {
-        let folder = data_dir.map(|dir| dir.join(FOLDER));
-        if let Some(folder) = &folder {
-            if let Err(error) = std::fs::create_dir_all(folder) {
-                eprintln!("sikemux core: what Sikemux keeps cannot be saved: {error}");
-            }
-        }
-        let held = kept::load_all_upgraded::<Held>(folder.as_deref(), keyed_by_store)
+        let (db, held) = db::Db::open(data_dir, FOLDER);
+        let held = held
             .into_iter()
             .map(|mut held| {
                 held.seeding = seed::settled(held.seeding.take());
@@ -605,7 +600,8 @@ impl Memory {
                 held,
                 ..State::default()
             }),
-            folder,
+            db: Mutex::new(db),
+            seeding: data_dir.map(|dir| dir.join(SEEDING_FOLDER)),
             promotes: Mutex::new(()),
             wake: Wake::default(),
             said_elsewhere: Mutex::default(),
@@ -614,7 +610,6 @@ impl Memory {
             answers: Mutex::default(),
             rev: AtomicU64::new(1),
             changes: Mutex::default(),
-            index: index::MemoryIndex::default(),
         }
     }
 
@@ -632,28 +627,42 @@ impl Memory {
         rev
     }
 
-    /// Hands the store's file to be written on a thread of its own, and
-    /// answers it, to wait for with [`Kept::flush`].
-    fn save(&self, state: &mut State, key: &str) -> Option<Arc<Kept>> {
+    /// Writes what changed in the store, saying when it could not.
+    fn save(&self, state: &mut State, key: &str) {
+        if let Err(error) = self.save_inner(state, key, true) {
+            eprintln!("sikemux core: {error}");
+        }
+    }
+
+    /// Writes what changed in the store, answering why it could not.
+    fn saved(&self, state: &mut State, key: &str) -> Result<(), String> {
         self.save_inner(state, key, true)
     }
 
-    fn save_synced(&self, state: &mut State, key: &str) -> Option<Arc<Kept>> {
-        self.save_inner(state, key, false)
+    fn save_synced(&self, state: &mut State, key: &str) {
+        if let Err(error) = self.save_inner(state, key, false) {
+            eprintln!("sikemux core: {error}");
+        }
     }
 
-    fn save_inner(&self, state: &mut State, key: &str, notify_personal: bool) -> Option<Arc<Kept>> {
+    fn save_inner(
+        &self,
+        state: &mut State,
+        key: &str,
+        notify_personal: bool,
+    ) -> Result<(), String> {
         self.wake.now();
         let State {
             held,
-            files,
             promoting,
             saved,
             personal_dirty,
             shared,
             ..
         } = state;
-        let held = held.get_mut(key)?;
+        let Some(held) = held.get_mut(key) else {
+            return Ok(());
+        };
         match held.store {
             Store::Project => drop(saved.insert(key.to_owned())),
             Store::Space => {}
@@ -673,37 +682,13 @@ impl Memory {
                 }
             }
         }
-        let held = &*held;
-        let file = files
-            .entry(key.to_owned())
-            .or_insert_with(|| Arc::new(Kept::new(self.folder.as_deref(), &kept::file_for(key))));
-        match promoting.filter(|id| held.holds(*id)) {
-            Some(id) => {
-                let mut saved = held.clone();
-                saved.rules.retain(|rule| rule.id != id);
-                file.save_soon(&saved);
-            }
-            None => {
-                file.save_soon(held);
-            }
-        }
-        Some(file.clone())
+        let leaving = promoting.filter(|id| held.holds(*id));
+        self.db.locked().save(held, leaving)
     }
 
-    /// Deletes the file of a store that moved to another key.
-    fn forget(&self, state: &mut State, key: &str) {
-        if let Some(file) = state.files.remove(key) {
-            file.flush();
-        }
-        let Some(folder) = &self.folder else {
-            return;
-        };
-        let path = folder.join(kept::file_for(key));
-        if let Err(error) = std::fs::remove_file(&path) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                eprintln!("sikemux core: {} was not removed: {error}", path.display());
-            }
-        }
+    /// Drops the store of a project that moved to another key.
+    fn forget(&self, key: &str) {
+        self.db.locked().forget(key);
     }
 }
 
@@ -816,7 +801,7 @@ pub(crate) fn rekey(core: &Core, renamed: &[(String, String)]) {
         for key in pointing.iter().chain([&new]) {
             memory.save(&mut state, key);
         }
-        memory.forget(&mut state, &old);
+        memory.forget(&old);
     }
     drop(state);
     tell_clients(core, true);
@@ -828,13 +813,6 @@ impl crate::server::part::Part for Memory {
             crate::server::part::on_wake(core, |core| &core.memory().wake, woke),
             tokio::spawn(org::serve(core.clone())),
         ]
-    }
-
-    fn flush(&self) {
-        let files: Vec<Arc<Kept>> = self.state.locked().files.values().cloned().collect();
-        for file in files {
-            file.flush();
-        }
     }
 }
 
@@ -919,61 +897,21 @@ pub(crate) fn search_index(
     query: &str,
     limit: usize,
 ) -> Vec<index::SearchHit> {
-    let rev = core.memory().revision();
-    let key = core.memory().state.locked().key_of(project);
-    core.memory().index.search(
-        &key,
-        rev,
-        || collect_index_docs(core, project),
-        kind,
-        query,
-        limit,
-    )
-}
-
-fn collect_index_docs(core: &Core, project: &str) -> Vec<index::IndexedDoc> {
-    let mut docs = Vec::new();
-    {
+    if kind.is_none_or(|kind| kind == index::EntryKind::Decision) {
+        spec::ensure_hydrated(core, project);
+    }
+    let (own, applying) = {
         let state = core.memory().state.locked();
-        for held in state.applying(project) {
-            for rule in &held.rules {
-                if rule.superseded_by.is_some()
-                    || (rule.learned.agent.is_some() && rule.stale.is_some())
-                {
-                    continue;
-                }
-                docs.push(index::IndexedDoc {
-                    kind: index::EntryKind::Rule,
-                    id: rule.id,
-                    text: rule.text.clone(),
-                    about: String::new(),
-                    why: String::new(),
-                });
-            }
-            for known in &held.knowledge {
-                if known.superseded_by.is_some() || known.stale.is_some() {
-                    continue;
-                }
-                docs.push(index::IndexedDoc {
-                    kind: index::EntryKind::Knowledge,
-                    id: known.id,
-                    text: known.text.clone(),
-                    about: known.about.join(" "),
-                    why: String::new(),
-                });
-            }
-        }
-    }
-    for decision in spec::standing_decisions(core, project) {
-        docs.push(index::IndexedDoc {
-            kind: index::EntryKind::Decision,
-            id: decision.id,
-            text: decision.says(),
-            about: String::new(),
-            why: decision.why.unwrap_or_default(),
-        });
-    }
-    docs
+        let applying: Vec<String> = state
+            .applying(project)
+            .map(|held| held.key.clone())
+            .collect();
+        (state.key_of(project), applying)
+    };
+    core.memory()
+        .db
+        .locked()
+        .search(&own, &applying, kind, query, limit)
 }
 
 pub(crate) fn related_for_spawn(
@@ -1381,8 +1319,10 @@ mod tests {
             "Always use Gemini 4 Neon via Antigravity for design consults, never Fable.",
         ));
         assert!(words_match_person_turn(
-            &["No bruv, should not be via antigravity bruv. claude via claude code harness bruv."
-                .to_owned()],
+            &[
+                "No bruv, should not be via antigravity bruv. claude via claude code harness bruv."
+                    .to_owned()
+            ],
             "Design drawing is done by Claude Opus 5.5 via the Claude Code harness, never Claude via Antigravity.",
         ));
         assert!(words_match_person_turn(

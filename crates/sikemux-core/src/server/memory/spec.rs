@@ -279,7 +279,7 @@ pub(super) fn sign_rule(
 
 /// Hydrates legacy board decisions once into the unified project Kernel Spec ledger if the ledger
 /// has no decisions yet.
-fn ensure_hydrated(core: &Core, project: &str) {
+pub(super) fn ensure_hydrated(core: &Core, project: &str) {
     let needs_hydration = {
         let state = core.memory().state.locked();
         let key = state.key_of(project);
