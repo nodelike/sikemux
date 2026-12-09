@@ -1986,6 +1986,8 @@ pub enum Platform {
     Macos,
     #[serde(rename = "linux")]
     Linux,
+    #[serde(rename = "windows")]
+    Windows,
     #[serde(rename = "ios")]
     Ios,
     #[serde(rename = "android")]

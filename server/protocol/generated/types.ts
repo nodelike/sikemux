@@ -1963,10 +1963,12 @@ export const planPayerValues: readonly PlanPayer[] = [
 ];
 
 /** A web client is the web app in a browser, which may only read its hosts' look. */
-export type Platform = "macos" | "linux" | "ios" | "android" | "web";
+export type Platform =
+  "macos" | "linux" | "windows" | "ios" | "android" | "web";
 export const platformValues: readonly Platform[] = [
   "macos",
   "linux",
+  "windows",
   "ios",
   "android",
   "web",

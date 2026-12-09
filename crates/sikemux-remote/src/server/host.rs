@@ -219,7 +219,7 @@ mod os {
 mod os {
     use super::{non_empty, Platform};
 
-    pub const PLATFORM: Platform = Platform::Unknown;
+    pub const PLATFORM: Platform = Platform::Windows;
 
     pub fn name() -> Option<String> {
         non_empty(&std::env::var("COMPUTERNAME").ok()?)

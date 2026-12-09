@@ -240,6 +240,7 @@ private fun platformDisplayName(platform: String): String =
         "android" -> "Android"
         "macos" -> "macOS"
         "linux" -> "Linux"
+        "windows" -> "Windows"
         "web" -> "Web"
         else -> platform
     }

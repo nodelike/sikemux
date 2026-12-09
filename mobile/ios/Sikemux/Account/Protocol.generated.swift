@@ -535,6 +535,7 @@ enum PlanId: String, Codable, Hashable, Sendable {
 enum Platform: String, Codable, Hashable, Sendable {
     case macos = "macos"
     case linux = "linux"
+    case windows = "windows"
     case ios = "ios"
     case android = "android"
     case web = "web"
