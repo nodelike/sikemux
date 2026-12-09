@@ -361,7 +361,8 @@ impl Workspaces {
         });
     }
 
-    /// When each project was last worked in, by id: its newest saved chat or agent.
+    /// When each project was last worked in, by id: its newest saved chat or agent. An agent's
+    /// chat counts for the agent's project, even when it ran in a checkout of another project.
     pub fn last_active(&self) -> HashMap<String, u64> {
         let published = self.published.locked();
         let saved = &published.saved;
@@ -371,8 +372,18 @@ impl Workspaces {
             *kept = (*kept).max(at);
         };
         for chat in &published.recent {
-            if let Some(project) = saved.projects.iter().find(|p| p.path == chat.project) {
-                note(&project.id, chat.active_at);
+            let held_by = saved.agents.iter().find(|kept| {
+                kept.agent.provider == chat.provider
+                    && kept.agent.resume_id.as_deref() == Some(chat.session_id.as_str())
+            });
+            let project = match held_by {
+                Some(kept) => Some(kept.agent.project.as_str()),
+                None => (saved.projects.iter())
+                    .find(|project| project.path == chat.project)
+                    .map(|project| project.id.as_str()),
+            };
+            if let Some(project) = project {
+                note(project, chat.active_at);
             }
         }
         for kept in &saved.agents {

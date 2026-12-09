@@ -765,3 +765,42 @@ fn explicit_child_workspace_and_no_workspace_overrides_stick_and_clean_up() {
     assert_eq!(child_view.space.as_deref(), Some("personal"));
     assert!(child_view.space_followed);
 }
+
+#[test]
+fn an_agents_chat_in_a_nested_projects_checkout_counts_for_the_agents_project() {
+    let workspaces = Workspaces::new(None, None);
+    let parent = PathBuf::from(PROJECT_PATH);
+    let nested = parent.join("web");
+    let checkout = parent.join("web.worktrees").join("feat-share");
+    workspaces
+        .add_project(parent, None, Some("parent".into()), None)
+        .unwrap();
+    workspaces
+        .add_project(nested.clone(), None, Some("nested".into()), None)
+        .unwrap();
+    workspaces
+        .put_agent_draft(
+            serde_json::json!({
+                "id": "agent-share",
+                "provider": "claude",
+                "project": "parent",
+                "cwd": checkout,
+                "title": "Unified share modal",
+                "resumeId": "s-share",
+                "permissionMode": "bypass",
+                "createdAt": 1,
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .unwrap();
+    let mut chat = recent("s-share", &checkout.to_string_lossy());
+    chat.project = nested;
+    chat.active_at = 5_000;
+    workspaces.set_recent(vec![chat], HashMap::new(), HashMap::new());
+
+    let last = workspaces.last_active();
+    assert_eq!(last.get("parent"), Some(&5_000));
+    assert_eq!(last.get("nested"), None);
+}
