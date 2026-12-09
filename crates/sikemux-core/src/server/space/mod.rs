@@ -525,7 +525,6 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             let result = blocking(move || {
                 if check_payload {
                     let serialized = serde_json::to_string(&fields).unwrap_or_default();
-                    let redacted = worker.harness().questions.hide_secrets(&serialized);
                     let taint_agent = caller_clone.as_deref().filter(|_| target_org_shared);
                     worker
                         .space()
@@ -533,7 +532,7 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                         .check_shared_promotion(
                             taint_agent,
                             &serialized,
-                            &redacted,
+                            &serialized,
                             scope_label,
                             |candidate| known_local_page(&worker, candidate),
                         )
@@ -654,7 +653,6 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                 };
                 if check_payload {
                     if let Ok(text) = std::str::from_utf8(&bytes) {
-                        let redacted = worker.harness().questions.hide_secrets(text);
                         let taint_agent = caller_clone.as_deref().filter(|_| target_org_shared);
                         worker
                             .space()
@@ -662,7 +660,7 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                             .check_shared_promotion(
                                 taint_agent,
                                 text,
-                                &redacted,
+                                text,
                                 scope_label,
                                 |candidate| known_local_page(&worker, candidate),
                             )

@@ -1047,7 +1047,7 @@ fn rows_of(
 fn mark(row: &TaskRow, cx: &App) -> AnyElement {
     let t = Tokens::get(cx);
     let icon = match (&row.fact, row.section) {
-        (Some(TaskFact::Call { call, .. }), _) => return crate::calls::kind_mark(*call, cx),
+        (Some(TaskFact::Call { .. }), _) => return crate::calls::ask_mark(cx),
         (_, TaskSection::Moving) => Icon::CircleMoving,
         (_, TaskSection::Queued) => Icon::CircleDashed,
         (_, TaskSection::Dropped) => Icon::CircleSlash,

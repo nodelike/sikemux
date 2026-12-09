@@ -49,7 +49,7 @@ struct StoryDeckView: View {
                 let watchOnly = Hub.shared.device(core)?.access == .watch
                 let canAnswer = !watchOnly && Hub.shared.live(core).isOpen
                 let primaryLabel = StoryDeckRules.primaryActionLabel(call, explicitChoice: draft.explicitChosen)
-                let hasPrimary = call.kind == .look || call.kind == .do || !call.options.isEmpty
+                let hasPrimary = !call.options.isEmpty
 
                 StoryDeckProgressBar(
                     total: items.count,
@@ -72,13 +72,9 @@ struct StoryDeckView: View {
                 if !watchOnly {
                     VStack(spacing: 8) {
                         if hasPrimary && !composerExpanded {
-                            let notDoingNeedsWords =
-                                call.kind == .do
-                                && draft.explicitChosen.contains(CallWords.notDoingId)
-                                && draft.typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             StoryPrimaryActionButton(
                                 label: primaryLabel,
-                                enabled: canAnswer && !draft.sending && !notDoingNeedsWords,
+                                enabled: canAnswer && !draft.sending,
                                 onCommit: { commitPrimary(core: core, call: call, draft: draft) }
                             )
                             .padding(.horizontal, 12)
@@ -172,12 +168,11 @@ struct StoryDeckView: View {
                     tabId: tab.tabId,
                     handBack: .init(askerName: item.call.asker.name) {
                         takeoverOpen = false
-                        commitPrimary(
-                            core: item.core,
-                            call: item.call,
-                            draft: HostCalls.of(item.core).draft(item.call),
-                            optionOverride: CallWords.doneId,
-                            useUndo: false
+                        StoryDeckSession.shared.recordImmediate(
+                            core: item.core, call: item.call, summary: String(localized: "Handed back")
+                        )
+                        HostCalls.of(item.core).answer(
+                            item.call, AnswerCallParams(id: item.call.id, words: "Done"), report: { refused = $0 }
                         )
                     },
                     onClose: { takeoverOpen = false }
@@ -243,7 +238,7 @@ struct StoryDeckView: View {
                             draft.chooseExplicit(optionId, in: call)
                         }
                     )
-                    let hasTiles = call.kind != .look && !call.options.isEmpty
+                    let hasTiles = !call.options.isEmpty
                     questionSection(parsed: parsed, callCrew: callCrew, headlineOnly: hasTiles)
                     if hasTiles {
                         optionsGroup(call: call, draft: draft, canAnswer: canAnswer)
@@ -363,7 +358,7 @@ struct StoryDeckView: View {
 
     private func whyRow(call: PersonCall, parsed: StoryDeckQuestion) -> some View {
         let preview = StoryDeckRules.whyPreview(call, parsed: parsed)
-        let isPick = call.kind != .look && (parsed.inlinePick != nil || call.pick != nil)
+        let isPick = parsed.inlinePick != nil || call.pick != nil
         let fallback =
             (call.against != nil || parsed.inlineAgainst != nil) ? "Why and against" : "Why it came up"
         return Button {
@@ -402,18 +397,10 @@ struct StoryDeckView: View {
         let option =
             optionOverride.flatMap { id in call.options.first { $0.id == id } }
             ?? StoryDeckRules.primaryOption(call, explicitChoice: draft.explicitChosen)
+        guard let option else { return }
         let note = draft.typed.trimmingCharacters(in: .whitespacesAndNewlines)
-        let params: AnswerCallParams
-        let summary: String
-        if call.kind == .look {
-            params = AnswerCallParams(id: call.id, option: CallWords.seenId)
-            summary = String(localized: "Marked seen")
-        } else if let option {
-            params = AnswerCallParams(id: call.id, option: option.id, note: note.isEmpty ? nil : note)
-            summary = "Picked: \(StoryDeckRules.shortLabel(option))"
-        } else {
-            return
-        }
+        let params = AnswerCallParams(id: call.id, option: option.id, note: note.isEmpty ? nil : note)
+        let summary = "Picked: \(StoryDeckRules.shortLabel(option))"
         let shouldUndo = useUndo ?? StoryDeckRules.answersWithUndo(call)
         if shouldUndo {
             StoryDeckSession.shared.commitWithUndo(

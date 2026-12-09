@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use sikemux_calls::desktop::DesktopActionParams;
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
-use sikemux_view::calls::{CallAsker, CallKind, CallOption, CallResult, PersonCall};
+use sikemux_view::calls::{CallAsker, CallOption, CallResult, PersonCall};
 
 use super::person_calls::{self, Raise, HOLD_ALLOW, HOLD_REFUSE};
 use super::repo_state::RepoParts;
@@ -132,7 +132,6 @@ pub async fn check(core: &Arc<Core>, params: DesktopActionParams) -> CoreResult<
         core,
         Raise {
             project,
-            kind: CallKind::Access,
             asker,
             question: format!("Allow `{}` in {}?", params.what, target),
             context: Some(format!("Window: {}", params.origin)),

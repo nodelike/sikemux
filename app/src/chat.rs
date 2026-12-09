@@ -2145,9 +2145,7 @@ pub fn pane(
         .composer
         .as_ref()
         .is_some_and(|composing| composing.draft.read(cx).value().is_empty());
-    let asking = empty
-        && chat.current(&open).is_some_and(|question| !question.secret)
-        && !chat.is_folded(&open);
+    let asking = empty && chat.current(&open).is_some() && !chat.is_folded(&open);
     let id = &agent.id;
     let composing = chat.composer.is_some();
     let pane = div()

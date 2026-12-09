@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -31,11 +30,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -140,8 +135,7 @@ fun ReplyComposer(
     onRemoveAttachment: (String) -> Unit = {},
     onProblem: (String) -> Unit = {},
     problem: String? = null,
-    secret: Boolean = false,
-    secretFooter: String? = null,
+    footerNote: String? = null,
     busy: Boolean = false,
     enabled: Boolean = true,
     allowSendTapWhenDim: Boolean = false,
@@ -165,7 +159,7 @@ fun ReplyComposer(
             ReplyProblemNotice(problem = problem, floating = floating)
         }
         ComposerCard(focused = focused, floating = floating) {
-            if (!secret && attachments.isNotEmpty()) {
+            if (attachments.isNotEmpty()) {
                 ComposerAttachments(
                     attachments = attachments,
                     onRemove = onRemoveAttachment,
@@ -175,17 +169,13 @@ fun ReplyComposer(
             ReplyField(
                 text = text,
                 hint = hint,
-                secret = secret,
                 editable = editable,
-                canSubmitSecret = canSend && editable,
                 maxLines = maxLines,
                 interaction = interaction,
                 onText = onText,
-                onSend = tapSend,
             )
             ReplyActionBar(
-                secret = secret,
-                secretFooter = secretFooter,
+                footerNote = footerNote,
                 canAdd = editable && room > 0,
                 busy = busy,
                 sendDim = !enabled || (!canSend && !busy),
@@ -195,19 +185,17 @@ fun ReplyComposer(
         }
     }
 
-    if (!secret) {
-        AttachSheet(
-            shown = attaching,
-            room = room,
-            onDismissRequest = { attaching = false },
-            onAttach = { picked ->
-                val fitting = Uploads.fitting(attachments.size, picked)
-                if (fitting.fits.isNotEmpty()) onAttach(fitting.fits)
-                fitting.notice?.let(onProblem)
-            },
-            onProblem = onProblem,
-        )
-    }
+    AttachSheet(
+        shown = attaching,
+        room = room,
+        onDismissRequest = { attaching = false },
+        onAttach = { picked ->
+            val fitting = Uploads.fitting(attachments.size, picked)
+            if (fitting.fits.isNotEmpty()) onAttach(fitting.fits)
+            fitting.notice?.let(onProblem)
+        },
+        onProblem = onProblem,
+    )
 }
 
 @Composable
@@ -249,13 +237,10 @@ internal fun ReplyProblemNotice(
 private fun ReplyField(
     text: String,
     hint: String,
-    secret: Boolean,
     editable: Boolean,
-    canSubmitSecret: Boolean,
     maxLines: Int,
     interaction: MutableInteractionSource,
     onText: (String) -> Unit,
-    onSend: () -> Unit,
 ) {
     val palette = SikemuxTheme.palette
     val style = SikemuxTheme.typography.ui(14.5f).copy(lineHeight = 20.sp, color = palette.ink)
@@ -275,28 +260,23 @@ private fun ReplyField(
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        if (secret) {
-            ReplySecretField(text, style, editable, canSubmitSecret, onText, onSend, interaction)
-        } else {
-            BasicTextField(
-                value = text,
-                onValueChange = onText,
-                enabled = editable,
-                textStyle = style,
-                cursorBrush = SolidColor(palette.accent),
-                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                maxLines = maxLines,
-                interactionSource = interaction,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
+        BasicTextField(
+            value = text,
+            onValueChange = onText,
+            enabled = editable,
+            textStyle = style,
+            cursorBrush = SolidColor(palette.accent),
+            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+            maxLines = maxLines,
+            interactionSource = interaction,
+            modifier = Modifier.fillMaxWidth(),
+        )
     }
 }
 
 @Composable
 internal fun ReplyActionBar(
-    secret: Boolean,
-    secretFooter: String?,
+    footerNote: String?,
     canAdd: Boolean,
     busy: Boolean,
     sendDim: Boolean,
@@ -310,21 +290,19 @@ internal fun ReplyActionBar(
         horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s1),
         modifier = Modifier.fillMaxWidth().padding(top = SikemuxSpace.s1),
     ) {
-        if (!secret) {
-            IconActionButton(
-                onClick = {
-                    haptics.select()
-                    onOpenAttach()
-                },
-                contentDescription = "Add photos or files",
-                enabled = canAdd,
-                tint = palette.inkDim,
-                modifier = Modifier.size(width = 32.dp, height = 34.dp).alpha(if (canAdd) 1f else 0.4f),
-            ) { BrandMark(PhoneIcons.Plus, size = 17.dp) }
-        }
-        if (!secretFooter.isNullOrEmpty()) {
+        IconActionButton(
+            onClick = {
+                haptics.select()
+                onOpenAttach()
+            },
+            contentDescription = "Add photos or files",
+            enabled = canAdd,
+            tint = palette.inkDim,
+            modifier = Modifier.size(width = 32.dp, height = 34.dp).alpha(if (canAdd) 1f else 0.4f),
+        ) { BrandMark(PhoneIcons.Plus, size = 17.dp) }
+        if (!footerNote.isNullOrEmpty()) {
             Text(
-                text = secretFooter,
+                text = footerNote,
                 style = SikemuxTheme.typography.meta,
                 color = palette.tertiary,
                 maxLines = 1,
@@ -336,37 +314,6 @@ internal fun ReplyActionBar(
         }
         SendCircle(busy = busy, dim = sendDim, onClick = onSend)
     }
-}
-
-@Composable
-private fun ReplySecretField(
-    text: String,
-    style: TextStyle,
-    enabled: Boolean,
-    canSend: Boolean,
-    onText: (String) -> Unit,
-    onSend: () -> Unit,
-    interaction: MutableInteractionSource,
-) {
-    val palette = SikemuxTheme.palette
-    BasicTextField(
-        value = text,
-        onValueChange = onText,
-        enabled = enabled,
-        textStyle = style,
-        cursorBrush = SolidColor(palette.accent),
-        visualTransformation = PasswordVisualTransformation(),
-        keyboardOptions =
-            KeyboardOptions(
-                autoCorrectEnabled = false,
-                keyboardType = KeyboardType.Password,
-                imeAction = ImeAction.Send,
-            ),
-        keyboardActions = KeyboardActions(onSend = { if (canSend) onSend() }),
-        singleLine = true,
-        interactionSource = interaction,
-        modifier = Modifier.fillMaxWidth(),
-    )
 }
 
 private const val REPLY_MAX_LINES = 6

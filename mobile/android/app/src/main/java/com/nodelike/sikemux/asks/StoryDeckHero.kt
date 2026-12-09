@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -28,12 +27,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.browser.BrowserPreviewCard
-import com.nodelike.sikemux.core.CallKind
 import com.nodelike.sikemux.core.HostFiles
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.PersonCall
-import com.nodelike.sikemux.design.BrandMark
-import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
@@ -70,7 +66,7 @@ internal fun StoryDeckHero(
                 modifier = modifier,
             )
         }
-        call.secret != true && picturedOptions.isNotEmpty() -> {
+        picturedOptions.isNotEmpty() -> {
             VisualOptionsHero(
                 core = core,
                 call = call,
@@ -90,9 +86,6 @@ internal fun StoryDeckHero(
                 onOpenArtifact = onOpenArtifact,
                 modifier = modifier,
             )
-        }
-        StoryDeckRules.isHighStakes(call) -> {
-            HighStakesHeroCard(call = call, modifier = modifier)
         }
         evidencePictures.isNotEmpty() -> {
             val first = evidencePictures.first()
@@ -205,68 +198,6 @@ private fun VisualOptionsHero(
                             }.padding(horizontal = SikemuxSpace.s2, vertical = SikemuxSpace.s1),
                 )
             }
-        }
-    }
-}
-
-@Composable
-private fun HighStakesHeroCard(
-    call: PersonCall,
-    modifier: Modifier = Modifier,
-) {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
-    val shape = RoundedCornerShape(SikemuxRadius.card)
-    val tint = if (call.place != null || call.kind == CallKind.MONEY) palette.warn else palette.accent
-    val icon =
-        when {
-            call.kind == CallKind.MONEY -> PhoneIcons.CreditCard
-            call.kind == CallKind.ACCESS -> PhoneIcons.Key
-            else -> PhoneIcons.Shield
-        }
-    val heading =
-        when {
-            call.place != null -> call.place.name
-            call.kind == CallKind.MONEY -> "Spend approval required"
-            else -> "Access approval required"
-        }
-    val summary =
-        call.brief?.cannotUndo?.takeIf { it.isNotBlank() }
-            ?: call.brief?.shows?.takeIf { it.isNotBlank() }
-            ?: call.action?.takeIf { it.isNotBlank() }
-
-    Column(
-        verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s1h),
-        modifier =
-            modifier
-                .fillMaxWidth()
-                .clip(shape)
-                .background(palette.sunken)
-                .border(1.dp, tint.copy(alpha = 0.45f), shape)
-                .padding(SikemuxSpace.s3),
-    ) {
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            BrandMark(vector = icon, size = 16.dp, tint = tint)
-            Text(
-                text = heading,
-                style = typography.ui(14f, FontWeight.SemiBold),
-                color = palette.ink,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-        }
-        if (summary != null) {
-            Text(
-                text = summary,
-                style = typography.ui(13f),
-                color = palette.secondary,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis,
-            )
         }
     }
 }

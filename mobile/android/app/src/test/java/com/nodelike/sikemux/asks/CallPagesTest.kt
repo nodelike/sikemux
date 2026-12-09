@@ -1,7 +1,6 @@
 package com.nodelike.sikemux.asks
 
 import com.nodelike.sikemux.core.CallAsker
-import com.nodelike.sikemux.core.CallKind
 import com.nodelike.sikemux.core.CallPage
 import com.nodelike.sikemux.core.CallState
 import com.nodelike.sikemux.core.PersonCall
@@ -18,7 +17,6 @@ class CallPagesTest {
     ) = PersonCall(
         id = "question-93c4516383904d5390d956f29570b258",
         project = "/work/sikemux",
-        kind = CallKind.TASTE,
         title = "Mobile dock + New Chat layout",
         asker = asker,
         about = about,

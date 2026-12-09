@@ -988,7 +988,6 @@ fn answer_thread(
             Answered {
                 question,
                 answer: &letter.text,
-                secret: letter.secret,
                 files,
             }
         })

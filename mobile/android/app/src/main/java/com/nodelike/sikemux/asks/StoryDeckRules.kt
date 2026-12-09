@@ -1,7 +1,6 @@
 package com.nodelike.sikemux.asks
 
 import androidx.compose.runtime.Immutable
-import com.nodelike.sikemux.core.CallKind
 import com.nodelike.sikemux.core.CallOption
 import com.nodelike.sikemux.core.PersonCall
 
@@ -10,10 +9,6 @@ enum class DeckComposerMode {
     WithPick,
     OfferPick,
     PlainNoteOnly,
-    HeldQuestion,
-    DoOptionBound,
-    DoMessageOpen,
-    SecretAnswer,
 }
 
 @Immutable
@@ -38,21 +33,7 @@ data class StoryDeckQuestion(
 object StoryDeckRules {
     const val UNDO_WINDOW_MS = 3_000L
 
-    fun isHighStakes(call: PersonCall): Boolean =
-        call.kind == CallKind.MONEY || call.kind == CallKind.ACCESS || call.place != null
-
-    fun answersWithUndo(call: PersonCall): Boolean =
-        !isHighStakes(call) && call.kind != CallKind.DO && call.secret != true
-
-    fun kindLabel(call: PersonCall): String =
-        when {
-            call.place != null -> "Production"
-            call.kind == CallKind.MONEY -> "Money"
-            call.kind == CallKind.ACCESS -> "Access"
-            call.kind == CallKind.DO -> "Action"
-            call.kind == CallKind.LOOK -> "Look"
-            else -> "Taste"
-        }
+    fun answersWithUndo(call: PersonCall): Boolean = call.tab == null && call.place == null
 
     fun shortLabel(option: CallOption): String {
         val raw = option.label.trim()
@@ -73,14 +54,9 @@ object StoryDeckRules {
         call: PersonCall,
         explicitChoice: List<String>,
     ): String {
-        if (call.kind == CallKind.LOOK) return CallWords.SEEN
         val option = primaryOption(call, explicitChoice)
         val short = option?.let(::shortLabel)
-        return when {
-            call.kind == CallKind.DO -> short ?: CallWords.DONE
-            short != null -> "Go with $short"
-            else -> CallWords.GO_WITH_THIS
-        }
+        return if (short != null) "Go with $short" else CallWords.GO_WITH_THIS
     }
 
     fun composerMode(
@@ -88,10 +64,6 @@ object StoryDeckRules {
         explicitChoice: List<String>,
     ): DeckComposerMode =
         when {
-            call.secret == true -> DeckComposerMode.SecretAnswer
-            isHighStakes(call) -> DeckComposerMode.HeldQuestion
-            call.kind == CallKind.DO ->
-                if (explicitChoice.isNotEmpty()) DeckComposerMode.DoOptionBound else DeckComposerMode.DoMessageOpen
             explicitChoice.isNotEmpty() -> DeckComposerMode.WithPick
             pickOption(call) != null -> DeckComposerMode.OfferPick
             else -> DeckComposerMode.PlainNoteOnly
@@ -102,10 +74,6 @@ object StoryDeckRules {
         mode: DeckComposerMode,
     ): String =
         when (mode) {
-            DeckComposerMode.SecretAnswer -> CallWords.SECRET_FIELD
-            DeckComposerMode.HeldQuestion -> "Ask @${call.asker.name.removePrefix("@")} a question…"
-            DeckComposerMode.DoMessageOpen -> "Message @${call.asker.name.removePrefix("@")}…"
-            DeckComposerMode.DoOptionBound -> CallWords.ADD_NOTE
             DeckComposerMode.WithPick -> "Add a note for @${call.asker.name.removePrefix("@")}…"
             DeckComposerMode.OfferPick, DeckComposerMode.PlainNoteOnly -> "Write your own answer or note…"
         }
@@ -116,10 +84,6 @@ object StoryDeckRules {
         hasFiles: Boolean,
     ): String =
         when (mode) {
-            DeckComposerMode.SecretAnswer -> "Sent privately"
-            DeckComposerMode.HeldQuestion -> "Ask stays held until you approve"
-            DeckComposerMode.DoMessageOpen -> "Ask stays open"
-            DeckComposerMode.DoOptionBound -> "Closes ask on send"
             DeckComposerMode.WithPick ->
                 if (hasText || hasFiles) "Sends your pick and note" else "Sends your pick"
             DeckComposerMode.OfferPick, DeckComposerMode.PlainNoteOnly -> "Note only, approves nothing"
@@ -221,7 +185,7 @@ object StoryDeckRules {
 
     fun optionLetter(index: Int): Char = 'A' + index % 26
 
-    fun hasOptionTiles(call: PersonCall): Boolean = call.kind != CallKind.LOOK && call.options.isNotEmpty()
+    fun hasOptionTiles(call: PersonCall): Boolean = call.options.isNotEmpty()
 
     fun hasWhyContent(
         call: PersonCall,

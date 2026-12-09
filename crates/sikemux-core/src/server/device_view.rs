@@ -20,7 +20,7 @@ use tokio::sync::Notify;
 
 use super::connection::{ClientConn, ClientId};
 use super::{access, display, goals, host_stats, inbox, layout, updates, workspace, Core};
-use sikemux_view::calls::{CallKind, CallState, PersonCall};
+use sikemux_view::calls::{CallState, PersonCall};
 use sikemux_view::device::{ChiefTarget, DeviceView};
 use sikemux_view::turn::{TurnPhase, TurnState};
 use sikemux_view::workspace::{ProjectInfo, ProjectStanding};
@@ -709,9 +709,7 @@ fn stand_projects(
         });
         project.calls = open.clone().count() as u32;
         project.shared = super::shares::shared_org(core, &path);
-        let asks_you = open
-            .clone()
-            .any(|call| call.kind != CallKind::Look || call.from_person.is_some());
+        let asks_you = project.calls > 0;
         let phases = phases
             .get(&project.id)
             .map(Vec::as_slice)

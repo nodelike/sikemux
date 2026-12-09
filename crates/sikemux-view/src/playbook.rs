@@ -40,7 +40,6 @@ pub struct Playbook {
 pub struct GraduationCandidate {
     pub id: String,
     pub project: String,
-    pub kind: crate::calls::CallKind,
     pub pattern: String,
     pub proposed_rule: String,
     pub sample_question: String,

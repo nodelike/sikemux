@@ -13,7 +13,7 @@ const rawTextInputPattern = /\b(TextField|TextEditor)\s*\(|\bUITextView\b/g;
 const multilineInputPattern = /\bTextEditor\s*\(|\bUITextView\b/g;
 
 const primitiveAllowlist = new Set(["Devices/NewChatScreen.swift"]);
-const textViewAllowlist = new Set(["Calls/SecretField.swift"]);
+const textViewAllowlist = new Set();
 
 function walkSwiftFiles(dir, out = []) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {

@@ -5,7 +5,6 @@ import androidx.compose.runtime.Stable
 import com.nodelike.sikemux.chat.composer.Attachment
 import com.nodelike.sikemux.chat.composer.uploadAttachments
 import com.nodelike.sikemux.core.AnswerCallParams
-import com.nodelike.sikemux.core.CallKind
 import com.nodelike.sikemux.core.CallParams
 import com.nodelike.sikemux.core.CallState
 import com.nodelike.sikemux.core.DeviceAccess
@@ -90,9 +89,6 @@ data class CallDraft(
     ): AnswerCallParams? {
         val words = typed.trim().takeIf { it.isNotEmpty() }
         val attached = paths.ifEmpty { null }
-        if (call.kind == CallKind.LOOK) {
-            return AnswerCallParams(id = call.id, option = CallWords.SEEN_ID, note = words, paths = attached)
-        }
         val now = chosen(call)
         return when {
             now.isEmpty() -> words?.let { AnswerCallParams(id = call.id, words = it, paths = attached) }
@@ -107,10 +103,8 @@ data class CallDraft(
         seen: Boolean,
     ): Boolean {
         if (sending || !canAnswer) return false
-        if (call.kind == CallKind.LOOK) return true
         val now = chosen(call)
-        if (call.kind == CallKind.DO && now.isEmpty()) return false
-        val answered = typed.isNotBlank() || (now.isNotEmpty() && CallWords.NOT_DOING_ID !in now)
+        val answered = typed.isNotBlank() || now.isNotEmpty()
         return answered && seen
     }
 }
@@ -214,7 +208,7 @@ class CallStore(
             Haptics.errorReject()
             return
         }
-        val files = if (call.secret == true) emptyList() else attachments
+        val files = attachments
         val attachAgentId = uploadAgentId(core, call)
         edit(call.id) { it.copy(sending = true, problem = null) }
         scope.launch {
@@ -238,7 +232,7 @@ class CallStore(
                 connection.call(PhoneCall.AnswerCall, finalParams)
                 overlay.settle()
                 clearAnswerFailure(core, call.id)
-                if (finalParams.option == CallWords.NOT_DOING_ID) Haptics.askDeny() else Haptics.askApprove()
+                Haptics.askApprove()
                 _drafts.update { it - call.id }
             } catch (cancelled: CancellationException) {
                 overlay.rollback()

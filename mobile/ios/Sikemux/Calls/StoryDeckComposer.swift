@@ -19,62 +19,40 @@ struct StoryDeckComposerBar: View {
 
     var body: some View {
         let hint = StoryDeckRules.composerHint(call, mode: mode)
-        if mode == .secretAnswer {
-            let hasText = !draft.typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ReplyComposer(
-                text: Binding(
-                    get: { draft.typed },
-                    set: { next in
-                        draft.typed = next
-                        if problem != nil { report(nil) }
-                    }
-                ),
-                hint: hint,
-                canSend: canAnswer && !draft.sending && hasText,
-                onSend: sendSecret,
-                problem: problem ?? (canAnswer ? nil : CallWords.notConnected),
-                secret: true,
-                secretFooter: draft.typed.isEmpty ? String(localized: "Sent privately") : CallWords.hidden(draft.typed),
-                busy: draft.sending,
-                enabled: canAnswer,
-                floating: true
-            )
-        } else {
-            let hasText = !composerDraft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            let hasFiles = !composerDraft.attachments.isEmpty
-            let hasWordsOrPick = Self.canSubmit(mode: mode, explicitChoice: draft.explicitChosen, hasText: hasText)
-            let canSend = canAnswer && !draft.sending && hasWordsOrPick
-            let compactChip: AnyView? =
-                (mode == .withPick || mode == .doOptionBound)
-                ? AnyView(boundPickChip(compact: true))
-                : nil
-            DraftReplyComposer(
-                draft: composerDraft,
-                focus: focus,
-                hint: hint,
-                canSend: canSend,
-                onSend: { sendNormal(hasWordsOrPick: hasWordsOrPick) },
-                onProblem: { report($0) },
-                problem: problem ?? (canAnswer ? nil : CallWords.notConnected),
-                busy: draft.sending,
-                enabled: canAnswer,
-                allowSendTapWhenDim: hasFiles && !canSend && canAnswer,
-                floating: true,
-                core: core,
-                footerNote: StoryDeckRules.composerFooterNote(mode, hasText: hasText, hasFiles: hasFiles),
-                compactWhenIdle: true,
-                compactChip: compactChip,
-                onExpandedChange: onExpandedChange,
-                topStrip: { bindingStrip }
-            )
-            .onChange(of: composerDraft.text) { _, next in
-                if draft.typed != next { draft.typed = next }
-                if problem != nil { report(nil) }
-            }
-            .onChange(of: call.id) { _, _ in
-                composerDraft.clear()
-                focus.clear()
-            }
+        let hasText = !composerDraft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasFiles = !composerDraft.attachments.isEmpty
+        let hasWordsOrPick = Self.canSubmit(mode: mode, hasText: hasText)
+        let canSend = canAnswer && !draft.sending && hasWordsOrPick
+        let compactChip: AnyView? =
+            mode == .withPick
+            ? AnyView(boundPickChip(compact: true))
+            : nil
+        DraftReplyComposer(
+            draft: composerDraft,
+            focus: focus,
+            hint: hint,
+            canSend: canSend,
+            onSend: { sendNormal(hasWordsOrPick: hasWordsOrPick) },
+            onProblem: { report($0) },
+            problem: problem ?? (canAnswer ? nil : CallWords.notConnected),
+            busy: draft.sending,
+            enabled: canAnswer,
+            allowSendTapWhenDim: hasFiles && !canSend && canAnswer,
+            floating: true,
+            core: core,
+            footerNote: StoryDeckRules.composerFooterNote(mode, hasText: hasText, hasFiles: hasFiles),
+            compactWhenIdle: true,
+            compactChip: compactChip,
+            onExpandedChange: onExpandedChange,
+            topStrip: { bindingStrip }
+        )
+        .onChange(of: composerDraft.text) { _, next in
+            if draft.typed != next { draft.typed = next }
+            if problem != nil { report(nil) }
+        }
+        .onChange(of: call.id) { _, _ in
+            composerDraft.clear()
+            focus.clear()
         }
     }
 
@@ -82,7 +60,7 @@ struct StoryDeckComposerBar: View {
     private var bindingStrip: some View {
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         switch mode {
-        case .withPick, .doOptionBound:
+        case .withPick:
             HStack {
                 boundPickChip(compact: false)
                 Spacer(minLength: 4)
@@ -114,11 +92,7 @@ struct StoryDeckComposerBar: View {
                 .padding(.horizontal, 4)
                 .padding(.bottom, 4)
             }
-        case .heldQuestion:
-            bindingInfoChip("Question, stays held", tint: palette.warn)
-        case .doMessageOpen:
-            bindingInfoChip("Message, ask stays open", tint: palette.secondary)
-        case .plainNoteOnly, .secretAnswer:
+        case .plainNoteOnly:
             EmptyView()
         }
     }
@@ -152,30 +126,6 @@ struct StoryDeckComposerBar: View {
         .overlay(shape.strokeBorder(palette.accent.opacity(0.55), lineWidth: 1))
     }
 
-    private func bindingInfoChip(_ text: String, tint: Color) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        return HStack {
-            Text(text)
-                .font(Theme.ui(11.5, .medium))
-                .foregroundStyle(tint)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(shape.fill(palette.raised))
-                .overlay(shape.strokeBorder(palette.border, lineWidth: 1))
-            Spacer(minLength: 4)
-        }
-        .padding(.horizontal, 4)
-        .padding(.bottom, 4)
-    }
-
-    private func sendSecret() {
-        let words = draft.typed.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !words.isEmpty, canAnswer, !draft.sending else { return }
-        report(nil)
-        Keyboard.dismiss()
-        HostCalls.of(core).answer(call, AnswerCallParams(id: call.id, words: words), report: { report($0) })
-    }
-
     private func sendNormal(hasWordsOrPick: Bool) {
         let trimmed = composerDraft.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let files = composerDraft.attachments
@@ -188,20 +138,7 @@ struct StoryDeckComposerBar: View {
         report(nil)
         Keyboard.dismiss()
         switch mode {
-        case .heldQuestion, .doMessageOpen:
-            StoryDeckSession.shared.sendNoteWithoutApproving(
-                core: core,
-                call: call,
-                text: trimmed,
-                attachments: files,
-                onDone: {
-                    composerDraft.clear()
-                    focus.clear()
-                    draft.typed = ""
-                },
-                onError: { report($0) }
-            )
-        case .withPick, .doOptionBound:
+        case .withPick:
             let chosen = draft.explicitChosen
             let params =
                 call.multi == true
@@ -236,16 +173,14 @@ struct StoryDeckComposerBar: View {
                 summary: String(localized: "Sent note"),
                 attachments: files
             )
-        case .secretAnswer:
-            break
         }
     }
 
-    private static func canSubmit(mode: DeckComposerMode, explicitChoice: [String], hasText: Bool) -> Bool {
+    private static func canSubmit(mode: DeckComposerMode, hasText: Bool) -> Bool {
         switch mode {
-        case .withPick, .doOptionBound:
-            return hasText || !explicitChoice.contains(CallWords.notDoingId)
-        case .offerPick, .plainNoteOnly, .heldQuestion, .doMessageOpen, .secretAnswer:
+        case .withPick:
+            return true
+        case .offerPick, .plainNoteOnly:
             return hasText
         }
     }

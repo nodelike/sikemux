@@ -27,7 +27,6 @@ struct PlaybookEntryView: Codable, Hashable, Identifiable, Sendable {
 struct PlaybookGraduationCandidate: Codable, Hashable, Identifiable, Sendable {
     var id: String
     var project: String
-    var kind: CallKind
     var pattern: String
     var proposedRule: String
     var sampleQuestion: String

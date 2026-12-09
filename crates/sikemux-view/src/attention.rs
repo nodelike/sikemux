@@ -69,8 +69,6 @@ pub struct AttentionPolicy {
     pub daily_taste_cap: u32,
     #[serde(default)]
     pub batch_all_taste_asks: bool,
-    #[serde(default = "default_true")]
-    pub auto_fold_look: bool,
     #[serde(default)]
     pub mute_non_urgent_completion_pushes: bool,
     #[serde(default = "default_graduate_min_picks")]
@@ -171,7 +169,6 @@ impl Default for AttentionPolicy {
             deck_windows_min: default_deck_windows(),
             daily_taste_cap: default_daily_taste_cap(),
             batch_all_taste_asks: false,
-            auto_fold_look: true,
             mute_non_urgent_completion_pushes: false,
             auto_graduate_min_picks: default_graduate_min_picks(),
             auto_graduate_min_match_pct: default_graduate_min_match_pct(),

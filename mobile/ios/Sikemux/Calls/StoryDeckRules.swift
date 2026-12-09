@@ -4,10 +4,6 @@ enum DeckComposerMode: Equatable {
     case withPick
     case offerPick
     case plainNoteOnly
-    case heldQuestion
-    case doOptionBound
-    case doMessageOpen
-    case secretAnswer
 }
 
 struct DeckDecisionRecord: Identifiable, Equatable {
@@ -30,23 +26,8 @@ struct StoryDeckQuestion: Equatable {
 enum StoryDeckRules {
     static let undoWindowMs = 3000
 
-    static func isHighStakes(_ call: PersonCall) -> Bool {
-        call.kind == .money || call.kind == .access || call.place != nil
-    }
-
     static func answersWithUndo(_ call: PersonCall) -> Bool {
-        !isHighStakes(call) && call.kind != .do && call.secret != true
-    }
-
-    static func kindLabel(_ call: PersonCall) -> String {
-        if call.place != nil { return String(localized: "Production") }
-        switch call.kind {
-        case .money: return String(localized: "Money")
-        case .access: return String(localized: "Access")
-        case .do: return String(localized: "Action")
-        case .look: return String(localized: "Look")
-        default: return String(localized: "Taste")
-        }
+        call.tab == nil && call.place == nil
     }
 
     static func shortLabel(_ option: CallOption) -> String {
@@ -67,17 +48,12 @@ enum StoryDeckRules {
     }
 
     static func primaryActionLabel(_ call: PersonCall, explicitChoice: [String]) -> String {
-        if call.kind == .look { return CallWords.seen }
         let option = primaryOption(call, explicitChoice: explicitChoice)
         let short = option.map(shortLabel)
-        if call.kind == .do { return short ?? CallWords.done }
         return short.map { String(localized: "Go with \($0)") } ?? CallWords.goWithThis
     }
 
     static func composerMode(_ call: PersonCall, explicitChoice: [String]) -> DeckComposerMode {
-        if call.secret == true { return .secretAnswer }
-        if isHighStakes(call) { return .heldQuestion }
-        if call.kind == .do { return explicitChoice.isEmpty ? .doMessageOpen : .doOptionBound }
         if !explicitChoice.isEmpty { return .withPick }
         if pickOption(call) != nil { return .offerPick }
         return .plainNoteOnly
@@ -86,10 +62,6 @@ enum StoryDeckRules {
     static func composerHint(_ call: PersonCall, mode: DeckComposerMode) -> String {
         let handle = call.asker.name.replacingOccurrences(of: "@", with: "")
         switch mode {
-        case .secretAnswer: return CallWords.secretField
-        case .heldQuestion: return String(localized: "Ask @\(handle) a question…")
-        case .doMessageOpen: return String(localized: "Message @\(handle)…")
-        case .doOptionBound: return CallWords.addNote
         case .withPick: return String(localized: "Add a note for @\(handle)…")
         case .offerPick, .plainNoteOnly: return String(localized: "Write your own answer or note…")
         }
@@ -97,10 +69,6 @@ enum StoryDeckRules {
 
     static func composerFooterNote(_ mode: DeckComposerMode, hasText: Bool, hasFiles: Bool) -> String {
         switch mode {
-        case .secretAnswer: return String(localized: "Sent privately")
-        case .heldQuestion: return String(localized: "Ask stays held until you approve")
-        case .doMessageOpen: return String(localized: "Ask stays open")
-        case .doOptionBound: return String(localized: "Closes ask on send")
         case .withPick:
             return (hasText || hasFiles)
                 ? String(localized: "Sends your pick and note")
@@ -203,7 +171,7 @@ enum StoryDeckRules {
         if !(call.evidence ?? []).isEmpty { return true }
         if info.inlinePick != nil || info.inlineAgainst != nil || !info.extraLines.isEmpty { return true }
         if let body = info.body, plainText(body).count > truncatedBodyHintChars { return true }
-        if info.heading != nil, info.body != nil, call.kind != .look, !call.options.isEmpty { return true }
+        if info.heading != nil, info.body != nil, !call.options.isEmpty { return true }
         return call.options.contains { option in
             !(option.detail?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
                 || option.label.count > longOptionLabelChars

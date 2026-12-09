@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
-use sikemux_view::calls::{CallAsker, CallKind, CallOption, CallOutcome, CallResult, PersonCall};
+use sikemux_view::calls::{CallAsker, CallOption, CallOutcome, CallResult, PersonCall};
 use sikemux_view::chat::FailureKind as Why;
 
 use super::agent_accounts::{stranded, NamedAccount};
@@ -169,21 +169,18 @@ fn call_for(
     };
     let label = &account.label;
     let resumes = (chats.iter()).all(|chat| core.chats().resets.resumes_at(chat).is_some());
-    let (kind, question, context, retry) = match why {
+    let (question, context, retry) = match why {
         Why::SignIn => (
-            CallKind::Access,
             format!("{label} is signed out, so {count} stopped"),
             format!("{them} stopped when the provider refused {label}'s sign-in."),
             Some(("Sign in again, then retry them", "From Settings, Accounts")),
         ),
         Why::Limit => (
-            CallKind::Access,
             format!("{label} is out of usage, so {count} stopped"),
             format!("{them} stopped at {label}'s usage limit."),
             None,
         ),
         _ => (
-            CallKind::Money,
             format!("{label} is past due, so {count} stopped"),
             format!("{them} stopped when the provider refused {label}'s unpaid plan."),
             Some(("Pay, then retry them", "At claude.ai/settings/billing")),
@@ -264,7 +261,6 @@ fn call_for(
     moves.push(option(LEAVE, leave));
     Raise {
         project,
-        kind,
         asker: CallAsker {
             agent_id: String::new(),
             name: "Sikemux".to_owned(),

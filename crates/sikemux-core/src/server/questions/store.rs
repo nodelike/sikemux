@@ -33,13 +33,6 @@ pub(super) struct Question {
     pub(super) choices: Vec<QuestionChoice>,
     /// The asker waits for the answer; otherwise it goes on and hears the answer later.
     pub(super) blocked: bool,
-    /// The answer is a secret, such as a password, so the question goes
-    /// straight to the person and the answer never enters a transcript.
-    #[serde(default)]
-    pub(super) secret: bool,
-    /// What the asker says makes it the person's to decide.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) kind: Option<CallKind>,
     /// The agent whose work it is about, when that is not the asker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) about: Option<CallAsker>,
@@ -114,14 +107,9 @@ impl Question {
             multi: false,
             blocked: self.blocked,
             assumption: None,
-            secret: self.secret,
             at: self.at,
             state,
             via_note: self.undelivered.clone().or(via_note),
-            secret_note: self.secret.then(|| format!(
-                "Kept private. {} reads it from a file only your account can open, and it never shows in the chat.",
-                self.name
-            )),
             answer: None,
             ticket: None,
             production: false,
@@ -141,19 +129,10 @@ impl Question {
 
     /// It as a call to the person.
     pub(super) fn call(&self) -> PersonCall {
-        let kind = match () {
-            _ if self.secret || self.approval.is_some() => CallKind::Access,
-            _ => self.kind.unwrap_or(CallKind::Taste),
-        };
-        let (options, pick) = match kind {
-            CallKind::Do => (form_options(&[DO_DONE, DO_NOT_DOING], &self.choices), None),
-            CallKind::Look => (form_options(&[LOOK_SEEN], &self.choices), None),
-            _ => call_options(&self.choices),
-        };
+        let (options, pick) = call_options(&self.choices);
         PersonCall {
             id: self.id.clone(),
             project: self.project.clone(),
-            kind,
             title: self.header.clone(),
             asker: CallAsker {
                 agent_id: self.agent_id.clone(),
@@ -189,7 +168,6 @@ impl Question {
             place: None,
             can_hand_back: false,
             multi: false,
-            secret: self.secret,
             raised_at: self.at,
             state: CallState::Open,
             snoozed_until: None,
@@ -301,8 +279,6 @@ pub(super) struct State {
 pub(crate) struct Questions {
     pub(super) state: Mutex<State>,
     pub(super) kept: Kept,
-    pub(super) secrets: Option<std::path::PathBuf>,
-    pub(super) secrets_cache: Mutex<Vec<String>>,
     pub(super) pictures: Option<std::path::PathBuf>,
     /// Moves questions on and tells the window and phones of them.
     pub(crate) wake: Wake,
@@ -313,8 +289,6 @@ pub(crate) struct ForPerson {
     pub id: String,
     pub agent_id: String,
     pub text: String,
-    /// It asks for a secret, such as a password or a token.
-    pub secret: bool,
     /// The answers it can be given in one tap, in order.
     pub answers: Vec<String>,
     /// The picture each of `answers` shows, when its asker gave them.
@@ -337,45 +311,11 @@ pub(super) fn call_options(choices: &[QuestionChoice]) -> (Vec<CallOption>, Opti
     (options, pick)
 }
 
-/// The fixed answers of a do or look call, by the ids clients know them by, over the choices the
-/// question holds in the same order.
-pub(super) fn form_options(ids: &[&str], choices: &[QuestionChoice]) -> Vec<CallOption> {
-    (ids.iter().zip(choices))
-        .map(|(id, choice)| CallOption {
-            id: (*id).to_owned(),
-            label: choice.label.clone(),
-            detail: None,
-            picture: None,
-        })
-        .collect()
-}
-
-/// The choices a do or look call is answered by, in the order of [`form_options`].
-pub(super) fn form_choices(kind: CallKind) -> Option<Vec<QuestionChoice>> {
-    let labels: &[&str] = match kind {
-        CallKind::Do => &["Done", "Not doing"],
-        CallKind::Look => &["Seen"],
-        _ => return None,
-    };
-    Some(
-        (labels.iter())
-            .map(|label| QuestionChoice {
-                label: (*label).to_owned(),
-                detail: None,
-                picture: None,
-                recommended: false,
-            })
-            .collect(),
-    )
-}
-
 pub(super) struct Asked {
     pub(super) text: String,
     pub(super) header: Option<String>,
     pub(super) choices: Vec<QuestionChoice>,
     pub(super) blocked: bool,
-    pub(super) secret: bool,
-    pub(super) kind: Option<CallKind>,
     pub(super) about: Option<CallAsker>,
     pub(super) pages: Vec<CallPage>,
     pub(super) link: Option<CallLink>,
@@ -401,17 +341,6 @@ impl Questions {
                 None => known,
             }
         });
-        let secrets = data_dir.map(|dir| dir.join(SECRETS));
-        if let Some(entries) = secrets
-            .as_deref()
-            .and_then(|dir| std::fs::read_dir(dir).ok())
-        {
-            for entry in entries.flatten() {
-                if !known(&entry.file_name().to_string_lossy()) {
-                    let _ = std::fs::remove_dir_all(entry.path());
-                }
-            }
-        }
         let pictures = data_dir.map(|dir| dir.join(PICTURES));
         if let Some(entries) = pictures
             .as_deref()
@@ -427,15 +356,7 @@ impl Questions {
                 }
             }
         }
-        let secrets_cache = Mutex::new(
-            secrets
-                .as_deref()
-                .map(Self::load_secrets)
-                .unwrap_or_default(),
-        );
         Self {
-            secrets,
-            secrets_cache,
             pictures,
             state: Mutex::new(State {
                 dirty: !record.open.is_empty(),
@@ -469,7 +390,7 @@ impl Questions {
             .locked()
             .open
             .iter()
-            .any(|question| question.kind != Some(CallKind::Look) && question.is_about(agent_id))
+            .any(|question| question.is_about(agent_id))
     }
 
     /// The open questions changed: the window is told, and they are kept.
@@ -567,7 +488,6 @@ impl Questions {
                 id: question.id.clone(),
                 agent_id: question.agent_id.clone(),
                 text: question.text.clone(),
-                secret: question.secret,
                 answers: (question.choices.iter())
                     .map(|choice| choice.label.clone())
                     .collect(),
@@ -824,8 +744,6 @@ mod store_tests {
             header: None,
             choices: Vec::new(),
             blocked: true,
-            secret: false,
-            kind: None,
             about: None,
             page: None,
             more_pages: Vec::new(),
@@ -855,16 +773,5 @@ mod store_tests {
         }
         let ids: Vec<String> = questions.for_person().into_iter().map(|q| q.id).collect();
         assert_eq!(ids, vec!["q1", "q2"]);
-    }
-
-    #[test]
-    fn parse_call_kind_rejects_unknown_kind_strings() {
-        assert_eq!(
-            parse_call_kind(Some(&json!("taste"))).unwrap(),
-            Some(CallKind::Taste)
-        );
-        assert_eq!(parse_call_kind(None).unwrap(), None);
-        assert!(parse_call_kind(Some(&json!("urgent"))).is_err());
-        assert!(parse_call_kind(Some(&json!("typo"))).is_err());
     }
 }

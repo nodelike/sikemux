@@ -17,7 +17,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -25,7 +24,6 @@ import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.chat.composer.ComposerDraft
 import com.nodelike.sikemux.chat.composer.ComposerFocus
 import com.nodelike.sikemux.chat.composer.DraftReplyComposer
-import com.nodelike.sikemux.chat.composer.ReplyComposer
 import com.nodelike.sikemux.chat.composer.ephemeralComposerDraft
 import com.nodelike.sikemux.core.AnswerCallParams
 import com.nodelike.sikemux.core.HostFiles
@@ -51,11 +49,6 @@ internal fun StoryDeckComposer(
     val mode = remember(call, draft.explicitChosen) { StoryDeckRules.composerMode(call, draft.explicitChosen) }
     val hint = remember(call, mode) { StoryDeckRules.composerHint(call, mode) }
 
-    if (mode == DeckComposerMode.SecretAnswer) {
-        SecretDeckComposer(store, core, call, draft, hint, canAnswer, modifier)
-        return
-    }
-
     val scope = rememberCoroutineScope()
     val composerDraft = remember(call.id) { ephemeralComposerDraft(scope) }
     val focus = remember(call.id) { ComposerFocus() }
@@ -68,12 +61,12 @@ internal fun StoryDeckComposer(
 
     val hasText = composerDraft.text.isNotBlank()
     val hasFiles = composerDraft.attachments.isNotEmpty()
-    val hasWordsOrPick = composerCanSubmit(mode, draft.explicitChosen, hasText)
+    val hasWordsOrPick = composerCanSubmit(mode, hasText)
     val canSend = canAnswer && !draft.sending && hasWordsOrPick
     val footerNote = remember(mode, hasText, hasFiles) { StoryDeckRules.composerFooterNote(mode, hasText, hasFiles) }
 
     val compactBoundChip: (@Composable () -> Unit)? =
-        if (mode == DeckComposerMode.WithPick || mode == DeckComposerMode.DoOptionBound) {
+        if (mode == DeckComposerMode.WithPick) {
             {
                 BoundPickChip(
                     call = call,
@@ -138,44 +131,12 @@ internal fun StoryDeckComposer(
     )
 }
 
-@Composable
-private fun SecretDeckComposer(
-    store: CallStore,
-    core: String,
-    call: PersonCall,
-    draft: CallDraft,
-    hint: String,
-    canAnswer: Boolean,
-    modifier: Modifier,
-) {
-    ReplyComposer(
-        text = draft.typed,
-        hint = hint,
-        canSend = canAnswer && !draft.sending && draft.typed.isNotBlank(),
-        onText = { typed -> store.edit(call.id) { it.copy(typed = typed, problem = null) } },
-        onSend = {
-            val words = draft.typed.trim()
-            if (words.isEmpty() || !canAnswer || draft.sending) return@ReplyComposer
-            store.answer(core, call, AnswerCallParams(id = call.id, words = words))
-        },
-        problem = draft.problem ?: if (!canAnswer) CallWords.NOT_CONNECTED else null,
-        secret = true,
-        secretFooter = if (draft.typed.isNotEmpty()) CallWords.hidden(draft.typed) else "Sent privately",
-        busy = draft.sending,
-        enabled = canAnswer,
-        floating = true,
-        modifier = modifier,
-    )
-}
-
 private fun composerCanSubmit(
     mode: DeckComposerMode,
-    explicitChosen: List<String>,
     hasText: Boolean,
 ): Boolean =
     when (mode) {
-        DeckComposerMode.WithPick, DeckComposerMode.DoOptionBound ->
-            hasText || (CallWords.NOT_DOING_ID !in explicitChosen)
+        DeckComposerMode.WithPick -> true
         else -> hasText
     }
 
@@ -203,20 +164,7 @@ private fun dispatchDeckSend(
         return
     }
     when (mode) {
-        DeckComposerMode.HeldQuestion, DeckComposerMode.DoMessageOpen -> {
-            store.deck.sendNoteWithoutApproving(
-                core = core,
-                call = call,
-                text = trimmed,
-                attachments = files,
-                onDone = {
-                    composerDraft.clear()
-                    focus.clear()
-                },
-                onError = {},
-            )
-        }
-        DeckComposerMode.WithPick, DeckComposerMode.DoOptionBound -> {
+        DeckComposerMode.WithPick -> {
             val chosen = draft.explicitChosen
             val params =
                 if (call.multi == true) {
@@ -242,7 +190,6 @@ private fun dispatchDeckSend(
             focus.clear()
             store.deck.commitWithUndo(core, call, params, "Sent note", files)
         }
-        DeckComposerMode.SecretAnswer -> Unit
     }
 }
 
@@ -258,7 +205,7 @@ private fun StoryComposerBindingStrip(
     val typography = SikemuxTheme.typography
     val shape = RoundedCornerShape(SikemuxRadius.chip)
     when (mode) {
-        DeckComposerMode.WithPick, DeckComposerMode.DoOptionBound -> {
+        DeckComposerMode.WithPick -> {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth().padding(horizontal = SikemuxSpace.s1, vertical = SikemuxSpace.s0),
@@ -299,9 +246,7 @@ private fun StoryComposerBindingStrip(
                 }
             }
         }
-        DeckComposerMode.HeldQuestion -> BindingInfoChip(text = "Question, stays held", accent = palette.warn)
-        DeckComposerMode.DoMessageOpen -> BindingInfoChip(text = "Message, ask stays open", accent = palette.secondary)
-        DeckComposerMode.PlainNoteOnly, DeckComposerMode.SecretAnswer -> Unit
+        DeckComposerMode.PlainNoteOnly -> Unit
     }
 }
 
@@ -345,28 +290,6 @@ private fun BoundPickChip(
             contentDescription = "Drop pick",
             modifier =
                 Modifier.size(16.dp).clickable(role = Role.Button, onClick = onDropPick).padding(2.dp),
-        )
-    }
-}
-
-@Composable
-private fun BindingInfoChip(
-    text: String,
-    accent: Color,
-) {
-    val palette = SikemuxTheme.palette
-    val shape = RoundedCornerShape(SikemuxRadius.chip)
-    Row(modifier = Modifier.fillMaxWidth().padding(horizontal = SikemuxSpace.s1, vertical = SikemuxSpace.s0)) {
-        Text(
-            text = text,
-            style = SikemuxTheme.typography.ui(11.5f, FontWeight.Medium),
-            color = accent,
-            modifier =
-                Modifier
-                    .clip(shape)
-                    .background(palette.raised)
-                    .border(1.dp, palette.border, shape)
-                    .padding(horizontal = SikemuxSpace.s2, vertical = 3.dp),
         )
     }
 }

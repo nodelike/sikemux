@@ -12,11 +12,11 @@ use gpui_kit::{
 };
 use sikemux_calls::call;
 use sikemux_calls::chat::PromptChatParams;
-use sikemux_view::calls::{AnswerCallParams, CallKind, PersonCall, DO_NOT_DOING};
+use sikemux_view::calls::{AnswerCallParams, PersonCall};
 use sikemux_view::chat::{ARTIFACT_URI, CALL_URI};
 use sikemux_wire::protocol::ChatContext;
 
-use super::{is_gated, short_option_label};
+use super::short_option_label;
 use crate::chat::composer::Act;
 use crate::chat::ComposerView;
 use crate::icons::Icon;
@@ -241,32 +241,6 @@ fn composer_binding(
                 .into_iter()
                 .next()
                 .and_then(|opt_id| call.options.iter().find(|opt| opt.id == opt_id));
-            if is_gated(call) {
-                let chip = chip_row(context_chip(Icon::Lock, t!("Question, stays held"), t));
-                let sum = t!("Asks @{name}, approves nothing", name = call.asker.name);
-                return (Some(chip), Some(sum.into()), false);
-            }
-            if call.kind == CallKind::Do {
-                if let Some(opt) = explicit {
-                    let chip = chip_row(bound_pick_chip(
-                        &call.id,
-                        opt.label.clone().into(),
-                        call.id.clone(),
-                        cards,
-                        t,
-                    ));
-                    let sum = t!("Closes as {label}", label = opt.label);
-                    let can_empty = opt.id != DO_NOT_DOING;
-                    return (Some(chip), Some(sum.into()), can_empty);
-                }
-                let chip = chip_row(context_chip(
-                    Icon::Message,
-                    t!("Message, ask stays open"),
-                    t,
-                ));
-                let sum = t!("Tells @{name}, closes nothing", name = call.asker.name);
-                return (Some(chip), Some(sum.into()), false);
-            }
             if let Some(opt) = explicit {
                 let short = short_option_label(opt);
                 let chip = chip_row(bound_pick_chip(
@@ -386,8 +360,7 @@ impl Workbench {
         })
     }
 
-    /// Answers call `id` from its page. Plain words on a gated (money/access) ask or an unselected
-    /// do ask always go through `follow_up` so they can never accidentally approve or close it.
+    /// Answers call `id` from its page.
     pub(crate) fn reply(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(composing) = self.chats.replies.get(&owner(id)) else {
             return self.go_with(id, cx);
@@ -397,18 +370,9 @@ impl Workbench {
         };
         let call = call.clone();
         let explicit = self.calls.read(cx).chosen(&call).into_iter().next();
-        if is_gated(&call) || (call.kind == CallKind::Do && explicit.is_none()) {
-            self.follow_up(id, window, cx);
-            return;
-        }
         let words = composing.content(cx).text().trim().to_owned();
         let words = (!words.is_empty()).then_some(words);
         let paths = composing.outgoing(cx).0;
-        if explicit.as_deref() == Some(DO_NOT_DOING) && words.is_none() {
-            let note = t!("Say why you're not doing it");
-            self.notify(crate::toast::info(note), cx);
-            return;
-        }
         let id_owned = id.to_owned();
         let (params, toast_msg) = match (explicit, words) {
             (None, None) => {

@@ -14,37 +14,17 @@ pub(crate) fn lead_answered(
     let Some(question) = core.harness().questions.take_answered(lead, agent_id, id) else {
         return;
     };
-    let (asked, text, why) = match question.secret {
-        true => (
-            private_title(&question),
-            format!(
-                "@{} answered @{}'s question privately",
-                core.names().name_or_id(lead),
-                question.name
-            ),
-            None,
-        ),
-        false => (Some(question.asked.clone()), answer.to_owned(), why),
-    };
     crate::server::board::goal::keep_settled(
         core,
         crate::server::board::goal::Settled {
             project: question.project,
             by: lead.to_owned(),
             holder: question.agent_id,
-            asked,
-            text,
+            asked: Some(question.asked),
+            text: answer.to_owned(),
             why,
         },
     );
-}
-
-/// What the record names a question whose answer is hidden by: its words, or else its header,
-/// whichever may not hold a secret itself.
-pub(super) fn private_title(question: &Question) -> Option<String> {
-    (std::iter::once(&question.asked).chain(&question.header))
-        .find(|title| !may_hold_secret(title))
-        .cloned()
 }
 
 /// The open questions and the answers their askers have not read, for the
@@ -199,7 +179,7 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
                 };
                 state.answered.push(Answered {
                     question: question.clone(),
-                    answer: (!question.secret).then_some(text),
+                    answer: Some(text),
                 });
             }
         }
@@ -269,22 +249,13 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
                 .allow_origins_in_text(&question.agent_id, &text);
             continue;
         }
-        let typed = (given.answer.clone())
-            .map(|typed| without_attached(&typed, &given.paths))
-            .filter(|typed| !typed.trim().is_empty());
-        let told = match (&question.approval, question.secret, typed) {
-            (Some(approval), ..) => crate::server::approvals::settle(core, approval, given.choice)
+        let told = match &question.approval {
+            Some(approval) => crate::server::approvals::settle(core, approval, given.choice)
                 .await
-                .map(|done| (text, Some(done), false)),
-            (None, true, Some(typed)) => kept_privately(core, &question, typed).await.map(|note| {
-                match picked_labels(&question, &given) {
-                    Some(picked) => (format!("{picked}\n\n{note}"), None, true),
-                    None => (note, None, true),
-                }
-            }),
-            (None, ..) => Ok((text, None, false)),
+                .map(|done| (text, Some(done))),
+            None => Ok((text, None)),
         };
-        let (mut text, done, private) = match told {
+        let (mut text, done) = match told {
             Ok(res) => res,
             Err(error) => {
                 reopen_all(letters, question, remaining);
@@ -297,41 +268,22 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
                 .as_deref()
                 .is_some_and(|d| d.starts_with("The person turned it down"));
         if !approval_declined {
-            if question.secret || private {
-                core.space().taint().clear_turn_taint(&question.agent_id);
-                core.space().taint().mark_private(
-                    &question.agent_id,
-                    &format!("question:secret/{}", question.id),
-                );
-                for candidate in [
-                    question.link.as_ref().map(|link| link.url.as_str()),
-                    question.tab.as_ref().map(|tab| tab.url.as_str()),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    core.space()
-                        .taint()
-                        .allow_origins_in_text(&question.agent_id, candidate);
-                }
-            } else {
+            core.space()
+                .taint()
+                .clear_for_person_answer(&question.agent_id);
+            for candidate in [
+                question.link.as_ref().map(|link| link.url.as_str()),
+                question.tab.as_ref().map(|tab| tab.url.as_str()),
+                Some(question.text.as_str()),
+                Some(question.asked.as_str()),
+                Some(text.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            {
                 core.space()
                     .taint()
-                    .clear_for_person_answer(&question.agent_id);
-                for candidate in [
-                    question.link.as_ref().map(|link| link.url.as_str()),
-                    question.tab.as_ref().map(|tab| tab.url.as_str()),
-                    Some(question.text.as_str()),
-                    Some(question.asked.as_str()),
-                    Some(text.as_str()),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    core.space()
-                        .taint()
-                        .allow_origins_in_text(&question.agent_id, candidate);
-                }
+                    .allow_origins_in_text(&question.agent_id, candidate);
             }
         }
         if let Some(teammate_name) = given.answered_by.as_deref() {
@@ -342,7 +294,6 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
             text,
             done,
             paths: given.paths,
-            private,
             settled_approval,
             answered_by: given.answered_by,
         });
@@ -376,7 +327,6 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
                     text,
                     done,
                     paths,
-                    private,
                     settled_approval: _,
                     answered_by,
                 } = letter;
@@ -410,7 +360,7 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
                     }
                 }
                 (
-                    answered(question, &question.asked, *private),
+                    answered(question, &question.asked),
                     text.clone(),
                     note,
                     paths.clone(),
@@ -434,7 +384,7 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
                 continue;
             }
         }
-        for letter in own.into_iter().filter(|letter| !letter.private) {
+        for letter in own {
             copy_to_lead(core, &letter.question, &letter.text).await;
         }
     }
@@ -445,23 +395,14 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
     }
 }
 
-/// An answer as its asker is told it, and whether what the person typed went to a private file.
+/// An answer as its asker is told it.
 struct Letter {
     question: Question,
     text: String,
     done: Option<String>,
     paths: Vec<String>,
-    private: bool,
     settled_approval: bool,
     answered_by: Option<String>,
-}
-
-/// The labels of the choices picked in `given`, when it picked any.
-fn picked_labels(question: &Question, given: &AnswerParams) -> Option<String> {
-    let labels: Vec<&str> = (given.choice.iter())
-        .filter_map(|&choice| Some(question.choices.get(choice)?.label.as_str()))
-        .collect();
-    (!labels.is_empty()).then(|| labels.join(", "))
 }
 
 /// The person's answer, copied to the lead a question went to first.
@@ -479,7 +420,7 @@ async fn copy_to_lead(core: &Arc<Core>, question: &Question, text: &str) {
             core,
             lead_id.clone(),
             vec![(
-                answered(question, &question.text, false),
+                answered(question, &question.text),
                 text.to_owned(),
                 note,
                 Vec::new(),
@@ -489,17 +430,12 @@ async fn copy_to_lead(core: &Arc<Core>, question: &Question, text: &str) {
     }
 }
 
-pub(super) fn answered(
-    question: &Question,
-    question_text: &str,
-    private: bool,
-) -> messages::Answered {
+pub(super) fn answered(question: &Question, question_text: &str) -> messages::Answered {
     messages::Answered {
         question: question_text.to_owned(),
         asker: question.name.clone(),
         asker_id: question.agent_id.clone(),
         cli: question.cli.clone(),
-        secret: private,
     }
 }
 
@@ -576,8 +512,6 @@ mod answer_integrity_tests {
                 },
             ],
             blocked: true,
-            kind: None,
-            secret: false,
             page: None,
             more_pages: Vec::new(),
             link: Some(CallLink {
@@ -673,63 +607,6 @@ mod answer_integrity_tests {
         let taint = core.space().taint().state(agent);
         assert!(taint.read_private);
         assert!(taint.read_untrusted);
-        assert_eq!(taint.allowed_origins, vec!["https://posthog.com"]);
-    }
-
-    #[tokio::test]
-    async fn secret_question_answer_marks_private_and_preserves_allowed_origins() {
-        let dir = tempfile::tempdir().unwrap();
-        let core = Core::new(Default::default(), Some(dir.path())).unwrap();
-        let agent = "agent-secret-q";
-        core.space()
-            .taint()
-            .allow_origin(agent, "https://posthog.com");
-        core.space().taint().mark_untrusted(agent, "browser.state");
-
-        let question = Question {
-            id: "q-secret".to_owned(),
-            agent_id: agent.to_owned(),
-            name: "Worker".to_owned(),
-            cli: "claude".to_owned(),
-            project: "/tmp/answers-secret".to_owned(),
-            header: Some("Staging token".to_owned()),
-            asked: "What is the staging token?".to_owned(),
-            text: "Need the staging token".to_owned(),
-            choices: Vec::new(),
-            blocked: true,
-            kind: None,
-            secret: true,
-            page: None,
-            more_pages: Vec::new(),
-            link: None,
-            tab: None,
-            opened: Vec::new(),
-            about: None,
-            holds: Vec::new(),
-            approval: None,
-            at: epoch_ms(),
-            stage: Stage::Person { lead: None },
-            from_host: None,
-            from_person: None,
-            relayed: None,
-            relay_taken: false,
-            undelivered: None,
-            dialog: None,
-        };
-        core.harness().questions.state.locked().open.push(question);
-
-        let _ = answer(
-            &core,
-            AnswerParams {
-                id: "q-secret".into(),
-                answer: Some("super-secret-value-123".into()),
-                ..AnswerParams::default()
-            },
-        )
-        .await;
-        let taint = core.space().taint().state(agent);
-        assert!(taint.read_private, "secret answer must mark read_private");
-        assert!(!taint.read_untrusted);
         assert_eq!(taint.allowed_origins, vec!["https://posthog.com"]);
     }
 }

@@ -329,7 +329,7 @@ private struct Letters: View {
                             Answered(
                                 id: "\(message.id)/letter/\(item.group.at + offset)/question",
                                 question: letter.question ?? "", questionTree: letter.questionTree,
-                                answer: letter.text, secret: letter.secret ?? false,
+                                answer: letter.text,
                                 files: letter.attachments ?? [])
                         })
                 case .letter(let letter):

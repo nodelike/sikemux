@@ -571,7 +571,6 @@ pub(crate) async fn forward_ask(
 
     let mut sanitized = call.clone();
     sanitized.tab = None;
-    sanitized.secret = false;
     sanitized.forwarded = None;
     sanitized.returned_by = None;
     sanitized.snoozed_until = None;
@@ -1123,7 +1122,6 @@ pub(crate) async fn handle_forward_ask(
     call.from_person = Some(sender);
     call.from_note = clean_note(ask.note);
     call.tab = None;
-    call.secret = false;
     call.forwarded = None;
     call.returned_by = None;
 
@@ -1750,7 +1748,6 @@ mod tests {
         let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
         let mut policy = core.attention().policy();
         policy.quiet_hours_enabled = false;
-        policy.auto_fold_look = true;
         core.attention().set_policy(policy);
         core.harness()
             .mailbox
@@ -1781,7 +1778,6 @@ mod tests {
             .find(|c| c.page.as_ref().is_some_and(|p| p.id == item_id))
             .expect("teammate share ask should be raised");
         assert_eq!(call.state, sikemux_view::calls::CallState::Open);
-        assert_eq!(call.kind, sikemux_view::calls::CallKind::Look);
         assert_eq!(call.lane, sikemux_view::attention::AttentionLane::Immediate);
         assert!(call.asker.agent_id.is_empty());
         assert_eq!(call.asker.name, "Alice");
@@ -1790,7 +1786,7 @@ mod tests {
             Some("mem-1")
         );
         assert_eq!(call.from_note.as_deref(), Some("Check step 3"));
-        assert_eq!(call.pick.as_deref(), Some(sikemux_view::calls::LOOK_SEEN));
+        assert_eq!(call.pick.as_deref(), Some("seen"));
         assert_eq!(
             person_calls::key_of(&core, &call.id).as_deref(),
             Some(format!("{}{item_id}", person_calls::TEAMMATE_SHARE).as_str())
@@ -1853,7 +1849,7 @@ mod tests {
             &AccessPeer::App,
             sikemux_view::calls::AnswerCallParams {
                 id: call_id.clone(),
-                option: Some(sikemux_view::calls::LOOK_SEEN.to_owned()),
+                option: Some("seen".to_owned()),
                 ..Default::default()
             },
         )

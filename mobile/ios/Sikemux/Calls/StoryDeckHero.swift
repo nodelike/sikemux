@@ -13,7 +13,7 @@ struct StoryDeckHero: View {
     @State private var activeOptionIndex = 0
 
     private var picturedOptions: [CallOption] {
-        call.secret == true ? [] : call.options.filter { $0.picture != nil }
+        call.options.filter { $0.picture != nil }
     }
 
     private var pages: [PageRef] { CallWords.pages(call) }
@@ -25,8 +25,6 @@ struct StoryDeckHero: View {
             visualOptionsHero
         } else if !pages.isEmpty {
             PageCard(core: core, pages: pages, subtitle: CallWords.artifactSubtitle(call))
-        } else if StoryDeckRules.isHighStakes(call) {
-            highStakesHero
         } else if let firstEvidence = (call.evidence ?? []).first(where: { $0.picture != nil }) {
             VStack(alignment: .leading, spacing: 6) {
                 CallPicture(core: core, path: firstEvidence.picture, whole: true)
@@ -103,50 +101,5 @@ struct StoryDeckHero: View {
             let target = explicitChoice.first ?? call.pick
             activeOptionIndex = picturedOptions.firstIndex { $0.id == target } ?? 0
         }
-    }
-
-    private var highStakesHero: some View {
-        let shape = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
-        let tint = (call.place != nil || call.kind == .money) ? palette.warn : palette.accent
-        let heading: String =
-            if let place = call.place {
-                place.name
-            } else if call.kind == .money {
-                String(localized: "Spend approval required")
-            } else {
-                String(localized: "Access approval required")
-            }
-        let summary =
-            call.brief?.cannotUndo.nonEmpty
-            ?? call.brief?.shows.nonEmpty
-            ?? call.action?.nonEmpty
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                IconView(icon: call.kind == .access ? Icons.lock : Icons.shield, size: 15)
-                    .foregroundStyle(tint)
-                Text(heading)
-                    .font(Theme.ui(14, .semibold))
-                    .foregroundStyle(palette.ink)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-            }
-            if let summary {
-                Text(summary)
-                    .font(Theme.ui(13))
-                    .foregroundStyle(palette.secondary)
-                    .lineLimit(3)
-            }
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(shape.fill(palette.sunken))
-        .overlay(shape.strokeBorder(tint.opacity(0.45), lineWidth: 1))
-    }
-}
-
-extension String {
-    fileprivate var nonEmpty: String? {
-        let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
     }
 }

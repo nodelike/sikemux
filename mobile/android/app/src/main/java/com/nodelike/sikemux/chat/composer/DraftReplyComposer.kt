@@ -135,8 +135,7 @@ fun DraftReplyComposer(
                     focusOnShow = expandedOnTap,
                 )
                 ReplyActionBar(
-                    secret = false,
-                    secretFooter = footerNote,
+                    footerNote = footerNote,
                     canAdd = editable && room > 0,
                     busy = busy,
                     sendDim = !enabled || (!canSend && !busy),

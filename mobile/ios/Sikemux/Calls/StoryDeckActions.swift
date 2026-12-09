@@ -45,7 +45,7 @@ final class StoryDeckSession {
                 undoable: true
             )
         )
-        if params.option == CallWords.notDoingId { Haptics.failure() } else { Haptics.success() }
+        Haptics.success()
         AwayNote.shown.offer(
             AwayNote(text: summary) { [weak self] in
                 self?.undoPending(callId: call.id, recordId: recordId)
@@ -178,7 +178,7 @@ final class StoryDeckSession {
             Haptics.failure()
             return
         }
-        let files = entry.call.secret == true ? [] : entry.attachments
+        let files = entry.attachments
         var finalParams = entry.params
         if !files.isEmpty {
             let uploaded = await Uploads.send(

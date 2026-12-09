@@ -526,12 +526,11 @@ CLI auth URLs (`gcloud`, `gh`, `vercel`, `colab`, etc.) route into your desk
 browser via `$BROWSER`, or open them with `browser_navigate`. When a page truly
 needs human input (CAPTCHA, passkey/Touch ID, non-Vault 2FA/OTP, payment,
 unexpected OAuth scope, or a login with no Vault entry), do not pause in prose
-waiting for them to find your tab: raise `ask` with `kind: "do"`, a short
-`title`, and `tabId` (leaving `tabId` out auto-captures your active tab), then
-end your turn. That pins the live tab across turn end and memory pressure,
-routes it straight to the person, and hands it back with zero wait once they
-finish. Leads can also pass a teammate's `tabId` directly to `ask` with
-`kind: "do"`.
+waiting for them to find your tab: raise `ask` with a short `title` and `tabId`
+(from `browser_state` or `browser_navigate`), then end your turn. That pins the
+live tab across turn end and memory pressure, routes it straight to the person,
+and hands it back with zero wait once they finish. Leads can also pass a
+teammate's `tabId` directly to `ask`.
 
 Use `browser_handoff` to transfer a live signed-in tab to another agent (`to: "@Worker"`)
 or claim a teammate's live tab (`from: "@Worker"`) without reloading or stealing focus
@@ -1135,8 +1134,7 @@ check signed-in desk profiles and `vault_list`/`vault_fill` first for logins and
 TOTP, then call `vault_request` for missing credentials/secrets/details, `sign_in`
 for connector sign-ins, or `ask` for human-only gates. Call `ask` with `question`
 and `choices` when the answer is one of a few, each a
-short `label`. `pick` names the one you recommend, and `kind` (`money`,
-`taste`, `access`, or `do`) says why it is the person's to decide. The person
+short `label`. `pick` names the one you recommend. The person
 can always answer something else. Ask every question you have at once rather
 than one per turn: the answers come to you in one message. Put the question
 only in `ask`; do not write it out in your reply too.
@@ -1144,26 +1142,17 @@ only in `ask`; do not write it out in your reply too.
 - `blocked` is true unless you say otherwise: stop and end your turn without
   guessing, and the answer comes to you as a message. With `blocked: false`
   carry on, and the answer comes when it is given.
-- `secret: true` when the answer is a secret, such as a password or a token:
-  the question goes straight to the person, never to a lead, it always waits
-  as a blocked one whatever `blocked` says, and the answer
-  comes to you as the path of a file only the person's account can read. Use
-  it from there, such as `"$(cat 'path')"` in a command, and never print it,
-  echo it or write it anywhere. Codex's request_user_input questions marked
-  secret go the same way.
-- `kind: "do"` is strictly for steps the machine literally cannot perform
-  (physical device, CAPTCHA, passkeys/Touch ID, non-Vault 2FA/OTP, external
-  human contact, or a live browser tab takeover with `tabId`). Never use
-  `kind: "do"` to tell the person to manually run a local machine action you
-  can execute yourself (quitting apps, freeing RAM/disk, running commands,
-  changing local settings): if an action would interrupt them, offer a choice
-  `ask` so they can tap to let you do it instead of `Done / Not doing`. With
-  `tabId` (or omitted while you have a live web tab open), `kind: "do"` pins
-  that browser tab for human takeover and goes straight to the person while
-  copying your lead (for CAPTCHAs, passkeys/Touch ID, non-Vault 2FA/OTPs,
-  payments, unexpected OAuth scopes, or logins when not signed in and not in
-  Vault). End your turn; once the person finishes, the tab returns to you ready
-  to resume immediately.
+- Never ask for passwords, API keys, tokens, or personal details through `ask`:
+  always use `vault_request` so secrets stay encrypted in the Vault.
+- Pass `tabId` when a live browser tab needs human input (CAPTCHA,
+  passkeys/Touch ID, non-Vault 2FA/OTP, payment, unexpected OAuth scope, or a
+  login with no Vault entry). Passing `tabId` pins that browser tab for live
+  human takeover and goes straight to the person while copying your lead. End
+  your turn; once the person finishes, the tab returns to you ready to resume
+  immediately. Never use `ask` to tell the person to manually run a local
+  machine action you can execute yourself (quitting apps, freeing RAM/disk,
+  running commands, changing local settings): if an action would interrupt
+  them, offer choices so they can tap to let you run it.
 
 A call stays open, in the rail, the notch and on the person's phone, until it
 is answered on the call itself. That answer reaches you as `<question-answer>`
@@ -1396,7 +1385,7 @@ Use `desktop_drive` for native desktop apps on macOS, Linux, and Windows. Prefer
 
 ### External browsers and Accessibility
 
-Use `desktop_drive` on an external browser (Chrome, Arc, Zen, Firefox, Brave, Edge) only when the required session, cookies, or passkey exist solely outside Sikemux's desk browser; CLI OAuth URLs already route to your desk browser via `$BROWSER`. On macOS, `sikemux-desktop` automatically enables browser/Electron Accessibility (`AXEnhancedUserInterface` / `AXManualAccessibility`) so web DOM controls appear in `win.tree()`. Check `desktop.capabilities().permissions.accessibility` first; if false, call `ask` with `kind: "access"` asking the person to grant Accessibility in System Settings before retrying.
+Use `desktop_drive` on an external browser (Chrome, Arc, Zen, Firefox, Brave, Edge) only when the required session, cookies, or passkey exist solely outside Sikemux's desk browser; CLI OAuth URLs already route to your desk browser via `$BROWSER`. On macOS, `sikemux-desktop` automatically enables browser/Electron Accessibility (`AXEnhancedUserInterface` / `AXManualAccessibility`) so web DOM controls appear in `win.tree()`. Check `desktop.capabilities().permissions.accessibility` first; if false, call `ask` asking the person to grant Accessibility in System Settings before retrying.
 
 ### QuickJS Code Mode SDK (`desktop.*`)
 

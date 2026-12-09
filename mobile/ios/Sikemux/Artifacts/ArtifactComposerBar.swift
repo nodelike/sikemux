@@ -235,7 +235,7 @@ struct ArtifactComposerBar: View {
         item: ArtifactItem?
     ) -> ArtifactReplyTarget? {
         if let linked = (view?.calls ?? []).first(where: { call in
-            call.state == .open && call.kind != .look && CallWords.pages(call).contains { $0.id == id }
+            call.state == .open && CallWords.pages(call).contains { $0.id == id }
         }) {
             return ArtifactReplyTarget(agentId: linked.asker.agentId, name: linked.asker.name, linkedCall: linked)
         }

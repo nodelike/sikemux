@@ -10,9 +10,7 @@ use gpui_kit::{
     InteractiveElement, IntoElement, ObjectFit, ParentElement, SharedString, Styled, StyledImage,
     WeakEntity, Window,
 };
-use sikemux_view::calls::{
-    CallAnswer, CallClient, CallKind, CallResult, CallTab, CallWhy, PersonCall, DO_NOT_DOING,
-};
+use sikemux_view::calls::{CallAnswer, CallClient, CallResult, CallTab, CallWhy, PersonCall};
 
 use super::popover::{snooze_control, snoozed_pill, teammate_chip};
 use super::prose;
@@ -447,8 +445,7 @@ pub(super) fn card(
                 .mt(SPACE_1)
         })
         .collect();
-    let options_pictured =
-        !call.secret && call.options.iter().any(|option| option.picture.is_some());
+    let options_pictured = call.options.iter().any(|option| option.picture.is_some());
     let pictures = match options_pictured {
         true => Some(strip(call, &chosen, cards, bench, &t)),
         false => {
@@ -512,7 +509,6 @@ pub(super) fn card(
             .into_any_element(),
     };
     let block = answers(rows, note, &t);
-    let kept = kept_line(call, &t);
     let against = prose.against_row(
         SharedString::from(format!("call-against-{}", call.id)),
         window,
@@ -524,7 +520,6 @@ pub(super) fn card(
         .as_ref()
         .map(|action| what_runs(call, action, action_open, cards, &t));
     let ready = !chosen.is_empty() || typed;
-    let not_doing_picked = chosen.iter().any(|id| id == DO_NOT_DOING);
     let takeover_state = call.tab.as_ref().and_then(|tab| {
         bench
             .upgrade()
@@ -558,8 +553,8 @@ pub(super) fn card(
                 .ok();
         })
     });
-    let buttons = match (call.kind, call.tab.as_ref(), takeover_state) {
-        (CallKind::Do, Some(_), Some(TabTakeoverState::Waiting)) if !not_doing_picked => {
+    let buttons = match (call.tab.as_ref(), takeover_state) {
+        (Some(_), Some(TabTakeoverState::Waiting)) => {
             let (bench_take, id_take, dismiss_take) =
                 (bench.clone(), call.id.clone(), dismiss.clone());
             let take_over = Button::new(
@@ -584,7 +579,7 @@ pub(super) fn card(
                 .children(open_chat)
                 .child(take_over)
         }
-        (CallKind::Do, Some(tab), Some(TabTakeoverState::Projected)) if !not_doing_picked => {
+        (Some(tab), Some(TabTakeoverState::Projected)) => {
             let (bench_ret, owner_ret, tab_ret) =
                 (bench.clone(), tab.agent_id.clone(), tab.tab_id.clone());
             let (bench_done, id_done, owner_done, tab_done, dismiss_done) = (
@@ -667,7 +662,6 @@ pub(super) fn card(
             None => card.child(div().h(SPACE_3_PX)),
         })
         .child(block)
-        .children(kept)
         .children(against.map(|against| div().mt(SPACE_3_PX).child(against)))
         .children(runs)
         .child(foot)
@@ -843,24 +837,6 @@ pub(super) fn answers(
     block.child(note)
 }
 
-/// Says the person's words on a call for a secret reach only its asker.
-pub(super) fn kept_line(call: &PersonCall, t: &Tokens) -> Option<gpui_kit::Div> {
-    call.secret.then(|| {
-        div()
-            .mt(SPACE_2)
-            .flex()
-            .items_center()
-            .gap(SPACE_1H)
-            .text_size(theme::ui_text(11.5))
-            .text_color(t.text_tertiary)
-            .child(ui::icon(Icon::Shield, 11.).text_color(t.text_tertiary))
-            .child(t!(
-                "Kept private: @{name} reads it, and it never shows in the chat.",
-                name = call.asker.name
-            ))
-    })
-}
-
 /// The chief's pick on an option.
 pub(super) fn pick_mark(t: &Tokens) -> gpui_kit::Div {
     div()
@@ -874,11 +850,10 @@ pub(super) fn pick_mark(t: &Tokens) -> gpui_kit::Div {
         .child(t!("pick"))
 }
 
-pub(super) fn note_hint(call: &PersonCall, chosen: &[String]) -> &'static str {
-    match (chosen.is_empty(), call.secret) {
-        (_, true) => t!("Type or paste it…"),
-        (false, false) => t!("Add a note…"),
-        (true, false) => t!("Or answer in your own words…"),
+pub(super) fn note_hint(_call: &PersonCall, chosen: &[String]) -> &'static str {
+    match chosen.is_empty() {
+        false => t!("Add a note…"),
+        true => t!("Or answer in your own words…"),
     }
 }
 
@@ -1193,18 +1168,16 @@ pub(super) fn answer_words(call: &PersonCall, answer: &CallAnswer) -> String {
             .map(|option| format!("“{}”", option.label))
     };
     let picked: Vec<String> = answer.option.iter().filter_map(label).collect();
-    let private = call.secret && picked.is_empty();
-    match (&answer.by, picked.is_empty(), private) {
-        (_, _, true) => t!("You answered, kept private").to_owned(),
-        (CallClient::Teammate { name, .. }, false, _) => t!(
+    match (&answer.by, picked.is_empty()) {
+        (CallClient::Teammate { name, .. }, false) => t!(
             "{who} chose {options}",
             who = name,
             options = picked.join(", ")
         ),
-        (CallClient::Teammate { name, .. }, true, _) => t!("{who} answered", who = name),
+        (CallClient::Teammate { name, .. }, true) => t!("{who} answered", who = name),
         (CallClient::Chat, ..) => t!("You answered in the chat").to_owned(),
-        (_, false, _) => t!("You chose {options}", options = picked.join(", ")),
-        (_, true, _) => t!("You answered in your own words").to_owned(),
+        (_, false) => t!("You chose {options}", options = picked.join(", ")),
+        (_, true) => t!("You answered in your own words").to_owned(),
     }
 }
 

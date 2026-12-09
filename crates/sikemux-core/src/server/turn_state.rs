@@ -1098,7 +1098,7 @@ mod tests {
     #[tokio::test]
     async fn a_turn_refused_for_its_account_keeps_its_remedies_while_the_agent_asks_the_person() {
         use crate::server::person_calls::{self, Raise};
-        use sikemux_view::calls::{CallAsker, CallKind};
+        use sikemux_view::calls::CallAsker;
         let core = Core::new(Default::default(), None).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let folder = crate::server::workspace::AddProjectParams::at(dir.path().to_owned());
@@ -1107,7 +1107,6 @@ mod tests {
             .expect("the project");
         let raise = Raise {
             project: project.path.to_string_lossy().into_owned(),
-            kind: CallKind::Access,
             asker: CallAsker {
                 agent_id: "agent".into(),
                 name: "agent".into(),

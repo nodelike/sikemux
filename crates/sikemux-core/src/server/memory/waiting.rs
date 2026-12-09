@@ -9,7 +9,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
-use sikemux_view::calls::{CallAsker, CallKind, CallOption, CallOutcome, CallResult, PersonCall};
+use sikemux_view::calls::{CallAsker, CallOption, CallOutcome, CallResult, PersonCall};
 use sikemux_view::memory::{Knowledge, MemoryRule, Store};
 use sikemux_view::teammates::{ApprovalEntryKind, PendingOrgApproval};
 
@@ -974,7 +974,6 @@ fn call_for(
     };
     Raise {
         project,
-        kind: CallKind::Taste,
         asker: CallAsker {
             agent_id: String::new(),
             name: "Sikemux".to_owned(),

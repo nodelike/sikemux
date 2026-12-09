@@ -30,7 +30,6 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.nodelike.sikemux.core.CallKind
 import com.nodelike.sikemux.core.HostFiles
 import com.nodelike.sikemux.core.PersonCall
 import com.nodelike.sikemux.core.formatAgeShort
@@ -72,31 +71,28 @@ fun CallBody(
         call.link?.let { link ->
             CallLinkTile(link) {
                 onOpenLink(link.url)
-                if (call.kind == CallKind.LOOK && canAnswer && !draft.sending) onGo()
             }
         }
         CallPagesTile(core = core, call = call, hostFiles = hostFiles, onOpenArtifact = onOpenArtifact)
         WhyItCameUp(core, call, crew, onOpenLink, onOpenAgent, hostFiles)
-        if (call.kind != CallKind.LOOK) {
-            Column(verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s2)) {
-                call.options.forEach { option ->
-                    CallOptionTile(
-                        core = core,
-                        option = option,
-                        chosen = option.id in chosen,
-                        picked = option.id == call.pick,
-                        multi = call.multi == true,
-                        enabled = !draft.sending,
-                        crew = crew,
-                        onOpenLink = onOpenLink,
-                        onOpenAgent = onOpenAgent,
-                        hostFiles = hostFiles,
-                        onChoose = {
-                            Haptics.select()
-                            onDraft { it.choose(option.id, call) }
-                        },
-                    )
-                }
+        Column(verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s2)) {
+            call.options.forEach { option ->
+                CallOptionTile(
+                    core = core,
+                    option = option,
+                    chosen = option.id in chosen,
+                    picked = option.id == call.pick,
+                    multi = call.multi == true,
+                    enabled = !draft.sending,
+                    crew = crew,
+                    onOpenLink = onOpenLink,
+                    onOpenAgent = onOpenAgent,
+                    hostFiles = hostFiles,
+                    onChoose = {
+                        Haptics.select()
+                        onDraft { it.choose(option.id, call) }
+                    },
+                )
             }
         }
         call.against?.takeIf { it.isNotBlank() }?.let {
@@ -113,10 +109,7 @@ fun CallBody(
         call.action?.takeIf { it.isNotBlank() }?.let { action ->
             WhatRuns(action, draft.runsOpen) { onDraft { it.copy(runsOpen = !it.runsOpen) } }
         }
-        if (call.secret == true) {
-            Text(text = CallWords.kept(call.asker.name), style = SikemuxTheme.typography.meta, color = palette.tertiary)
-        }
-        GoRow(call, draft, ready = draft.ready(call, canAnswer, seen), seen, hasNext, onGo, onNext)
+        GoRow(call, ready = draft.ready(call, canAnswer, seen), seen, hasNext, onGo, onNext)
     }
 }
 
@@ -308,7 +301,6 @@ private fun WhatRuns(
 @Composable
 private fun GoRow(
     call: PersonCall,
-    draft: CallDraft,
     ready: Boolean,
     seen: Boolean,
     hasNext: Boolean,
@@ -317,17 +309,9 @@ private fun GoRow(
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
-    val hasGo = call.kind == CallKind.LOOK || call.kind == CallKind.DO || call.options.isNotEmpty()
+    val hasGo = call.options.isNotEmpty()
     if (!hasGo && !hasNext) return
-    val label =
-        draft.chosen(call).firstOrNull()?.let { id -> call.options.firstOrNull { it.id == id }?.label }
-    val words =
-        when {
-            call.kind == CallKind.LOOK -> CallWords.SEEN
-            call.kind == CallKind.DO -> label ?: CallWords.DONE
-            seen -> CallWords.GO_WITH_THIS
-            else -> CallWords.CONNECTING
-        }
+    val words = if (seen) CallWords.GO_WITH_THIS else CallWords.CONNECTING
     Row(
         horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2, Alignment.End),
         verticalAlignment = Alignment.CenterVertically,

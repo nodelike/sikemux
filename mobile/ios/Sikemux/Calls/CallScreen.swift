@@ -69,7 +69,6 @@ struct CallComposer: View {
     }
 
     var body: some View {
-        let secret = call.secret == true
         ReplyComposer(
             text: Binding(
                 get: { draft.typed },
@@ -92,8 +91,6 @@ struct CallComposer: View {
             },
             onProblem: { report($0) },
             problem: problem ?? (canAnswer ? nil : CallWords.notConnected),
-            secret: secret,
-            secretFooter: secret && !draft.typed.isEmpty ? CallWords.hidden(draft.typed) : nil,
             busy: draft.sending,
             enabled: canAnswer,
             allowSendTapWhenDim: !draft.attachments.isEmpty && !ready && canAnswer,

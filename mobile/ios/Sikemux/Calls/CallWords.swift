@@ -274,27 +274,13 @@ enum CallWords {
     }
     /// What the empty composer on a call's page says its words will be.
     static func composerHint(_ call: PersonCall, chosen: [String]) -> String {
-        if call.secret == true { return chosen.isEmpty ? secretField : addNote }
-        if chosen.contains(notDoingId) { return whyNotDoing }
-        if call.options.isEmpty || call.kind == .look { return String(localized: "Answer in your own words…") }
+        if call.options.isEmpty { return String(localized: "Answer in your own words…") }
         if chosen.isEmpty { return String(localized: "Pick one above, or answer in your own words…") }
         return addNote
     }
     static let whatRuns = String(localized: "What runs")
-    static func kept(_ name: String) -> String {
-        String(localized: "Kept private: @\(name) reads it, and it never shows in the chat.")
-    }
     /// Go with this while the host has not yet taken that this phone drew the call.
     static let connecting = String(localized: "Connecting…")
-    /// The answers a do or look call takes, by the ids the core gives its options.
-    static let doneId = "done"
-    static let notDoingId = "notDoing"
-    static let seenId = "seen"
-    /// A do call's Go before an answer is chosen, and a look call's.
-    static let done = String(localized: "Done")
-    static let seen = String(localized: "Seen")
-    /// What the composer asks for once Not doing is chosen on a do call.
-    static let whyNotDoing = String(localized: "Say why you're not doing it…")
     static let filesNeedChoiceOrWords = String(localized: "Pick a choice or write a line to go with the files.")
     static let filesNeedWords = String(localized: "Write a line to go with the files.")
     static func waiting(_ count: Int) -> String { String(localized: "\(count) asks") }
@@ -356,12 +342,11 @@ enum CallWords {
         }
         return stripped
     }
-    /// The line that says what a call asks, and the lines under it; a do or look call's title stands over all of them.
+    /// The line that says what a call asks, and the lines under it.
     static func questionLines(_ call: PersonCall) -> (first: String, rest: [String]) {
         let lines = call.question.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
-        if call.kind == .do || call.kind == .look, let title = call.title { return (title, lines) }
         let first = (lines.first ?? "").replacingOccurrences(of: "^#{1,6}\\s+", with: "", options: .regularExpression)
         return (first, Array(lines.dropFirst()))
     }
@@ -518,7 +503,6 @@ enum CallWords {
         }
         guard let answer = call.answer else { return String(localized: "closed") }
         let picked = answer.option.map { [$0] } ?? []
-        if call.secret == true, picked.isEmpty { return String(localized: "answered, kept private") }
         if answer.words != nil { return String(localized: "in your words") }
         if !picked.isEmpty, picked == call.pick.map({ [$0] }) { return String(localized: "as picked") }
         let labels = picked.compactMap { id in call.options.first { $0.id == id }?.label }

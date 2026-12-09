@@ -163,7 +163,6 @@ internal fun StoryDeckMetaRow(
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
-    val kindLabel = StoryDeckRules.kindLabel(call)
     val hasAgent = CallWords.hasAskerAgent(call)
     val askerFace = if (hasAgent) crew.named.firstOrNull { it.id == call.asker.agentId }?.face else null
 
@@ -186,17 +185,6 @@ internal fun StoryDeckMetaRow(
                 TeammateInlinePill(name = CallWords.askerLabel(call))
             }
             Text(text = formatAgeShort(call.raisedAt, nowMs), style = typography.meta, color = palette.warn)
-            Text(
-                text = kindLabel,
-                style = typography.ui(11f, FontWeight.Medium),
-                color = palette.warn,
-                maxLines = 1,
-                modifier =
-                    Modifier
-                        .clip(RoundedCornerShape(5.dp))
-                        .background(palette.warn.copy(alpha = 0.12f))
-                        .padding(horizontal = 6.dp, vertical = 1.dp),
-            )
         }
         if (hasAgent) {
             SikemuxChip(title = CallWords.OPEN_CHAT, onClick = onOpenChat)

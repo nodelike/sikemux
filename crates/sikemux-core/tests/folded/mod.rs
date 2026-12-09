@@ -374,9 +374,6 @@ pub fn holding(dir: &Path, words: &str) -> Vec<std::path::PathBuf> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
-        if path.ends_with("agent-secrets") {
-            continue;
-        }
         let Ok(kind) = entry.file_type() else {
             continue;
         };

@@ -1,6 +1,6 @@
 //! What a phone build still in the stores reads differently from this core's JSON, put right on its
 //! connection alone.
-//! phone-compat: 0.2.0 dotSize paneDotSize customThemes paneShader cloudBrowser cloudBrowserShortcut windowView running next assertions blockers
+//! phone-compat: 0.2.0 dotSize paneDotSize customThemes paneShader cloudBrowser cloudBrowserShortcut windowView running next assertions blockers kind secret
 
 use std::borrow::Cow;
 
@@ -30,9 +30,15 @@ pub fn fit(older: bool, frame: &[u8]) -> Cow<'_, [u8]> {
 }
 
 fn mentions_any(payload: &[u8]) -> bool {
-    [&b"otSize\""[..], b"\"cards\"", b"\"downloadedBytes\""]
-        .iter()
-        .any(|key| payload.windows(key.len()).any(|window| window == *key))
+    [
+        &b"otSize\""[..],
+        b"\"cards\"",
+        b"\"downloadedBytes\"",
+        b"\"raisedAt\"",
+        b"\"asked\"",
+    ]
+    .iter()
+    .any(|key| payload.windows(key.len()).any(|window| window == *key))
 }
 
 fn put_right(value: &mut Value) {
@@ -67,6 +73,12 @@ fn put_right(value: &mut Value) {
                 object
                     .entry("assertions")
                     .or_insert(Value::Array(Vec::new()));
+            }
+            if object.contains_key("raisedAt") && object.contains_key("asker") {
+                object.entry("kind").or_insert(Value::from("taste"));
+            }
+            if object.contains_key("asked") && object.contains_key("blocked") {
+                object.entry("secret").or_insert(Value::Bool(false));
             }
             object.values_mut().for_each(put_right);
         }

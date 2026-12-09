@@ -405,11 +405,9 @@ export const QUESTIONS = [
     ],
     blocked: true,
     assumption: null,
-    secret: false,
     at: Date.now() - 120_000,
     state: 'open',
     viaNote: null,
-    secretNote: null,
     answer: null,
     ticket: 'SITE-41',
   },
@@ -424,11 +422,9 @@ export const QUESTIONS = [
     choices: [],
     blocked: false,
     assumption: '320, 375 and 430 points cover the phones we support',
-    secret: false,
     at: Date.now() - 60_000,
     state: 'assumed',
     viaNote: null,
-    secretNote: null,
     answer: null,
   },
 ];
@@ -492,7 +488,6 @@ export const CALLS: PersonCall[] = [
   {
     id: 'call-release',
     project: `${HOME}/marketing-site`,
-    kind: 'taste',
     asker: { agentId: 'chat-release', name: 'Birch', cli: 'hermes' },
     question: 'Should the notes call out the new prices?',
     context: 'The blog post on Thursday covers them in full.',
@@ -509,7 +504,6 @@ export const CALLS: PersonCall[] = [
   {
     id: 'call-ledger',
     project: `${HOME}/payments-api`,
-    kind: 'production',
     asker: { agentId: 'chat-team', name: 'Chief', cli: 'claude', chief: true },
     question: 'Ship the ledger import to production?',
     options: [
@@ -531,7 +525,6 @@ export const CALLS: PersonCall[] = [
   {
     id: 'call-cache',
     project: `${HOME}/acme-shop`,
-    kind: 'taste',
     asker: { agentId: 'term-cache', name: 'Wren', cli: 'codex' },
     question: 'Keep product pages cached for an hour?',
     options: [
@@ -547,7 +540,6 @@ export const CALLS: PersonCall[] = [
   {
     id: 'call-font',
     project: `${HOME}/acme-shop`,
-    kind: 'money',
     asker: { agentId: 'chat-dark-mode', name: 'Otter', cli: 'claude' },
     question: 'Buy the display font, $40?',
     options: [

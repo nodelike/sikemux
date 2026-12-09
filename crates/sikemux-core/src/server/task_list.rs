@@ -55,7 +55,6 @@ fn call_row(call: &PersonCall) -> TaskRow {
         section: TaskSection::ForYou,
         title: call.name().to_owned(),
         fact: Some(TaskFact::Call {
-            call: call.kind,
             choices: count(call.options.len()),
             page: call.page.is_some(),
             pictures: count(

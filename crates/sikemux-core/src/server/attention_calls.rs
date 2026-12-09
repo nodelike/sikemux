@@ -11,7 +11,7 @@ use sikemux_repo::server::repo_state::RepoParts;
 use sikemux_view::attention::{
     AttentionLane, AttentionPolicy, AttentionSnapshot, AttentionStateView,
 };
-use sikemux_view::calls::{AnswerCallParams, CallKind, CallState, PersonCall};
+use sikemux_view::calls::{AnswerCallParams, CallState, PersonCall};
 
 use crate::server::changed::{ChangedCore, What};
 use crate::server::connection::blocking;
@@ -109,7 +109,7 @@ pub(crate) async fn flush_deck(
     let mut accepted: u32 = 0;
     if params.accept_picks {
         for call in deck_calls {
-            if call.kind != CallKind::Taste || call.multi || call.secret {
+            if call.multi || call.tab.is_some() {
                 continue;
             }
             let Some(pick) = call.pick.clone() else {

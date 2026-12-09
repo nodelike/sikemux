@@ -275,22 +275,6 @@ private fun PlaybookAttentionSection(
             },
         )
         InsetDivider()
-        InsetSwitchRow(
-            title = "Seen for me",
-            checked = policy.autoFoldLook == true,
-            onCheckedChange = { on ->
-                onUpdatePolicy(if (on) "Auto-folding Look asks" else "Showing Look asks") { it.copy(autoFoldLook = on) }
-            },
-            icon = { BrandMark(PhoneIcons.Eye, size = 18.dp, tint = palette.secondary) },
-            detail = {
-                Text(
-                    text = "Folds low-stakes Look updates into your digest.",
-                    style = typography.meta,
-                    color = palette.tertiary,
-                )
-            },
-        )
-        InsetDivider()
         DailyCapRow(
             cap = policy.dailyTasteCap ?: 12L,
             today = current.snapshot.tasteToday ?: 0L,

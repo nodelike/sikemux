@@ -6,7 +6,7 @@ use gpui_kit::{
     Styled, Window,
 };
 use gpui_transcript::{Copy, DocSelect, LinkIcon, Markdown, OnLink, Pen, Style};
-use sikemux_view::calls::{CallKind, PersonCall};
+use sikemux_view::calls::PersonCall;
 
 use super::{context_words, Through};
 use crate::theme::{self, Tokens, SPACE_1};
@@ -419,12 +419,6 @@ fn strip_heading_prefix(line: &str) -> &str {
 
 /// The headline that says what `call` asks, and the markdown body under it.
 pub(super) fn question_parts(call: &PersonCall) -> (String, Option<String>) {
-    let formed = matches!(call.kind, CallKind::Do | CallKind::Look);
-    if let Some(title) = call.title.as_ref().filter(|_| formed) {
-        let body = trim_blank_lines(&call.question);
-        let body = (!body.is_empty()).then(|| body.to_owned());
-        return (title.clone(), body);
-    }
     let mut offset = 0;
     while let Some(rest) = call.question.get(offset..) {
         let (line, next) = match rest.find('\n') {

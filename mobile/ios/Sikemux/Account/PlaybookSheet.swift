@@ -89,23 +89,6 @@ struct PlaybookSheet: View {
                     .foregroundStyle(palette.tertiary)
             }
             InsetDivider()
-            SwitchRow(
-                icon: Icons.eye,
-                title: "Seen for me",
-                isOn: Binding(
-                    get: { policy.autoFoldLook == true },
-                    set: { on in
-                        updatePolicy(feedback: on ? "Auto-folding Look asks" : "Showing Look asks") {
-                            $0.autoFoldLook = on
-                        }
-                    }
-                )
-            ) {
-                Text("Folds low-stakes Look updates into your digest.")
-                    .font(Theme.meta)
-                    .foregroundStyle(palette.tertiary)
-            }
-            InsetDivider()
             dailyCapRow(cap: policy.dailyTasteCap ?? 12, today: current.snapshot.tasteToday ?? 0)
         }
 

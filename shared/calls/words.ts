@@ -349,24 +349,13 @@ export function weekCount(week: { decided: number; overruled: number; answered: 
 export const PICK = "pick";
 export const AGAINST_IT = "Against it:";
 export const ADD_NOTE = "Add a note…";
-export const SECRET_FIELD = "Type or paste it…";
 export const GO_WITH_THIS = "Go with this";
 export const OPEN_CHAT = "Open chat";
 export const NEXT_CALL = "Next ask";
 export const WHY_IT_CAME_UP = "Why it came up";
 export const WHAT_RUNS = "What runs";
-export const kept = (name: string, say: Say = english) => say("Kept private: @{name} reads it, and it never shows in the chat.", { name });
 /** Go with this while the host has not yet taken that this phone drew the call. */
 export const CONNECTING = "Connecting…";
-/** The answers a do or look call takes, by the ids the core gives its options. */
-export const DO_DONE = "done";
-export const DO_NOT_DOING = "notDoing";
-export const LOOK_SEEN = "seen";
-/** A do call's Go before an answer is chosen, and a look call's. */
-export const DONE = "Done";
-export const SEEN = "Seen";
-/** What the composer asks for once Not doing is chosen on a do call. */
-export const WHY_NOT_DOING = "Say why you're not doing it…";
 /** A call's page title: its short title, else who asked it. */
 export function pageTitle(call: PersonCall): string {
     return call.title?.trim() || `@${call.asker.name}`;
@@ -374,9 +363,7 @@ export function pageTitle(call: PersonCall): string {
 
 /** What the composer under a call's page says while it is empty. */
 export function composerHint(call: PersonCall, chosen: string[], say: Say = english): string {
-    if (call.secret) return say(chosen.length ? ADD_NOTE : SECRET_FIELD);
-    if (chosen.includes(DO_NOT_DOING)) return say(WHY_NOT_DOING);
-    if (!call.options.length || call.kind === "look") return say("Answer in your own words…");
+    if (!call.options.length) return say("Answer in your own words…");
     if (!chosen.length) return say("Pick one above, or answer in your own words…");
     return say(ADD_NOTE);
 }
@@ -388,26 +375,17 @@ export const newest = (question: string, say: Say = english) => say("Newest: {qu
 /** The question where one line shows. */
 export const headline = (call: PersonCall) => call.headline || call.question;
 
-/** The line that says what a call asks, and the lines under it; a do or look call's title stands over all of them. */
+/** The line that says what a call asks, and the lines under it. */
 export function questionLines(call: PersonCall): { first: string; rest: string[] } {
     const lines = call.question
         .split("\n")
         .map((line) => line.trim())
         .filter((line) => line);
-    const title = call.kind === "do" || call.kind === "look" ? call.title : undefined;
-    if (title != null) return { first: title, rest: lines };
     return { first: (lines[0] ?? "").replace(/^#{1,6}\s+/, ""), rest: lines.slice(1) };
 }
 
 /** On the card when the answer sent from its notification did not go. */
 export const pushFailed = (why: string, say: Say = english) => say("Your answer from the notification didn't go: {why}", { why });
-
-/** How much a hidden answer holds, so the person can see their typing and paste landed. */
-export function hidden(text: string, say: Say = english): string {
-    const lines = (text.endsWith("\n") ? text.slice(0, -1) : text).split("\n").length;
-    const characters = text.length === 1 ? say("1 character hidden") : say("{count} characters hidden", { count: text.length });
-    return lines > 1 ? say("{lines} lines, {characters}", { lines, characters }) : characters;
-}
 
 /** The name on a picture's corner: an evidence item's own words, when they are short enough to be a name, else none. */
 export function pictureLabel(words: string): string | undefined {
@@ -444,7 +422,6 @@ export function cameOf(call: PersonCall, say: Say = english): string {
     const answer = call.answer;
     if (!answer) return say("closed");
     const picked = answer.option != null ? [answer.option] : (answer.options ?? []);
-    if (call.secret && !picked.length) return say("answered, kept private");
     if (answer.words != null) return say("in your words");
     if (picked.length === 1 && picked[0] === call.pick) return say("as picked");
     const labels = picked.map((id) => call.options.find((option) => option.id === id)?.label).filter((label) => label != null);

@@ -2197,30 +2197,6 @@ fn attention_group(
         ));
     }
 
-    if match_row(query, "attention seen for me look asks auto fold") {
-        let (this_seen, pol_seen) = (this.clone(), policy.clone());
-        let sw = Switch::new("home-att-seen")
-            .checked(policy.auto_fold_look)
-            .on_change(move |checked, _, cx| {
-                let mut next = pol_seen.clone();
-                next.auto_fold_look = *checked;
-                let msg = if *checked {
-                    t!("Look asks are marked seen for you").to_owned()
-                } else {
-                    t!("Look asks wait for you").to_owned()
-                };
-                this_seen.update(cx, |bench, cx| save_attention_policy(bench, next, msg, cx));
-            });
-        rows.push(setting_row(
-            t!("Seen for me"),
-            Some(t!("Look asks are marked seen").into()),
-            false,
-            narrow,
-            sw.into_any_element(),
-            cx,
-        ));
-    }
-
     if match_row(query, "attention daily cap taste asks roll over") {
         let cap = policy.daily_taste_cap;
         let (this_cap, pol_cap) = (this.clone(), policy.clone());

@@ -51,17 +51,12 @@ pub struct AgentQuestion {
     /// The asker waits for the answer; otherwise it goes on with `assumption`.
     pub blocked: bool,
     pub assumption: Option<String>,
-    /// The answer is a secret, such as a password: typed into a hidden field,
-    /// never the composer, and never shown again.
-    pub secret: bool,
     pub at: u64,
     pub state: QuestionState,
     /// Why it reached the person rather than the lead it went to first, such
     /// as "@Maple raised this".
     pub via_note: Option<String>,
-    /// What the field a secret is typed into says beside it.
-    pub secret_note: Option<String>,
-    /// The person's answer, while its state is answered; none for a secret.
+    /// The person's answer, while its state is answered.
     pub answer: Option<String>,
     /// The ticket of the board card the asker is working, such as PROJ-12.
     pub ticket: Option<String>,

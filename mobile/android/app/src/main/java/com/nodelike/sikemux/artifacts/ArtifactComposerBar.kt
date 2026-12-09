@@ -38,7 +38,6 @@ import com.nodelike.sikemux.chat.composer.ComposerFocus
 import com.nodelike.sikemux.chat.composer.DraftReplyComposer
 import com.nodelike.sikemux.chat.composer.ephemeralComposerDraft
 import com.nodelike.sikemux.chat.composer.uploadAttachments
-import com.nodelike.sikemux.core.CallKind
 import com.nodelike.sikemux.core.CallState
 import com.nodelike.sikemux.core.ChatContext
 import com.nodelike.sikemux.core.DeviceAccess
@@ -323,7 +322,6 @@ private fun resolveTarget(
     val linked =
         view?.calls?.firstOrNull { call ->
             call.state == CallState.OPEN &&
-                call.kind != CallKind.LOOK &&
                 linkedPageIds(call).contains(item.id)
         }
     if (linked != null) {

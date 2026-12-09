@@ -1242,9 +1242,6 @@ pub struct AgentLetter {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub question: String,
     pub text: String,
-    /// The answer is a secret the agent reads from a file, so `text` only says where.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub secret: bool,
     /// The files sent with an answer, which `text` then leaves out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<String>,

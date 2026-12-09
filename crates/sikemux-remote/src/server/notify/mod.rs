@@ -1114,7 +1114,7 @@ fn called(core: &Core, call: &PersonCall, card: String, now: u64) -> Option<(Dra
     draft.call_id = Some(call.id.clone());
     draft.agent_id = call.desk().to_owned();
     draft.chat = core.chats().get(call.desk()).is_some();
-    if !call.multi && !call.secret && !call.options.is_empty() {
+    if !call.multi && !call.options.is_empty() {
         let picked = pick.into_iter();
         let others = (call.options.iter()).filter(|option| Some(&option.id) != call.pick.as_ref());
         draft.options = (picked.chain(others))

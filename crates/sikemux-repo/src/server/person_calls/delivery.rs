@@ -4,9 +4,7 @@ use std::time::Duration;
 use sikemux_calls::questions::AnswerParams;
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
-use sikemux_view::calls::{
-    AnswerCallParams, CallAnswer, CallClient, CallKind, CallResult, PersonCall, DO_NOT_DOING,
-};
+use sikemux_view::calls::{AnswerCallParams, CallAnswer, CallClient, CallResult, PersonCall};
 
 use super::{
     attached, client_of, kept, key_of, open, AfterStart, Source, ACCOUNT_REFUSED, GONE,
@@ -14,7 +12,6 @@ use super::{
 };
 use crate::server::access::Peer;
 use crate::server::desktop_holds::{self, DesktopHolds};
-use crate::server::remote_state::RemoteParts;
 use crate::server::repo_state::RepoParts;
 use crate::server::{Core, CoreResult};
 
@@ -47,16 +44,12 @@ fn answer_of(
     if !picked && words.is_none() {
         return Err("pick an option or answer in your own words".into());
     }
-    if params.option.as_deref() == Some(DO_NOT_DOING) && note.is_none() {
-        return Err("say why you're not doing it".into());
-    }
     let typed = note.clone().or(words.clone());
     let answer = CallAnswer {
         option: params.option.clone(),
         options: Vec::new(),
-        note: note.filter(|_| !call.secret),
-        words: words.filter(|_| !call.secret),
-        none: false,
+        note,
+        words,
         by: client,
         at: epoch_ms(),
         waited_ms: epoch_ms().saturating_sub(call.raised_at),
@@ -73,13 +66,7 @@ pub async fn answer(core: &Arc<Core>, peer: &Peer, params: AnswerCallParams) -> 
     let client = client_of(peer).ok_or(NOT_A_CLIENT)?;
     let call = call_of(core, &params.id)?;
     let (answer, typed) = answer_of(&call, client, &params)?;
-    if call.secret && !params.paths.is_empty() {
-        return Err("a secret is typed into the call, never attached".into());
-    }
     crate::server::chat::prompt::check_attachments(&params.paths)?;
-    if call.kind == CallKind::Money {
-        core.remote().may_sign(peer)?;
-    }
     let (call, source) = core.person_calls().take_answer(&call.id, answer)?;
     if let Err(error) = core.person_calls().starting_on_yes(&call.id) {
         return Err(core.person_calls().unanswer(core, &call.id, error));

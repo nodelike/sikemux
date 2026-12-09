@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 use gpui_transcript::DocSelect;
 use sikemux_calls::call;
-use sikemux_view::calls::{AnswerCallParams, CallKind, CallOption, CallState, PersonCall};
+use sikemux_view::calls::{AnswerCallParams, CallOption, CallState, PersonCall};
 
 use crate::chat::Press;
 use crate::core::Target;
@@ -81,25 +81,12 @@ fn snoozed_in<'a>(calls: &'a [PersonCall], agent: &str) -> Vec<&'a PersonCall> {
     snoozed
 }
 
-/// The mark of a call of `kind`, as its tab shows it.
-pub(crate) fn kind_mark(kind: CallKind, cx: &App) -> AnyElement {
+pub(crate) fn ask_mark(cx: &App) -> AnyElement {
     let t = Tokens::get(cx);
-    let (icon, color) = match kind {
-        CallKind::Taste => (Icon::Eye, t.text_tertiary),
-        CallKind::Money => (Icon::CreditCard, t.text_tertiary),
-        CallKind::Access => (Icon::Key, t.text_tertiary),
-        CallKind::Do => (Icon::Hand, t.text_tertiary),
-        CallKind::Look => (Icon::Window, t.text_tertiary),
-        CallKind::Unknown => (Icon::Bell, t.text_tertiary),
-    };
-    ui::icon(icon, 13.)
-        .text_color(color)
+    ui::icon(Icon::Bell, 13.)
+        .text_color(t.text_tertiary)
         .flex_none()
         .into_any_element()
-}
-
-pub(crate) fn is_gated(call: &PersonCall) -> bool {
-    matches!(call.kind, CallKind::Money | CallKind::Access)
 }
 
 pub(crate) fn short_option_label(option: &CallOption) -> String {
@@ -194,10 +181,7 @@ impl Cards {
                 return Some(opt);
             }
         }
-        match call.kind {
-            CallKind::Taste | CallKind::Money | CallKind::Access => call.options.first(),
-            _ => None,
-        }
+        call.options.first()
     }
 
     pub(crate) fn set_chosen(&mut self, id: &str, option: String, cx: &mut Context<Self>) {
@@ -281,7 +265,7 @@ impl Cards {
         if let Some(held) = self.held.get(&call.id) {
             return held.field.clone();
         }
-        let field = cx.new(|cx| InputState::new(window, cx).masked(call.secret));
+        let field = cx.new(|cx| InputState::new(window, cx));
         let id = call.id.clone();
         let typed = cx.subscribe(&field, move |_, _, event: &InputEvent, cx| match event {
             InputEvent::Change => cx.notify(),

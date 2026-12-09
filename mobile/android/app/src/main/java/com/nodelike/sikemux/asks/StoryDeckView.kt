@@ -32,7 +32,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.nodelike.sikemux.core.CallKind
 import com.nodelike.sikemux.core.HostFiles
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.design.LocalAnimationsActive
@@ -81,11 +80,10 @@ fun StoryDeckView(
     }
     val safeIndex = if (asks.isEmpty()) 0 else currentIndex.coerceIn(0, asks.lastIndex)
     val currentAsk = asks.getOrNull(safeIndex)
-    val secret = currentAsk?.call?.secret == true
 
-    DisposableEffect(secret) {
-        onSecureChange(secret)
-        onDispose { if (secret) onSecureChange(false) }
+    DisposableEffect(Unit) {
+        onSecureChange(false)
+        onDispose {}
     }
     DisposableEffect(store) { onDispose { store.deck.flushPending() } }
     LaunchedEffect(currentAsk?.key) {
@@ -182,7 +180,6 @@ fun StoryDeckView(
             store = store,
             core = core,
             call = call,
-            draft = draft,
             crew = crew,
             whyOpen = whyOpen,
             snoozeOpen = snoozeOpen,
@@ -208,13 +205,9 @@ private fun StoryDeckBottomDock(
     hostFiles: HostFiles?,
     onExpandedChange: (Boolean) -> Unit,
 ) {
-    val hasPrimaryAction = call.kind == CallKind.LOOK || call.kind == CallKind.DO || call.options.isNotEmpty()
+    val hasPrimaryAction = call.options.isNotEmpty()
     val primaryLabel =
         remember(call, draft.explicitChosen) { StoryDeckRules.primaryActionLabel(call, draft.explicitChosen) }
-    val needsReason =
-        call.kind == CallKind.DO &&
-            CallWords.NOT_DOING_ID in draft.explicitChosen &&
-            draft.typed.isBlank()
     val insets = WindowInsets.navigationBars.union(WindowInsets.ime).only(WindowInsetsSides.Bottom)
 
     Column(
@@ -233,7 +226,7 @@ private fun StoryDeckBottomDock(
         if (hasPrimaryAction && !composerExpanded) {
             StoryPrimaryActionButton(
                 label = primaryLabel,
-                enabled = canAnswer && !draft.sending && !needsReason,
+                enabled = canAnswer && !draft.sending,
                 onCommit = { commitDeckPrimary(store, core, call, draft, canAnswer) },
             )
         }

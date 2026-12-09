@@ -67,10 +67,7 @@ const MAX_STATUS_FILES: usize = 256;
 #[derive(Clone)]
 enum Case {
     Permission,
-    /// `secret` when the answer is something only the person has, such as a password.
-    Question {
-        secret: bool,
-    },
+    Question,
     Input,
     /// Its chat holds a card with the connectors the person signs in to.
     SignIn,
@@ -115,8 +112,7 @@ impl Case {
         use InboxNeed::{Decide, Fix, Unblock};
         match self {
             Case::Permission => (InboxKind::Permission, Wants::Person(Decide)),
-            Case::Question { secret: false } => (InboxKind::Question, Wants::Person(Decide)),
-            Case::Question { secret: true } => (InboxKind::Question, Wants::Person(Unblock)),
+            Case::Question => (InboxKind::Question, Wants::Person(Decide)),
             Case::Input => (InboxKind::Input, Wants::Person(Unblock)),
             Case::SignIn => (InboxKind::SignIn, Wants::Person(Unblock)),
             Case::Stopped | Case::NoProgress => (InboxKind::Held, Wants::Person(Unblock)),
@@ -1257,9 +1253,7 @@ fn needs(core: &Core, agents: &[Agent], sessions: &[SessionInfo]) -> Vec<InboxIt
         })
         .collect();
     for question in &questions {
-        let case = Case::Question {
-            secret: question.secret,
-        };
+        let case = Case::Question;
         let what = "Asks you".to_owned();
         let asker = find(&question.agent_id)
             .cloned()
@@ -2156,26 +2150,6 @@ pub(crate) fn digest(core: &Core, since: Option<u64>, project: Option<&str>) -> 
             } else {
                 finished.push(item);
             }
-        }
-        for look in super::person_calls::folded_looks_since(core, since, until, project) {
-            let mut item = item(
-                format!("look:{}", look.id),
-                Case::Finished,
-                look.title
-                    .clone()
-                    .filter(|title| !title.trim().is_empty())
-                    .unwrap_or_else(|| "Verified digest".into()),
-                look.raised_at,
-            );
-            item.project = Some(look.project.clone());
-            item.agent_id = Some(look.asker.agent_id.clone());
-            item.name = Some(look.asker.name.clone());
-            item.cli = Some(look.asker.cli.clone());
-            item.detail = Some(clipped_line(&look.question, MAX_LINE_CHARS));
-            item.url = look.link.as_ref().map(|link| link.url.clone());
-            item.proof = look.proof.clone();
-            item.folded_verified = true;
-            verified_folded.push(item);
         }
     }
     let here = |items: Vec<InboxItem>| -> Vec<InboxItem> {

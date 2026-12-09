@@ -720,7 +720,6 @@ mod tests {
             sikemux_view::calls::PersonCall {
                 id: "call-1".into(),
                 project: "proj".into(),
-                kind: sikemux_view::calls::CallKind::Do,
                 title: None,
                 asker: sikemux_view::calls::CallAsker {
                     agent_id: closed_call_id.into(),
@@ -753,7 +752,6 @@ mod tests {
                 place: None,
                 can_hand_back: false,
                 multi: false,
-                secret: false,
                 raised_at: 0,
                 state: sikemux_view::calls::CallState::Open,
                 snoozed_until: None,
@@ -767,7 +765,6 @@ mod tests {
             sikemux_view::calls::PersonCall {
                 id: "call-2".into(),
                 project: "proj".into(),
-                kind: sikemux_view::calls::CallKind::Do,
                 title: None,
                 asker: sikemux_view::calls::CallAsker {
                     agent_id: leaked_call_id.into(),
@@ -800,7 +797,6 @@ mod tests {
                 place: None,
                 can_hand_back: false,
                 multi: false,
-                secret: false,
                 raised_at: 0,
                 state: sikemux_view::calls::CallState::Open,
                 snoozed_until: None,

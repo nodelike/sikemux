@@ -113,9 +113,9 @@ internal fun LettersMessageRow(
                                             .padding(horizontal = 14.dp, vertical = 10.dp),
                                 ) {
                                     Text(
-                                        text = if (ans.secret == true) "Kept private" else ans.text,
+                                        text = ans.text,
                                         style = typography.ui(14f),
-                                        color = if (ans.secret == true) palette.tertiary else palette.ink,
+                                        color = palette.ink,
                                     )
                                 }
                             }

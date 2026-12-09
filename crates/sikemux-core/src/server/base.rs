@@ -614,7 +614,6 @@ pub(super) fn board_above() -> BoardAbove {
                     asker: overruled.asker,
                     asker_id: overruled.asker_id.clone(),
                     cli: overruled.cli,
-                    secret: false,
                 };
                 let answers = vec![(answered, overruled.text, overruled.note, Vec::new())];
                 messages::answer(core, overruled.asker_id, answers).await

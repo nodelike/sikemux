@@ -66,8 +66,6 @@ struct ReplyComposer: View {
     var onRemoveAttachment: (String) -> Void = { _ in }
     var onProblem: (String) -> Void = { _ in }
     var problem: String?
-    var secret = false
-    var secretFooter: String?
     var busy = false
     var enabled = true
     var allowSendTapWhenDim = false
@@ -77,7 +75,7 @@ struct ReplyComposer: View {
     @State private var attaching = false
 
     private var room: Int { max(0, WireLimits.maxAttachments - attachments.count) }
-    private var canAdd: Bool { enabled && !busy && !secret && room > 0 }
+    private var canAdd: Bool { enabled && !busy && room > 0 }
     private var sendClickable: Bool { enabled && !busy && (canSend || allowSendTapWhenDim) }
 
     var body: some View {
@@ -86,7 +84,7 @@ struct ReplyComposer: View {
                 problemNotice(problem)
             }
             ComposerCard(focused: focused, floating: floating) {
-                if !secret, !attachments.isEmpty {
+                if !attachments.isEmpty {
                     ComposerAttachments(
                         attachments: attachments,
                         onRemove: onRemoveAttachment,
@@ -137,29 +135,20 @@ struct ReplyComposer: View {
 
     private var actionBar: some View {
         HStack(spacing: 4) {
-            if !secret {
-                Button {
-                    Haptics.select()
-                    attaching = true
-                } label: {
-                    IconView(icon: Icons.plus, size: 17)
-                        .foregroundStyle(palette.inkDim)
-                        .frame(width: 32, height: 34)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(ActiveFill(radius: 17))
-                .disabled(!canAdd)
-                .opacity(canAdd ? 1 : 0.4)
-                .accessibilityLabel(String(localized: "Add photos or files"))
-                .fixedSize()
-            }
-            if secret, let secretFooter, !secretFooter.isEmpty {
-                Text(secretFooter)
-                    .font(Theme.ui(12.5))
+            Button {
+                Haptics.select()
+                attaching = true
+            } label: {
+                IconView(icon: Icons.plus, size: 17)
                     .foregroundStyle(palette.inkDim)
-                    .lineLimit(1)
-                    .padding(.leading, 8)
+                    .frame(width: 32, height: 34)
+                    .contentShape(Circle())
             }
+            .buttonStyle(ActiveFill(radius: 17))
+            .disabled(!canAdd)
+            .opacity(canAdd ? 1 : 0.4)
+            .accessibilityLabel(String(localized: "Add photos or files"))
+            .fixedSize()
             Spacer(minLength: 4)
             Button(action: onSend) {
                 SendCircle(busy: busy, dim: !enabled || (!canSend && !busy))
@@ -172,29 +161,9 @@ struct ReplyComposer: View {
         .padding(.top, 4)
     }
 
-    @ViewBuilder
     private var field: some View {
-        if secret {
-            SecretField(
-                text: $text, focused: $focused, accent: UIColor(palette.accent), dark: !palette.isLight,
-                onSubmit: { if sendClickable { onSend() } }
-            )
-            .font(Theme.ui(14.5))
-            .frame(minHeight: ComposerInput.minHeight + 4)
-            .padding(.horizontal, 8)
-            .overlay(alignment: .leading) {
-                if text.isEmpty {
-                    Text(hint)
-                        .font(Theme.ui(14.5))
-                        .foregroundStyle(palette.inkFaint)
-                        .padding(.horizontal, 8)
-                        .allowsHitTesting(false)
-                }
-            }
-        } else {
-            ComposerInput(text: $text, placeholder: hint, editable: enabled && !busy, onFocus: { focused = $0 })
-                .padding(.vertical, 2)
-        }
+        ComposerInput(text: $text, placeholder: hint, editable: enabled && !busy, onFocus: { focused = $0 })
+            .padding(.vertical, 2)
     }
 }
 

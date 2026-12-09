@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
-use sikemux_view::calls::{CallAsker, CallKind, CallOutcome, CallResult};
+use sikemux_view::calls::{CallAsker, CallOutcome, CallResult};
 
 use crate::server::person_calls::{self, Raise};
 use crate::server::Core;
@@ -48,7 +48,6 @@ pub fn settle(core: &Core) {
     for (agent, project, cost) in passed {
         let raise = Raise {
             project,
-            kind: CallKind::Money,
             asker: CallAsker {
                 name: core.names().name_or_id(&agent),
                 cli: core

@@ -28,11 +28,9 @@ use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 
 use crate::cli::protocol::HarnessRequest;
-use crate::sessions::asked::may_hold_secret;
 use crate::text::{clipped, clipped_line};
 use sikemux_view::calls::{
-    CallAsker, CallKind, CallLink, CallOpened, CallOption, CallPage, CallState, CallTab,
-    PersonCall, DO_DONE, DO_NOT_DOING, LOOK_SEEN,
+    CallAsker, CallLink, CallOpened, CallOption, CallPage, CallState, CallTab, PersonCall,
 };
 use sikemux_view::questions::{AgentQuestion, QuestionChoice, QuestionState};
 use sikemux_wire::protocol::WindowCall;
@@ -51,9 +49,9 @@ use super::Core;
 
 mod answers;
 mod escalation;
+mod pictures;
 mod relay;
 mod reply;
-mod secrets;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -71,23 +69,16 @@ pub(crate) use store::Questions;
 use answers::*;
 #[cfg(test)]
 use escalation::waits_in;
+use pictures::*;
 use relay::*;
 use reply::*;
-use secrets::*;
 use store::*;
 
 const FILE: &str = "agent-questions.json";
-/// Where the person's answers to secret questions wait for their agents.
-const SECRETS: &str = "agent-secrets";
 /// Where copies of the pictures choices show are kept, so they outlive the files agents made.
 const PICTURES: &str = "question-pictures";
 const PICTURE_TYPES: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 const MAX_PICTURE_BYTES: u64 = 20 * 1024 * 1024;
-/// The answers to secret questions kept for one agent, newest first.
-const MAX_SECRETS_PER_AGENT: usize = 8;
-/// A shorter answer is hidden only where it was answered, since it would match ordinary words.
-const MIN_HIDDEN_SECRET_CHARS: usize = 4;
-const HIDDEN: &str = "••••••••";
 const MAX_QUESTION_BYTES: usize = 8 * 1024;
 const MAX_QUESTION_VISIBLE_WORDS: usize = 80;
 const MAX_QUESTION_VISIBLE_CHARS: usize = 520;
@@ -363,18 +354,11 @@ fn open(
     let questions: Vec<Question> = asked
         .into_iter()
         .map(|asked| Question {
-            stage: if asked.secret
-                || asked.approval.is_some()
-                || asked.dialog.is_some()
-                || asked.kind == Some(CallKind::Look)
-                || (asked.kind == Some(CallKind::Do) && asked.tab.is_some())
-            {
+            stage: if asked.approval.is_some() || asked.dialog.is_some() || asked.tab.is_some() {
                 Stage::Person { lead: None }
             } else {
                 stage.clone()
             },
-            secret: asked.secret,
-            kind: asked.kind,
             opened: super::chief::opened_lately(
                 core,
                 asked
@@ -435,23 +419,6 @@ fn counts_toward_open_cap(question: &Question) -> bool {
     question.approval.is_none() && question.dialog.is_none() && question.about.is_none()
 }
 
-fn parse_call_kind(value: Option<&Value>) -> Result<Option<CallKind>, String> {
-    match value {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(raw)) => match raw.as_str() {
-            "money" => Ok(Some(CallKind::Money)),
-            "taste" => Ok(Some(CallKind::Taste)),
-            "access" => Ok(Some(CallKind::Access)),
-            "do" => Ok(Some(CallKind::Do)),
-            "look" => Ok(Some(CallKind::Look)),
-            other => Err(format!(
-                "unknown kind \"{other}\"; expected one of: money, taste, access, do, look"
-            )),
-        },
-        Some(_) => Err("kind must be one of: money, taste, access, do, look".into()),
-    }
-}
-
 fn moves_on(question: &Question) -> &'static str {
     match question.blocked {
         true => {
@@ -473,12 +440,7 @@ fn sent_note(question: &Question) -> String {
 /// The question as the lead reads it.
 fn for_lead(question: &Question) -> (String, String) {
     let name = &question.name;
-    let mut text = match (question.kind, &question.header) {
-        (Some(CallKind::Do), Some(title)) => {
-            format!("A task for the person, {title}: {}", question.text)
-        }
-        _ => question.text.clone(),
-    };
+    let mut text = question.text.clone();
     if let Some(link) = &question.link {
         text.push_str(&format!("\n\n{}: {}", link.label, link.url));
     }
@@ -508,7 +470,7 @@ fn for_lead(question: &Question) -> (String, String) {
     let id = &question.agent_id;
     let tab_hint = match &question.tab {
         Some(tab) => format!(
-            " If you pass tabId \"{}\" to ask with kind \"do\", the person takes over @{name}'s live tab directly.",
+            " If you pass tabId \"{}\" to ask, the person takes over @{name}'s live tab directly.",
             tab.tab_id
         ),
         None => String::new(),
@@ -572,26 +534,11 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         Some(Value::Bool(on)) => Ok(Some(*on)),
         Some(_) => Err(format!("{key} must be a boolean")),
     };
-    let kind = parse_call_kind(params.get("kind"))?;
-    let secret = flag("secret")?.unwrap_or(false);
-    let look = kind == Some(CallKind::Look);
-    let blocked = secret || (!look && flag("blocked")?.unwrap_or(true));
+    let blocked = flag("blocked")?.unwrap_or(true);
     let link = link_param(params.get("link"))?;
     let tab_id_param = text_param(params, "tabId", 128)?;
-    if tab_id_param.is_some() && kind != Some(CallKind::Do) {
-        return Err("tabId is only supported on a do call (pass kind: \"do\")".into());
-    }
     let pages_wanted = pages_param(params)?;
-    if let Some(form) = kind.and_then(form_choices) {
-        formed(
-            core,
-            &agent_id,
-            look,
-            header.is_some(),
-            (!pages_wanted.is_empty(), &link),
-        )?;
-        choices = form;
-    } else if let Some(pick) = params.get("pick").and_then(Value::as_str) {
+    if let Some(pick) = params.get("pick").and_then(Value::as_str) {
         mark_pick(pick, &mut choices);
     }
     (core.harness().questions).keep_pictures(&request.project, &mut choices)?;
@@ -617,16 +564,9 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
     } else {
         None
     };
-    let tab = if kind == Some(CallKind::Do) {
-        let effective_tab_id = tab_id_param.as_deref().or(inherited_tab_id.as_deref());
-        let primary = resolve_and_pin_tab(core, &agent_id, effective_tab_id).await?;
-        match (primary, effective_tab_id, about.as_ref()) {
-            (Some(found), _, _) => Some(found),
-            (None, None, Some(about)) if about.agent_id != agent_id => {
-                resolve_and_pin_tab(core, &about.agent_id, None).await?
-            }
-            _ => None,
-        }
+    let effective_tab_id = tab_id_param.as_deref().or(inherited_tab_id.as_deref());
+    let tab = if effective_tab_id.is_some() {
+        resolve_and_pin_tab(core, &agent_id, effective_tab_id).await?
     } else {
         None
     };
@@ -638,79 +578,6 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         pages.extend((about.as_ref()).and_then(|about| last_page_of(core, &about.agent_id)));
     }
     let unknown_pages: Vec<String> = unknown_pages.into_iter().filter_map(Result::err).collect();
-    let chief = super::chief::all(core).contains(&agent_id);
-    let proof = if look {
-        about
-            .as_ref()
-            .map(|a| a.agent_id.as_str())
-            .or_else(|| (!chief).then_some(agent_id.as_str()))
-            .and_then(|proof_agent| {
-                super::board::verifier::badge_for_agent(core, &request.project, proof_agent, None)
-            })
-    } else {
-        None
-    };
-    let proof_failed = proof
-        .as_ref()
-        .is_some_and(|badge| badge.state == sikemux_view::proof::ProofState::Failed);
-    if look && core.attention().policy().auto_fold_look && !proof_failed {
-        let (name, cli) = {
-            let named = core.names().get(&agent_id);
-            let cli = core
-                .chats()
-                .get(&agent_id)
-                .map(|chat| chat.launch.provider.clone())
-                .unwrap_or_else(|| "agent".to_owned());
-            (
-                named
-                    .as_ref()
-                    .map(|n| n.name.clone())
-                    .unwrap_or_else(|| agent_id.clone()),
-                cli,
-            )
-        };
-        let page = pages.first().cloned();
-        let more_pages: Vec<CallPage> = pages.iter().skip(1).cloned().collect();
-        let page_ids: Vec<String> = pages.iter().map(|p| p.id.clone()).collect();
-        let id = person_calls::fold_look(
-            core,
-            person_calls::FoldLook {
-                project: request.project.clone(),
-                title: header,
-                asker: CallAsker {
-                    chief,
-                    agent_id: agent_id.clone(),
-                    name,
-                    cli,
-                },
-                about,
-                page,
-                more_pages,
-                link,
-                question: text,
-                proof,
-            },
-        );
-        if !page_ids.is_empty() {
-            let index = core.harness().page_index.clone();
-            let call_id = id.clone();
-            let _ = super::connection::blocking(move || {
-                index.link_calls(&page_ids, &call_id);
-                Ok(())
-            })
-            .await;
-        }
-        return Ok(json!({
-            "questionId": id,
-            "folded": true,
-            "askedOf": "Verified Digest",
-            "note": left_off(
-                "Auto-folded into the Verified Digest stream (full audit trail kept; no Seen click required).".to_owned(),
-                None,
-                &unknown_pages,
-            ),
-        }));
-    }
     let opened = open(
         core,
         &agent_id,
@@ -720,8 +587,6 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             header,
             choices,
             blocked,
-            secret,
-            kind,
             about,
             pages,
             link,
@@ -826,14 +691,6 @@ async fn edit(
             Err((question, held_withdrawn))
         } else {
             let question = state.open.get_mut(at).ok_or("that call just closed")?;
-            if question.kind.and_then(form_choices).is_some()
-                && (choices.is_some() || pick.is_some())
-            {
-                return Err(
-                    "a do or look call's choices are fixed: edit its title, question, pages or link"
-                        .into(),
-                );
-            }
             if let Some(text) = text {
                 question.asked = text.clone();
                 question.text = text;
@@ -920,33 +777,7 @@ fn own_call(open: &[Question], agent_id: &str, wanted: &str) -> Result<usize, St
     }
 }
 
-/// Refuses a do or look call that lacks what it is drawn with, and a look from an agent that leads
-/// no one: a look shows the person finished work, which only a lead knows is finished.
-fn formed(
-    core: &Core,
-    agent_id: &str,
-    look: bool,
-    titled: bool,
-    (paged, link): (bool, &Option<CallLink>),
-) -> Result<(), String> {
-    if !titled {
-        return Err("a do or look call needs a title naming it in a few words".into());
-    }
-    if !look {
-        return Ok(());
-    }
-    if !paged && link.is_none() {
-        return Err("a look call needs the page or the link it shows".into());
-    }
-    let leads =
-        !core.names().workers(agent_id).is_empty() || super::chief::all(core).contains(agent_id);
-    match leads {
-        true => Ok(()),
-        false => Err("only a lead raises a look call: tell your lead the work is finished".into()),
-    }
-}
-
-/// The `link` of an ask: where a do call's task is done, or what a look call shows.
+/// The `link` of an ask.
 fn link_param(value: Option<&Value>) -> Result<Option<CallLink>, String> {
     let link = match value {
         None | Some(Value::Null) => return Ok(None),
@@ -971,7 +802,7 @@ fn link_param(value: Option<&Value>) -> Result<Option<CallLink>, String> {
 /// person about its worker's question raises one call, whose answer goes to both. Unless the
 /// asker named the question, only a lone one no other call holds is held: the answer fits no other.
 fn hold_for(core: &Core, call: &Question, named: Option<&str>) {
-    let Some(about) = call.about.as_ref().filter(|_| !call.secret) else {
+    let Some(about) = call.about.as_ref() else {
         return;
     };
     let questions = &core.harness().questions;
@@ -1124,8 +955,6 @@ pub(crate) fn put_to_person(
             header: Some(clipped_line(&header, MAX_HEADER_CHARS)),
             choices,
             blocked: true,
-            secret: false,
-            kind: None,
             about: None,
             pages: Vec::new(),
             link: None,
@@ -1160,8 +989,6 @@ pub(crate) fn ask_for_dialog(
             header: Some(clipped_line(header, MAX_HEADER_CHARS)),
             choices,
             blocked: true,
-            secret: false,
-            kind: None,
             about: None,
             pages: Vec::new(),
             link: None,
@@ -1194,6 +1021,15 @@ pub(crate) fn withdraw_dialogs(core: &Core, agent_id: &str, only: Option<&str>) 
 /// AskUserQuestion or Codex's request_user_input, into the same questions,
 /// and says what the agent is told in place of an answer.
 pub(crate) fn ask_from_cli(core: &Arc<Core>, agent_id: &str, input: &Value) -> String {
+    if input
+        .get("questions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|question| question["isSecret"].as_bool() == Some(true))
+    {
+        return "Sikemux does not accept secrets in chat asks. Use vault_request instead.".into();
+    }
     let asked: Vec<Asked> = input
         .get("questions")
         .and_then(Value::as_array)
@@ -1218,8 +1054,6 @@ pub(crate) fn ask_from_cli(core: &Arc<Core>, agent_id: &str, input: &Value) -> S
                 header,
                 choices: choices(options.map(Value::Array).as_ref()).unwrap_or_default(),
                 blocked: true,
-                secret: question["isSecret"].as_bool().unwrap_or(false),
-                kind: None,
                 about: None,
                 pages: Vec::new(),
                 link: None,

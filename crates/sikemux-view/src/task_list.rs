@@ -1,11 +1,9 @@
 //! A project's one list of tasks: the calls waiting on the person and the work on its board, in
 //! the sections the core sorts them into.
 
-use serde::{Deserialize, Serialize};
-
-use crate::calls::CallKind;
 use crate::teammates::Teammate;
 use crate::workspace::PullChecks;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -190,7 +188,6 @@ pub enum TaskFact {
         at: u64,
     },
     Call {
-        call: CallKind,
         choices: u32,
         /// It comes with a page, and this many pictures among its choices.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]

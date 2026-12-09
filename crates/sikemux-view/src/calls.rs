@@ -4,32 +4,6 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The option that says a do call's task is done.
-pub const DO_DONE: &str = "done";
-/// The option that says the person won't do a do call's task, which needs a note saying why.
-pub const DO_NOT_DOING: &str = "notDoing";
-/// The option that says the person saw what a look call shows.
-pub const LOOK_SEEN: &str = "seen";
-
-/// What makes a decision the person's own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum CallKind {
-    /// Spending money.
-    Money,
-    /// Taste or product direction.
-    Taste,
-    /// Access only the person has, such as a sign-in or a password.
-    Access,
-    /// A task the person does themselves, answered Done or Not doing with a reason.
-    Do,
-    /// Finished work a lead shows the person. It asks for no yes and clears once they open it.
-    Look,
-    /// One from a later release.
-    #[serde(other)]
-    Unknown,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CallState {
@@ -220,9 +194,6 @@ pub struct CallAnswer {
     /// The person's answer in their own words, with no option picked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub words: Option<String>,
-    /// The person has none of what a call for a secret asked for.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub none: bool,
     pub by: CallClient,
     pub at: u64,
     /// How long the call waited on the person.
@@ -286,7 +257,6 @@ pub enum CallWhy {
 pub struct PersonCall {
     pub id: String,
     pub project: String,
-    pub kind: CallKind,
     /// Its name in a few words, such as Test purchase.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -363,9 +333,6 @@ pub struct PersonCall {
     /// More than one option may be picked.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub multi: bool,
-    /// The answer is a secret, typed into a hidden field and never shown again.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub secret: bool,
     pub raised_at: u64,
     pub state: CallState,
     /// Snoozed out of active asks until then, in Unix milliseconds; none when active or settled.
@@ -422,11 +389,9 @@ impl PersonCall {
     }
 
     /// Whether this call may be forwarded to a teammate.
-    /// Secrets, vault/db access, money, live browser tab takeovers, and received asks stay local.
+    /// Live browser tab takeovers and received asks stay local.
     pub fn can_forward(&self) -> bool {
         self.state == CallState::Open
-            && !self.secret
-            && !matches!(self.kind, CallKind::Access | CallKind::Money)
             && self.tab.is_none()
             && self.from_person.is_none()
             && self.forwarded.is_none()
@@ -453,9 +418,6 @@ pub struct AnswerCallParams {
     /// Files attached to the note or the words, by where the host keeps them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
-    /// The person has none of what a call for a secret asks for.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub none: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_push: bool,
 }

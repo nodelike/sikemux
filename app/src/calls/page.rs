@@ -5,15 +5,12 @@
 
 use super::prose::{self, Prose, ProseStyles, RenderedCall};
 use super::*;
-use crate::chat::composer::{self, Act};
 use crate::ui::selectable;
 use crate::ui::Clicks;
 use chrono::{Duration as ChronoDuration, Local, NaiveTime, TimeZone};
 use gpui_kit::{FocusHandle, KeyDownEvent, MouseButton, ScrollHandle, StatefulInteractiveElement};
 use gpui_transcript::DocSelect;
-use sikemux_view::calls::{
-    CallChange, CallChangedFile, CallLink, CallOpened, CallOption, DO_NOT_DOING,
-};
+use sikemux_view::calls::{CallChange, CallChangedFile, CallLink, CallOpened, CallOption};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -240,19 +237,7 @@ impl Page {
                     let _ = self
                         .bench
                         .update(cx, |bench, cx| bench.reply(&id, window, cx));
-                } else if open.kind == CallKind::Look {
-                    let id = open.id.clone();
-                    let _ = self.bench.update(cx, |bench, cx| {
-                        if open.page.is_some() {
-                            bench.open_look(&id, window, cx);
-                        } else {
-                            bench.seen_look(&id, cx);
-                        }
-                    });
-                } else if open.kind == CallKind::Do
-                    && open.tab.is_some()
-                    && self.cards.read(cx).chosen(open).is_empty()
-                {
+                } else if open.tab.is_some() && self.cards.read(cx).chosen(open).is_empty() {
                     let id = open.id.clone();
                     let _ = self
                         .bench
@@ -509,14 +494,9 @@ impl Render for Page {
             .child(header)
             .child(body)
             .children(snooze_overlay);
-        match answering.with {
-            With::Composer(composer) => {
-                let words = t!("Drop files to send with your answer");
-                let page = page.child(composer_row(composer));
-                takes_files(page, &reply::owner(&open.id), words, &self.bench, cx)
-            }
-            With::Secret(field) => page.child(composer_row(field)).into_any_element(),
-        }
+        let words = t!("Drop files to send with your answer");
+        let page = page.child(composer_row(answering.composer));
+        takes_files(page, &reply::owner(&open.id), words, &self.bench, cx)
     }
 }
 
@@ -587,7 +567,7 @@ fn detail_header(
         .pl(px(8.))
         .border_l(crate::theme::border())
         .border_color(t.border)
-        .child(kind_mark(call.kind, cx))
+        .child(ask_mark(cx))
         .child(
             div()
                 .min_w_0()
@@ -1315,9 +1295,7 @@ impl Workbench {
     /// The ask artifact `page` on `agent`'s desk belongs to, of those the desk lists: the one
     /// picked, else the latest.
     pub(crate) fn asked_about(&self, page: &str, agent: &str, cx: &App) -> Option<PersonCall> {
-        let asks = |call: &PersonCall| {
-            call.kind != CallKind::Look && call.pages().any(|linked| linked.id == page)
-        };
+        let asks = |call: &PersonCall| call.pages().any(|linked| linked.id == page);
         let opened = self.calls.read(cx).opened.as_deref();
         let mut listed = on_desk(self, agent);
         listed.retain(asks);
@@ -1412,12 +1390,7 @@ impl Render for Foot {
 
 struct Answering {
     actions: gpui_kit::Div,
-    with: With,
-}
-
-enum With {
-    Composer(AnyElement),
-    Secret(AnyElement),
+    composer: AnyElement,
 }
 
 impl Answering {
@@ -1428,39 +1401,19 @@ impl Answering {
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
-        let field = through.cards.read(cx).held_field(&open.id);
-        if open.secret && field.is_none() {
-            let (cards, open) = (through.cards.clone(), open.clone());
-            window.defer(cx, move |window, cx| {
-                cards.update(cx, |cards, cx| {
-                    if cards.held_field(&open.id).is_none() {
-                        cards.field(&open, window, cx);
-                        cx.notify();
-                    }
-                });
-            });
-        }
-        let reply = match open.secret {
-            true => None,
-            false => {
-                let hint = reply_hint(open, &through.cards.read(cx).chosen(open)).into();
-                (through.bench)
-                    .update(cx, |bench, cx| {
-                        bench.reply_view(&reply::owner(&open.id), hint, window, cx)
-                    })
-                    .ok()
-                    .flatten()
-            }
-        };
+        let hint = reply_hint(open, &through.cards.read(cx).chosen(open)).into();
+        let reply = (through.bench)
+            .update(cx, |bench, cx| {
+                bench.reply_view(&reply::owner(&open.id), hint, window, cx)
+            })
+            .ok()
+            .flatten();
         let actions = deck_actions(open, page, through, cx);
-        let with = match reply {
-            Some(view) => With::Composer(view.into_element().isolated().into_any_element()),
-            None => match &field {
-                Some(field) => With::Secret(secret_field(open, field, through, window, cx)),
-                None => With::Secret(div().into_any_element()),
-            },
+        let composer = match reply {
+            Some(view) => view.into_element().isolated().into_any_element(),
+            None => div().into_any_element(),
         };
-        Self { actions, with }
+        Self { actions, composer }
     }
 }
 
@@ -1498,28 +1451,12 @@ fn takes_files(
 }
 
 fn reply_hint(call: &PersonCall, chosen: &[String]) -> &'static str {
-    if is_gated(call) {
-        return t!("Ask a question without approving…");
-    }
-    if call.kind == CallKind::Do {
-        if not_doing(chosen) {
-            return t!("Say why you're not doing it…");
-        }
-        return match chosen.is_empty() {
-            true => t!("Message the agent (keeps ask open)…"),
-            false => t!("Add a note, or press ⏎ to send…"),
-        };
-    }
-    let worded = call.options.is_empty() || call.kind == CallKind::Look;
+    let worded = call.options.is_empty();
     match (worded, chosen.is_empty()) {
         (true, _) => t!("Answer or drop a screenshot · ⏎ sends and closes · ⌘⏎ keeps it open"),
         (false, true) => t!("Write in your own words, or pick one above…"),
         (false, false) => t!("Add a note to go with your pick…"),
     }
-}
-
-fn not_doing(chosen: &[String]) -> bool {
-    chosen.iter().any(|id| id == DO_NOT_DOING)
 }
 
 fn markdown_block(drawn: AnyElement) -> gpui_kit::Div {
@@ -1604,7 +1541,7 @@ fn story_card(
             .into_any_element()
     });
     let who = who(call, through, tail, cx);
-    let has_tiles = !call.options.is_empty() && call.kind != CallKind::Look;
+    let has_tiles = !call.options.is_empty();
     let question = match has_tiles {
         true => prose.selectable(prose.headline_only("call-page", &call.id, window, cx)),
         false => prose.question("call-page", &call.id, px(10.), Some(px(PROSE)), window, cx),
@@ -1664,7 +1601,7 @@ fn forwarded_ask_banner(
             .map(|n| n.to_string_lossy().into_owned())
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| call.project.clone());
-        let is_share = call.kind == CallKind::Look;
+        let is_share = call.asker.agent_id.is_empty();
         let heading = if is_share {
             let what = call
                 .page
@@ -1831,7 +1768,7 @@ fn hero_preview(
         .options
         .iter()
         .enumerate()
-        .filter(|(_, opt)| !call.secret && opt.picture.is_some())
+        .filter(|(_, opt)| opt.picture.is_some())
         .collect();
     if !pictured_opts.is_empty() {
         let active_ix = active_opt
@@ -1958,114 +1895,7 @@ fn hero_preview(
         return Some(div().mt(px(14.)).child(page));
     }
 
-    if is_gated(call) {
-        let icon = match call.kind {
-            CallKind::Money => Icon::CreditCard,
-            CallKind::Access => Icon::Key,
-            _ => Icon::Lock,
-        };
-        let headline = active_opt
-            .map(|opt| opt.label.clone())
-            .unwrap_or_else(|| prose::plain_name(call));
-        let sub = active_opt.and_then(|opt| opt.detail.clone());
-        let place_row = call
-            .place
-            .as_ref()
-            .map(|place| fact_kv_row(t!("Target"), place.name.clone(), t));
-        let action_row = call
-            .action
-            .as_ref()
-            .map(|action| fact_kv_row(t!("Action"), action.clone(), t));
-        return Some(
-            div()
-                .mt(px(14.))
-                .w_full()
-                .p(px(16.))
-                .rounded(theme::radius_3())
-                .border(theme::border())
-                .border_color(Hsla { a: 0.35, ..t.warn })
-                .bg(t.surface_sunken)
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .size(px(34.))
-                                .flex_none()
-                                .rounded(radius_2())
-                                .bg(Hsla { a: 0.12, ..t.warn })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(ui::icon(icon, 16.).text_color(t.warn)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .text_size(theme::ui_text(14.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(t.text_primary)
-                                        .child(headline),
-                                )
-                                .children(sub.map(|s| {
-                                    div()
-                                        .text_size(theme::ui_text(12.))
-                                        .text_color(t.text_tertiary)
-                                        .child(s)
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .pt(px(8.))
-                        .border_t(theme::border())
-                        .border_color(t.line_soft)
-                        .flex()
-                        .flex_col()
-                        .gap(px(5.))
-                        .children(place_row)
-                        .children(action_row),
-                ),
-        );
-    }
-
     None
-}
-
-fn fact_kv_row(label: &str, value: String, t: &Tokens) -> gpui_kit::Div {
-    div()
-        .flex()
-        .items_baseline()
-        .gap(px(10.))
-        .child(
-            div()
-                .w(px(96.))
-                .flex_none()
-                .text_size(theme::ui_text(11.5))
-                .text_color(t.text_tertiary)
-                .child(label.to_owned()),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(theme::ui_text(12.))
-                .font_family(theme::mono_font())
-                .text_color(t.text_secondary)
-                .child(value),
-        )
 }
 
 fn format_option_label(ix: usize, label: &str) -> String {
@@ -2344,11 +2174,7 @@ fn link_tile(call: &PersonCall, link: &CallLink, through: Through, t: &Tokens) -
     });
     let bench = through.bench.clone();
     let (place, held) = (through.target.place().clone(), call.clone());
-    let (href, id, look) = (
-        link.url.clone(),
-        call.id.clone(),
-        call.kind == CallKind::Look,
-    );
+    let href = link.url.clone();
     let hover = crate::see_through::hovered_surface(t);
     BaseButton::new(SharedString::from(format!("call-link-{}", call.id)))
         .w_full()
@@ -2385,9 +2211,6 @@ fn link_tile(call: &PersonCall, link: &CallLink, through: Through, t: &Tokens) -
             let desk = (bench.read_with(cx, |bench, _| bench.desk_showing(&place, &held)))
                 .unwrap_or_else(|_| held.desk().to_owned());
             crate::chat::link::open(&href, &desk, &bench, window, cx);
-            if look {
-                bench.update(cx, |bench, cx| bench.seen_look(&id, cx)).ok();
-            }
         })
         .into_any_element()
 }
@@ -2474,11 +2297,7 @@ fn deck_actions(
 
     let main_btn: Option<AnyElement> = if composer_busy {
         let (bench_send, id_send) = (bench.clone(), call.id.clone());
-        let label = if is_gated(call) {
-            t!("Ask @{name}", name = call.asker.name)
-        } else if call.kind == CallKind::Do && chosen.is_empty() {
-            t!("Message @{name}", name = call.asker.name)
-        } else if let Some(opt) = chosen
+        let label = if let Some(opt) = chosen
             .first()
             .and_then(|id| call.options.iter().find(|o| &o.id == id))
         {
@@ -2499,35 +2318,7 @@ fn deck_actions(
             })
             .into_any_element(),
         )
-    } else if call.kind == CallKind::Look {
-        let (bench_look, id_look, has_page) = (bench.clone(), call.id.clone(), call.page.is_some());
-        let label = if has_page {
-            t!("Open artifact").to_owned()
-        } else {
-            t!("Seen").to_owned()
-        };
-        Some(
-            accent_deck_button(
-                SharedString::from(format!("call-deck-look-{}", call.id)),
-                label,
-                Some("⏎"),
-                sending,
-                t,
-            )
-            .on_click(move |_, window, cx| {
-                let _ = bench_look.update(cx, |bench, cx| {
-                    if has_page {
-                        bench.open_look(&id_look, window, cx);
-                    } else {
-                        bench.seen_look(&id_look, cx);
-                    }
-                });
-            })
-            .into_any_element(),
-        )
-    } else if let (CallKind::Do, Some(tab), true) =
-        (call.kind, call.tab.as_ref(), chosen.is_empty())
-    {
+    } else if let (Some(tab), true) = (call.tab.as_ref(), chosen.is_empty()) {
         match takeover_state {
             Some(TabTakeoverState::Projected) => {
                 let (bench_done, id_done, owner_done, tab_done) = (
@@ -2573,13 +2364,7 @@ fn deck_actions(
     } else if let Some(opt) = active_opt.as_ref() {
         let short = short_option_label(opt);
         let (bench_go, id_go) = (bench.clone(), call.id.clone());
-        let is_not_doing = opt.id == DO_NOT_DOING;
-        let label = match call.kind {
-            CallKind::Taste => t!("Go with {label}", label = short),
-            CallKind::Do if is_not_doing => t!("Send Not doing").to_owned(),
-            CallKind::Do => t!("Mark as done").to_owned(),
-            _ => short,
-        };
+        let label = t!("Go with {label}", label = short);
         Some(
             accent_deck_button(
                 SharedString::from(format!("call-deck-go-{}", call.id)),
@@ -2588,13 +2373,9 @@ fn deck_actions(
                 sending,
                 t,
             )
-            .on_click(move |_, window, cx| {
+            .on_click(move |_, _, cx| {
                 let _ = bench_go.update(cx, |bench, cx| {
-                    if is_not_doing {
-                        bench.reply(&id_go, window, cx);
-                    } else {
-                        bench.commit_deck_pick(&id_go, cx);
-                    }
+                    bench.commit_deck_pick(&id_go, cx);
                 });
             })
             .into_any_element(),
@@ -2644,53 +2425,6 @@ fn accent_deck_button(
         .when(!disabled, |b| b.hover(move |s| s.bg(hover)))
         .child(div().min_w_0().truncate().child(label))
         .children(kbd.map(|k| kbd_chip(k, true, t)))
-}
-
-/// What a call for a secret is answered with, in the composer's place: its masked field, which
-/// takes no files, and the composer's own arrow.
-fn secret_field(
-    call: &PersonCall,
-    field: &Entity<InputState>,
-    through: Through,
-    window: &Window,
-    cx: &App,
-) -> AnyElement {
-    let t = Tokens::get(cx);
-    let (chosen, sending) = {
-        let cards = through.cards.read(cx);
-        (cards.chosen(call), cards.sending(&call.id))
-    };
-    let typed = !field.read(cx).value().trim().is_empty();
-    let lit = typed || field.read(cx).focus_handle(cx).is_focused(window);
-    let on_send: Act = {
-        let (bench, id) = (through.bench.clone(), call.id.clone());
-        Rc::new(move |_: &mut Window, cx: &mut App| {
-            bench.update(cx, |bench, cx| bench.go_with(&id, cx)).ok();
-        })
-    };
-    let on_stop: Act = Rc::new(|_: &mut Window, _: &mut App| {});
-    let ready = (typed || !chosen.is_empty()) && !sending;
-    let send = composer::send(false, ready, None, (on_send, false), on_stop, 0., cx);
-    div()
-        .px(theme::SPACE_4)
-        .pb(theme::SPACE_4)
-        .child(
-            div()
-                .p(SPACE_2)
-                .pl(SPACE_3_PX)
-                .flex()
-                .items_center()
-                .gap(SPACE_2)
-                .rounded(theme::radius_3())
-                .border(crate::theme::border())
-                .border_color(t.border)
-                .bg(t.surface_composer)
-                .child(ui::icon(Icon::Lock, 12.).text_color(t.text_tertiary))
-                .child(hinted_field(field, note_hint(call, &chosen), lit, t))
-                .child(send),
-        )
-        .children(kept_line(call, t))
-        .into_any_element()
 }
 
 /// What the asker opened for the call, drawn in full: its files, its changes and its evidence

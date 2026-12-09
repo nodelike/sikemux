@@ -209,10 +209,10 @@ fn log<'a>(
     }
 }
 
-fn message_text(core: &Core, params: &Value) -> Result<String, String> {
+fn message_text(_core: &Core, params: &Value) -> Result<String, String> {
     match params.get("text") {
         Some(Value::String(text)) if !text.trim().is_empty() && text.len() <= MAX_TEXT_BYTES => {
-            Ok(core.harness().questions.hide_secrets(text))
+            Ok(text.clone())
         }
         Some(Value::String(text)) if !text.trim().is_empty() => Err(format!(
             "text is {} bytes; a message holds at most {MAX_TEXT_BYTES}, so put long material in a file and send its path",

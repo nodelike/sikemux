@@ -368,10 +368,8 @@ struct CallCard: View {
                     draft.choose(option.id, in: call)
                 }
             }
-            if !call.keepsWordsPrivate {
-                if !call.options.isEmpty { Theme.hairline.frame(height: 1) }
-                field
-            }
+            if !call.options.isEmpty { Theme.hairline.frame(height: 1) }
+            field
         }
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(fieldLit ? Theme.accentLine : Theme.hairline, lineWidth: 1))
@@ -437,11 +435,7 @@ struct CallCard: View {
         if !call.asker.agentId.isEmpty {
             TextButton(title: "Open chat", icon: Icons.message) { store.focus(call.desk) }
         }
-        if call.secret == true {
-            GoButton(title: "Answer in Sikemux", enabled: true) { store.focus(call.desk) }
-        } else {
-            GoButton(title: "Go with this", enabled: (!chosen.isEmpty || typed) && !draft.sending, action: goWithThis)
-        }
+        GoButton(title: "Go with this", enabled: (!chosen.isEmpty || typed) && !draft.sending, action: goWithThis)
     }
 
     private func goWithThis() {
@@ -706,9 +700,6 @@ private struct CallRow: View {
 extension PersonCall {
     /// The agent whose chat shows it.
     var desk: String { shownIn?.first ?? asker.agentId }
-
-    /// A secret is kept private, so the notch takes no words for it: they are typed in the asker's chat.
-    var keepsWordsPrivate: Bool { secret == true }
 
     var previewHeadline: String {
         let raw = headline.flatMap { $0.isEmpty ? nil : $0 } ?? question

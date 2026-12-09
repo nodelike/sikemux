@@ -45,9 +45,6 @@ pub(crate) struct Answered {
     pub asker: String,
     pub asker_id: String,
     pub cli: String,
-    /// The answer is a secret the agent reads from a file, so the app shows
-    /// that it was answered and never the text.
-    pub secret: bool,
 }
 
 /// A letter as it crosses to the host its agent runs on, which hands it on.
@@ -217,13 +214,12 @@ fn attribute(value: &str) -> String {
 pub(super) fn wrapped(letter: &Letter) -> String {
     if let Some(answered) = &letter.answers {
         return format!(
-            "<question-answer asker=\"{}\" asker-id=\"{}\" cli=\"{}\" question=\"{}\" note=\"{}\"{}>\n{}\n</question-answer>",
+            "<question-answer asker=\"{}\" asker-id=\"{}\" cli=\"{}\" question=\"{}\" note=\"{}\">\n{}\n</question-answer>",
             attribute(&at_name(&answered.asker)),
             attribute(&answered.asker_id),
             attribute(&answered.cli),
             attribute(&answered.question),
             attribute(&note(letter)),
-            if answered.secret { " secret=\"true\"" } else { "" },
             letter
                 .text
                 .replace("</question-answer", "&lt;/question-answer"),

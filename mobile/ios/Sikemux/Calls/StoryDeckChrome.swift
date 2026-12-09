@@ -116,7 +116,6 @@ struct StoryDeckMetaRow: View {
     let onSnooze: () -> Void
 
     var body: some View {
-        let kindLabel = StoryDeckRules.kindLabel(call)
         let hasAgent = CallWords.hasAskerAgent(call)
         let asker =
             crew?.agent(call.asker.agentId)
@@ -144,17 +143,6 @@ struct StoryDeckMetaRow: View {
                     .monospacedDigit()
                     .foregroundStyle(palette.warn)
                     .fixedSize()
-                Text(kindLabel)
-                    .font(Theme.ui(11, .medium))
-                    .foregroundStyle(palette.warn)
-                    .lineLimit(1)
-                    .fixedSize()
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .fill(palette.warn.opacity(0.12))
-                    )
             }
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
@@ -229,7 +217,7 @@ struct StoryWhySheet: View {
         let callCrew = crew?.writtenBy(CallWords.desk(call))
         let parsed = StoryDeckRules.parseQuestion(call)
         let pickOption = StoryDeckRules.pickOption(call)
-        let sheetTitle = (call.kind == .look ? nil : pickOption?.label) ?? CallWords.title(call)
+        let sheetTitle = pickOption?.label ?? CallWords.title(call)
         let questionLines: [String] = {
             var list: [String] = []
             if let heading = parsed.heading, !heading.isEmpty, heading != sheetTitle {
@@ -276,7 +264,7 @@ struct StoryWhySheet: View {
                 }
             }
             if !whyLines.isEmpty {
-                let isPick = call.kind != .look && (call.pick != nil || parsed.inlinePick != nil)
+                let isPick = call.pick != nil || parsed.inlinePick != nil
                 Text(isPick ? "WHY THIS PICK" : "WHY IT CAME UP")
                     .font(Theme.ui(11.5, .semibold))
                     .foregroundStyle(palette.live)

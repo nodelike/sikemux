@@ -73,7 +73,7 @@ class StoryDeckController(
                 undoable = true,
             ),
         )
-        if (params.option == CallWords.NOT_DOING_ID) Haptics.askDeny() else Haptics.askApprove()
+        Haptics.askApprove()
         store.note.show(
             AwayNoteState(
                 text = summary,
@@ -229,7 +229,7 @@ class StoryDeckController(
             Haptics.errorReject()
             return
         }
-        val files = if (entry.call.secret == true) emptyList() else entry.attachments
+        val files = entry.attachments
         val attachAgentId = targetAgentId(entry.core, entry.call)
         val uploaded =
             if (files.isEmpty()) {

@@ -25,12 +25,10 @@ use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::attention::AttentionLane;
 use sikemux_view::calls::{
-    CallAnswer, CallAsker, CallBrief, CallClient, CallEvidence, CallForwarded, CallKind, CallLink,
-    CallOption, CallOutcome, CallPage, CallPlace, CallResult, CallState, CallWhy, PersonCall,
-    SnoozeCallParams,
+    CallAnswer, CallAsker, CallBrief, CallClient, CallEvidence, CallForwarded, CallOption,
+    CallOutcome, CallPage, CallPlace, CallResult, CallState, CallWhy, PersonCall, SnoozeCallParams,
 };
 use sikemux_view::playbook::GraduationCandidate;
-use sikemux_view::proof::ProofBadge;
 use sikemux_view::teammates::Teammate;
 use sikemux_wire::protocol::ErrorKind;
 
@@ -145,7 +143,6 @@ pub struct PersonCalls {
 #[derive(Clone)]
 pub struct Raise {
     pub project: String,
-    pub kind: CallKind,
     pub asker: CallAsker,
     pub question: String,
     pub context: Option<String>,
@@ -169,7 +166,6 @@ impl Raise {
             id,
             project: self.project,
             can_hand_back: false,
-            kind: self.kind,
             title: None,
             asker: self.asker,
             joined: Vec::new(),
@@ -196,7 +192,6 @@ impl Raise {
             brief: self.brief,
             place: self.place,
             multi: false,
-            secret: false,
             raised_at: epoch_ms(),
             state: CallState::Open,
             snoozed_until: None,
@@ -462,25 +457,21 @@ fn edited(call: &PersonCall, now: &PersonCall) -> bool {
     )
 }
 
-/// What `entry` closes of a call still open, as the usage report counts it: its kind, who
-/// answered it, and how long it waited.
-fn closing(book: &Book, entry: &Entry) -> Option<(CallKind, Option<CallClient>, u64)> {
+/// What `entry` closes of a call still open, as the usage report counts it: who
+/// answered it and how long it waited.
+fn closing(book: &Book, entry: &Entry) -> Option<(Option<CallClient>, u64)> {
     let call = &kept(book, entry.id())?.call;
     if call.state != CallState::Open {
         return None;
     }
     match entry {
-        Entry::Answered { answer, .. } => {
-            Some((call.kind, Some(answer.by.clone()), answer.waited_ms))
-        }
-        Entry::Came { outcome, .. } => {
-            Some((call.kind, None, outcome.at.saturating_sub(call.raised_at)))
-        }
+        Entry::Answered { answer, .. } => Some((Some(answer.by.clone()), answer.waited_ms)),
+        Entry::Came { outcome, .. } => Some((None, outcome.at.saturating_sub(call.raised_at))),
         _ => None,
     }
 }
 
-fn ask_outcome_of(book: &Book, entry: &Entry) -> Option<(CallKind, AskOutcome)> {
+fn ask_outcome_of(book: &Book, entry: &Entry) -> Option<AskOutcome> {
     let call = &kept(book, entry.id())?.call;
     if call.state != CallState::Open {
         return None;
@@ -505,8 +496,6 @@ fn ask_outcome_of(book: &Book, entry: &Entry) -> Option<(CallKind, AskOutcome)> 
                 } else {
                     AskOutcome::PickedOther
                 }
-            } else if answer.none {
-                AskOutcome::PickedOther
             } else {
                 AskOutcome::CustomReply
             }
@@ -517,18 +506,7 @@ fn ask_outcome_of(book: &Book, entry: &Entry) -> Option<(CallKind, AskOutcome)> 
         Entry::Snoozed { until: Some(_), .. } => AskOutcome::Snoozed,
         _ => return None,
     };
-    Some((call.kind, outcome))
-}
-
-fn kind_name(kind: CallKind) -> &'static str {
-    match kind {
-        CallKind::Money => "money",
-        CallKind::Taste => "taste",
-        CallKind::Access => "access",
-        CallKind::Do => "do",
-        CallKind::Look => "look",
-        CallKind::Unknown => "unknown",
-    }
+    Some(outcome)
 }
 
 /// Entries that write each of the project's open calls down again whole.
@@ -633,25 +611,25 @@ impl PersonCalls {
         }
     }
 
-    fn note_closed(&self, closes: Option<(CallKind, Option<CallClient>, u64)>) {
-        if let Some((kind, by, waited)) = closes {
-            let (kind, waited) = (kind_name(kind), Duration::from_millis(waited));
+    fn note_closed(&self, closes: Option<(Option<CallClient>, u64)>) {
+        if let Some((by, waited)) = closes {
+            let waited = Duration::from_millis(waited);
             match by {
-                Some(CallClient::App) => self.activity.call_closed(kind, Some(&Peer::App), waited),
+                Some(CallClient::App) => self.activity.call_closed("ask", Some(&Peer::App), waited),
                 Some(CallClient::Device { id }) => {
                     let peer = Peer::Device { id };
-                    self.activity.call_closed(kind, Some(&peer), waited);
+                    self.activity.call_closed("ask", Some(&peer), waited);
                 }
-                Some(CallClient::Chat) => self.activity.call_answered_in_chat(kind, waited),
-                Some(CallClient::Teammate { .. }) => self.activity.call_closed(kind, None, waited),
-                Some(CallClient::Unknown) | None => self.activity.call_closed(kind, None, waited),
+                Some(CallClient::Chat) => self.activity.call_answered_in_chat("ask", waited),
+                Some(CallClient::Teammate { .. }) => self.activity.call_closed("ask", None, waited),
+                Some(CallClient::Unknown) | None => self.activity.call_closed("ask", None, waited),
             }
         }
     }
 
-    fn note_outcome(&self, outcome: Option<(CallKind, AskOutcome)>) {
-        if let Some((kind, outcome)) = outcome {
-            self.activity.ask_outcome(kind_name(kind), outcome);
+    fn note_outcome(&self, outcome: Option<AskOutcome>) {
+        if let Some(outcome) = outcome {
+            self.activity.ask_outcome("ask", outcome);
         }
     }
 
@@ -735,7 +713,6 @@ impl PersonCalls {
             .filter(|call| {
                 call.state == CallState::Open && !is_snoozed(call, now) && waits_on(call, agent_id)
             })
-            .filter(|call| call.kind != CallKind::Look)
             .collect();
         let top = open.iter().min_by_key(|call| call.raised_at)?;
         Some(AgentCall {
@@ -811,7 +788,6 @@ impl PersonCalls {
                 kept.call.state == CallState::Open
                     && matches!(kept.source, Source::Question(_))
                     && matches!(source, Source::Question(_))
-                    && kept.call.secret == call.secret
                     && kept.call.multi == call.multi
                     && same_decision(&kept.call, &call)
             };
@@ -972,8 +948,7 @@ fn same_decision(one: &PersonCall, other: &PersonCall) -> bool {
             .map(|option| (plain(&option.label), option.detail.as_deref().map(plain)))
             .collect()
     };
-    one.kind == other.kind
-        && one.project == other.project
+    one.project == other.project
         && plain(&one.question) == plain(&other.question)
         && options(one) == options(other)
         && one.assumption.is_some() == other.assumption.is_some()
@@ -1313,98 +1288,12 @@ pub fn answered_since(core: &Core, project: &str, from: u64, to: u64) -> Vec<boo
         .collect()
 }
 
-/// Records a `CallKind::Look` ask directly into the audit trail as auto-folded into the digest.
-pub struct FoldLook {
-    pub project: String,
-    pub title: Option<String>,
-    pub asker: CallAsker,
-    pub about: Option<CallAsker>,
-    pub page: Option<CallPage>,
-    pub more_pages: Vec<CallPage>,
-    pub link: Option<CallLink>,
-    pub question: String,
-    pub proof: Option<ProofBadge>,
-}
-
-pub fn fold_look(core: &Core, fold: FoldLook) -> String {
-    let now = epoch_ms();
-    let id = uuid::Uuid::new_v4().simple().to_string();
-    let call = PersonCall {
-        id: id.clone(),
-        project: fold.project,
-        kind: CallKind::Look,
-        title: fold.title,
-        asker: fold.asker,
-        joined: Vec::new(),
-        about: fold.about,
-        from_person: None,
-        from_note: None,
-        forwarded: None,
-        returned_by: None,
-        page: fold.page,
-        more_pages: fold.more_pages,
-        shown_in: Vec::new(),
-        link: fold.link,
-        tab: None,
-        question: fold.question,
-        headline: String::new(),
-        context: None,
-        assumption: None,
-        options: Vec::new(),
-        pick: None,
-        against: None,
-        evidence: Vec::new(),
-        opened: Vec::new(),
-        action: None,
-        brief: None,
-        place: None,
-        can_hand_back: false,
-        multi: false,
-        secret: false,
-        raised_at: now,
-        state: CallState::Open,
-        snoozed_until: None,
-        answer: None,
-        outcome: None,
-        proof: fold.proof,
-        lane: AttentionLane::FoldedDigest,
-        deck_release_at: None,
-        outbound_hold: false,
-    };
-    let raised = Entry::Raised {
-        call: Box::new(call),
-        source: Source::Raised,
-        also: Vec::new(),
-        key: None,
-        yes: None,
-    };
-    let came = Entry::Came {
-        id: id.clone(),
-        outcome: CallOutcome {
-            result: CallResult::Heard,
-            healthy: Some(true),
-            roll_back: false,
-            why: None,
-            at: now,
-        },
-    };
-    {
-        let mut book = core.person_calls().book.locked();
-        core.person_calls().write(&mut book, raised);
-        core.person_calls().write(&mut book, came);
-    }
-    core.attention().note_auto_folded(now);
-    core.person_calls().changed(core);
-    id
-}
-
 pub fn taste_answered_today(core: &Core, now_ms: u64) -> u32 {
     let midnight = super::attention::local_midnight_ms(now_ms);
     core.person_calls()
         .book
         .locked()
         .iter()
-        .filter(|kept| kept.call.kind == CallKind::Taste)
         .filter(|kept| {
             kept.call
                 .answer
@@ -1416,15 +1305,14 @@ pub fn taste_answered_today(core: &Core, now_ms: u64) -> u32 {
 
 pub fn week_stats(core: &Core, now_ms: u64) -> (u32, u32, u8) {
     let cutoff = now_ms.saturating_sub(7 * 24 * 60 * 60 * 1000);
-    let mut seen: HashMap<String, (CallKind, bool, bool)> = HashMap::new();
-    let collect_call = |call: &PersonCall, map: &mut HashMap<String, (CallKind, bool, bool)>| {
+    let mut seen: HashMap<String, (bool, bool)> = HashMap::new();
+    let collect_call = |call: &PersonCall, map: &mut HashMap<String, (bool, bool)>| {
         if call.raised_at < cutoff {
             return;
         }
         let answered = call.answer.is_some();
         let matched = matched_pick(call);
-        map.entry(call.id.clone())
-            .or_insert((call.kind, answered, matched));
+        map.entry(call.id.clone()).or_insert((answered, matched));
     };
     for kept in core.person_calls().book.locked().iter() {
         collect_call(&kept.call, &mut seen);
@@ -1438,14 +1326,10 @@ pub fn week_stats(core: &Core, now_ms: u64) -> (u32, u32, u8) {
     let mut taste_answered: u32 = 0;
     let mut pick_total: u32 = 0;
     let mut pick_matched: u32 = 0;
-    for (kind, answered, matched) in seen.values() {
-        if *kind != CallKind::Look {
-            interrupts = interrupts.saturating_add(1);
-        }
+    for (answered, matched) in seen.values() {
+        interrupts = interrupts.saturating_add(1);
         if *answered {
-            if *kind == CallKind::Taste {
-                taste_answered = taste_answered.saturating_add(1);
-            }
+            taste_answered = taste_answered.saturating_add(1);
             pick_total = pick_total.saturating_add(1);
             if *matched {
                 pick_matched = pick_matched.saturating_add(1);
@@ -1458,34 +1342,6 @@ pub fn week_stats(core: &Core, now_ms: u64) -> (u32, u32, u8) {
         0
     };
     (interrupts, taste_answered, rate)
-}
-
-pub fn folded_looks_since(
-    core: &Core,
-    since: u64,
-    until: Option<u64>,
-    project: Option<&str>,
-) -> Vec<PersonCall> {
-    let mut out: Vec<PersonCall> = core
-        .person_calls()
-        .book
-        .locked()
-        .iter()
-        .filter(|kept| {
-            kept.call.kind == CallKind::Look
-                && kept.call.lane == AttentionLane::FoldedDigest
-                && kept.call.raised_at >= since
-                && until.is_none_or(|end| kept.call.raised_at <= end)
-                && project.is_none_or(|proj| kept.call.project == proj)
-        })
-        .map(|kept| {
-            let mut call = kept.call.clone();
-            call.headline = sikemux_fold::first_words(&call.question);
-            call
-        })
-        .collect();
-    out.sort_by_key(|call| std::cmp::Reverse(call.raised_at));
-    out
 }
 
 fn matched_pick(call: &PersonCall) -> bool {
@@ -1522,8 +1378,7 @@ fn normalize_pattern_key(call: &PersonCall, pick_label: &str) -> (String, String
         .take(12)
         .collect();
     let norm = format!(
-        "{:?}|{}|{}",
-        call.kind,
+        "{}|{}",
         words.join(" "),
         pick_label.trim().to_ascii_lowercase()
     );
@@ -1544,7 +1399,6 @@ pub fn graduation_candidates(core: &Core, project: &str) -> Vec<GraduationCandid
     let calls = history(core, project).unwrap_or_default();
 
     struct Bucket {
-        kind: CallKind,
         pattern: String,
         sample_question: String,
         picked_label: String,
@@ -1555,9 +1409,6 @@ pub fn graduation_candidates(core: &Core, project: &str) -> Vec<GraduationCandid
 
     let mut groups: HashMap<String, Bucket> = HashMap::new();
     for call in calls {
-        if call.kind == CallKind::Look || call.secret {
-            continue;
-        }
         let Some(answer) = call.answer.as_ref() else {
             continue;
         };
@@ -1571,7 +1422,6 @@ pub fn graduation_candidates(core: &Core, project: &str) -> Vec<GraduationCandid
         let (norm, display) = normalize_pattern_key(&call, &pick_option.label);
         let matched = matched_pick(&call);
         let entry = groups.entry(norm).or_insert_with(|| Bucket {
-            kind: call.kind,
             pattern: display,
             sample_question: call.question.clone(),
             picked_label: pick_option.label.clone(),
@@ -1613,7 +1463,6 @@ pub fn graduation_candidates(core: &Core, project: &str) -> Vec<GraduationCandid
             Some(GraduationCandidate {
                 id,
                 project: project.to_owned(),
-                kind: bucket.kind,
                 pattern: bucket.pattern,
                 proposed_rule,
                 sample_question: bucket.sample_question,
@@ -1691,9 +1540,6 @@ pub fn check_forwardable(core: &Core, peer: &Peer, id: &str) -> CoreResult<Perso
     let book = core.person_calls().book.locked();
     let kept = open(&book, id)?;
     let call = &kept.call;
-    if call.secret || matches!(call.kind, CallKind::Access | CallKind::Money) {
-        return Err("Vault, secret, database, access, and money asks stay local".into());
-    }
     if call.tab.is_some() {
         return Err("Browser tab takeover asks stay local".into());
     }
@@ -1815,7 +1661,7 @@ pub struct TeammateShare {
     pub from_note: Option<String>,
 }
 
-/// Raises a `CallKind::Look` ask for an incoming teammate share, deduplicated by `item_id`.
+/// Raises a teammate share ask, deduplicated by `item_id`.
 pub fn raise_teammate_share(core: &Core, share: TeammateShare) -> String {
     let calls = core.person_calls();
     let key = format!("{TEAMMATE_SHARE}{}", share.item_id);
@@ -1831,7 +1677,6 @@ pub fn raise_teammate_share(core: &Core, share: TeammateShare) -> String {
             id: id.clone(),
             project: share.project,
             can_hand_back: false,
-            kind: CallKind::Look,
             title: Some(share.title.clone()),
             asker: CallAsker {
                 agent_id: String::new(),
@@ -1858,12 +1703,12 @@ pub fn raise_teammate_share(core: &Core, share: TeammateShare) -> String {
             context: share.from_note,
             assumption: None,
             options: vec![CallOption {
-                id: sikemux_view::calls::LOOK_SEEN.to_owned(),
+                id: "seen".to_owned(),
                 label: "Seen".to_owned(),
                 detail: None,
                 picture: None,
             }],
-            pick: Some(sikemux_view::calls::LOOK_SEEN.to_owned()),
+            pick: Some("seen".to_owned()),
             against: None,
             evidence: Vec::new(),
             opened: Vec::new(),
@@ -1871,7 +1716,6 @@ pub fn raise_teammate_share(core: &Core, share: TeammateShare) -> String {
             brief: None,
             place: None,
             multi: false,
-            secret: false,
             raised_at: epoch_ms(),
             state: CallState::Open,
             snoozed_until: None,
@@ -2090,7 +1934,6 @@ pub async fn answer_from_teammate(
         options,
         note,
         words,
-        none: false,
         by: CallClient::Teammate {
             member: member.to_owned(),
             name: teammate_name.to_owned(),
@@ -2117,7 +1960,6 @@ mod tests {
         PersonCall {
             id: "c1".into(),
             project: "/proj".into(),
-            kind: CallKind::Taste,
             title: None,
             asker: CallAsker {
                 agent_id: "a1".into(),
@@ -2155,7 +1997,6 @@ mod tests {
             place: None,
             can_hand_back: false,
             multi: false,
-            secret: false,
             raised_at: 1,
             state: CallState::Open,
             snoozed_until: None,

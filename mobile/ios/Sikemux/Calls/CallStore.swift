@@ -58,9 +58,6 @@ final class CallDraft {
         let words = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         let text = words.isEmpty ? nil : words
         let attached = paths.isEmpty ? nil : paths
-        if call.kind == .look {
-            return AnswerCallParams(id: call.id, option: CallWords.seenId, note: text, paths: attached)
-        }
         let now = chosen(in: call)
         if now.isEmpty {
             return text.map { AnswerCallParams(id: call.id, words: $0, paths: attached) }
@@ -166,7 +163,7 @@ final class HostCalls {
     func answer(_ call: PersonCall, _ params: AnswerCallParams, report: @escaping (String) -> Void) {
         let draft = draft(call)
         guard !draft.sending, let connection = Hub.shared.live(core).connection else { return }
-        let files = call.secret == true ? [] : draft.attachments
+        let files = draft.attachments
         let attachAgentId = uploadAgentId(for: call)
         draft.sending = true
         failed[call.id] = nil
@@ -209,9 +206,6 @@ final class HostCalls {
                 overlay.settle()
                 Haptics.success()
                 draft.attachments = []
-                if call.secret == true {
-                    draft.typed = ""
-                }
                 drafts[call.id] = nil
             } catch {
                 overlay.rollback()

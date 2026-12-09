@@ -464,11 +464,8 @@ fn decision_fact(decision: &sikemux_view::slice::Decision) -> Option<Fact> {
     })
 }
 
-/// The person's answer to `call`, in words, when they gave one. A secret call's is never a fact.
+/// The person's answer to `call`, in words, when they gave one.
 fn call_fact(call: &PersonCall) -> Option<Fact> {
-    if call.secret {
-        return None;
-    }
     let answer = call.answer.as_ref()?;
     let picked = (answer.option.iter().chain(&answer.options))
         .filter_map(|id| call.options.iter().find(|option| option.id == *id))
@@ -494,9 +491,6 @@ fn call_fact(call: &PersonCall) -> Option<Fact> {
 }
 
 fn call_facts(core: &Core, asked: &Asked, call: &PersonCall, facts: &mut Facts) {
-    if call.secret {
-        return;
-    }
     match call_fact(call) {
         Some(fact) => facts.add(fact),
         None if call.state == CallState::Open => facts.add(Fact {
@@ -1022,7 +1016,7 @@ impl Checking<'_> {
                 let Some(calls) = calls else {
                     return Checked::Unknown;
                 };
-                let found = (calls.iter()).find(|call| call.id == id && !call.secret);
+                let found = (calls.iter()).find(|call| call.id == id);
                 let Some(call) = found else {
                     return Checked::Absent;
                 };

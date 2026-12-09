@@ -305,59 +305,6 @@ async fn two_calls_about_one_worker_each_answer_their_own_question() {
     );
 }
 
-/// An access call asking the person to press a button in a page only they reach kept its
-/// "Merged both" answer out of the chat, as if it were a password. Only a secret ask's is.
-#[tokio::test(flavor = "multi_thread")]
-async fn only_a_secret_asks_answer_stays_out_of_every_chat() {
-    use crate::server::parts::Parts;
-    use crate::server::{Core, ServerCore};
-    use sikemux_view::calls::CallKind;
-
-    let data = tempfile::tempdir().unwrap();
-    let core = Core::new(Default::default(), Some(data.path())).unwrap();
-    let ask = |id: &str, params: serde_json::Value| crate::cli::protocol::HarnessRequest {
-        id: id.to_owned(),
-        project: data.path().to_string_lossy().into_owned(),
-        agent_id: Some("chief".to_owned()),
-        method: "agent.ask".to_owned(),
-        params,
-    };
-    let questions = &core.harness().questions;
-
-    let press = ask(
-        "1",
-        serde_json::json!({
-            "question": "Press Squash merge on both PRs?",
-            "kind": "access",
-            "choices": ["Merged both", "Wait"],
-        }),
-    );
-    super::ask(&core, &press).await.expect("the access ask");
-    let asked = questions.state.locked().open[0].clone();
-    let call = asked.call();
-    assert!(
-        !asked.secret && !call.secret,
-        "an access ask is not a secret"
-    );
-    assert_eq!(call.kind, CallKind::Access);
-    assert_eq!(asked.view().secret_note, None);
-
-    let password = ask(
-        "2",
-        serde_json::json!({ "question": "The staging password?", "secret": true }),
-    );
-    super::ask(&core, &password).await.expect("the secret ask");
-    let asked = questions.state.locked().open[1].clone();
-    let call = asked.call();
-    assert!(asked.secret && call.secret);
-    assert!(asked.view().secret_note.is_some());
-
-    let typed = "hunter2-staging";
-    questions.keep_secret(&asked, typed).expect("kept");
-    let sent = questions.hide_secrets(&format!("Use {typed} to sign in."));
-    assert_eq!(sent, format!("Use {} to sign in.", super::HIDDEN));
-}
-
 fn asked_in(reply: &str) -> Vec<(String, bool)> {
     (super::asked_in(reply).into_iter())
         .map(|ask| (ask.text, ask.polar))
@@ -549,17 +496,7 @@ async fn multi_hop_asks_route_to_root_lead_and_person_asks_roll_to_root_desk() {
         Some("chief")
     );
 
-    // Person-facing asks from @leaf (secret & dialog) go to Stage::Person and roll to @Chief's desk.
-    let secret_req = crate::cli::protocol::HarnessRequest {
-        id: "secret-1".to_owned(),
-        project: path.clone(),
-        agent_id: Some("leaf".to_owned()),
-        method: "agent.ask".to_owned(),
-        params: serde_json::json!({ "question": "API token?", "secret": true }),
-    };
-    let secret_res = super::ask(&core, &secret_req).await.expect("secret ask");
-    assert_eq!(secret_res["askedOf"], "the person");
-
+    // Person-facing asks from @leaf (dialog) go to Stage::Person and roll to @Chief's desk.
     super::ask_for_dialog(
         &core,
         "leaf",
@@ -577,7 +514,7 @@ async fn multi_hop_asks_route_to_root_lead_and_person_asks_roll_to_root_desk() {
         .iter()
         .filter(|call| call.asker.agent_id == "leaf")
         .collect();
-    assert_eq!(leaf_calls.len(), 2);
+    assert_eq!(leaf_calls.len(), 1);
     for call in leaf_calls {
         assert_eq!(call.shown_in, ["chief"]);
     }

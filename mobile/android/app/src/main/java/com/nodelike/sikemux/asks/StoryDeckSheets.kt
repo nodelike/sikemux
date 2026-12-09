@@ -27,7 +27,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.nodelike.sikemux.core.CallKind
 import com.nodelike.sikemux.core.PersonCall
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.Hairline
@@ -65,7 +64,7 @@ internal fun StoryWhySheet(
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = SikemuxSpace.s2, vertical = SikemuxSpace.s1),
         ) {
-            val sheetTitle = (if (call.kind == CallKind.LOOK) null else pickOption?.label) ?: CallWords.title(call)
+            val sheetTitle = pickOption?.label ?: CallWords.title(call)
             Text(
                 text = sheetTitle,
                 style = typography.ui(17f, FontWeight.SemiBold),
@@ -77,7 +76,7 @@ internal fun StoryWhySheet(
             }
             val whyLines = collectWhyLines(call, parsed)
             if (whyLines.isNotEmpty()) {
-                val isPick = call.kind != CallKind.LOOK && (call.pick != null || parsed.inlinePick != null)
+                val isPick = call.pick != null || parsed.inlinePick != null
                 Text(
                     text = if (isPick) "WHY THIS PICK" else "WHY IT CAME UP",
                     style = typography.ui(11.5f, FontWeight.SemiBold),

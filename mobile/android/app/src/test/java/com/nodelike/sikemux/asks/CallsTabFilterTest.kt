@@ -2,7 +2,6 @@ package com.nodelike.sikemux.asks
 
 import com.nodelike.sikemux.core.ActiveHostSelection
 import com.nodelike.sikemux.core.CallAsker
-import com.nodelike.sikemux.core.CallKind
 import com.nodelike.sikemux.core.CallState
 import com.nodelike.sikemux.core.DeviceAccess
 import com.nodelike.sikemux.core.DeviceView
@@ -33,7 +32,6 @@ class CallsTabFilterTest {
     ) = PersonCall(
         id = id,
         project = project,
-        kind = CallKind.TASTE,
         asker = CallAsker(agentId = "a-$id", name = "Otter", cli = "claude"),
         question = "Which one?",
         options = emptyList(),

@@ -5,9 +5,7 @@ use std::time::Duration;
 
 use gpui_kit::{App, Context, Window};
 use sikemux_calls::call;
-use sikemux_view::calls::{
-    AnswerCallParams, CallKind, CallState, PersonCall, SnoozeCallParams, DO_DONE, LOOK_SEEN,
-};
+use sikemux_view::calls::{AnswerCallParams, CallState, PersonCall, SnoozeCallParams};
 use sikemux_view::device::DeviceView;
 
 use super::popover::{answered_in_chat, CallPlace};
@@ -116,7 +114,6 @@ impl Workbench {
     /// latest ask its chat holds, else its chat.
     pub(crate) fn open_notified(&mut self, agent: &str, cx: &mut Context<Self>) {
         let asked = (self.open_calls(&Place::This, agent).into_iter().next())
-            .filter(|call| call.kind != CallKind::Look)
             .and_then(|call| Some((call.id.clone(), call.page.as_ref()?.id.clone())));
         match asked {
             Some((call, page)) => self.open_call_page_on_its_desk(&call, &page, cx),
@@ -339,48 +336,14 @@ impl Workbench {
         self.send_answer(params, cx);
     }
 
-    /// Clears each open look call that shows page `id`, now the person has opened it.
-    pub(crate) fn saw_page(&mut self, id: &str, cx: &mut Context<Self>) {
-        let looks: Vec<String> = (self.calls_everywhere().into_iter())
-            .filter(|(_, call)| {
-                call.kind == CallKind::Look
-                    && !(call.from_person.is_some() && call.asker.agent_id.is_empty())
-            })
-            .filter(|(_, call)| call.pages().any(|page| page.id == id))
-            .map(|(_, call)| call.id.clone())
-            .collect();
-        for look in looks {
-            self.seen_look(&look, cx);
-        }
-    }
-
-    /// Answers look call `id` as seen.
-    pub(crate) fn seen_look(&mut self, id: &str, cx: &mut Context<Self>) {
-        let params = AnswerCallParams {
-            id: id.to_owned(),
-            option: Some(LOOK_SEEN.to_owned()),
-            ..AnswerCallParams::default()
-        };
-        self.send_answer(params, cx);
-    }
-
-    /// Answers a do call `id` as done.
+    /// Answers a takeover call `id` as done.
     pub(crate) fn answer_call_done(&mut self, id: &str, cx: &mut Context<Self>) {
         let params = AnswerCallParams {
             id: id.to_owned(),
-            option: Some(DO_DONE.to_owned()),
+            words: Some("Done".to_owned()),
             ..AnswerCallParams::default()
         };
         self.send_answer(params, cx);
-    }
-
-    /// Opens the page look call `id` shows, which clears it.
-    pub(crate) fn open_look(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let shown = (self.call_at(id)).and_then(|(_, call)| Some(call.page.as_ref()?.id.clone()));
-        match shown {
-            Some(page) => self.open_call_page_with_window(id, &page, window, cx),
-            None => self.seen_look(id, cx),
-        }
     }
 
     /// Sends the answer `params` holds with a 3-second Undo window before dispatching to the core.

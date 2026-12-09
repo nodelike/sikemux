@@ -252,7 +252,6 @@ impl Workbench {
                                 return None;
                             }
                         }
-                        bench.saw_page(&id, cx);
                         let agent = page
                             .desk
                             .clone()

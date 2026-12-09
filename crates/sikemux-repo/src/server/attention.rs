@@ -12,7 +12,7 @@ use sikemux_view::attention::{
     InboundFirewallSummary, OutboundBudgetRule, OutboundBudgetSummary, OutboundHold, OutboundScope,
     OverflowMode,
 };
-use sikemux_view::calls::{CallKind, CallState, PersonCall};
+use sikemux_view::calls::{CallState, PersonCall};
 use sikemux_view::proof::ProofState;
 
 const FILE: &str = "attention-kernel.json";
@@ -536,31 +536,23 @@ impl AttentionKernel {
             return true;
         }
         let stored = self.state.locked();
-        if call.kind == CallKind::Look && call.from_person.is_none() && stored.policy.auto_fold_look
-        {
-            return false;
-        }
         if is_quiet(&stored.policy, now_ms) {
             drop(stored);
             self.note_quiet_hours_held(Some(&call.id));
             return false;
         }
-        if call.kind == CallKind::Taste {
-            let (_, release_at) = classify_with(
-                &stored.policy,
-                stored.flushed_through,
-                call,
-                taste_today,
-                now_ms,
-            );
-            if release_at.is_some_and(|at| at > now_ms) {
-                return false;
-            }
-            if taste_today >= stored.policy.daily_taste_cap
-                && call.raised_at > stored.flushed_through
-            {
-                return false;
-            }
+        let (_, release_at) = classify_with(
+            &stored.policy,
+            stored.flushed_through,
+            call,
+            taste_today,
+            now_ms,
+        );
+        if release_at.is_some_and(|at| at > now_ms) {
+            return false;
+        }
+        if taste_today >= stored.policy.daily_taste_cap && call.raised_at > stored.flushed_through {
+            return false;
         }
         true
     }
@@ -648,8 +640,7 @@ impl super::part::Part for AttentionKernel {
 
 pub fn is_urgent_breakthrough(call: &PersonCall) -> bool {
     call.outbound_hold
-        || call.secret
-        || matches!(call.kind, CallKind::Access | CallKind::Do | CallKind::Money)
+        || call.tab.is_some()
         || call
             .proof
             .as_ref()
@@ -666,22 +657,16 @@ fn classify_with(
     if is_urgent_breakthrough(call) {
         return (AttentionLane::Immediate, None);
     }
-    if call.kind == CallKind::Look && call.from_person.is_none() && policy.auto_fold_look {
-        return (AttentionLane::FoldedDigest, None);
+    let over_cap = taste_today >= policy.daily_taste_cap;
+    if !over_cap && !policy.batch_all_taste_asks {
+        return (AttentionLane::Immediate, None);
     }
-    if call.kind == CallKind::Taste {
-        let over_cap = taste_today >= policy.daily_taste_cap;
-        if !over_cap && !policy.batch_all_taste_asks {
-            return (AttentionLane::Immediate, None);
-        }
-        if call.raised_at <= flushed_through {
-            return (AttentionLane::DecisionDeck, None);
-        }
-        let release = next_deck_window_ms(policy, call.raised_at, over_cap);
-        let deferred = release.filter(|&at| at > now_ms || over_cap || is_quiet(policy, now_ms));
-        return (AttentionLane::DecisionDeck, deferred);
+    if call.raised_at <= flushed_through {
+        return (AttentionLane::DecisionDeck, None);
     }
-    (AttentionLane::Immediate, None)
+    let release = next_deck_window_ms(policy, call.raised_at, over_cap);
+    let deferred = release.filter(|&at| at > now_ms || over_cap || is_quiet(policy, now_ms));
+    (AttentionLane::DecisionDeck, deferred)
 }
 
 pub fn is_quiet(policy: &AttentionPolicy, now_ms: u64) -> bool {
@@ -1199,50 +1184,5 @@ mod tests {
             reloaded.check_outbound(&cand, now + 10_000),
             OutboundDecision::Allow
         ));
-    }
-
-    #[test]
-    fn teammate_share_look_bypasses_auto_fold_and_allows_push() {
-        let attention = kernel();
-        let mut policy = attention.policy();
-        policy.quiet_hours_enabled = false;
-        policy.auto_fold_look = true;
-        attention.set_policy(policy);
-
-        let now = 1_700_000_000_000u64;
-        let agent_look: PersonCall = serde_json::from_value(serde_json::json!({
-            "id": "look-agent",
-            "project": "/repo",
-            "kind": "look",
-            "asker": { "agentId": "a1", "name": "Agent", "cli": "claude" },
-            "question": "Check the artifact",
-            "options": [{ "id": "seen", "label": "Seen" }],
-            "canHandBack": false,
-            "raisedAt": now,
-            "state": "open"
-        }))
-        .unwrap();
-        let (lane, _) = attention.classify_call(&agent_look, 0, now);
-        assert_eq!(lane, AttentionLane::FoldedDigest);
-        assert!(!attention.allows_push(&agent_look, 0, now));
-
-        let teammate_look: PersonCall = serde_json::from_value(serde_json::json!({
-            "id": "look-share",
-            "project": "/repo",
-            "kind": "look",
-            "asker": { "agentId": "", "name": "Alice", "cli": "" },
-            "fromPerson": { "member": "mem-1", "name": "Alice" },
-            "question": "Alice shared an artifact",
-            "options": [{ "id": "seen", "label": "Seen" }],
-            "pick": "seen",
-            "canHandBack": false,
-            "raisedAt": now,
-            "state": "open"
-        }))
-        .unwrap();
-        let (lane, release) = attention.classify_call(&teammate_look, 0, now);
-        assert_eq!(lane, AttentionLane::Immediate);
-        assert_eq!(release, None);
-        assert!(attention.allows_push(&teammate_look, 0, now));
     }
 }

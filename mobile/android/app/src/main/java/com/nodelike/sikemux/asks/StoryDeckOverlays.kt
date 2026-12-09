@@ -5,7 +5,6 @@ import androidx.compose.ui.platform.LocalUriHandler
 import com.nodelike.sikemux.browser.BrowserTakeoverSheet
 import com.nodelike.sikemux.browser.HandBack
 import com.nodelike.sikemux.core.AnswerCallParams
-import com.nodelike.sikemux.core.CallKind
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.PersonCall
 
@@ -15,7 +14,6 @@ internal fun StoryDeckOverlays(
     store: CallStore,
     core: String,
     call: PersonCall,
-    draft: CallDraft,
     crew: AskCrew,
     whyOpen: Boolean,
     snoozeOpen: Boolean,
@@ -64,15 +62,8 @@ internal fun StoryDeckOverlays(
             handBack =
                 HandBack(askerName = call.asker.name) {
                     onDismissTakeover()
-                    commitDeckPrimary(
-                        store = store,
-                        core = core,
-                        call = call,
-                        draft = draft,
-                        canAnswer = store.canAnswer(core),
-                        optionOverride = CallWords.DONE_ID,
-                        useUndo = false,
-                    )
+                    store.deck.recordImmediateDecision(core, call, "Handed back")
+                    store.answer(core, call, AnswerCallParams(id = call.id, words = "Done"))
                 },
         )
     }
@@ -91,19 +82,10 @@ internal fun commitDeckPrimary(
     val option =
         optionOverride?.let { id -> call.options.firstOrNull { it.id == id } }
             ?: StoryDeckRules.primaryOption(call, draft.explicitChosen)
+            ?: return
     val note = draft.typed.trim().ifEmpty { null }
-    val params =
-        when {
-            call.kind == CallKind.LOOK -> AnswerCallParams(id = call.id, option = CallWords.SEEN_ID)
-            option != null -> AnswerCallParams(id = call.id, option = option.id, note = note)
-            else -> return
-        }
-    val summary =
-        when {
-            call.kind == CallKind.LOOK -> "Marked seen"
-            option != null -> "Picked: ${StoryDeckRules.shortLabel(option)}"
-            else -> "Answered"
-        }
+    val params = AnswerCallParams(id = call.id, option = option.id, note = note)
+    val summary = "Picked: ${StoryDeckRules.shortLabel(option)}"
     if (useUndo) {
         store.deck.commitWithUndo(core, call, params, summary, draft.attachments)
     } else {

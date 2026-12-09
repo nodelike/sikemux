@@ -16,7 +16,7 @@ use super::ask_aside::{self, MAX_QUESTION_CHARS};
 use sikemux_calls::board::{SetTeammateAskTrustParams, TeammateAskingParams};
 use sikemux_git::remote::ChildRepo;
 use sikemux_remote::server::account::OrgPolicy;
-use sikemux_view::calls::{CallAsker, CallKind, CallOption, CallOutcome, CallResult, PersonCall};
+use sikemux_view::calls::{CallAsker, CallOption, CallOutcome, CallResult, PersonCall};
 use sikemux_view::task_list::{AskingOff, ProjectTasks, TeammateAsk, TeammateAsks};
 use sikemux_view::teammates::{
     ProjectAskSummary, TeamSharing, Teammate as ViewTeammate, TeammateTrust, TeammateTrustState,
@@ -425,7 +425,6 @@ fn ensure_trust_call(core: &Core, project: &str, asker: &Asker) {
     let first = first_name(&asker.name);
     let raise = Raise {
         project: project.to_owned(),
-        kind: CallKind::Access,
         asker: CallAsker {
             agent_id: String::new(),
             name: "Sikemux".to_owned(),

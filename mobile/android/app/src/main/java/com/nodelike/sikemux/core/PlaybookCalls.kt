@@ -41,7 +41,6 @@ data class PlaybookEntryView(
 data class PlaybookGraduationCandidate(
     val id: String,
     val project: String,
-    val kind: CallKind,
     val pattern: String,
     val proposedRule: String,
     val sampleQuestion: String,
