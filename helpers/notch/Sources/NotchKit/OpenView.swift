@@ -155,9 +155,9 @@ struct AgentList: View {
             }
             .frame(maxHeight: room)
             .fixedSize(horizontal: false, vertical: true)
-            .onAppear { if island.callsOpen { scroller.scrollTo(CallsInList.footer, anchor: .bottom) } }
-            .onChange(of: island.listCall) { _, _ in scroller.scrollTo(CallsInList.footer, anchor: .bottom) }
-            .onChange(of: island.callsOpen) { _, open in if open { scroller.scrollTo(CallsInList.footer, anchor: .bottom) } }
+            .onAppear { if island.callsOpen { scroller.scrollTo(CallsInList.top, anchor: .top) } }
+            .onChange(of: island.listCall) { _, _ in scroller.scrollTo(CallsInList.top, anchor: .top) }
+            .onChange(of: island.callsOpen) { _, open in if open { scroller.scrollTo(CallsInList.top, anchor: .top) } }
             }
         }
     }

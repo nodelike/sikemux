@@ -568,14 +568,15 @@ struct CallsInList: View {
     /// The list's width, which the open card takes less the box it sits in.
     let width: CGFloat
 
-    /// Just under the open card, which the list keeps in view when the card is taller than the room.
-    static let footer = "open-call-footer"
+    /// The calls' line at the top of the list, where the list scrolls back to as a card opens.
+    static let top = "calls-line"
 
     var body: some View {
         if let newest = store.calls.first {
             CallsLine(store: store, newest: newest, count: store.calls.count, open: island.callsOpen) {
                 withAnimation(Motion.content) { island.callsOpen.toggle() }
             }
+            .id(Self.top)
             if island.callsOpen { calls }
         }
     }
@@ -588,7 +589,6 @@ struct CallsInList: View {
                 if call.id == open, let draft = store.drafts[call.id] {
                     CallCard(store: store, island: island, call: call, draft: draft, width: width - 24, showsWho: false)
                         .padding(.top, 10)
-                    Color.clear.frame(height: 0).id(Self.footer)
                 }
             }
             .padding(.horizontal, 12)
