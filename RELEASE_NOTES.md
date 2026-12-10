@@ -1,29 +1,27 @@
-# Sikemux v0.6.1-nightly.22
+# Sikemux v0.6.6
 
-Nightlies are signed and delivered exactly like stable releases, but they carry unreleased work and can break. Switch back to stable in Settings → About whenever you want; you keep the build you are on until a stable release passes it.
+Promoted from `v0.6.6-nightly.28`.
 
-## Before you update
+## What's New
 
-- **Your phone needs 0.2.0-nightly.13 or later**, from TestFlight on iPhone or the Google Play testing track on Android.
-- **This nightly links only with hosts on the 0.6.1 nightlies.** Hosts on stable 0.6.0 can't reach it.
-
-## New since nightly.20
-
-- **Agents show as chips in the chief's turn line and in an agent's header.** "Waiting on @Mujika" and the lead crumbs open the agent you click.
-- **A chief's agents are root rows in the rail**, under the chief's own row, with no indent.
-- **A chat coming to the front puts the keys in its composer**, so you can type straight away after opening, resuming or picking a chat.
-- **A project with nothing open opens on a new chat** instead of an empty stage.
-- **Agents can start teammates without limits** on how deep or how many, and the agent guide is half as long.
-
-## Fixes
-
-- A project's chief can close any finished agent in its project, not only the ones it started.
-- Browser tabs an agent opens lay out at desktop size from their first frame, not at the width of the narrow desk pane.
-- A push from another repository no longer asks to change this project's Stable releases, and each GitHub write's call says what it writes.
-- Landing an agent's work runs Clippy only on the crates it changes and leaves the tests to CI, so lands go through much faster.
-- Only places known to be production hold an agent's action for you; a name that says nothing no longer does.
-- An agent's desk shuts when its last tab closes, even while its tab is out of sight.
-- `git_commit` no longer refuses a commit over a missing import or a line crediting the model; it warns or drops the line instead.
-- The daily usage ping counts each agent's chats, terminals, turns and time.
-
-For the complete patch history, compare [`v0.6.1-nightly.20...v0.6.1-nightly.22`](https://github.com/nodelike/sikemux/compare/v0.6.1-nightly.20...v0.6.1-nightly.22).
+- Antigravity chats now recover automatically when waking before the network is ready leaves the model catalog empty…
+- Project `@Chiefs` now automatically receive a compact Workspace Directory of sibling projects in their Space…
+- Stop agent and `@Chief` tree blocks from jumping mid-turn
+- Cap 1M compaction, cut eager MCP bloat, default worker effort to medium
+- Perf: cut page_preview bloat, commit retries, and process_start loops
+- Browser: capture macOS full-page screenshots via tiled snapshots
+- Add Space Context RPCs and per-signal ProjectCard provenance
+- The side rail's All hosts row is now an All chip in the HOSTS header
+- Calm worker completion reports now wake an idle lead promptly once that worker finishes instead of waiting on unrelated working siblings…
+- Playbook > Memory on a workspace now shows editable project cards (mission and owned names, with their sources) and a preview of what `@Chief` is told
+- Keep Open in Playbook compact and finish the shared context scene
+- Space context project cards and live `@Chief` preview in Playbook -> Memory, with a link from Settings -> Workspaces
+- Fix git guard blocking shots checkout and process_start tasks
+- Fix Antigravity sessions starting without sikemux-tools MCP
+- Browser: trap X11 errors on Linux tab close and window calls
+- Browser: do not call toplevel.destroy() on wry's Linux GtkWindow
+- Undo the held landing width on rail and desk slides
+- Size transcript screenshots before they load
+- Pictures an agent puts in its reply line up with the text: side by side ones share one row, a lone wide one fills the column, a lone narrow one is centred
+- Label quota-room percentages explicitly as remaining room
+- Agents now default to Artifacts via page_show (with a crisp 2-3 line summary in chat) for plans, specs, proposals, audits, reports, walkthroughs, comparisons…
