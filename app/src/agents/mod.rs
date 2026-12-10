@@ -3168,4 +3168,253 @@ mod tests {
         assert!(rail(marketingiq).is_empty());
         assert_eq!(rail(sikemux), ["agent-temple", "agent-nexus"]);
     }
+
+    fn row(
+        id: &str,
+        project: &str,
+        lead: Option<&str>,
+        chief: bool,
+        group: AgentGroup,
+        started_at: u64,
+        active_at: u64,
+    ) -> AgentRow {
+        AgentRow {
+            id: id.into(),
+            provider: "claude".into(),
+            title: id.into(),
+            name: Some(id.into()),
+            titled: true,
+            status: match group {
+                AgentGroup::Working => sikemux_wire::protocol::AgentStatus::Working,
+                AgentGroup::Blocked => sikemux_wire::protocol::AgentStatus::Blocked,
+                AgentGroup::Done => sikemux_wire::protocol::AgentStatus::Done,
+                AgentGroup::Idle => sikemux_wire::protocol::AgentStatus::Idle,
+            },
+            subagents: 0,
+            tasks: 0,
+            project: project.into(),
+            face: None,
+            group,
+            busy: matches!(group, AgentGroup::Working | AgentGroup::Blocked),
+            background: false,
+            active_at,
+            started_at: Some(started_at),
+            next_trigger: None,
+            triggers: 0,
+            line: None,
+            called_at: None,
+            lead: lead.map(str::to_owned),
+            place: Place::This,
+            reachable: true,
+            last_heard: None,
+            pressure_hint: None,
+            snoozed_until: None,
+            settled_at: None,
+            turn: None,
+            chief,
+            tags: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn all_projects_chief_blocks_rank_by_discrete_boundary_and_keep_children_stable() {
+        let rank_blocks =
+            |blocks: Vec<(&str, Option<AgentRow>, Vec<AgentRow>)>| -> Vec<(String, Vec<String>)> {
+                let mut ranked: Vec<(TreeSortKey, String, Vec<String>)> = blocks
+                    .into_iter()
+                    .enumerate()
+                    .map(|(seq, (name, chief, team))| {
+                        let team = sort_child_trees(team);
+                        let urgency = chief
+                            .iter()
+                            .chain(team.iter())
+                            .map(AgentRow::urgency_rank)
+                            .min()
+                            .unwrap_or(3);
+                        let activity = chief
+                            .iter()
+                            .chain(team.iter())
+                            .map(AgentRow::activity_at)
+                            .max()
+                            .unwrap_or(0);
+                        let empty_chief = chief.is_none() && team.is_empty();
+                        let child_ids = team.into_iter().map(|child| child.id).collect();
+                        (
+                            TreeSortKey {
+                                activity: std::cmp::Reverse(activity),
+                                empty_chief,
+                                urgency,
+                                seq,
+                            },
+                            name.to_owned(),
+                            child_ids,
+                        )
+                    })
+                    .collect();
+                ranked.sort_by_key(|(key, _, _)| *key);
+                ranked
+                    .into_iter()
+                    .map(|(_, name, children)| (name, children))
+                    .collect()
+            };
+
+        let blocks = vec![
+            (
+                "marketingiq",
+                Some(row(
+                    "c-miq",
+                    "miq",
+                    None,
+                    true,
+                    AgentGroup::Idle,
+                    100,
+                    1_000,
+                )),
+                vec![
+                    row("w-suguha", "miq", None, false, AgentGroup::Idle, 200, 1_000),
+                    row(
+                        "w-koshi",
+                        "miq",
+                        None,
+                        false,
+                        AgentGroup::Working,
+                        300,
+                        1_500,
+                    ),
+                ],
+            ),
+            (
+                "sikemux",
+                Some(row(
+                    "c-sike",
+                    "sike",
+                    None,
+                    true,
+                    AgentGroup::Working,
+                    100,
+                    2_000,
+                )),
+                vec![
+                    row(
+                        "w-thorfinn",
+                        "sike",
+                        None,
+                        false,
+                        AgentGroup::Working,
+                        250,
+                        2_100,
+                    ),
+                    row(
+                        "w-bambietta",
+                        "sike",
+                        None,
+                        false,
+                        AgentGroup::Working,
+                        350,
+                        2_050,
+                    ),
+                ],
+            ),
+            (
+                "benchnode",
+                Some(row(
+                    "c-bench",
+                    "bench",
+                    None,
+                    true,
+                    AgentGroup::Idle,
+                    100,
+                    1_200,
+                )),
+                vec![
+                    row(
+                        "w-suika",
+                        "bench",
+                        None,
+                        false,
+                        AgentGroup::Working,
+                        400,
+                        3_000,
+                    ),
+                    row(
+                        "w-burter",
+                        "bench",
+                        None,
+                        false,
+                        AgentGroup::Working,
+                        500,
+                        2_900,
+                    ),
+                ],
+            ),
+        ];
+
+        assert_eq!(
+            rank_blocks(blocks),
+            vec![
+                (
+                    "benchnode".into(),
+                    vec!["w-burter".into(), "w-suika".into()]
+                ),
+                (
+                    "sikemux".into(),
+                    vec!["w-bambietta".into(), "w-thorfinn".into()]
+                ),
+                (
+                    "marketingiq".into(),
+                    vec!["w-koshi".into(), "w-suguha".into()]
+                ),
+            ]
+        );
+
+        // Equal discrete boundary timestamps break ties deterministically by seq.
+        let tied = vec![
+            (
+                "marketingiq",
+                Some(row(
+                    "c-miq",
+                    "miq",
+                    None,
+                    true,
+                    AgentGroup::Working,
+                    100,
+                    5_000,
+                )),
+                Vec::new(),
+            ),
+            (
+                "sikemux",
+                Some(row(
+                    "c-sike",
+                    "sike",
+                    None,
+                    true,
+                    AgentGroup::Working,
+                    100,
+                    5_000,
+                )),
+                Vec::new(),
+            ),
+            (
+                "benchnode",
+                Some(row(
+                    "c-bench",
+                    "bench",
+                    None,
+                    true,
+                    AgentGroup::Working,
+                    100,
+                    5_000,
+                )),
+                Vec::new(),
+            ),
+        ];
+        assert_eq!(
+            rank_blocks(tied)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>(),
+            vec!["marketingiq", "sikemux", "benchnode"]
+        );
+    }
 }

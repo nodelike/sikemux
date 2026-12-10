@@ -135,8 +135,7 @@ impl Gathered {
                 continue;
             };
             let since = (core.seen().started_at(&worker.id))
-                .or_else(|| core.seen().active_at(&worker.id))
-                .unwrap_or_else(epoch_ms);
+                .unwrap_or_else(|| stable_since(core, &worker.id));
             workers.entry(lead.clone()).or_default().push(OnAgent {
                 id: worker.id.clone(),
                 name: worker.name.clone(),
@@ -261,9 +260,7 @@ fn gathered_for(core: &Core, agent_id: &str) -> Gathered {
         .map(|worker| OnAgent {
             id: worker.clone(),
             name: core.names().name(worker).unwrap_or_default(),
-            since: (core.seen().started_at(worker))
-                .or_else(|| core.seen().active_at(worker))
-                .unwrap_or_else(epoch_ms),
+            since: (core.seen().started_at(worker)).unwrap_or_else(|| stable_since(core, worker)),
         })
         .collect();
     working.sort_by(|a, b| (a.since, &a.name).cmp(&(b.since, &b.name)));
@@ -298,6 +295,18 @@ fn ask_of(attention: sikemux_wire::protocol::Attention) -> Ask {
         question: one_line(&choices.title.or(choices.command).unwrap_or_default()),
         at: attention.at,
     }
+}
+
+fn stable_since(core: &Core, agent_id: &str) -> u64 {
+    core.seen()
+        .boundary_at(agent_id)
+        .or_else(|| {
+            core.workspaces()
+                .agent(agent_id)
+                .map(|agent| agent.created_at)
+                .filter(|&at| at > 0)
+        })
+        .unwrap_or(0)
 }
 
 fn standing(state: TurnPhase, since: u64) -> TurnState {
@@ -339,24 +348,41 @@ pub(crate) fn of(
         return Some(state);
     }
     if status == AgentStatus::Blocked {
-        let since = (core.seen().active_at(agent_id)).unwrap_or_else(epoch_ms);
+        let since = (core.seen().boundary_at(agent_id))
+            .or_else(|| {
+                ended
+                    .as_ref()
+                    .and_then(|ended| ended.at.or(Some(ended.started_at)))
+                    .filter(|&at| at > 0)
+            })
+            .unwrap_or_else(|| stable_since(core, agent_id));
         let mut state = standing(TurnPhase::NeedsYou, since);
         state.failed = ended_failure();
         return Some(state);
     }
     if status == AgentStatus::Working {
         let since = (core.seen().started_at(agent_id))
-            .or_else(|| ended.as_ref().map(|ended| ended.started_at))
-            .or_else(|| core.seen().active_at(agent_id))
-            .unwrap_or_else(epoch_ms);
+            .or_else(|| {
+                ended
+                    .as_ref()
+                    .map(|ended| ended.started_at)
+                    .filter(|&at| at > 0)
+            })
+            .unwrap_or_else(|| stable_since(core, agent_id));
         let mut state = standing(TurnPhase::Working, since);
         state.on = (core.chats().get(agent_id)).and_then(|chat| chat.feed.plan_on(since));
         return Some(state);
     }
     let rested_at = (ended.as_ref())
         .and_then(|ended| ended.at)
-        .or_else(|| core.seen().active_at(agent_id))
-        .unwrap_or_else(epoch_ms);
+        .or_else(|| core.seen().rested_at(agent_id))
+        .or_else(|| {
+            ended
+                .as_ref()
+                .map(|ended| ended.started_at)
+                .filter(|&at| at > 0)
+        })
+        .unwrap_or_else(|| stable_since(core, agent_id));
     if let Some(by) = ended.as_ref().and_then(|ended| ended.stop_by.as_deref()) {
         let mut state = standing(TurnPhase::Stopped, rested_at);
         state.stopped = Some(TurnStopped {

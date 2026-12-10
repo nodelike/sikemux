@@ -131,6 +131,15 @@ pub(crate) fn listed(core: &Core) -> Vec<Listed> {
                 ChatState::Stopped => Reach::Stopped,
                 ChatState::Starting | ChatState::Ready => Reach::Chat,
             };
+            let streamed_at = core
+                .chats()
+                .get(&chat.agent_id)
+                .and_then(|live| live.streamed_at());
+            let active_at = core
+                .seen()
+                .active_at(&chat.agent_id)
+                .max(streamed_at)
+                .or(chat.active_at);
             Listed {
                 name: chat.name,
                 project,
@@ -138,7 +147,7 @@ pub(crate) fn listed(core: &Core) -> Vec<Listed> {
                 title: chat.title,
                 status: chat.status,
                 parent,
-                active_at: chat.active_at,
+                active_at,
                 rank: chat.attention_rank,
                 reach,
                 agent_id: chat.agent_id,
@@ -161,7 +170,7 @@ pub(crate) fn listed(core: &Core) -> Vec<Listed> {
             title: session.title.clone(),
             status,
             parent,
-            active_at: session.active_at,
+            active_at: core.seen().active_at(agent_id).or(session.active_at),
             rank,
             reach: Reach::Terminal,
             agent_id: agent_id.to_owned(),
