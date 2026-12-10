@@ -1,7 +1,6 @@
-# 0.2.1
+# 0.2.2
 
-• Sign in with Apple works on iPhone again.
-• Signing in asks "Already on Sikemux?", so a phone joins the account you already have.
-• The agent list follows the Mac's tree: teammates under their lead, with working and waiting marks.
-• Calls show what the agent asks you to do or look at, folded when answered.
-• Signing out on Android no longer loops back to the account screen.
+• Android is now a native app with smoother motion, Live Updates, and in-app updates.
+• Unified Home and sidebar across hosts, with Artifacts, Usage & Limits, and live host browser takeover from Chat.
+• Story Deck for asks with single-tap approvals, snoozed and stale asks in sync with Desktop, and clear update prompts.
+• Animated reaction GIFs in chat, faster reconnects with offline sends, and markdown fixes for currency, continued numbered lists, and empty bullets.
