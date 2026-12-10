@@ -248,6 +248,38 @@ pub fn call_async(
     world: World,
     done: Box<dyn FnOnce(Result<String, String>) + Send>,
 ) {
+    call_async_inner(webview, body, world, done);
+}
+
+pub(super) fn call_helper_main(
+    webview: &WKWebView,
+    body: &str,
+    done: Box<dyn FnOnce(Result<String, String>)>,
+) {
+    call_async_inner(webview, body, World::Helper, done);
+}
+
+pub(super) fn run_in_helper(webview: &WKWebView, source: &str) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    // SAFETY: main thread, as `mtm` proves, and `webview` and the helper world are alive.
+    unsafe {
+        webview.evaluateJavaScript_inFrame_inContentWorld_completionHandler(
+            &NSString::from_str(source),
+            None,
+            &helper_world(mtm),
+            None,
+        );
+    }
+}
+
+fn call_async_inner(
+    webview: &WKWebView,
+    body: &str,
+    world: World,
+    done: Box<dyn FnOnce(Result<String, String>)>,
+) {
     let source = |post: &str, id: &str| {
         format!(
             "(async () => {{ let answer; \
