@@ -984,21 +984,22 @@ fn hosts_untold(core: &Core, chief: &str) -> Option<ChatContext> {
 
 pub(crate) const WORKSPACE_DIR_CHARS: usize = 1_200;
 
-/// Cache-stable sibling project directory for a chief's Space (plus opt-in non-org overlap
-/// spaces), deduped against `forgot_at` and hard-capped at `WORKSPACE_DIR_CHARS`.
-pub(crate) fn workspace_directory_untold(core: &Core, chief: &str) -> Option<ChatContext> {
-    let project = project_of_chief(core, chief)?;
-    let Some(space) = core.workspaces().space_of_path(&project.path) else {
-        core.chiefs().seat(chief, |seat| {
-            seat.workspace_dir = None;
-        });
-        return None;
-    };
-    let mut seen_paths: HashSet<std::path::PathBuf> = HashSet::from([project.path.clone()]);
+/// Renders the sibling project directory block injected for a `@Chief` in `space`.
+/// Excludes `exclude_project` (a project's own card) and enforces strict org-space isolation.
+pub(crate) fn format_workspace_directory(
+    core: &Core,
+    space: &sikemux_view::workspace::SpaceInfo,
+    exclude_project: Option<&ProjectInfo>,
+) -> Option<String> {
+    let mut seen_paths: HashSet<std::path::PathBuf> = HashSet::new();
+    let exclude_id = exclude_project.map(|project| {
+        seen_paths.insert(project.path.clone());
+        project.id.as_str()
+    });
     let mut siblings: Vec<(bool, Option<String>, ProjectInfo)> = Vec::new();
 
     for member in core.workspaces().projects_in_space(&space.id) {
-        if member.id == project.id || !seen_paths.insert(member.path.clone()) {
+        if exclude_id == Some(member.id.as_str()) || !seen_paths.insert(member.path.clone()) {
             continue;
         }
         siblings.push((false, None, member));
@@ -1020,7 +1021,8 @@ pub(crate) fn workspace_directory_untold(core: &Core, chief: &str) -> Option<Cha
                 if super::shares::effective_shared_org(core, &member_path).is_some() {
                     continue;
                 }
-                if member.id == project.id || !seen_paths.insert(member.path.clone()) {
+                if exclude_id == Some(member.id.as_str()) || !seen_paths.insert(member.path.clone())
+                {
                     continue;
                 }
                 siblings.push((true, Some(other.name.clone()), member));
@@ -1029,9 +1031,6 @@ pub(crate) fn workspace_directory_untold(core: &Core, chief: &str) -> Option<Cha
     }
 
     if siblings.is_empty() {
-        core.chiefs().seat(chief, |seat| {
-            seat.workspace_dir = None;
-        });
         return None;
     }
 
@@ -1083,6 +1082,25 @@ pub(crate) fn workspace_directory_untold(core: &Core, chief: &str) -> Option<Cha
         crate::text::clipped(&out, WORKSPACE_DIR_CHARS)
     } else {
         out
+    };
+    Some(text)
+}
+
+/// Cache-stable sibling project directory for a chief's Space (plus opt-in non-org overlap
+/// spaces), deduped against `forgot_at` and hard-capped at `WORKSPACE_DIR_CHARS`.
+pub(crate) fn workspace_directory_untold(core: &Core, chief: &str) -> Option<ChatContext> {
+    let project = project_of_chief(core, chief)?;
+    let Some(space) = core.workspaces().space_of_path(&project.path) else {
+        core.chiefs().seat(chief, |seat| {
+            seat.workspace_dir = None;
+        });
+        return None;
+    };
+    let Some(text) = format_workspace_directory(core, &space, Some(&project)) else {
+        core.chiefs().seat(chief, |seat| {
+            seat.workspace_dir = None;
+        });
+        return None;
     };
 
     ensure_seat(core, chief, &project.id);

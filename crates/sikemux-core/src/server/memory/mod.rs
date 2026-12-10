@@ -54,7 +54,9 @@ mod mutate;
 mod person;
 mod tools;
 pub(crate) use anchor::{check_stale, on_land_diff};
-pub(crate) use brief::{after_compaction, brief, for_chat, jit_for_paths, jit_for_text};
+pub(crate) use brief::{
+    after_compaction, brief, for_chat, jit_for_paths, jit_for_text, space_brief_preview,
+};
 pub(crate) use check::settle;
 pub(crate) use now_check::{set_aside, why as set_aside_why, SetAside};
 pub(crate) use personal_sync::{sync_personal, COLLECTION as PERSONAL_SYNC_COLLECTION};
@@ -734,14 +736,18 @@ pub(crate) fn rekey(core: &Core, renamed: &[(String, String)]) {
     let space_overlaps: HashMap<String, Vec<String>> = all_spaces
         .iter()
         .map(|s| {
-            let allowed = s
-                .overlap_spaces
-                .iter()
-                .filter(|other| {
-                    **other != s.id && space_orgs.get(other.as_str()).is_some_and(Option::is_none)
-                })
-                .cloned()
-                .collect();
+            let allowed = if s.org_id.is_some() {
+                Vec::new()
+            } else {
+                s.overlap_spaces
+                    .iter()
+                    .filter(|other| {
+                        **other != s.id
+                            && space_orgs.get(other.as_str()).is_some_and(Option::is_none)
+                    })
+                    .cloned()
+                    .collect()
+            };
             (s.id.clone(), allowed)
         })
         .collect();

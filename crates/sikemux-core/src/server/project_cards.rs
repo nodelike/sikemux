@@ -2,15 +2,22 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
+use sikemux_calls::space_context::{SetProjectCardParams, SpaceContextParams};
 use sikemux_process::sync::Locked;
-use sikemux_view::workspace::ProjectInfo;
+use sikemux_view::changed::Topic;
+use sikemux_view::space_context::{ProjectCardView, SetProjectCardResult, SpaceContextView};
+use sikemux_view::workspace::{ProjectInfo, SpaceInfo};
 
+use super::changed::{ChangedCore, What};
+use super::connection::blocking;
 use super::memory::CardMemorySignals;
 use super::parts::Parts;
+use super::workspace_state::WorkspaceParts;
 use super::Core;
 
 const OVERRIDES_FILE: &str = "project-cards.json";
@@ -18,6 +25,10 @@ const MAX_FILE_BYTES: usize = 64 * 1024;
 const MAX_OWNS: usize = 5;
 const MAX_MISSION_CHARS: usize = 72;
 const MAX_LINE_CHARS: usize = 160;
+const SOURCE_PINNED: &str = "pinned";
+const SOURCE_MEMORY: &str = "memory";
+const SOURCE_GIT_REMOTE: &str = "git remote";
+const SOURCE_NONE_FOUND: &str = "none found";
 
 const CONFIG_FILES: &[&str] = &[
     "CNAME",
@@ -60,8 +71,18 @@ pub(crate) struct ProjectCard {
     pub(crate) slug: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) owns: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) owned_sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) owned_item_sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) owned_pinned: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) mission: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) mission_source: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) mission_pinned: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +108,7 @@ struct Fingerprint {
     name: String,
     repo_slug: Option<String>,
     memory_rev: u64,
+    overrides_rev: u64,
     overrides_mtime: Mtime,
     file_mtimes: Vec<Mtime>,
 }
@@ -104,6 +126,7 @@ struct CachedOverrides {
 
 pub(crate) struct ProjectCards {
     overrides_path: Option<PathBuf>,
+    overrides_rev: AtomicU64,
     overrides: Mutex<CachedOverrides>,
     cache: Mutex<HashMap<PathBuf, CachedCard>>,
 }
@@ -112,17 +135,17 @@ impl ProjectCards {
     pub(crate) fn new(data_dir: Option<&Path>) -> Self {
         Self {
             overrides_path: data_dir.map(|dir| dir.join(OVERRIDES_FILE)),
+            overrides_rev: AtomicU64::new(0),
             overrides: Mutex::default(),
             cache: Mutex::default(),
         }
     }
 
-    fn override_for(&self, project: &ProjectInfo) -> (Mtime, Option<CardOverride>) {
+    fn reload_overrides_locked(&self, guard: &mut CachedOverrides) -> Mtime {
         let Some(path) = &self.overrides_path else {
-            return (None, None);
+            return None;
         };
         let mtime = file_mtime(path);
-        let mut guard = self.overrides.locked();
         if guard.mtime != mtime {
             guard.overrides = mtime
                 .and_then(|_| read_capped(path))
@@ -131,17 +154,123 @@ impl ProjectCards {
                 .unwrap_or_default();
             guard.mtime = mtime;
         }
+        mtime
+    }
+
+    fn lookup_override_key(
+        overrides: &HashMap<String, CardOverride>,
+        project: &ProjectInfo,
+    ) -> Option<String> {
         let path_key = project.path.to_string_lossy();
-        let found = project
-            .identity
-            .as_deref()
-            .and_then(|id| guard.overrides.get(id))
-            .or_else(|| guard.overrides.get(path_key.as_ref()))
-            .or_else(|| guard.overrides.get(&project.id))
-            .or_else(|| guard.overrides.get(&slug_of(&project.name)))
+        if let Some(id) = project.identity.as_deref().filter(|id| !id.is_empty()) {
+            if overrides.contains_key(id) {
+                return Some(id.to_owned());
+            }
+        }
+        if overrides.contains_key(path_key.as_ref()) {
+            return Some(path_key.into_owned());
+        }
+        if overrides.contains_key(&project.id) {
+            return Some(project.id.clone());
+        }
+        let slug = slug_of(&project.name);
+        if overrides.contains_key(&slug) {
+            return Some(slug);
+        }
+        None
+    }
+
+    fn override_for(&self, project: &ProjectInfo) -> (Mtime, Option<CardOverride>) {
+        let mut guard = self.overrides.locked();
+        let mtime = self.reload_overrides_locked(&mut guard);
+        let found = Self::lookup_override_key(&guard.overrides, project)
+            .and_then(|key| guard.overrides.get(&key))
             .cloned();
         (mtime, found)
     }
+
+    pub(crate) fn set_override(
+        &self,
+        project: &ProjectInfo,
+        mission: Option<Option<String>>,
+        owned_names: Option<Option<Vec<String>>>,
+    ) -> Result<(), String> {
+        let mut guard = self.overrides.locked();
+        let _ = self.reload_overrides_locked(&mut guard);
+
+        let matched_key = Self::lookup_override_key(&guard.overrides, project);
+        let mut entry = matched_key
+            .as_deref()
+            .and_then(|key| guard.overrides.get(key))
+            .cloned()
+            .unwrap_or_default();
+
+        if let Some(mission_patch) = mission {
+            entry.mission = mission_patch.and_then(|raw| {
+                let cleaned = crate::text::one_line(&raw);
+                (!cleaned.is_empty()).then(|| crate::text::clipped(&cleaned, MAX_MISSION_CHARS))
+            });
+        }
+        if let Some(owns_patch) = owned_names {
+            entry.owns = owns_patch.map(|items| normalize_owned_list(&items));
+        }
+
+        let path_key = project.path.to_string_lossy().into_owned();
+        if let Some(id) = project.identity.as_deref().filter(|id| !id.is_empty()) {
+            guard.overrides.remove(id);
+        }
+        guard.overrides.remove(&path_key);
+        guard.overrides.remove(&project.id);
+        if let Some(key) = matched_key {
+            guard.overrides.remove(&key);
+        }
+
+        if entry.mission.is_some() || entry.owns.is_some() {
+            let canonical_key = project
+                .identity
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .unwrap_or(path_key);
+            guard.overrides.insert(canonical_key, entry);
+        }
+
+        if let Some(path) = &self.overrides_path {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|error| format!("failed to prepare overrides directory: {error}"))?;
+            }
+            let payload = SavedOverrides {
+                overrides: guard.overrides.clone(),
+            };
+            let bytes = serde_json::to_vec_pretty(&payload)
+                .map_err(|error| format!("failed to serialize project card overrides: {error}"))?;
+            sikemux_process::files::write_atomic(path, &bytes, false)
+                .map_err(|error| format!("failed to write {OVERRIDES_FILE}: {error}"))?;
+            guard.mtime = file_mtime(path);
+        }
+
+        self.overrides_rev.fetch_add(1, Ordering::AcqRel);
+        drop(guard);
+        self.cache.locked().remove(&project.path);
+        Ok(())
+    }
+}
+
+fn normalize_owned_list(items: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in items {
+        let cleaned = crate::text::one_line(raw).trim_matches(',').to_owned();
+        if cleaned.is_empty() || out.len() >= MAX_OWNS {
+            continue;
+        }
+        let key = cleaned.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(cleaned);
+        }
+    }
+    out
 }
 
 impl super::part::Part for ProjectCards {}
@@ -205,12 +334,14 @@ pub(crate) fn card_for(core: &Core, project: &ProjectInfo) -> ProjectCard {
     let cards = core.project_cards();
     let repo_slug = repo_slug_of(project);
     let memory_rev = core.memory().revision();
+    let overrides_rev = cards.overrides_rev.load(Ordering::Acquire);
     let (overrides_mtime, manual_override) = cards.override_for(project);
     let file_mtimes = tracked_mtimes(&project.path);
     let fingerprint = Fingerprint {
         name: project.name.clone(),
         repo_slug: repo_slug.clone(),
         memory_rev,
+        overrides_rev,
         overrides_mtime,
         file_mtimes,
     };
@@ -239,6 +370,252 @@ pub(crate) fn card_for(core: &Core, project: &ProjectInfo) -> ProjectCard {
         },
     );
     card
+}
+
+pub(crate) fn card_view_for(core: &Core, project: &ProjectInfo) -> ProjectCardView {
+    let card = card_for(core, project);
+    ProjectCardView {
+        project_id: project.id.clone(),
+        name: card.name,
+        slug: card.slug,
+        path: project.path.to_string_lossy().into_owned(),
+        mission: card.mission,
+        mission_source: card.mission_source,
+        mission_pinned: card.mission_pinned,
+        owned_names: card.owns,
+        owned_sources: card.owned_sources,
+        owned_item_sources: card.owned_item_sources,
+        owned_pinned: card.owned_pinned,
+    }
+}
+
+pub(crate) fn build_space_context(
+    core: &Core,
+    space: &SpaceInfo,
+    active_project: Option<&ProjectInfo>,
+) -> SpaceContextView {
+    let all_spaces = core.workspaces().spaces();
+    let is_org_fenced = space.org_id.is_some();
+
+    let fenced_spaces: Vec<String> = all_spaces
+        .iter()
+        .filter(|other| other.id != space.id && (is_org_fenced || other.org_id.is_some()))
+        .map(|other| other.name.clone())
+        .collect();
+
+    let overlap_spaces: Vec<String> = if is_org_fenced {
+        Vec::new()
+    } else {
+        space
+            .overlap_spaces
+            .iter()
+            .filter(|other_id| *other_id != &space.id)
+            .filter_map(|other_id| {
+                let other = all_spaces.iter().find(|s| &s.id == other_id)?;
+                other.org_id.is_none().then(|| other.name.clone())
+            })
+            .collect()
+    };
+
+    let mut members = core.workspaces().projects_in_space(&space.id);
+    members.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    let projects: Vec<ProjectCardView> = members
+        .iter()
+        .map(|member| card_view_for(core, member))
+        .collect();
+
+    let exclude_project = active_project.filter(|p| !p.space_home);
+    let preview_for_project = exclude_project.map(|p| p.name.clone());
+
+    let dir_preview = super::chief::format_workspace_directory(core, space, exclude_project);
+    let memory_preview = super::memory::space_brief_preview(core, space);
+    let chief_preview = match (dir_preview, memory_preview) {
+        (Some(dir), Some(mem)) => format!("{dir}\n\n{mem}"),
+        (Some(dir), None) => dir,
+        (None, Some(mem)) => mem,
+        (None, None) => String::new(),
+    };
+    let preview_tokens = chief_preview.chars().count().div_ceil(4) as u32;
+
+    SpaceContextView {
+        space_id: space.id.clone(),
+        name: space.name.clone(),
+        is_org_fenced,
+        org_id: space.org_id.clone(),
+        fenced_spaces,
+        overlap_spaces,
+        projects,
+        preview_for_project,
+        chief_preview,
+        preview_tokens,
+    }
+}
+
+fn resolve_project(core: &Core, reference: &str) -> Option<ProjectInfo> {
+    let trimmed = reference.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let projects = core.workspaces().projects();
+    if let Some(found) = projects.iter().find(|p| !p.space_home && p.id == trimmed) {
+        return Some(found.clone());
+    }
+    if let Some(found) = projects
+        .iter()
+        .find(|p| !p.space_home && p.path.to_string_lossy() == trimmed)
+    {
+        return Some(found.clone());
+    }
+    let resolved = core.workspaces().project_of(Path::new(trimmed));
+    if let Some(found) = projects
+        .iter()
+        .find(|p| !p.space_home && (p.path.to_string_lossy() == resolved || p.id == resolved))
+    {
+        return Some(found.clone());
+    }
+    if let Some(found) = projects
+        .iter()
+        .find(|p| p.id == trimmed || p.path.to_string_lossy() == trimmed)
+    {
+        return Some(found.clone());
+    }
+    let wanted_slug = slug_of(trimmed);
+    let mut slug_matches = projects
+        .into_iter()
+        .filter(|p| !p.space_home && slug_of(&p.name) == wanted_slug);
+    let first = slug_matches.next()?;
+    if slug_matches.next().is_some() {
+        return None;
+    }
+    Some(first)
+}
+
+pub(crate) async fn read_space_context(
+    core: &Arc<Core>,
+    params: SpaceContextParams,
+) -> Result<Option<SpaceContextView>, String> {
+    let core = core.clone();
+    blocking(move || {
+        let active_project = params
+            .project
+            .as_deref()
+            .and_then(|reference| resolve_project(&core, reference));
+
+        let space = if let Some(space_id) = params
+            .space_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let Some(space) = core.workspaces().space_info(space_id) else {
+                return Err(format!("workspace not found: {space_id}").into());
+            };
+            space
+        } else if let Some(project) = &active_project {
+            let space = core.workspaces().space_of_path(&project.path).or_else(|| {
+                project
+                    .space
+                    .as_deref()
+                    .and_then(|sid| core.workspaces().space_info(sid))
+            });
+            let Some(space) = space else {
+                return Ok(None);
+            };
+            space
+        } else if let Some(raw_project) = params
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let Some(space) = core.workspaces().space_of_path(Path::new(raw_project)) else {
+                return Ok(None);
+            };
+            space
+        } else {
+            return Err("spaceId or project is required".into());
+        };
+
+        let framed_project = active_project.as_ref().filter(|project| {
+            !project.space_home
+                && core
+                    .workspaces()
+                    .space_of_path(&project.path)
+                    .is_some_and(|proj_space| proj_space.id == space.id)
+        });
+
+        Ok(Some(build_space_context(&core, &space, framed_project)))
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+pub(crate) async fn set_project_card(
+    core: &Arc<Core>,
+    params: SetProjectCardParams,
+) -> Result<SetProjectCardResult, String> {
+    let core = core.clone();
+    blocking(move || {
+        let Some(project) = resolve_project(&core, &params.project) else {
+            return Err(format!("project not found: {}", params.project).into());
+        };
+        if project.space_home {
+            return Err("cannot set a project card on a workspace home".into());
+        }
+
+        core.project_cards()
+            .set_override(&project, params.mission, params.owned_names)
+            .map_err(super::CoreError::from)?;
+
+        core.changed(What::Read(Topic::Playbook));
+        core.changed(What::Read(Topic::Memory));
+
+        let card = card_view_for(&core, &project);
+
+        let space = if let Some(space_id) = params
+            .space_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            core.workspaces().space_info(space_id)
+        } else {
+            core.workspaces().space_of_path(&project.path).or_else(|| {
+                project
+                    .space
+                    .as_deref()
+                    .and_then(|sid| core.workspaces().space_info(sid))
+            })
+        };
+
+        let space_context = space.map(|space| {
+            let preview_project = params
+                .preview_project
+                .as_deref()
+                .and_then(|reference| resolve_project(&core, reference))
+                .filter(|p| {
+                    !p.space_home
+                        && core
+                            .workspaces()
+                            .space_of_path(&p.path)
+                            .is_some_and(|proj_space| proj_space.id == space.id)
+                });
+            build_space_context(&core, &space, preview_project.as_ref())
+        });
+
+        Ok(SetProjectCardResult {
+            card,
+            space_context,
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 pub(crate) fn format_directory_line(
@@ -275,8 +652,11 @@ pub(crate) fn extract_card(
 ) -> ProjectCard {
     let slug = slug_of(name);
     let mut owns: Vec<String> = Vec::new();
+    let mut owned_item_sources: Vec<String> = Vec::new();
+    let mut owned_sources: Vec<String> = Vec::new();
     let mut seen_owns: HashSet<String> = HashSet::new();
-    let mut push_own = |raw: &str| {
+    let mut seen_sources: HashSet<String> = HashSet::new();
+    let mut push_own = |raw: &str, source: &str| {
         let cleaned = crate::text::one_line(raw).trim_matches(',').to_owned();
         if cleaned.is_empty() || owns.len() >= MAX_OWNS {
             return;
@@ -284,26 +664,34 @@ pub(crate) fn extract_card(
         let key = cleaned.to_ascii_lowercase();
         if seen_owns.insert(key) {
             owns.push(cleaned);
+            owned_item_sources.push(source.to_owned());
+            if seen_sources.insert(source.to_owned()) {
+                owned_sources.push(source.to_owned());
+            }
         }
     };
 
     let mem_override = parse_memory_overrides(name, &slug, signals);
 
     // 1. Hosting / framework configs for custom domains.
-    let mut config_domains = Vec::new();
+    let mut config_domains: Vec<(String, &'static str)> = Vec::new();
     for rel in CONFIG_FILES {
         let full = path.join(rel);
         let Some(text) = read_capped(&full) else {
             continue;
         };
+        let mut found = Vec::new();
         if *rel == "CNAME" {
             for line in text.lines() {
                 if let Some(host) = normalize_custom_domain(line.trim()) {
-                    config_domains.push(host);
+                    found.push(host);
                 }
             }
         } else {
-            extract_domains_from_text(&text, &mut config_domains);
+            extract_domains_from_text(&text, &mut found);
+        }
+        for host in found {
+            config_domains.push((host, *rel));
         }
     }
 
@@ -326,52 +714,80 @@ pub(crate) fn extract_card(
     }
 
     // Assemble `owns` honoring priority: manual file override > explicit memory override > auto-extracted.
+    let owned_pinned;
     if let Some(override_owns) = manual_override.and_then(|ov| ov.owns.as_ref()) {
+        owned_pinned = true;
         for item in override_owns {
-            push_own(item);
+            push_own(item, SOURCE_PINNED);
+        }
+        if owned_sources.is_empty() {
+            owned_sources.push(SOURCE_PINNED.to_owned());
         }
     } else if let Some(override_owns) = mem_override.replace_owns {
+        owned_pinned = false;
         for item in override_owns {
-            push_own(&item);
+            push_own(&item, SOURCE_MEMORY);
         }
     } else {
+        owned_pinned = false;
         for item in mem_override.extra_owns {
-            push_own(&item);
+            push_own(&item, SOURCE_MEMORY);
         }
-        for domain in config_domains {
-            push_own(&domain);
+        for (domain, source) in config_domains {
+            push_own(&domain, source);
         }
-        for domain in manifest.homepages {
-            push_own(&domain);
+        for (domain, source) in manifest.homepages {
+            push_own(&domain, source);
         }
         for domain in memory_domains {
-            push_own(&domain);
+            push_own(&domain, SOURCE_MEMORY);
         }
         if let Some(repo) = repo_slug {
-            push_own(repo);
+            push_own(repo, SOURCE_GIT_REMOTE);
         }
-        for pkg in manifest.packages {
+        for (pkg, source) in manifest.packages {
             if !pkg.eq_ignore_ascii_case(name) && !pkg.eq_ignore_ascii_case(&slug) {
-                push_own(&pkg);
+                push_own(&pkg, source);
             }
         }
     }
 
     // Assemble 1-line `mission`: manual override > memory override > manifest > README > AGENTS.
-    let raw_mission = manual_override
-        .and_then(|ov| ov.mission.clone())
-        .or(mem_override.mission)
-        .or(manifest.description)
-        .or_else(|| extract_readme_summary(path))
-        .or_else(|| extract_agents_summary(path))
-        .unwrap_or_default();
+    let manual_mission = manual_override
+        .and_then(|ov| ov.mission.as_deref())
+        .map(crate::text::one_line)
+        .filter(|m| !m.is_empty());
+    let mem_mission = mem_override
+        .mission
+        .as_deref()
+        .map(crate::text::one_line)
+        .filter(|m| !m.is_empty());
+
+    let (raw_mission, mission_source, mission_pinned) = if let Some(m) = manual_mission {
+        (m, SOURCE_PINNED, true)
+    } else if let Some(m) = mem_mission {
+        (m, SOURCE_MEMORY, false)
+    } else if let Some((m, source)) = manifest.description {
+        (m, source, false)
+    } else if let Some(m) = extract_readme_summary(path) {
+        (m, "README.md", false)
+    } else if let Some(m) = extract_agents_summary(path) {
+        (m, "AGENTS.md", false)
+    } else {
+        (String::new(), SOURCE_NONE_FOUND, false)
+    };
     let mission = crate::text::clipped(&crate::text::one_line(&raw_mission), MAX_MISSION_CHARS);
 
     ProjectCard {
         name: name.to_owned(),
         slug,
         owns,
+        owned_sources,
+        owned_item_sources,
+        owned_pinned,
         mission,
+        mission_source: mission_source.to_owned(),
+        mission_pinned,
     }
 }
 
@@ -515,9 +931,9 @@ fn mentions_project(text: &str, name: &str, slug: &str) -> bool {
 
 #[derive(Default)]
 struct ManifestInfo {
-    packages: Vec<String>,
-    homepages: Vec<String>,
-    description: Option<String>,
+    packages: Vec<(String, &'static str)>,
+    homepages: Vec<(String, &'static str)>,
+    description: Option<(String, &'static str)>,
 }
 
 fn extract_manifests(path: &Path) -> ManifestInfo {
@@ -528,16 +944,20 @@ fn extract_manifests(path: &Path) -> ManifestInfo {
             if let Some(name) = json.get("name").and_then(serde_json::Value::as_str) {
                 let name = name.trim();
                 if !name.is_empty() && !is_generic_package_name(name) {
-                    info.packages.push(name.to_owned());
+                    info.packages.push((name.to_owned(), "package.json"));
                 }
             }
             if let Some(homepage) = json.get("homepage").and_then(serde_json::Value::as_str) {
-                extract_domains_from_text(homepage, &mut info.homepages);
+                let mut found = Vec::new();
+                extract_domains_from_text(homepage, &mut found);
+                for domain in found {
+                    info.homepages.push((domain, "package.json"));
+                }
             }
             if let Some(desc) = json.get("description").and_then(serde_json::Value::as_str) {
                 let desc = desc.trim();
                 if !desc.is_empty() {
-                    info.description = Some(desc.to_owned());
+                    info.description = Some((desc.to_owned(), "package.json"));
                 }
             }
         }
@@ -547,15 +967,19 @@ fn extract_manifests(path: &Path) -> ManifestInfo {
         let fields = parse_toml_sections(&raw, &["package", "workspace.package"]);
         if let Some(name) = fields.get("name") {
             if !name.is_empty() && !is_generic_package_name(name) {
-                info.packages.push(name.clone());
+                info.packages.push((name.clone(), "Cargo.toml"));
             }
         }
         if let Some(homepage) = fields.get("homepage") {
-            extract_domains_from_text(homepage, &mut info.homepages);
+            let mut found = Vec::new();
+            extract_domains_from_text(homepage, &mut found);
+            for domain in found {
+                info.homepages.push((domain, "Cargo.toml"));
+            }
         }
         if info.description.is_none() {
             if let Some(desc) = fields.get("description").filter(|d| !d.is_empty()) {
-                info.description = Some(desc.clone());
+                info.description = Some((desc.clone(), "Cargo.toml"));
             }
         }
     }
@@ -564,15 +988,19 @@ fn extract_manifests(path: &Path) -> ManifestInfo {
         let fields = parse_toml_sections(&raw, &["project", "tool.poetry"]);
         if let Some(name) = fields.get("name") {
             if !name.is_empty() && !is_generic_package_name(name) {
-                info.packages.push(name.clone());
+                info.packages.push((name.clone(), "pyproject.toml"));
             }
         }
         if let Some(homepage) = fields.get("homepage") {
-            extract_domains_from_text(homepage, &mut info.homepages);
+            let mut found = Vec::new();
+            extract_domains_from_text(homepage, &mut found);
+            for domain in found {
+                info.homepages.push((domain, "pyproject.toml"));
+            }
         }
         if info.description.is_none() {
             if let Some(desc) = fields.get("description").filter(|d| !d.is_empty()) {
-                info.description = Some(desc.clone());
+                info.description = Some((desc.clone(), "pyproject.toml"));
             }
         }
     }
@@ -1268,5 +1696,541 @@ export const metadata = {
         let updated = card_for(&core, &project);
         assert_eq!(updated.owns, vec!["override.nodelike.com".to_owned()]);
         assert_eq!(updated.mission, "Pinned lab mission");
+        assert!(updated.owned_pinned);
+        assert_eq!(updated.owned_sources, vec!["pinned".to_owned()]);
+        assert!(updated.mission_pinned);
+        assert_eq!(updated.mission_source, "pinned");
+    }
+
+    #[test]
+    fn tracks_per_signal_provenance_for_configs_manifests_docs_git_memory_and_none() {
+        // 1. next.config.mjs + git remote + README.md
+        let portfolio = tempfile::tempdir().unwrap();
+        std::fs::write(
+            portfolio.path().join("next.config.mjs"),
+            r#"export default {
+  async redirects() {
+    return [{ has: [{ type: 'host', value: 'kishorely.com' }], destination: 'https://nodelike.com/' }];
+  },
+};"#,
+        )
+        .unwrap();
+        std::fs::write(
+            portfolio.path().join("README.md"),
+            "# react-portfolio\n\nA modern, clean portfolio website built with Next.js 15.\n",
+        )
+        .unwrap();
+        let card = extract_card(
+            portfolio.path(),
+            "react-portfolio",
+            Some("github.com/nodelike/react-portfolio"),
+            &CardMemorySignals::default(),
+            None,
+        );
+        assert_eq!(card.mission_source, "README.md");
+        assert!(!card.mission_pinned);
+        assert!(!card.owned_pinned);
+        assert_eq!(
+            card.owns,
+            vec![
+                "nodelike.com".to_owned(),
+                "kishorely.com".to_owned(),
+                "github.com/nodelike/react-portfolio".to_owned(),
+            ]
+        );
+        assert_eq!(
+            card.owned_sources,
+            vec!["next.config.mjs".to_owned(), "git remote".to_owned()]
+        );
+        assert_eq!(
+            card.owned_item_sources,
+            vec![
+                "next.config.mjs".to_owned(),
+                "next.config.mjs".to_owned(),
+                "git remote".to_owned(),
+            ]
+        );
+
+        // 2. No mission found, git remote only
+        let gotrade = tempfile::tempdir().unwrap();
+        let bare = extract_card(
+            gotrade.path(),
+            "gotrade",
+            Some("github.com/nodelike/gotrade"),
+            &CardMemorySignals::default(),
+            None,
+        );
+        assert_eq!(bare.mission, "");
+        assert_eq!(bare.mission_source, "none found");
+        assert!(!bare.mission_pinned);
+        assert_eq!(bare.owns, vec!["github.com/nodelike/gotrade".to_owned()]);
+        assert_eq!(bare.owned_sources, vec!["git remote".to_owned()]);
+        assert_eq!(bare.owned_item_sources, vec!["git remote".to_owned()]);
+
+        // 3. Cargo.toml mission + memory domain enrichment + git remote
+        let sikemux = tempfile::tempdir().unwrap();
+        std::fs::write(
+            sikemux.path().join("Cargo.toml"),
+            "[package]\nname = \"sikemux\"\ndescription = \"Multi-agent workbench\"\n",
+        )
+        .unwrap();
+        let signals = CardMemorySignals {
+            space_texts: vec!["sikemux owns sikemux.com and docs.sikemux.com".to_owned()],
+            ..CardMemorySignals::default()
+        };
+        let from_cargo_and_mem = extract_card(
+            sikemux.path(),
+            "sikemux",
+            Some("github.com/nodelike/sikemux"),
+            &signals,
+            None,
+        );
+        assert_eq!(from_cargo_and_mem.mission, "Multi-agent workbench");
+        assert_eq!(from_cargo_and_mem.mission_source, "Cargo.toml");
+        assert!(!from_cargo_and_mem.mission_pinned);
+        assert_eq!(
+            from_cargo_and_mem.owned_sources,
+            vec!["memory".to_owned(), "git remote".to_owned()]
+        );
+        assert_eq!(
+            from_cargo_and_mem.owned_item_sources,
+            vec![
+                "memory".to_owned(),
+                "memory".to_owned(),
+                "git remote".to_owned(),
+            ]
+        );
+
+        // 4. package.json mission beats README.md
+        let pkg = tempfile::tempdir().unwrap();
+        std::fs::write(
+            pkg.path().join("package.json"),
+            r#"{"name":"@nodelike/sdk","description":"Client SDK for Sikemux"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg.path().join("README.md"),
+            "# sdk\n\nFallback readme description.\n",
+        )
+        .unwrap();
+        let from_pkg = extract_card(pkg.path(), "sdk", None, &CardMemorySignals::default(), None);
+        assert_eq!(from_pkg.mission, "Client SDK for Sikemux");
+        assert_eq!(from_pkg.mission_source, "package.json");
+        assert_eq!(from_pkg.owns, vec!["@nodelike/sdk".to_owned()]);
+        assert_eq!(from_pkg.owned_sources, vec!["package.json".to_owned()]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn space_context_overrides_pinning_org_fence_and_live_chief_preview() {
+        use crate::server::access::Peer;
+        use crate::server::memory::{person_add, rekey};
+        use crate::server::workspace::{
+            add_project, set_spaces, update_project, AddProjectParams, AddProjectParamsExt,
+            SpacesParams, UpdateProjectParams,
+        };
+        use crate::server::ServerCore;
+        use sikemux_calls::memory::{MemoryAddParams, NewMemory};
+        use sikemux_view::memory::Store;
+        use sikemux_view::workspace::SpaceInfo;
+
+        let data = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let core = Arc::new(Core::new(Default::default(), Some(data.path())).unwrap());
+
+        set_spaces(
+            &core,
+            SpacesParams {
+                spaces: vec![
+                    SpaceInfo {
+                        id: "space-personal".into(),
+                        name: "Personal".into(),
+                        icon: "home".into(),
+                        browser_profile: None,
+                        org_id: None,
+                        chief: None,
+                        // Even if a fenced org space is listed in overlap_spaces, it must be ignored.
+                        overlap_spaces: vec!["space-swishx".into()],
+                    },
+                    SpaceInfo {
+                        id: "space-swishx".into(),
+                        name: "SwishX".into(),
+                        icon: "briefcase".into(),
+                        browser_profile: None,
+                        org_id: Some("org-swishx".into()),
+                        chief: None,
+                        overlap_spaces: vec!["space-personal".into()],
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        let make_proj = |name: &str| {
+            let dir = root.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+
+        let sikemux_dir = make_proj("sikemux");
+        let benchnode_dir = make_proj("benchnode");
+        std::fs::write(
+            benchnode_dir.join("README.md"),
+            "# benchnode\n\nOpen local-AI inference lab and workbench.\n",
+        )
+        .unwrap();
+        let portfolio_dir = make_proj("react-portfolio");
+        std::fs::write(
+            portfolio_dir.join("next.config.mjs"),
+            "export default { async redirects() { return [{ destination: 'https://nodelike.com', has: [{ type: 'host', value: 'kishorely.com' }] }]; } };",
+        )
+        .unwrap();
+        let swishx_dir = make_proj("swishx-secret-api");
+        std::fs::write(swishx_dir.join("CNAME"), "secret.swishx.internal.com\n").unwrap();
+        std::fs::write(
+            swishx_dir.join("README.md"),
+            "# swishx-secret-api\n\nConfidential org backend.\n",
+        )
+        .unwrap();
+
+        let sikemux = add_project(&core, AddProjectParams::at(sikemux_dir.clone()))
+            .await
+            .unwrap();
+        let benchnode = add_project(&core, AddProjectParams::at(benchnode_dir.clone()))
+            .await
+            .unwrap();
+        let portfolio = add_project(&core, AddProjectParams::at(portfolio_dir.clone()))
+            .await
+            .unwrap();
+        let swishx = add_project(&core, AddProjectParams::at(swishx_dir.clone()))
+            .await
+            .unwrap();
+
+        for (proj, space_id) in [
+            (&sikemux, "space-personal"),
+            (&benchnode, "space-personal"),
+            (&portfolio, "space-personal"),
+            (&swishx, "space-swishx"),
+        ] {
+            update_project(
+                &core,
+                UpdateProjectParams::space(proj.id.clone(), Some(space_id.into())),
+            )
+            .unwrap();
+        }
+        rekey(&core, &[]);
+
+        core.workspaces()
+            .set_chief(&sikemux.id, "chief-sikemux", 1)
+            .unwrap();
+
+        // Add Personal space memory and SwishX org space memory.
+        person_add(
+            &core,
+            Peer::App,
+            MemoryAddParams {
+                project: sikemux.path.to_string_lossy().into_owned(),
+                entry: NewMemory::Rule {
+                    text: "Ask before buying a domain.".into(),
+                    goal: None,
+                    sensitive: false,
+                    store: Store::Space,
+                    pinned: false,
+                    supersedes: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+        person_add(
+            &core,
+            Peer::App,
+            MemoryAddParams {
+                project: sikemux.path.to_string_lossy().into_owned(),
+                entry: NewMemory::Knowledge {
+                    text: "nodelike.com belongs to react-portfolio.".into(),
+                    about: Vec::new(),
+                    sensitive: false,
+                    check: None,
+                    store: Store::Space,
+                    pinned: true,
+                    supersedes: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+        person_add(
+            &core,
+            Peer::App,
+            MemoryAddParams {
+                project: swishx.path.to_string_lossy().into_owned(),
+                entry: NewMemory::Knowledge {
+                    text: "SwishX internal production secret policy.".into(),
+                    about: Vec::new(),
+                    sensitive: false,
+                    check: None,
+                    store: Store::Space,
+                    pinned: true,
+                    supersedes: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+        // Read Personal space context framed for sikemux's @Chief.
+        let ctx = read_space_context(
+            &core,
+            SpaceContextParams {
+                space_id: None,
+                project: Some(sikemux.path.to_string_lossy().into_owned()),
+            },
+        )
+        .await
+        .unwrap()
+        .expect("sikemux belongs to Personal space");
+
+        assert_eq!(ctx.space_id, "space-personal");
+        assert_eq!(ctx.name, "Personal");
+        assert!(!ctx.is_org_fenced);
+        assert_eq!(ctx.fenced_spaces, vec!["SwishX".to_owned()]);
+        assert!(ctx.overlap_spaces.is_empty());
+        assert_eq!(ctx.preview_for_project.as_deref(), Some("sikemux"));
+        assert_eq!(
+            ctx.projects
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["benchnode", "react-portfolio", "sikemux"]
+        );
+
+        let bench_card = ctx.projects.iter().find(|p| p.name == "benchnode").unwrap();
+        assert_eq!(
+            bench_card.mission,
+            "Open local-AI inference lab and workbench"
+        );
+        assert_eq!(bench_card.mission_source, "README.md");
+        assert!(!bench_card.mission_pinned);
+
+        let portfolio_card = ctx
+            .projects
+            .iter()
+            .find(|p| p.name == "react-portfolio")
+            .unwrap();
+        assert!(portfolio_card
+            .owned_names
+            .contains(&"nodelike.com".to_owned()));
+        assert!(portfolio_card
+            .owned_names
+            .contains(&"kishorely.com".to_owned()));
+        assert_eq!(
+            portfolio_card.owned_sources,
+            vec!["next.config.mjs".to_owned()]
+        );
+
+        // Verify chief_preview contains exact workspace_directory_untold text + Space (Personal): block,
+        // omits sikemux itself, and excludes all fenced SwishX details.
+        let untold = super::super::chief::workspace_directory_untold(&core, "chief-sikemux")
+            .expect("first chief turn receives workspace directory");
+        assert!(ctx.chief_preview.starts_with(&untold.text));
+        assert!(ctx.chief_preview.contains("Space (Personal):"));
+        assert!(ctx.chief_preview.contains("Ask before buying a domain."));
+        assert!(ctx
+            .chief_preview
+            .contains("nodelike.com belongs to react-portfolio."));
+        assert!(!ctx.chief_preview.contains("(chief:sikemux)"));
+        assert!(!ctx.chief_preview.contains("swishx-secret-api"));
+        assert!(!ctx.chief_preview.contains("secret.swishx.internal.com"));
+        assert!(!ctx.chief_preview.contains("Confidential org backend"));
+        assert!(!ctx
+            .chief_preview
+            .contains("SwishX internal production secret policy"));
+        assert_eq!(
+            ctx.preview_tokens,
+            ctx.chief_preview.chars().count().div_ceil(4) as u32
+        );
+
+        // Pin mission (>72 chars clipped) and owned_names (>5 capped, deduped) on benchnode.
+        let long_mission = "A".repeat(90);
+        let updated = set_project_card(
+            &core,
+            SetProjectCardParams {
+                project: benchnode.id.clone(),
+                space_id: None,
+                preview_project: Some(sikemux.path.to_string_lossy().into_owned()),
+                mission: Some(Some(long_mission)),
+                owned_names: Some(Some(vec![
+                    "anumana.ai".into(),
+                    "ANUMANA.AI".into(),
+                    "bench.nodelike.com".into(),
+                    "hf.co/nodelike".into(),
+                    "four.dev".into(),
+                    "five.dev".into(),
+                    "six-dropped.dev".into(),
+                ])),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(updated.card.mission_pinned);
+        assert_eq!(updated.card.mission_source, "pinned");
+        assert!(updated.card.mission.chars().count() <= MAX_MISSION_CHARS);
+        assert!(updated.card.owned_pinned);
+        assert_eq!(updated.card.owned_sources, vec!["pinned".to_owned()]);
+        assert_eq!(
+            updated.card.owned_names,
+            vec![
+                "anumana.ai".to_owned(),
+                "bench.nodelike.com".to_owned(),
+                "hf.co/nodelike".to_owned(),
+                "four.dev".to_owned(),
+                "five.dev".to_owned(),
+            ]
+        );
+        assert_eq!(
+            updated.card.owned_item_sources,
+            vec!["pinned".to_owned(); 5]
+        );
+
+        // Live preview and next @Chief turn immediately see the edit!
+        let refreshed = updated.space_context.expect("refreshed space context");
+        assert!(refreshed.chief_preview.contains("anumana.ai"));
+        assert!(refreshed.chief_preview.contains("bench.nodelike.com"));
+        assert!(!refreshed.chief_preview.contains("six-dropped.dev"));
+        assert_eq!(
+            refreshed.preview_tokens,
+            refreshed.chief_preview.chars().count().div_ceil(4) as u32
+        );
+
+        let next_turn_dir = super::super::chief::workspace_directory_untold(&core, "chief-sikemux")
+            .expect("chief turn immediately sees updated workspace directory after override");
+        assert!(next_turn_dir.text.contains("anumana.ai"));
+
+        // Pinning freezes auto-detection even when README.md changes on disk.
+        std::fs::write(
+            benchnode_dir.join("README.md"),
+            "# benchnode\n\nUpdated README mission after pin.\n",
+        )
+        .unwrap();
+        let still_pinned = card_view_for(&core, &benchnode);
+        assert!(still_pinned.mission_pinned);
+        assert_eq!(still_pinned.mission_source, "pinned");
+        assert!(!still_pinned.mission.contains("Updated README"));
+
+        // Clearing ONLY mission (null) restores auto-detection for mission (reading updated README.md)
+        // while keeping owned_names pinned!
+        let mission_reset = set_project_card(
+            &core,
+            SetProjectCardParams {
+                project: benchnode.id.clone(),
+                space_id: None,
+                preview_project: Some(sikemux.path.to_string_lossy().into_owned()),
+                mission: Some(None),
+                owned_names: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!mission_reset.card.mission_pinned);
+        assert_eq!(mission_reset.card.mission_source, "README.md");
+        assert_eq!(
+            mission_reset.card.mission,
+            "Updated README mission after pin"
+        );
+        assert!(mission_reset.card.owned_pinned);
+        assert_eq!(mission_reset.card.owned_sources, vec!["pinned".to_owned()]);
+
+        // Pinning owned_names to empty vec freezes owned_names as empty (not auto-detected).
+        let empty_pinned = set_project_card(
+            &core,
+            SetProjectCardParams {
+                project: portfolio.id.clone(),
+                space_id: None,
+                preview_project: None,
+                mission: None,
+                owned_names: Some(Some(Vec::new())),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(empty_pinned.card.owned_pinned);
+        assert!(empty_pinned.card.owned_names.is_empty());
+        assert_eq!(empty_pinned.card.owned_sources, vec!["pinned".to_owned()]);
+
+        // Clearing owned_names (null) restores auto-detection from next.config.mjs and cleans project-cards.json.
+        let owns_reset = set_project_card(
+            &core,
+            SetProjectCardParams {
+                project: portfolio.id.clone(),
+                space_id: None,
+                preview_project: None,
+                mission: None,
+                owned_names: Some(None),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!owns_reset.card.owned_pinned);
+        assert!(owns_reset
+            .card
+            .owned_names
+            .contains(&"nodelike.com".to_owned()));
+        assert_eq!(
+            owns_reset.card.owned_sources,
+            vec!["next.config.mjs".to_owned()]
+        );
+
+        // Verify SwishX org-fenced context stays isolated from Personal.
+        let org_ctx = read_space_context(
+            &core,
+            SpaceContextParams {
+                space_id: Some("space-swishx".into()),
+                project: None,
+            },
+        )
+        .await
+        .unwrap()
+        .expect("SwishX space exists");
+        assert!(org_ctx.is_org_fenced);
+        assert_eq!(org_ctx.org_id.as_deref(), Some("org-swishx"));
+        assert_eq!(org_ctx.fenced_spaces, vec!["Personal".to_owned()]);
+        assert!(org_ctx
+            .chief_preview
+            .contains("SwishX internal production secret policy"));
+        assert!(!org_ctx.chief_preview.contains("benchnode"));
+        assert!(!org_ctx.chief_preview.contains("Ask before buying a domain"));
+
+        // Verify overrides persisted atomically to project-cards.json on disk.
+        let saved_raw = std::fs::read_to_string(data.path().join(OVERRIDES_FILE)).unwrap();
+        let saved: SavedOverrides = serde_json::from_str(&saved_raw).unwrap();
+        assert!(
+            saved.overrides.values().any(|ov| ov.owns.is_some()),
+            "benchnode pinned owns should persist in project-cards.json"
+        );
+        assert!(
+            !saved.overrides.values().any(|ov| ov.mission.is_some()),
+            "cleared mission overrides should not remain in project-cards.json"
+        );
+
+        // Verify JSON RPC patch semantics: omitted leaves field untouched, null clears it.
+        let clear_owns_json: SetProjectCardParams = serde_json::from_value(serde_json::json!({
+            "project": benchnode.id,
+            "ownedNames": null
+        }))
+        .unwrap();
+        assert_eq!(clear_owns_json.mission, None);
+        assert_eq!(clear_owns_json.owned_names, Some(None));
+        let cleared = set_project_card(&core, clear_owns_json).await.unwrap();
+        assert!(!cleared.card.owned_pinned);
+        assert!(!cleared.card.mission_pinned);
+        let saved_after: SavedOverrides = serde_json::from_str(
+            &std::fs::read_to_string(data.path().join(OVERRIDES_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            saved_after.overrides.is_empty(),
+            "clearing both overrides should prune empty project entry from project-cards.json"
+        );
     }
 }

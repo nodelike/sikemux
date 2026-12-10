@@ -48,6 +48,8 @@ crate::calls! {
     "showFiles" ShowFiles (crate::open_files::ShowFiles) -> ();
     "turnPicture" TurnPicture (crate::pictures::TurnPictureParams) -> crate::pictures::TurnPictureData;
     "playbook" Playbook (crate::playbook::PlaybookParams) -> sikemux_view::playbook::Playbook;
+    "spaceContext" SpaceContext (crate::space_context::SpaceContextParams) -> Option<sikemux_view::space_context::SpaceContextView>;
+    "setProjectCard" SetProjectCard (crate::space_context::SetProjectCardParams) -> sikemux_view::space_context::SetProjectCardResult;
     "pluginSetDisabled" PluginSetDisabled (crate::plugins::Disabled) -> ();
     "pluginStream" PluginStream (crate::plugins::StreamCall) -> serde_json::Value;
     "setWorktreeDefault" SetWorktreeDefault (crate::preferences::WorktreeDefaultParams) -> ();

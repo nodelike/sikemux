@@ -705,6 +705,8 @@ calls! { core, client, method, params;
         super::triage::triage(&core, params).await?
     },
     "playbook" = Playbook: Watch => super::playbook::read(&core, client.peer.clone(), params).await?,
+    "spaceContext" = SpaceContext: Watch, any_program => super::project_cards::read_space_context(&core, params).await?,
+    "setProjectCard" = SetProjectCard: Full => super::project_cards::set_project_card(&core, params).await?,
     "memory" = Memory: Watch, any_program => memory::person_view(&core, client.peer.clone(), params).await?,
     "memoryAdd" = MemoryAdd: Full => memory::person_add(&core, client.peer.clone(), params).await?,
     "memoryUpdate" = MemoryUpdate: Full => memory::person_update(&core, client.peer.clone(), params).await?,
