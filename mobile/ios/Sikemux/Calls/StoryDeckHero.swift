@@ -19,12 +19,18 @@ struct StoryDeckHero: View {
 
     private var pages: [PageRef] { CallWords.pages(call) }
 
+    private var visibleFront: CallFront? {
+        guard let front = call.front else { return nil }
+        if case .tab(let tab) = front, CallWords.isInternalPageUrl(tab.url) { return nil }
+        return front
+    }
+
     var body: some View {
         if let tab = call.tab {
             BrowserPreviewCard(core: core, tab: tab, canInteract: canAnswer, onTakeOver: onTakeOverTab)
         } else {
             VStack(alignment: .leading, spacing: 8) {
-                if let front = call.front {
+                if let front = visibleFront {
                     CallFrontCard(core: core, call: call, front: front, onOpenTab: onOpenFrontTab)
                 }
                 if !picturedOptions.isEmpty {

@@ -106,6 +106,31 @@ object CallWords {
         return if (uri.port > 0) "$clean:${uri.port}" else clean
     }
 
+    fun isInternalPageUrl(rawUrl: String): Boolean {
+        val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase(Locale.US) ?: return false
+        if (scheme == "file") {
+            val name = uri.path?.substringAfterLast('/').orEmpty()
+            val stem =
+                when {
+                    name.endsWith(".html.zst") -> name.removeSuffix(".html.zst")
+                    name.endsWith(".html") -> name.removeSuffix(".html")
+                    else -> name.substringBeforeLast('.')
+                }
+            return isPageId(stem)
+        }
+        if (scheme != "http") return false
+        val host = uri.host?.lowercase(Locale.US)
+        if (host != "127.0.0.1" && host != "localhost") return false
+        val firstSegment = uri.path?.split('/')?.firstOrNull { it.isNotEmpty() } ?: return false
+        return isPageId(firstSegment)
+    }
+
+    private fun isPageId(value: String): Boolean =
+        value.length == PAGE_ID_LENGTH && value.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+
+    private const val PAGE_ID_LENGTH = 32
+
     fun serviceMarkIcon(rawUrl: String): String? {
         val uri = runCatching { URI(rawUrl) }.getOrNull() ?: return null
         val scheme = uri.scheme?.lowercase(Locale.US)

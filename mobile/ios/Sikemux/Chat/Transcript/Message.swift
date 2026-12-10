@@ -421,7 +421,10 @@ struct Parts: View {
     var restored: [String: PartTree]? = nil
 
     var body: some View {
-        let groups = PartGroup.of(parts, apart: apart)
+        let groups = PartGroup.of(parts, apart: apart).filter { group in
+            guard case .part(let part) = group else { return true }
+            return part.hasVisibleContent(restored: restored)
+        }
         VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
                 let last = live && index == groups.count - 1
@@ -444,6 +447,14 @@ extension ChatPart {
         guard case .text(let text) = self else { return false }
         return !text.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
+
+    fileprivate func hasVisibleContent(restored: [String: PartTree]?) -> Bool {
+        guard case .text(let text) = self else { return true }
+        if let tree = restored?[text.id] ?? text.md {
+            return !tree.blocks.isEmpty
+        }
+        return !text.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 }
 
 private struct PartView: View {
@@ -455,7 +466,7 @@ private struct PartView: View {
     var body: some View {
         switch part {
         case .text(let text):
-            if !text.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if part.hasVisibleContent(restored: restored) {
                 LongText(
                     id: text.id, text: text.text, md: restored?[text.id] ?? text.md, live: last,
                     style: .reply(palette))

@@ -335,6 +335,38 @@ enum CallWords {
         return clean
     }
 
+    static func isInternalPageUrl(_ rawUrl: String) -> Bool {
+        guard let url = URL(string: rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)),
+            let scheme = url.scheme?.lowercased()
+        else { return false }
+        if scheme == "file" {
+            let name = url.lastPathComponent
+            let stem: String
+            if name.hasSuffix(".html.zst") {
+                stem = String(name.dropLast(".html.zst".count))
+            } else if name.hasSuffix(".html") {
+                stem = String(name.dropLast(".html".count))
+            } else {
+                stem = url.deletingPathExtension().lastPathComponent
+            }
+            return isPageId(stem)
+        }
+        guard scheme == "http", let host = url.host?.lowercased(), host == "127.0.0.1" || host == "localhost" else {
+            return false
+        }
+        let firstSegment = url.pathComponents.first { $0 != "/" && !$0.isEmpty }
+        return firstSegment.map(isPageId) ?? false
+    }
+
+    private static func isPageId(_ value: String) -> Bool {
+        value.count == 32
+            && value.utf8.allSatisfy {
+                ($0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9"))
+                    || ($0 >= UInt8(ascii: "a") && $0 <= UInt8(ascii: "f"))
+                    || ($0 >= UInt8(ascii: "A") && $0 <= UInt8(ascii: "F"))
+            }
+    }
+
     static func title(_ call: PersonCall) -> String {
         if let raw = call.title {
             let clean = plainLine(raw)

@@ -144,7 +144,12 @@ fun MessagePartsColumn(
     ctx: TranscriptRowContext,
     callbacks: MessageRowCallbacks,
 ) {
-    val groups = remember(parts, apart) { PartGroup.of(parts, apart) }
+    val groups =
+        remember(parts, apart, restored) {
+            PartGroup.of(parts, apart).filter { group ->
+                group !is PartGroup.Single || partHasVisibleContent(group.part, restored)
+            }
+        }
     val mdCallbacks =
         remember(callbacks) {
             MarkdownCallbacks(
@@ -208,7 +213,7 @@ private fun SinglePartView(
     Box(modifier = modifier.fillMaxWidth()) {
         when (part) {
             is ChatPart.Text ->
-                if (part.text.isNotBlank()) {
+                if (partHasVisibleContent(part, restored)) {
                     ProsePartView(
                         partId = part.id,
                         text = part.text,
@@ -249,6 +254,15 @@ private fun SinglePartView(
             is ChatPart.Rotation, is ChatPart.Unknown -> Unit
         }
     }
+}
+
+private fun partHasVisibleContent(
+    part: ChatPart,
+    restored: Map<String, PartTree>?,
+): Boolean {
+    if (part !is ChatPart.Text) return true
+    val tree = restored?.get(part.id) ?: part.md
+    return tree?.blocks?.isNotEmpty() ?: part.text.isNotBlank()
 }
 
 @Composable

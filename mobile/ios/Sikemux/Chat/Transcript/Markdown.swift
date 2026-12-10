@@ -274,11 +274,13 @@ struct BlockView: View, Equatable {
     var lead = false
     /// How deep a list sits inside other lists; only the outermost one's bullets take the accent.
     var depth = 0
+    /// Whether this block sits inside a quote, so nested quotes do not draw a second Copy button.
+    var inQuote = false
 
     nonisolated static func == (a: BlockView, b: BlockView) -> Bool {
         a.block == b.block && a.style == b.style && a.palette == b.palette && a.marks == b.marks
             && a.fading.map(\.text) == b.fading.map(\.text) && a.fading.map(\.opacity) == b.fading.map(\.opacity)
-            && a.first == b.first && a.lead == b.lead && a.depth == b.depth
+            && a.first == b.first && a.lead == b.lead && a.depth == b.depth && a.inQuote == b.inQuote
     }
 
     @Environment(\.whyChips) private var why
@@ -297,14 +299,34 @@ struct BlockView: View, Equatable {
         case .h(let heading):
             HeadingBlock(heading: heading, style: style, palette: palette, marks: marks, fading: fading, first: first)
         case .ul(let list):
-            ListBlock(items: list.c, first: nil, style: style, palette: palette, marks: marks, depth: depth)
+            ListBlock(
+                items: list.c, first: nil, style: style, palette: palette, marks: marks, depth: depth, inQuote: inQuote)
         case .ol(let list):
-            ListBlock(items: list.c, first: list.start ?? 1, style: style, palette: palette, marks: marks, depth: depth)
+            ListBlock(
+                items: list.c, first: list.start ?? 1, style: style, palette: palette, marks: marks, depth: depth,
+                inQuote: inQuote)
         case .quote(let quote):
             let quoted = ProseStyle(size: style.size, lineHeight: style.lineHeight, color: style.color, italic: true)
-            Contents(nodes: quote.c, style: quoted, palette: palette, marks: marks, separated: true, depth: depth)
-                .padding(.leading, 16)
-                .overlay(alignment: .leading) { Rectangle().fill(palette.accent).frame(width: 2) }
+            let body = Contents(
+                nodes: quote.c, style: quoted, palette: palette, marks: marks, separated: true, depth: depth,
+                inQuote: true
+            )
+            .padding(.leading, 16)
+            .overlay(alignment: .leading) { Rectangle().fill(palette.accent).frame(width: 2) }
+            if !inQuote {
+                let plain = plainQuoteText(quote.c)
+                if !plain.isEmpty {
+                    HStack(alignment: .top, spacing: 6) {
+                        body.frame(maxWidth: .infinity, alignment: .leading)
+                        CopyButton(value: plain, label: String(localized: "quote"), size: 13)
+                            .padding(.top, -1)
+                    }
+                } else {
+                    body
+                }
+            } else {
+                body
+            }
         case .hr:
             Hairline(color: palette.borderStrong).padding(.vertical, 4)
         case .table(let table):
@@ -489,6 +511,7 @@ struct Contents: View {
     /// The find bar counts a line between each of these nodes, as between a quote's blocks.
     var separated = false
     var depth = 0
+    var inQuote = false
 
     private enum Group {
         case words([MdNode], Int)
@@ -523,7 +546,9 @@ struct Contents: View {
                             cursor: marks.map { _ in FindCursor(start) }, why: why, crew: crew
                         ).string(run), style: style)
                 case .block(let block, let start):
-                    BlockView(block: block, style: style, palette: palette, marks: marks?.from(start), depth: depth)
+                    BlockView(
+                        block: block, style: style, palette: palette, marks: marks?.from(start), depth: depth,
+                        inQuote: inQuote)
                 }
             }
         }
@@ -538,12 +563,18 @@ private struct ListBlock: View {
     let palette: Palette
     var marks: Marks?
     let depth: Int
+    var inQuote = false
 
     var body: some View {
         let starts = marks.map { FindText.starts(items, separated: true, top: false, at: $0.base) } ?? []
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(Array(items.enumerated()), id: \.offset) { index, node in
-                if case .element(.li(let item)) = node {
+        let visible: [(offset: Int, item: MdElement.Li)] = items.enumerated().compactMap { offset, node in
+            guard case .element(.li(let item)) = node, hasVisibleContent(item.c) else { return nil }
+            return (offset, item)
+        }
+        if !visible.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(visible.enumerated()), id: \.element.offset) { index, entry in
+                    let item = entry.item
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         if let checked = item.checked {
                             ZStack {
@@ -572,12 +603,134 @@ private struct ListBlock: View {
                                 ? ProseStyle(
                                     size: style.size, lineHeight: style.lineHeight, color: palette.tertiary,
                                     italic: style.italic) : style, palette: palette,
-                            marks: starts.isEmpty ? nil : marks?.from(starts[index]), depth: depth + 1)
+                            marks: starts.isEmpty ? nil : marks?.from(starts[entry.offset]), depth: depth + 1,
+                            inQuote: inQuote)
                     }
                 }
             }
         }
     }
+}
+
+private func isZeroWidth(_ scalar: UnicodeScalar) -> Bool {
+    scalar == "\u{200B}" || scalar == "\u{200C}" || scalar == "\u{200D}" || scalar == "\u{FEFF}"
+}
+
+func hasVisibleContent(_ nodes: [MdNode]) -> Bool {
+    nodes.contains(where: nodeHasVisibleContent)
+}
+
+private func nodeHasVisibleContent(_ node: MdNode) -> Bool {
+    switch node {
+    case .text(let text):
+        return text.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) && !isZeroWidth($0) }
+    case .element(let element):
+        switch element {
+        case .code(let code): return !code.v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .pre(let pre): return !pre.v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .br: return false
+        case .hr, .table, .details, .img, .fnref: return true
+        default: return hasVisibleContent(element.children ?? [])
+        }
+    }
+}
+
+func plainQuoteText(_ nodes: [MdNode]) -> String {
+    plainNodes(nodes, between: "\n\n")
+}
+
+private func plainNodes(_ nodes: [MdNode], between: String) -> String {
+    var blocks: [String] = []
+    var inline = ""
+    func flushInline() {
+        let trimmed = inline.trimmingCharacters(in: .whitespacesAndNewlines)
+        inline = ""
+        if !trimmed.isEmpty { blocks.append(trimmed) }
+    }
+    for node in nodes {
+        if !isBlock(node) {
+            inline += plainInline(node)
+            continue
+        }
+        flushInline()
+        if case .element(let element) = node {
+            let block = plainBlock(element)
+            if !block.isEmpty { blocks.append(block) }
+        }
+    }
+    flushInline()
+    return blocks.joined(separator: between)
+}
+
+private func plainBlock(_ element: MdElement) -> String {
+    switch element {
+    case .ul(let list):
+        return plainList(list.c, start: nil)
+    case .ol(let list):
+        return plainList(list.c, start: list.start ?? 1)
+    case .pre(let pre):
+        var text = pre.v
+        while text.hasSuffix("\n") { text.removeLast() }
+        return text
+    case .table(let table):
+        return tableSource(table)
+    case .hr:
+        return ""
+    case .img(let image):
+        return image.alt
+    default:
+        return plainNodes(element.children ?? [], between: "\n\n")
+    }
+}
+
+private func plainList(_ items: [MdNode], start: Int?) -> String {
+    var lines: [String] = []
+    var visibleIndex = 0
+    for node in items {
+        guard case .element(.li(let item)) = node, hasVisibleContent(item.c) else { continue }
+        let marker = start.map { "\($0 + visibleIndex). " } ?? "- "
+        visibleIndex += 1
+        let indent = String(repeating: " ", count: marker.count)
+        let body = plainNodes(item.c, between: "\n")
+        let bodyLines = body.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let first = marker + (bodyLines.first ?? "")
+        let rest = bodyLines.dropFirst().map { $0.isEmpty ? "" : indent + $0 }
+        lines.append(([first] + rest).joined(separator: "\n"))
+    }
+    return lines.joined(separator: "\n")
+}
+
+private func plainInline(_ node: MdNode) -> String {
+    switch node {
+    case .text(let text):
+        return text
+    case .element(let element):
+        switch element {
+        case .code(let code): return code.v
+        case .br: return "\n"
+        case .fnref(let ref): return superscriptDigits(ref.n)
+        case .img(let image): return image.alt
+        case .a(let link):
+            let words = link.c.map(plainInline).joined()
+            let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
+            var bare = link.href
+            for scheme in ["https://", "http://", "mailto:"] {
+                if bare.hasPrefix(scheme) { bare = String(bare.dropFirst(scheme.count)) }
+            }
+            if trimmed.isEmpty || trimmed == link.href || trimmed == bare { return link.href }
+            return "\(words) (\(link.href))"
+        default:
+            return (element.children ?? []).map(plainInline).joined()
+        }
+    }
+}
+
+private func superscriptDigits(_ number: Int) -> String {
+    let digits = Array("⁰¹²³⁴⁵⁶⁷⁸⁹")
+    return String(
+        String(number).compactMap { char in
+            char.wholeNumberValue.flatMap { $0 >= 0 && $0 < digits.count ? digits[$0] : nil }
+        })
 }
 
 private struct DetailsBlock: View {

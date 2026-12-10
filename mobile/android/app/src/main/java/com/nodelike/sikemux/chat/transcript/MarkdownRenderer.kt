@@ -1,16 +1,11 @@
 package com.nodelike.sikemux.chat.transcript
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -186,31 +181,16 @@ internal fun MdBlockView(
     lead: Boolean,
     depth: Int,
     callbacks: MarkdownCallbacks,
+    inQuote: Boolean = false,
 ) {
     val palette = SikemuxTheme.palette
     when (block) {
         is MdElement.Pre -> CodeBlockCard(lang = block.lang.orEmpty(), name = block.name, text = block.v)
         is MdElement.H -> HeadingBlock(block, style, crew, whyChips, marks, first, callbacks)
-        is MdElement.Ul -> ListBlock(block.c, null, style, crew, whyChips, marks, depth, callbacks)
+        is MdElement.Ul -> ListBlock(block.c, null, style, crew, whyChips, marks, depth, callbacks, inQuote)
         is MdElement.Ol ->
-            ListBlock(block.c, (block.start ?: 1L).toInt(), style, crew, whyChips, marks, depth, callbacks)
-        is MdElement.Quote -> {
-            val quoted = style.copy(italic = true)
-            Row(modifier = Modifier.fillMaxWidth()) {
-                Box(modifier = Modifier.width(2.dp).height(22.dp).background(palette.accent))
-                Spacer(modifier = Modifier.width(14.dp))
-                MdNodeContents(
-                    nodes = block.c,
-                    style = quoted,
-                    crew = crew,
-                    whyChips = whyChips,
-                    marks = marks,
-                    separated = true,
-                    depth = depth,
-                    callbacks = callbacks,
-                )
-            }
-        }
+            ListBlock(block.c, (block.start ?: 1L).toInt(), style, crew, whyChips, marks, depth, callbacks, inQuote)
+        is MdElement.Quote -> QuoteBlock(block, style, crew, whyChips, marks, depth, inQuote, callbacks)
         MdElement.Hr -> Hairline(color = palette.borderStrong, modifier = Modifier.padding(vertical = 4.dp))
         is MdElement.Table -> TableBlock(block, style, crew, whyChips, callbacks)
         is MdElement.Fndef -> {
@@ -229,6 +209,7 @@ internal fun MdBlockView(
                     marks = marks,
                     separated = false,
                     depth = depth,
+                    inQuote = inQuote,
                     callbacks = callbacks,
                 )
             }
@@ -242,7 +223,7 @@ internal fun MdBlockView(
     }
 }
 
-private fun isBlockNode(node: MdNode): Boolean {
+internal fun isBlockNode(node: MdNode): Boolean {
     val el = (node as? MdNode.Element)?.value ?: return false
     return el is MdElement.P || el is MdElement.H || el is MdElement.Quote || el is MdElement.Ul ||
         el is MdElement.Ol || el is MdElement.Pre || el is MdElement.Hr || el is MdElement.Table ||
@@ -259,6 +240,7 @@ internal fun MdNodeContents(
     separated: Boolean,
     depth: Int,
     callbacks: MarkdownCallbacks,
+    inQuote: Boolean = false,
 ) {
     val starts =
         remember(nodes, marks, separated) {
@@ -283,6 +265,7 @@ internal fun MdNodeContents(
                         lead = false,
                         depth = depth,
                         callbacks = callbacks,
+                        inQuote = inQuote,
                     )
                 is NodeChunk.Inline ->
                     RichProseText(group.nodes, style, crew, whyChips, marks?.from(group.start), callbacks)

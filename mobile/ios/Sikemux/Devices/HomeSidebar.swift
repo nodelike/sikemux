@@ -1093,12 +1093,33 @@ struct HomeSidebarOverlay<Content: View>: View {
     }
 
     private var hostsHeader: some View {
-        HStack(spacing: 10) {
+        let allSelected = !data.hosts.contains { $0.selected }
+        return HStack(spacing: 8) {
             Text("HOSTS")
                 .font(Theme.ui(11, .medium))
                 .tracking(1.76)
                 .foregroundStyle(palette.tertiary)
             Hairline(color: palette.border)
+            if !data.singleHost {
+                Button {
+                    Haptics.select()
+                    onSelectHost(nil)
+                } label: {
+                    Text("All")
+                        .font(Theme.ui(11.5, .medium))
+                        .foregroundStyle(allSelected ? palette.ink : palette.tertiary)
+                        .padding(.horizontal, 8)
+                        .frame(height: 22)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(allSelected ? palette.active : .clear)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(PressFade())
+                .accessibilityLabel("All hosts")
+                .accessibilityAddTraits(allSelected ? [.isSelected, .isButton] : .isButton)
+            }
             Button {
                 Haptics.tap()
                 settle(shouldOpen: false)

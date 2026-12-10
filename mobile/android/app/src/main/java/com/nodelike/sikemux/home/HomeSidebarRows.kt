@@ -19,7 +19,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -35,7 +34,6 @@ import com.nodelike.sikemux.design.WorkingSquares
 import java.util.Locale
 
 private val NAV_ROW_SHAPE = RoundedCornerShape(10.dp)
-private val MORE_BUTTON_SHAPE = RoundedCornerShape(9.dp)
 
 @Composable
 internal fun SidebarSectionLabel(
@@ -54,34 +52,6 @@ internal fun SidebarSectionLabel(
             color = palette.tertiary,
         )
         Hairline(modifier = Modifier.weight(1f))
-    }
-}
-
-@Composable
-internal fun SidebarHostsHeader(onManageHosts: () -> Unit) {
-    val palette = SikemuxTheme.palette
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        modifier = Modifier.fillMaxWidth().padding(start = 18.dp, end = 12.dp, top = 16.dp, bottom = 4.dp),
-    ) {
-        Text(
-            text = "HOSTS",
-            style = SikemuxTheme.typography.ui(11f, FontWeight.Medium).copy(letterSpacing = 1.76.sp),
-            color = palette.tertiary,
-        )
-        Hairline(modifier = Modifier.weight(1f))
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier =
-                Modifier
-                    .size(30.dp)
-                    .clip(MORE_BUTTON_SHAPE)
-                    .clickable(role = Role.Button, onClick = onManageHosts)
-                    .semantics { contentDescription = "Manage hosts" },
-        ) {
-            BrandMark(vector = PhoneIcons.More, size = 16.dp, tint = palette.tertiary)
-        }
     }
 }
 

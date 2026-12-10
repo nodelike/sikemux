@@ -248,7 +248,11 @@ export const CHATS: DemoChat[] = [
       user('Write release notes for this week from the merged pull requests.'),
       tool('execute', 'gh pr list --state merged'),
       say(
-        'Here is a draft:\n\n- **Faster checkout** on slow connections\n- **Dark mode** in settings\n- Fixed the login button on small phones',
+        [
+          'Here is a draft:',
+          '- **Faster checkout** on slow connections\n- **Dark mode** in settings\n- Fixed the login button on small phones',
+          '> Release 2.4 is out: faster checkout on slow connections, dark mode in settings, and a cleaner mobile login.',
+        ].join('\n\n'),
       ),
     ],
   },
@@ -290,6 +294,7 @@ export const CHATS: DemoChat[] = [
           '- **Faster checkout** on slow connections ([#212](https://github.com/edon/acme-shop/pull/212))',
           '- **Dark mode** in settings, from [SHOP-88](https://edon.atlassian.net/browse/SHOP-88)',
           '### 2. Shipping `v2.4.0` *(tags CI)*',
+          '> Release 2.4 ships faster checkout on slow connections and dark mode in settings ([changelog](https://github.com/edon/acme-shop/releases/tag/v2.4.0)).',
           '1. Merge the notes branch',
           '2. Tag `v2.4.0` and let CI publish',
           '```ts:src/lib/release.ts\nexport const version = "2.4.0";\nexport const notes = "notes/2.4.md";\n```',

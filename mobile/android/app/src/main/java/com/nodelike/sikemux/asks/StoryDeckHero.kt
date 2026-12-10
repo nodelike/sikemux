@@ -61,7 +61,7 @@ internal fun StoryDeckHero(
     modifier: Modifier = Modifier,
 ) {
     val tab = call.tab
-    val front = call.front
+    val front = call.front?.takeUnless { it is CallFront.Tab && CallWords.isInternalPageUrl(it.url) }
     val picturedOptions = remember(call.options) { call.options.filter { !it.picture.isNullOrBlank() } }
     val evidencePictures = remember(call.evidence) { call.evidence.orEmpty().filter { !it.picture.isNullOrBlank() } }
     val pages = remember(call.page, call.morePages) { CallWords.pages(call) }
