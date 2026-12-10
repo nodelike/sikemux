@@ -101,6 +101,10 @@ export async function registerDevice(
       issuedAt,
       macSignedInAt,
     });
+    // FOR UPDATE locks nothing before the row exists, so serialize concurrent inserts for one key.
+    await sql`select pg_advisory_xact_lock(hashtext('devices'), hashtext(${registration.key}))`.execute(
+      trx,
+    );
     const existing = await trx
       .selectFrom("devices")
       .selectAll()

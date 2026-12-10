@@ -108,6 +108,24 @@ describe("registering a device", () => {
     ).toBe(1);
   });
 
+  it("handles concurrent registrations of the same new device key", async () => {
+    const token = await sessionToken("user_a");
+    const phone = newDevice();
+    const [first, second] = await Promise.all([
+      registration(phone, "user_a", token),
+      registration(phone, "user_a", token),
+    ]);
+    const responses = await Promise.all([
+      call("/v1/devices", token, { method: "POST", json: first }),
+      call("/v1/devices", token, { method: "POST", json: second }),
+    ]);
+    expect(responses.map((r) => r.status).sort()).toEqual([200, 201]);
+    expect(
+      (await database.pool.query("select count(*)::int as n from devices"))
+        .rows[0].n,
+    ).toBe(1);
+  });
+
   it("refuses a key another account registered", async () => {
     const mac = newDevice();
     const first = await sessionToken("user_a");
