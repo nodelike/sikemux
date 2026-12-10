@@ -31,7 +31,7 @@ pub async fn read_options(launch: &ChatLaunch) -> Result<Value, String> {
 
 async fn read(launch: &ChatLaunch) -> Result<Value, String> {
     let account = account_of(launch)?;
-    let (process, writer, lines) = spawn(launch, account.as_ref())?;
+    let (process, writer, lines) = spawn(launch, account.as_ref(), None)?;
     let rpc = Rpc::new(writer, true);
     let (_reading, _) = Reading::start(Answers(rpc.clone()), lines);
     let answer = async {

@@ -2097,3 +2097,34 @@ fn gateway_declarations_mark_antigravity_always_load_and_parse_json_string_argum
     );
     assert_eq!(bad_json["isError"], json!(true), "{bad_json}");
 }
+
+#[test]
+fn gateway_list_does_not_block_on_core_ipc_and_resolves_simulator_lazily() {
+    let offer = Offer::new(None, false, true, true);
+    let fail_on_ipc = |method: &str, _params: &Value| -> Result<Value, String> {
+        panic!("gateway tools/list must not block on core IPC ({method})");
+    };
+    let listed = list(&offer, &fail_on_ipc);
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0]["name"], json!("guide"));
+    assert_eq!(listed[1]["name"], json!(GATEWAY_CALL));
+
+    assert!(
+        !offer.manifest().is_offered(&[], false, "sim"),
+        "deferred simulator starts false until resolved"
+    );
+    let checks = std::sync::atomic::AtomicUsize::new(0);
+    assert!(offer.resolve_simulator(&|| {
+        checks.fetch_add(1, Ordering::Relaxed);
+        true
+    }));
+    assert!(offer.resolve_simulator(&|| {
+        checks.fetch_add(1, Ordering::Relaxed);
+        false
+    }));
+    assert_eq!(checks.load(Ordering::Relaxed), 1);
+    assert!(
+        offer.manifest().is_offered(&[], false, "sim"),
+        "lazy resolution upgrades built manifest with simulator tools"
+    );
+}

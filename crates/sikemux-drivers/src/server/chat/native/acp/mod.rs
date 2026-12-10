@@ -363,6 +363,14 @@ struct Turns {
     /// Whether any tool call ran in the active turn (used to gate poisoned-session recovery).
     #[serde(skip)]
     turn_had_tools: bool,
+    /// Non-steps tool call ids seen in the active turn, paired with those that failed solely
+    /// because `sikemux-tools` was not yet attached on Antigravity.
+    #[serde(skip)]
+    started_tool_ids: HashSet<String>,
+    #[serde(skip)]
+    missing_mcp_tool_ids: HashSet<String>,
+    #[serde(skip)]
+    missing_sikemux_tools: bool,
     /// True when Antigravity opened its session with no selectable models in `configOptions`,
     /// indicating its startup `FetchAvailableModels` call failed (e.g. host offline on wake).
     #[serde(skip)]
@@ -730,11 +738,23 @@ impl Driver {
         let status = update.get("status").and_then(Value::as_str);
         let finished = matches!(status, Some("completed" | "failed" | "cancelled"));
         let reloading = self.sink.reloading();
+        let missing_mcp = self.antigravity
+            && !reloading
+            && self
+                .servers
+                .iter()
+                .any(|server| server == crate::launch::tools::TOOLS_SERVER)
+            && antigravity::is_missing_sikemux_tools_error(update);
         let should_cancel = {
             let mut turns = self.turns.locked();
             turns.boundary_token = turns.boundary_token.wrapping_add(1);
             if !reloading && !sikemux_fold::update::is_steps_tool(update) {
                 turns.turn_had_tools = true;
+                turns.started_tool_ids.insert(id.to_owned());
+            }
+            if missing_mcp {
+                turns.missing_sikemux_tools = true;
+                turns.missing_mcp_tool_ids.insert(id.to_owned());
             }
             if finished {
                 turns.in_flight_tools.remove(id);
@@ -1283,7 +1303,31 @@ impl Driver {
                     }
                 }
             }
-            None => TurnEnd::Completed(response),
+            None => {
+                let retry_missing_mcp = {
+                    let turns = self.turns.locked();
+                    turns.missing_sikemux_tools
+                        && turns
+                            .started_tool_ids
+                            .is_subset(&turns.missing_mcp_tool_ids)
+                        && response.get("stopReason").and_then(Value::as_str) != Some("cancelled")
+                        && !turns.session_id.is_empty()
+                };
+                if retry_missing_mcp {
+                    let session = self.turns.locked().session_id.clone();
+                    tokio::time::sleep(antigravity::MCP_RETRY_BACKOFF).await;
+                    let lookup = session.clone();
+                    let last = tokio::task::spawn_blocking(move || {
+                        sessions::antigravity::last_step(&lookup)
+                    })
+                    .await
+                    .unwrap_or(-1);
+                    if self.answer_again(turn, (session, last), antigravity::MCP_ATTACHED_AGAIN) {
+                        return;
+                    }
+                }
+                TurnEnd::Completed(response)
+            }
         };
         self.sink.end_turn(turn, end);
     }
@@ -1314,6 +1358,9 @@ impl Driver {
             turns.retried_turn = Some(turn);
             turns.unanswered = 1;
             turns.log = Some(log);
+            turns.missing_sikemux_tools = false;
+            turns.started_tool_ids.clear();
+            turns.missing_mcp_tool_ids.clear();
             request
         };
         if self.send_prompt(turn, request).is_err() {
@@ -1675,6 +1722,9 @@ impl Reads for Driver {
             turns.mid_turn_compact_continued = false;
             turns.in_flight_tools.clear();
             turns.turn_had_tools = false;
+            turns.started_tool_ids.clear();
+            turns.missing_mcp_tool_ids.clear();
+            turns.missing_sikemux_tools = false;
             turns.pending_permissions = 0;
             turns.prompt_settled.notify_waiters();
             let was = std::mem::take(&mut turns.compacting);
@@ -1735,6 +1785,7 @@ fn account_of(launch: &ChatLaunch) -> Result<Option<accounts::OnAccount>, String
 fn spawn(
     launch: &ChatLaunch,
     account: Option<&accounts::OnAccount>,
+    startup_log: Option<&accounts::StartupLog>,
 ) -> Result<(Process, Writer, Lines), String> {
     let (mut args, mut env) = match is_antigravity(launch) {
         true => (
@@ -1746,6 +1797,8 @@ fn spawn(
     if let Some(account) = account {
         args.extend(account.args());
         env.push(account.env());
+    } else if let Some(log) = startup_log {
+        args.extend(log.args());
     }
     Process::spawn(launch, args, env)
 }
@@ -1789,12 +1842,24 @@ enum Steering {
     Answering(Sent),
 }
 
+enum BeginError {
+    McpPreloadFailed,
+    Other(String),
+}
+
+impl From<String> for BeginError {
+    fn from(error: String) -> Self {
+        Self::Other(error)
+    }
+}
+
 pub struct Acp {
     process: Process,
     driver: Driver,
     reading: Reading<Driver>,
     launch: ChatLaunch,
     kept: Kept,
+    mcp_ready_after: Option<tokio::time::Instant>,
 }
 
 impl Acp {
@@ -1803,13 +1868,44 @@ impl Acp {
         brief: Option<&str>,
         sink: Sink,
     ) -> Result<(Self, Opened), String> {
+        for attempt in 0..2 {
+            match Self::begin_once(launch, brief, sink.clone()).await {
+                Ok(started) => return Ok(started),
+                Err(BeginError::McpPreloadFailed) if attempt == 0 => {
+                    eprintln!(
+                        "sikemux core: Antigravity failed to preload {} for {}; retrying once",
+                        crate::launch::tools::TOOLS_SERVER,
+                        launch.agent_id
+                    );
+                    tokio::time::sleep(antigravity::MCP_RETRY_BACKOFF).await;
+                }
+                Err(BeginError::McpPreloadFailed) => {
+                    return Err(antigravity::MCP_PRELOAD_FAILED_ERROR.to_owned());
+                }
+                Err(BeginError::Other(error)) => return Err(error),
+            }
+        }
+        Err(antigravity::MCP_PRELOAD_FAILED_ERROR.to_owned())
+    }
+
+    async fn begin_once(
+        launch: &ChatLaunch,
+        brief: Option<&str>,
+        sink: Sink,
+    ) -> Result<(Self, Opened), BeginError> {
         let account = account_of(launch).inspect_err(|_| sink.needs_sign_in())?;
-        let (process, writer, lines) = spawn(launch, account.as_ref())?;
+        let servers = server_names(launch);
+        let offers_tools = servers
+            .iter()
+            .any(|server| server == crate::launch::tools::TOOLS_SERVER);
+        let startup_log = (is_antigravity(launch) && account.is_none() && offers_tools)
+            .then(accounts::StartupLog::new);
+        let (process, writer, lines) = spawn(launch, account.as_ref(), startup_log.as_ref())?;
         let driver = Driver {
             rpc: Rpc::new(writer, true),
             sink,
             turns: Arc::default(),
-            servers: server_names(launch),
+            servers,
             compact: compact_word(launch),
             free_models: on_free_models(launch),
             antigravity: is_antigravity(launch),
@@ -1900,10 +1996,13 @@ impl Acp {
             Ok(opened) => opened,
             Err(Refused::SignIn(said)) if signs_in => {
                 driver.sink.needs_sign_in();
-                return Err(said);
+                return Err(BeginError::Other(said));
             }
-            Err(Refused::SignIn(error) | Refused::Other(error)) => return Err(failed(error)),
+            Err(Refused::SignIn(error) | Refused::Other(error)) => {
+                return Err(BeginError::Other(failed(error)));
+            }
         };
+        let opened_at = tokio::time::Instant::now();
         let embedded_context = initialized
             .agent_capabilities
             .prompt_capabilities
@@ -1921,10 +2020,24 @@ impl Acp {
                 );
             }
         }
-        if let Some(account) = account {
+        if let Some(account) = &account {
             if !account.confirmed().await {
-                return Err(accounts::WRONG_STORE.to_owned());
+                return Err(BeginError::Other(accounts::WRONG_STORE.to_owned()));
             }
+        }
+        let preload_failed = driver.antigravity
+            && offers_tools
+            && account.as_ref().map_or_else(
+                || {
+                    startup_log
+                        .as_ref()
+                        .is_some_and(accounts::StartupLog::mcp_preload_failed)
+                },
+                accounts::OnAccount::mcp_preload_failed,
+            );
+        if preload_failed {
+            process.stop().await;
+            return Err(BeginError::McpPreloadFailed);
         }
         driver.sink.loaded();
         if driver.antigravity
@@ -1964,6 +2077,8 @@ impl Acp {
                 can_load: !matches!(reopens, Reopens::No),
                 brief: brief.map(str::to_owned),
             },
+            mcp_ready_after: (is_antigravity(launch) && offers_tools)
+                .then(|| opened_at + antigravity::MCP_SETTLE),
         };
 
         if let Some(mode_id) = permission_mode_id(
@@ -2278,6 +2393,12 @@ impl Backend for Acp {
     }
 
     async fn prompt(&mut self, turn: u64, prompt: Prompt) -> Result<(), String> {
+        if let Some(ready_at) = self.mcp_ready_after.take() {
+            let remaining = ready_at.saturating_duration_since(tokio::time::Instant::now());
+            if !remaining.is_zero() {
+                tokio::time::sleep(remaining).await;
+            }
+        }
         let compacting = {
             let turns = self.driver.turns.locked();
             turns
@@ -2341,6 +2462,9 @@ impl Backend for Acp {
             turns.session_id = self.kept.session_id.clone();
             turns.in_flight_tools.clear();
             turns.turn_had_tools = false;
+            turns.started_tool_ids.clear();
+            turns.missing_mcp_tool_ids.clear();
+            turns.missing_sikemux_tools = false;
             turns.pending_permissions = 0;
             turns.mid_turn_compact = MidTurnCompact::Idle;
             turns.mid_turn_compact_continued = false;
@@ -2503,6 +2627,7 @@ impl Backend for Acp {
             reading,
             launch: _,
             kept,
+            mcp_ready_after: _,
         } = self;
         process::hand_over(process, reading, "The agent", |_| AcpState {
             rpc: driver.rpc.state(),
@@ -2565,6 +2690,7 @@ impl Backend for Acp {
             reading,
             launch: launch.clone(),
             kept: state.kept,
+            mcp_ready_after: None,
         })
     }
 
@@ -4418,5 +4544,77 @@ mod tests {
             .expect("post-tool executor error surfaces normal failure");
         assert_eq!(turn, 15);
         assert!(matches!(end, TurnEnd::Failed { .. }));
+    }
+
+    #[tokio::test]
+    async fn antigravity_retries_once_when_turn_hits_only_missing_sikemux_tools_error() {
+        let (mut driver, sink, mut rx) = test_driver();
+        driver.servers = Arc::from([crate::launch::tools::TOOLS_SERVER.to_owned()]);
+        {
+            let mut turns = driver.turns.locked();
+            turns.prompted = 20;
+            turns.session_id = "ses-missing-mcp".to_owned();
+        }
+        driver.track_antigravity_tool(&json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_1",
+            "name": "list_resources",
+            "status": "in_progress",
+            "kind": "other"
+        }));
+        driver.track_antigravity_tool(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_1",
+            "status": "failed",
+            "rawOutput": { "error": "server sikemux is not allowed in this context" }
+        }));
+
+        driver
+            .finish_antigravity_turn(20, json!({ "stopReason": "end_turn" }), None)
+            .await;
+
+        let parsed = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("missing-MCP turn triggers one silent retry")
+            .expect("retry prompt written to agy");
+        assert_eq!(parsed["method"], AGENT_METHOD_NAMES.session_prompt);
+        assert_eq!(
+            parsed["params"]["prompt"][0]["text"],
+            json!(antigravity::MCP_ATTACHED_AGAIN)
+        );
+
+        // When another real tool also ran in the turn (e.g. run_command alongside an unknown
+        // mcp_sikemux-tools_call error), do not replay the turn and duplicate side effects.
+        {
+            let mut turns = driver.turns.locked();
+            turns.prompted = 21;
+            turns.retried_turn = None;
+            turns.started_tool_ids.clear();
+            turns.missing_mcp_tool_ids.clear();
+            turns.missing_sikemux_tools = false;
+        }
+        driver.track_antigravity_tool(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_mcp",
+            "status": "failed",
+            "content": [{ "type": "content", "content": { "type": "text", "text": "Error invalid tool call: unknown tool: \"mcp_sikemux-tools_call\" — check spelling" } }]
+        }));
+        driver.track_antigravity_tool(&json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_cmd",
+            "name": "run_command",
+            "status": "completed",
+            "kind": "execute"
+        }));
+
+        driver
+            .finish_antigravity_turn(21, json!({ "stopReason": "end_turn" }), None)
+            .await;
+
+        let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+            .await
+            .expect("mixed-tool turn finishes normally without replay");
+        assert_eq!(turn, 21);
+        assert!(matches!(end, TurnEnd::Completed(_)));
     }
 }

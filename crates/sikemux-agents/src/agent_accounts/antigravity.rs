@@ -15,6 +15,7 @@ use crate::launch::named_account;
 
 const FILE_STORE: (&str, &str) = (sikemux_process::vars::ANTIGRAVITY_FILE_STORE, "1");
 const FILE_STORE_IN_USE: &str = "Using file-based token storage";
+const MCP_PRELOAD_FAILED: &str = "Failed to preload the session's MCP servers:";
 /// What points agy at a Gemini key rather than a sign-in.
 const KEY: [&str; 2] = ["GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL"];
 const DATA: &str = "antigravity-cli";
@@ -268,6 +269,48 @@ fn says_file_store(log: &Path) -> bool {
     std::fs::read(log).is_ok_and(|said| String::from_utf8_lossy(&said).contains(FILE_STORE_IN_USE))
 }
 
+fn says_mcp_preload_failed(log: &Path) -> bool {
+    std::fs::read(log).is_ok_and(|said| String::from_utf8_lossy(&said).contains(MCP_PRELOAD_FAILED))
+}
+
+/// A short-lived `--log-file` passed to `agy acp` on the first account so Sikemux can spot
+/// silent MCP preload failures on startup. Removed on drop.
+pub struct StartupLog {
+    log: PathBuf,
+}
+
+impl StartupLog {
+    pub fn new() -> Self {
+        let name = format!("sikemux-agy-{}.log", uuid::Uuid::new_v4());
+        Self {
+            log: std::env::temp_dir().join(name),
+        }
+    }
+
+    pub fn args(&self) -> [String; 2] {
+        [
+            "--log-file".to_owned(),
+            self.log.to_string_lossy().into_owned(),
+        ]
+    }
+
+    pub fn mcp_preload_failed(&self) -> bool {
+        says_mcp_preload_failed(&self.log)
+    }
+}
+
+impl Default for StartupLog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for StartupLog {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.log);
+    }
+}
+
 /// agy's agent server on an added account.
 pub struct OnAccount {
     account: Added,
@@ -299,6 +342,10 @@ impl OnAccount {
             soon(|| says_file_store(&self.log)).await && Added::at(&self.account.folder).is_ok();
         let _ = self.account.keep_private();
         own
+    }
+
+    pub fn mcp_preload_failed(&self) -> bool {
+        says_mcp_preload_failed(&self.log)
     }
 }
 
@@ -340,5 +387,34 @@ pub fn remove(config_path: &str) -> Result<(), String> {
         true => std::fs::remove_dir_all(&folder)
             .map_err(|error| format!("Could not remove this account's sign-in: {error}")),
         false => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_log_detects_mcp_preload_failure_and_cleans_up_on_drop() {
+        let log = StartupLog::new();
+        let path = log.log.clone();
+        assert!(!log.mcp_preload_failed());
+
+        std::fs::write(
+            &path,
+            "I1210 18:52:49.265 session_handlers.go:681] Preloading 1 MCP servers of the session\n",
+        )
+        .unwrap();
+        assert!(!log.mcp_preload_failed());
+
+        std::fs::write(
+            &path,
+            "W1210 18:52:54.471 session_handlers.go:685] Failed to preload the session's MCP servers: context deadline exceeded\n",
+        )
+        .unwrap();
+        assert!(log.mcp_preload_failed());
+
+        drop(log);
+        assert!(!path.exists());
     }
 }
