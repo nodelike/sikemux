@@ -2921,6 +2921,119 @@ mod transcript {
             .collect();
         assert_eq!(kinds, ["tool", "thought", "tool"]);
     }
+
+    /// @Iceburg on Antigravity (Gemini 4 Neon, 10 Dec) stayed in one open turn while
+    /// background commands ran: emitting "\n\n-" before Trigger 7503 steered it, "-" before
+    /// Trigger 7505 steered it, then "-\n" between tools and live "\n\n-\n" before Thinking.
+    #[test]
+    fn steered_and_live_antigravity_lone_dashes_leave_no_empty_bullets() {
+        let said = |text: &str| json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": text } });
+        let thought = |text: &str| json!({ "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": text } });
+        let tool = |id: &str, title: &str, status: &str| json!({ "sessionUpdate": "tool_call", "toolCallId": id, "title": title, "kind": "execute", "status": status });
+        let trigger = |id: u32, body: &str| {
+            json!({
+                "text": format!(
+                    "<agent-message from=\"Trigger\" agent-id=\"trigger\" cli=\"sikemux\" note=\"Sent by trigger {id}.\">\n{body}\n</agent-message>"
+                ),
+                "paths": []
+            })
+        };
+
+        let mut chat = Chat::new();
+        chat.prompt(json!({ "text": "Run Nanbeige BF16 vs INT4 benchmark", "paths": [] }))
+            .turn_started()
+            .update(tool("call_1", "bench.quantcliff eval", "in_progress"))
+            .update(tool("call_2", "mcp__sikemux-tools__trigger", "completed"))
+            .update(said("\n\n-"));
+        chat.flush();
+
+        // Trigger 7503 steers the still-open turn (no turn_completed event).
+        chat.prompt(trigger(7503, "Check BF16 Stage 1 eval progress (30m)"))
+            .update(tool("call_3", "Run manage_task", "completed"))
+            .update(tool("call_4", "mcp__sikemux-tools__trigger", "completed"))
+            .update(said("-"));
+        chat.flush();
+
+        // Trigger 7505 steers again, followed by thought, mid-turn "-\n", more tools, and live "\n\n-\n".
+        chat.prompt(trigger(7505, "Check BF16 Stage 1 progress (45m)"))
+            .update(tool("call_5", "Run manage_task", "completed"))
+            .update(thought(
+                "Initial suspicion of execution timeouts proved unfounded.",
+            ))
+            .update(tool("call_6", "mcp__sikemux-tools__trigger", "completed"))
+            .update(said("-\n"))
+            .update(tool("call_7", "Run manage_task", "completed"))
+            .update(tool("call_8", "wc -l ckpt", "completed"))
+            .update(said("\n\n-\n"));
+        chat.flush();
+
+        let rows = chat.rows();
+        let assistant_rows: Vec<&ChatMessage> = rows
+            .iter()
+            .filter(|row| row.role == ChatRole::Assistant)
+            .collect();
+        assert_eq!(assistant_rows.len(), 3, "three assistant runs: {rows:?}");
+
+        // Steered turns 1 and 2 dropped their lone dashes and stayed folded cleanly.
+        for (ix, row) in assistant_rows[..2].iter().enumerate() {
+            let texts: Vec<&str> = row
+                .parts
+                .iter()
+                .filter_map(|part| match part {
+                    ChatPart::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                texts.is_empty(),
+                "turn {} must drop trailing lone dash on steer: {texts:?}",
+                ix + 1
+            );
+            assert!(
+                row.fold.is_some(),
+                "turn {} should fold cleanly without a ghost reply: {row:?}",
+                ix + 1
+            );
+        }
+
+        // Turn 3 dropped mid-turn "-\n", and its live trailing "\n\n-\n" parses to zero blocks.
+        let live_texts: Vec<(&str, Option<&Value>)> = assistant_rows[2]
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                ChatPart::Text { text, md, .. } => {
+                    Some((text.as_str(), md.as_ref().map(|m| &m.blocks)))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(live_texts.len(), 1, "mid-turn dash dropped: {live_texts:?}");
+        assert_eq!(live_texts[0].0, "\n\n-\n");
+        assert_eq!(
+            live_texts[0].1,
+            Some(&json!([])),
+            "live trailing lone dash must parse to zero markdown blocks"
+        );
+
+        // Ending on an error also drops the trailing lone dash.
+        chat.error(json!({ "message": "interrupted" }));
+        chat.flush();
+        let ended_rows = chat.rows();
+        let ended_texts: Vec<&str> = ended_rows
+            .last()
+            .unwrap()
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                ChatPart::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            ended_texts.is_empty(),
+            "turn-ending error must drop lone dash: {ended_texts:?}"
+        );
+    }
 }
 
 mod tool_labels {

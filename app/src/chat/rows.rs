@@ -136,6 +136,22 @@ pub(super) fn row(
         let live = live && at_segment == last_segment;
         let mut drawn = Vec::with_capacity(count);
         for (at, group) in groups.into_iter().enumerate() {
+            if let Shown::Part(part @ ChatPart::Text { .. }) = &group {
+                if !user {
+                    let restored = looks
+                        .reading
+                        .opened
+                        .contains(&left_out_key(row))
+                        .then(|| row.restored(part.id()))
+                        .flatten();
+                    if restored
+                        .or_else(|| row.doc(part.id()))
+                        .is_none_or(|doc| doc.markdown.blocks().is_empty())
+                    {
+                        continue;
+                    }
+                }
+            }
             drawn.push(match group {
                 Shown::Part(ChatPart::Notice { notice, .. })
                     if let Some(card) = notice
@@ -145,7 +161,7 @@ pub(super) fn row(
                 {
                     self::subagent(card, pen, looks, window, cx)
                 }
-                Shown::Part(part @ ChatPart::Text { .. }) if at > 0 && !user => div()
+                Shown::Part(part @ ChatPart::Text { .. }) if !drawn.is_empty() && !user => div()
                     .pt(SPACE_2H)
                     .child(self::part(row, part, user, pen, looks, window, cx))
                     .into_any_element(),

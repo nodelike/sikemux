@@ -1740,6 +1740,7 @@ impl Draw<'_> {
         let items: Vec<_> = node
             .children
             .iter()
+            .filter(|item| item.has_visible_content())
             .enumerate()
             .map(|(ix, item)| {
                 let marker = match (&item.kind, &node.kind) {
@@ -1789,6 +1790,9 @@ impl Draw<'_> {
             })
             .collect();
         self.depth -= 1;
+        if items.is_empty() {
+            return div().into_any_element();
+        }
         div()
             .flex()
             .flex_col()
@@ -1838,8 +1842,8 @@ impl Draw<'_> {
             };
             drawn.push(element);
         }
-        if let Some(marker) = marker {
-            drawn.push(marked(Some(marker), div().into_any_element()));
+        if drawn.is_empty() {
+            return div().into_any_element();
         }
         div()
             .flex()

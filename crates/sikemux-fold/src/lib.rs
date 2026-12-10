@@ -310,19 +310,22 @@ impl Row {
         self.set("parts");
     }
 
-    /// Antigravity says "-" between tool calls, and any agent whose answer goes to
-    /// its lead ends a quiet turn on one; markdown would draw it as an empty bullet.
-    fn drop_said_nothing(&mut self) {
-        let Some(ChatPart::Text { text, .. }) = self.msg.parts.last() else {
-            return;
+    fn drop_said_nothing(&mut self) -> bool {
+        let Some(at) = trailing_open_part(&self.msg.parts) else {
+            return false;
         };
-        if !matches!(text.trim(), "" | "-") {
-            return;
+        let Some(ChatPart::Text { text, .. }) = self.msg.parts.get(at) else {
+            return false;
+        };
+        if !says_nothing(text) {
+            return false;
         }
-        self.msg.parts.pop();
-        self.sides.pop();
+        self.msg.parts.remove(at);
+        self.sides.remove(at);
         self.parts.clear();
+        self.left += 1;
         self.fresh = true;
+        true
     }
 }
 
@@ -1289,6 +1292,7 @@ impl Fold {
             }
             ChatEventKind::Prompt => self.prompted(index, payload, at),
             ChatEventKind::TurnStarted => {
+                self.close_open_assistant(&None, false);
                 let at = payload.get("at").and_then(Value::as_u64);
                 self.turn_tasks = None;
                 self.head.running = true;
@@ -1341,6 +1345,7 @@ impl Fold {
                 if self.head.connection != ChatConnection::Ready {
                     self.head.connection = ChatConnection::Error;
                 }
+                self.close_open_assistant(&None, false);
                 self.place_decided();
                 self.head.running = false;
                 self.head.retrying = None;
@@ -1453,6 +1458,7 @@ impl Fold {
             });
         }
         read_sent(&mut row, &self.head.commands);
+        self.close_open_assistant(&None, true);
         let at = self.main.push(row);
         self.main.split_mixed_letters(at);
         self.note_main_change(&None, at);
@@ -1941,20 +1947,28 @@ impl Fold {
             ChatRole::User => self.head.commands.clone(),
             _ => Vec::new(),
         };
+        let existing = {
+            let Some(transcript) = self.transcript(within) else {
+                return;
+            };
+            let continues = transcript
+                .rows
+                .last()
+                .is_some_and(|last| last.msg.role == role && !last.local && !fresh);
+            match message {
+                Some(message) => transcript
+                    .by_message
+                    .get(message)
+                    .and_then(|id| transcript.position(id)),
+                None if continues => Some(transcript.rows.len() - 1),
+                None => None,
+            }
+        };
+        if existing.is_none() {
+            self.close_open_assistant(within, role == ChatRole::User);
+        }
         let Some(transcript) = self.transcript(within) else {
             return;
-        };
-        let continues = transcript
-            .rows
-            .last()
-            .is_some_and(|last| last.msg.role == role && !last.local && !fresh);
-        let existing = match message {
-            Some(message) => transcript
-                .by_message
-                .get(message)
-                .and_then(|id| transcript.position(id)),
-            None if continues => Some(transcript.rows.len() - 1),
-            None => None,
         };
         let stream = timed && role == ChatRole::Assistant && text.is_some();
         let position = match existing {
@@ -2060,11 +2074,15 @@ impl Fold {
         part: impl FnOnce(String) -> ChatPart,
         fresh: bool,
     ) -> Option<(String, usize)> {
-        let transcript = self.transcript(within)?;
-        let continues = transcript
+        let continues = self
+            .transcript(within)?
             .rows
             .last()
             .is_some_and(|last| last.msg.role == ChatRole::Assistant && !last.local && !fresh);
+        if !continues {
+            self.close_open_assistant(within, false);
+        }
+        let transcript = self.transcript(within)?;
         let position = if continues {
             transcript.rows.len() - 1
         } else {
@@ -2647,6 +2665,7 @@ impl Fold {
                 self.patch_card(&session, |card| card.state = SubagentState::Cancelled);
             }
         }
+        self.close_open_assistant(within, false);
     }
 
     fn patch_card(&mut self, session: &str, patch: impl FnOnce(&mut SubagentCard)) {
@@ -2936,6 +2955,7 @@ impl Fold {
         at: Option<u64>,
         part: impl FnOnce(String) -> ChatPart,
     ) -> Option<(String, usize)> {
+        self.close_open_assistant(&None, false);
         let id = self.row_id(index, &None);
         let mut row = Row::new(id, ChatRole::Assistant, index);
         row.msg.opens_turn = Some(TurnStart { at });
@@ -3120,6 +3140,7 @@ impl Fold {
     }
 
     fn push_letter(&mut self, index: u64, at: Option<u64>, mut letter: AgentLetter) {
+        self.close_open_assistant(&None, true);
         if letter.kind == LetterKind::Answer && !letter.question.is_empty() {
             letter.question_tree = Some(send::read(&letter.question));
         } else {
@@ -3419,6 +3440,8 @@ impl Fold {
                 self.main.touch(position);
                 self.note_main_change(&None, position);
             }
+        } else {
+            self.close_open_assistant(&None, false);
         }
         self.head.running = false;
         self.head.turn_opening = None;
@@ -3436,6 +3459,32 @@ impl Fold {
             self.set_head(field);
         }
         self.settle_last_run();
+    }
+
+    /// Drops a trailing empty or bare-marker text part on the last assistant row
+    /// when something else closes it out.
+    fn close_open_assistant(&mut self, within: &Within, finish_silent: bool) {
+        let Some(transcript) = self.transcript(within) else {
+            return;
+        };
+        let Some(prev) = transcript.rows.len().checked_sub(1) else {
+            return;
+        };
+        let Some(last) = transcript
+            .rows
+            .get_mut(prev)
+            .filter(|row| row.msg.role == ChatRole::Assistant)
+        else {
+            return;
+        };
+        if !last.drop_said_nothing() {
+            return;
+        }
+        if finish_silent && last.msg.ended_at.is_none() {
+            last.finished = true;
+        }
+        transcript.touch(prev);
+        self.note_main_change(within, prev);
     }
 
     /// Works out the last run's fold again, as it depends on the turn having ended.
@@ -3923,6 +3972,52 @@ fn read_sent(row: &mut Row, commands: &[ChatCommandInfo]) {
     row.msg.context = context;
     row.msg.letters = letters;
     row.fresh = true;
+}
+
+pub(crate) fn says_nothing(text: &str) -> bool {
+    text.lines().all(line_is_empty_list_marker)
+}
+
+fn line_is_empty_list_marker(line: &str) -> bool {
+    let mut rest = line.trim();
+    loop {
+        let next = if let Some(after) = rest.strip_prefix(['-', '*', '+']) {
+            if after.is_empty() || after.starts_with([' ', '\t']) {
+                after.trim_start()
+            } else {
+                break;
+            }
+        } else {
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if (1..=9).contains(&digits) {
+                let after_digits = rest.get(digits..).unwrap_or_default();
+                if let Some(after) = after_digits.strip_prefix(['.', ')']) {
+                    if after.is_empty() || after.starts_with([' ', '\t']) {
+                        after.trim_start()
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        };
+        rest = next;
+    }
+    if let Some(after) = rest
+        .strip_prefix("[ ]")
+        .or_else(|| rest.strip_prefix("[x]"))
+        .or_else(|| rest.strip_prefix("[X]"))
+    {
+        if after.is_empty() || after.starts_with([' ', '\t']) {
+            rest = after.trim_start();
+        }
+    }
+    rest.chars().all(|c| {
+        c.is_whitespace() || matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}')
+    })
 }
 
 pub(crate) fn trailing_open_part(parts: &[ChatPart]) -> Option<usize> {

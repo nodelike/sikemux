@@ -576,3 +576,46 @@ fn currency_blocks_keep_exact_source_offsets_and_mentions() {
         Some("Total: **$440 from @Nova** ($140/mo) and $Nova + 1$.".to_owned())
     );
 }
+
+#[test]
+fn empty_list_items_and_bare_markers_produce_no_empty_bullets() {
+    for bare in [
+        "-",
+        "\n\n-",
+        "-\n",
+        "\n\n-\n",
+        "- ",
+        "* ",
+        "+ ",
+        "1. ",
+        "- [ ] ",
+        "- [x] ",
+        "- \n  - ",
+        "-\n\n-",
+        "- \u{200b}",
+    ] {
+        assert_eq!(chat(bare), json!([]), "expected no blocks for {bare:?}");
+    }
+
+    assert_eq!(chat("---"), json!([{"t": "hr"}]));
+    assert_eq!(
+        chat("- first\n- \n- second"),
+        json!([{"t": "ul", "c": [
+            {"t": "li", "c": ["first"]},
+            {"t": "li", "c": ["second"]},
+        ]}])
+    );
+
+    let mut doc = sikemux_markdown::Doc::new(CHAT);
+    doc.push("\n\n-\n");
+    assert_eq!(doc.patch(), vec![]);
+
+    let mut growing = sikemux_markdown::Doc::new(CHAT);
+    growing.push("-");
+    assert_eq!(growing.patch(), vec![]);
+    growing.push(" one thing");
+    assert_eq!(
+        serde_json::to_value(growing.patch()).unwrap(),
+        json!([{"p": [], "at": 0, "c": [{"t": "ul", "c": [{"t": "li", "c": ["one thing"]}]}]}])
+    );
+}

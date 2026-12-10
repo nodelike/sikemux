@@ -473,9 +473,25 @@ impl Node {
 
     fn is_blank(&self) -> bool {
         match self.kind {
-            Kind::Text => self.text.trim().is_empty(),
+            Kind::Text => self.text.chars().all(|c| {
+                c.is_whitespace() || matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}')
+            }),
             Kind::Break => true,
             _ => false,
+        }
+    }
+
+    pub(crate) fn has_visible_content(&self) -> bool {
+        match self.kind {
+            Kind::Text => !self.is_blank(),
+            Kind::Break => false,
+            Kind::InlineCode | Kind::Math | Kind::Code(_, _) => !self.text.trim().is_empty(),
+            Kind::Rule
+            | Kind::Table(_)
+            | Kind::Details { .. }
+            | Kind::Image { .. }
+            | Kind::FootnoteRef(_) => true,
+            _ => self.children.iter().any(Node::has_visible_content),
         }
     }
 
@@ -533,6 +549,9 @@ impl Node {
     }
 
     pub(crate) fn tasks_count(&self) -> usize {
+        if matches!(self.kind, Kind::Item(_)) && !self.has_visible_content() {
+            return 0;
+        }
         let own = usize::from(matches!(self.kind, Kind::Item(Some(_))));
         own + self.children.iter().map(Node::tasks_count).sum::<usize>()
     }
@@ -1238,5 +1257,35 @@ impl Markdown {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod empty_list_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn empty_list_items_have_no_visible_content() {
+        let md = Markdown::new(
+            &json!([{
+                "t": "ul",
+                "c": [
+                    { "t": "li", "c": [] },
+                    { "t": "li", "c": ["   \u{200b}"] },
+                    { "t": "li", "c": [{ "t": "ul", "c": [{ "t": "li", "c": [] }] }] },
+                    { "t": "li", "checked": false, "c": [] },
+                    { "t": "li", "c": ["real item"] },
+                ]
+            }]),
+            9,
+        );
+        let items = &md.blocks()[0].children;
+        assert!(!items[0].has_visible_content());
+        assert!(!items[1].has_visible_content());
+        assert!(!items[2].has_visible_content());
+        assert!(!items[3].has_visible_content());
+        assert!(items[4].has_visible_content());
+        assert_eq!(md.blocks()[0].tasks_count(), 0);
     }
 }
