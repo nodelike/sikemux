@@ -363,6 +363,10 @@ struct Turns {
     /// Whether any tool call ran in the active turn (used to gate poisoned-session recovery).
     #[serde(skip)]
     turn_had_tools: bool,
+    /// True when Antigravity opened its session with no selectable models in `configOptions`,
+    /// indicating its startup `FetchAvailableModels` call failed (e.g. host offline on wake).
+    #[serde(skip)]
+    model_catalog_empty: bool,
     #[serde(default)]
     session_id: String,
     #[serde(default)]
@@ -1210,6 +1214,17 @@ impl Driver {
                     }
                 } else if self.free_models {
                     free_model_failure(said)
+                } else if self.antigravity
+                    && !self.turns.locked().turn_had_tools
+                    && antigravity::is_unknown_model_key_text(&said)
+                {
+                    let offline_if_repeated = self.turns.locked().model_catalog_empty;
+                    TurnEnd::RestartSession {
+                        failure: antigravity::turn_failure(said),
+                        response: None,
+                        backoff: antigravity::CATALOG_RESTART_BACKOFF,
+                        offline_if_repeated,
+                    }
                 } else {
                     let failure = antigravity::turn_failure(said.clone());
                     if failure.kind != FailureKind::Other {
@@ -1239,8 +1254,18 @@ impl Driver {
                         return;
                     }
                 }
-                let turn_had_tools = self.turns.locked().turn_had_tools;
-                if !turn_had_tools && antigravity::is_poisoned_session(&error) {
+                let (turn_had_tools, model_catalog_empty) = {
+                    let turns = self.turns.locked();
+                    (turns.turn_had_tools, turns.model_catalog_empty)
+                };
+                if !turn_had_tools && antigravity::is_unknown_model_key(&error) {
+                    TurnEnd::RestartSession {
+                        failure: antigravity::step_failure(error),
+                        response: Some(response),
+                        backoff: antigravity::CATALOG_RESTART_BACKOFF,
+                        offline_if_repeated: model_catalog_empty,
+                    }
+                } else if !turn_had_tools && antigravity::is_poisoned_session(&error) {
                     TurnEnd::PoisonedSession {
                         failure: antigravity::step_failure(error),
                         response: Some(response),
@@ -1950,6 +1975,10 @@ impl Acp {
         }
         acp.apply_saved_choices(launch.model.as_deref(), launch.effort.as_deref())
             .await;
+        if acp.driver.antigravity {
+            acp.driver.turns.locked().model_catalog_empty =
+                !pickers::offers_any(&acp.kept.setup, "model");
+        }
 
         let opened = Opened {
             session_id: acp.kept.session_id.clone(),
@@ -2497,6 +2526,8 @@ impl Backend for Acp {
         }
         state.turns.embedded_context = state.kept.embedded_context;
         state.turns.images = state.kept.images;
+        state.turns.model_catalog_empty =
+            is_antigravity(launch) && !pickers::offers_any(&state.kept.setup, "model");
         let adopted = reconcile_adopted_turns(&mut state.turns, &state.rpc.waiting, sink.running());
         let driver = Driver {
             rpc: Rpc::restored(writer, state.rpc),
@@ -4280,6 +4311,106 @@ mod tests {
             .await
             .expect("400 after tool execution surfaces normal failure");
         assert_eq!(turn, 12);
+        assert!(matches!(end, TurnEnd::Failed { .. }));
+    }
+
+    #[tokio::test]
+    async fn antigravity_emits_restart_session_on_pre_execution_unknown_model_key() {
+        let (driver, sink, mut rx) = test_driver();
+        let said =
+            "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found";
+
+        {
+            let mut turns = driver.turns.locked();
+            turns.prompted = 13;
+            turns.session_id = "ses-wake".to_owned();
+            turns.turn_had_tools = false;
+            turns.model_catalog_empty = true;
+        }
+        driver
+            .finish_antigravity_turn(
+                13,
+                json!({ "stopReason": "end_turn" }),
+                Some((
+                    sessions::antigravity::TurnError {
+                        said: said.to_owned(),
+                        verify_at: None,
+                        after_answer: false,
+                        had_response_id: false,
+                        ran_tools: false,
+                    },
+                    ("ses-wake".to_owned(), 92),
+                )),
+            )
+            .await;
+        assert!(tokio::time::timeout(Duration::from_millis(50), rx.recv())
+            .await
+            .is_err());
+        let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+            .await
+            .expect("restart signal emitted on empty-catalog wake failure");
+        assert_eq!(turn, 13);
+        match end {
+            TurnEnd::RestartSession {
+                failure,
+                offline_if_repeated,
+                backoff,
+                ..
+            } => {
+                assert_eq!(failure.title, said);
+                assert!(offline_if_repeated);
+                assert_eq!(backoff, antigravity::CATALOG_RESTART_BACKOFF);
+            }
+            _ => panic!("expected TurnEnd::RestartSession"),
+        }
+
+        // Direct JSON-RPC refusal with populated catalog sets offline_if_repeated = false.
+        {
+            let mut turns = driver.turns.locked();
+            turns.prompted = 14;
+            turns.turn_had_tools = false;
+            turns.model_catalog_empty = false;
+        }
+        driver.finish_answered(14, Err(json!({ "message": said })));
+        let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+            .await
+            .expect("direct RPC refusal emits restart signal");
+        assert_eq!(turn, 14);
+        assert!(matches!(
+            end,
+            TurnEnd::RestartSession {
+                offline_if_repeated: false,
+                ..
+            }
+        ));
+
+        // If tools already ran or a response_id was received, do NOT restart.
+        {
+            let mut turns = driver.turns.locked();
+            turns.prompted = 15;
+            turns.turn_had_tools = true;
+            turns.model_catalog_empty = true;
+        }
+        driver
+            .finish_antigravity_turn(
+                15,
+                json!({ "stopReason": "end_turn" }),
+                Some((
+                    sessions::antigravity::TurnError {
+                        said: said.to_owned(),
+                        verify_at: None,
+                        after_answer: false,
+                        had_response_id: false,
+                        ran_tools: false,
+                    },
+                    ("ses-wake".to_owned(), 94),
+                )),
+            )
+            .await;
+        let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+            .await
+            .expect("post-tool executor error surfaces normal failure");
+        assert_eq!(turn, 15);
         assert!(matches!(end, TurnEnd::Failed { .. }));
     }
 }

@@ -299,6 +299,19 @@ pub fn choices_offer(choices: &Value, value: &str) -> bool {
     })
 }
 
+fn has_choices(choices: &Value) -> bool {
+    choices.as_array().is_some_and(|choices| {
+        choices.iter().any(|choice| {
+            choice.get("value").and_then(Value::as_str).is_some() || has_choices(&choice["options"])
+        })
+    })
+}
+
+pub fn offers_any(setup: &Value, config_id: &str) -> bool {
+    config_option(setup, |option| option["id"] == config_id)
+        .is_some_and(|option| has_choices(&option["options"]))
+}
+
 pub fn offers(setup: &Value, config_id: &str, value: &str) -> bool {
     config_option(setup, |option| option["id"] == config_id)
         .is_some_and(|option| choices_offer(&option["options"], value))
@@ -334,5 +347,14 @@ mod tests {
             { "name": "OpenAI", "options": [{ "value": "openai/gpt" }] },
         ] }] });
         assert!(offers(&setup, "model", "openai/gpt"));
+        assert!(offers_any(&setup, "model"));
+        assert!(!offers_any(
+            &json!({ "configOptions": [{ "id": "mode", "options": [{ "value": "default" }] }] }),
+            "model"
+        ));
+        assert!(!offers_any(
+            &json!({ "configOptions": [{ "id": "model", "options": [] }] }),
+            "model"
+        ));
     }
 }

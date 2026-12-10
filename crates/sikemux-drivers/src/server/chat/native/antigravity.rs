@@ -871,6 +871,22 @@ pub(super) fn is_mid_turn_not_found(error: &TurnError) -> bool {
         || (lower.contains("404") && lower.contains("not found"))
 }
 
+pub(super) const CATALOG_RESTART_BACKOFF: Duration = Duration::from_secs(2);
+
+pub(super) fn is_unknown_model_key_text(said: &str) -> bool {
+    let lower = said.to_lowercase();
+    lower.contains("failed to construct executor")
+        && ((lower.contains("unknown model key") && lower.contains("model not found"))
+            || lower.contains("plan model not specified"))
+}
+
+pub(super) fn is_unknown_model_key(error: &TurnError) -> bool {
+    if error.verify_at.is_some() || error.after_answer || error.had_response_id || error.ran_tools {
+        return false;
+    }
+    is_unknown_model_key_text(&error.said)
+}
+
 pub(super) fn is_poisoned_session(error: &TurnError) -> bool {
     if error.verify_at.is_some() || error.after_answer || error.had_response_id || error.ran_tools {
         return false;

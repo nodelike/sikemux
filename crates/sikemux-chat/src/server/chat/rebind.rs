@@ -63,6 +63,9 @@ pub struct Rebind {
     /// Set after starting a fresh session to recover from a poisoned vendor trajectory,
     /// so a second failure on the same turn surfaces rather than looping.
     pub poisoned_recovered: bool,
+    /// Set after restarting the agent once to re-hydrate an empty/stale model catalog,
+    /// so a second failure on the same turn surfaces rather than looping.
+    pub catalog_restarted: bool,
     /// Said in the transcript once the agent is back.
     pub notice: Option<Value>,
 }
@@ -73,6 +76,7 @@ pub struct Carried {
     pub exhausted: Vec<String>,
     pub signed_in_again: bool,
     pub poisoned_recovered: bool,
+    pub catalog_restarted: bool,
     pub notice: Option<Value>,
     /// A session loaded again under a running chat replays history the chat
     /// already shows.
@@ -87,6 +91,7 @@ impl Carried {
                 exhausted: rebind.exhausted,
                 signed_in_again: rebind.signed_in_again,
                 poisoned_recovered: rebind.poisoned_recovered,
+                catalog_restarted: rebind.catalog_restarted,
                 notice: rebind.notice,
                 quiet_load: true,
             },
@@ -95,6 +100,7 @@ impl Carried {
                 exhausted: Vec::new(),
                 signed_in_again: false,
                 poisoned_recovered: false,
+                catalog_restarted: false,
                 notice: None,
                 quiet_load: false,
             },

@@ -81,6 +81,16 @@ pub enum TurnEnd {
         failure: Failure,
         response: Option<Value>,
     },
+    /// The agent failed before running any tools because its model catalog was unhydrated
+    /// (e.g. Antigravity starting during a host wake before DNS settled). The chat loop waits
+    /// `backoff`, restarts the agent on the same session once, and if `offline_if_repeated` is
+    /// set treats a repeated failure as a lost network connection so it retries when online.
+    RestartSession {
+        failure: Failure,
+        response: Option<Value>,
+        backoff: std::time::Duration,
+        offline_if_repeated: bool,
+    },
     /// The agent turned the prompt down with this error.
     Refused(String),
     /// The agent can take no more turns in this session, for this reason, and
