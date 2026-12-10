@@ -1,0 +1,24 @@
+# The HOSTS sandwich with four hosts, with This host chosen.
+stage 1440 900
+window 1440 900
+project storefront line-shop
+chat Reiner
+title "Host chrome mockups for rails"
+host throne
+host nexus
+host temple
+project-on throne invoice-parser https://github.com/acme/invoice-parser
+chat-on throne "Fix Remote Session reconnect"
+project-on nexus blog https://github.com/acme/blog
+chat-on nexus "Windows PATH shim follow-up"
+project-on temple blog https://github.com/edon/blog
+chat-on temple "Android host pill strip parity"
+settle 6
+asleep nexus
+click "All projects"
+settle 40
+click "This host"
+settle 10
+move 1300,820 0.2
+settle 4
+snap hosts-one
