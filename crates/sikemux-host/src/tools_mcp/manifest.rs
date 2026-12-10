@@ -7,8 +7,8 @@ use std::sync::OnceLock;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sikemux_core::cli::manifest::{
-    compact_tool_signature, format_tool_line_with_signature, gateway_instructions_with_list,
-    is_tool_offered, GATEWAY_CALL, GUIDE, TOOLS,
+    compact_family_action_signature, compact_tool_signature, format_tool_line_with_signature,
+    gateway_instructions_with_list, is_tool_offered, GATEWAY_CALL, GUIDE, TOOLS,
 };
 use sikemux_core::cli::protocol::RESOURCES_OFFER;
 
@@ -289,13 +289,36 @@ impl Manifest {
                     .get("description")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let actions: Vec<&str> = decl
+                let action_labels: Vec<String> = decl
                     .pointer("/inputSchema/properties/action/enum")
                     .and_then(Value::as_array)
                     .into_iter()
                     .flatten()
                     .filter_map(Value::as_str)
+                    .map(|action| {
+                        let full = format!("{name}_{action}");
+                        let sig = self
+                            .tools
+                            .iter()
+                            .chain(plugins.iter())
+                            .find(|tool| tool.name == full)
+                            .and_then(|tool| {
+                                let req: Vec<&str> =
+                                    tool.required.iter().map(String::as_str).collect();
+                                compact_family_action_signature(
+                                    name,
+                                    action,
+                                    &tool.properties,
+                                    &req,
+                                )
+                            });
+                        match sig {
+                            Some(sig) => format!("{action}{sig}"),
+                            None => action.to_owned(),
+                        }
+                    })
                     .collect();
+                let actions: Vec<&str> = action_labels.iter().map(String::as_str).collect();
                 let required: Vec<&str> = decl
                     .pointer("/inputSchema/required")
                     .and_then(Value::as_array)

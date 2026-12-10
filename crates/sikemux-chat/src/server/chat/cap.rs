@@ -91,11 +91,11 @@ fn idle_compact_tokens(
     let window =
         sikemux_drivers::server::chat::cap::effective_window_with(provider, model, reported_window);
     if provider == "antigravity" {
-        sikemux_drivers::server::chat::cap::window_pct(window, 50, 80_000, 500_000)
+        sikemux_drivers::server::chat::cap::window_pct(window, 50, 80_000, 120_000)
     } else if chief {
-        sikemux_drivers::server::chat::cap::window_pct(window, 55, 100_000, 550_000)
+        sikemux_drivers::server::chat::cap::window_pct(window, 55, 100_000, 150_000)
     } else {
-        sikemux_drivers::server::chat::cap::window_pct(window, 80, 140_000, 750_000)
+        sikemux_drivers::server::chat::cap::window_pct(window, 80, 140_000, 200_000)
     }
 }
 /// When the chat's session last called the model and how much context that call carried.
@@ -780,7 +780,7 @@ mod tests {
         let agy_meter = Meter::default();
         agy_meter.take_up(KeptMeter {
             last_call_ms: 1_000_000,
-            context: 520_000,
+            context: 130_000,
             first_context: 0,
             window: 1_000_000,
             compacted: false,

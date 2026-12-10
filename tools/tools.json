@@ -4,7 +4,7 @@
     "file": "SIKEMUX_GUIDE.md",
     "name": "guide",
     "row": {"verb": "guide", "kind": "read", "icon": "book", "target": ["{topic}", "the index"]},
-    "description": "Read before your first process or browser click. Topics go deeper.",
+    "description": "Inspect workflow topics or tool details when unsure of parameters.",
     "comment": "The tools MCP server answers it from the guide the core serves with this manifest, so it has no harness method."
   },
   "families": [
@@ -335,7 +335,6 @@
     },
     {
       "name": "browser_drive",
-      "alwaysLoad": true,
       "row": {"verb": "drive", "kind": "edit", "icon": "steps", "target": ["{script}"]},
       "method": "browser.drive",
       "description": "Drive tabs with async JS (parallel).",
@@ -1411,7 +1410,6 @@
     },
     {
       "name": "process_start",
-      "alwaysLoad": true,
       "row": {"verb": "start", "kind": "execute", "icon": "run", "target": ["{processId}", "{label}", "{command}"], "detail": ["{command}"]},
       "method": "process.start",
       "description": "Start a sikemux.json process or a command.",
@@ -1825,7 +1823,6 @@
     },
     {
       "name": "agent_send",
-      "alwaysLoad": true,
       "row": {"verb": "message", "kind": "edit", "icon": "message", "target": ["{to}"], "detail": ["{text}"]},
       "method": "agent.send",
       "description": "Message a Sikemux agent.",
@@ -2055,7 +2052,6 @@
     },
     {
       "name": "agent_read",
-      "alwaysLoad": true,
       "row": {"verb": "read", "kind": "read", "icon": "message", "target": ["{agent}"]},
       "method": "agent.read",
       "description": "Read an agent or ask a teammate read-only.",
@@ -2665,7 +2661,6 @@
     },
     {
       "name": "trigger_add",
-      "alwaysLoad": true,
       "row": {"verb": "trigger", "kind": "edit", "icon": "bolt", "target": ["{title}"], "detail": ["after CI on {ci}", "after Rundeck run {rundeck}", "for {process}", "for {agent}", "daily at {daily}"]},
       "method": "trigger.add",
       "description": "Prompt this chat later.",

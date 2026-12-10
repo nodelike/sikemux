@@ -107,8 +107,13 @@ fn own_checkout(params: &Value) -> Result<bool, String> {
 /// Default thinking effort for a newly spawned worker when the caller left `effort` out.
 /// Chats the person opens and explicit effort or model-level choices stay as they are.
 fn default_worker_effort(provider: &str, model: Option<&str>) -> Option<String> {
-    let neon = model.is_none_or(|model| model == "gemini-4-neon");
-    (provider == "antigravity" && neon).then(|| "medium".to_owned())
+    match provider {
+        "antigravity" => model
+            .is_none_or(|model| model == "gemini-4-neon")
+            .then(|| "medium".to_owned()),
+        "claude" | "codex" => Some("medium".to_owned()),
+        _ => None,
+    }
 }
 
 /// The reasoning effort asked for, when `provider`'s CLI takes it.
@@ -1714,12 +1719,14 @@ fn plan_terminal(core: &Core, request: &HarnessRequest) -> Result<Opening, Strin
             .filter(|_| same)
             .and_then(|launch| launch.model.clone())
     });
-    let effort = effort_param(params, &provider)?.or_else(|| {
-        resolved_role
-            .as_ref()
-            .and_then(|role| role.effort.as_deref())
-            .and_then(|effort| crate::agent_accounts::defaults::clean_effort(&provider, effort))
-    });
+    let effort = effort_param(params, &provider)?
+        .or_else(|| {
+            resolved_role
+                .as_ref()
+                .and_then(|role| role.effort.as_deref())
+                .and_then(|effort| crate::agent_accounts::defaults::clean_effort(&provider, effort))
+        })
+        .or_else(|| default_worker_effort(&provider, model.as_deref()));
     let agent_id = crate::server::names::new_agent_id();
     let named = hire_held(
         core,

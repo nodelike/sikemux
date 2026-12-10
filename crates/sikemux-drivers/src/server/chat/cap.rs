@@ -18,32 +18,29 @@ pub fn claude_window(model: Option<&str>) -> u64 {
 }
 
 pub fn claude_compact_window(model: Option<&str>, size: Option<u64>) -> u64 {
-    let known = size.filter(|&window| window > 0).or_else(|| {
-        model
-            .filter(|model| crate::launch::claude_model::names_long_window(model))
-            .map(|_| crate::launch::claude_model::LONG_WINDOW)
-    });
-    if let Some(window) = known {
-        if window >= 500_000 {
-            return window_pct(window, 80, 400_000, 850_000);
-        }
-        if window > 200_000 {
-            return window.saturating_sub(RESERVE).max(FABLE_WINDOW);
-        }
-    }
-    if model.is_some_and(|model| model.contains("fable")) {
+    let base = if model.is_some_and(|model| model.contains("fable")) {
         FABLE_WINDOW
     } else {
         CLAUDE_WINDOW
+    };
+    match size.filter(|&window| window > 0) {
+        Some(window) => window.min(base),
+        None => base,
     }
 }
 
 pub fn antigravity_compact_at(window: u64) -> u64 {
-    window_pct(window, 75, ANTIGRAVITY_AUTO_COMPACT, 750_000)
+    if window == 0 {
+        return ANTIGRAVITY_AUTO_COMPACT;
+    }
+    window_pct(window, 75, 64_000, ANTIGRAVITY_AUTO_COMPACT)
 }
 
 pub fn antigravity_mid_turn_step(window: u64) -> u64 {
-    window_pct(window, 10, ANTIGRAVITY_MID_TURN_COMPACT_STEP, 100_000)
+    if window == 0 {
+        return ANTIGRAVITY_MID_TURN_COMPACT_STEP;
+    }
+    window_pct(window, 15, 16_000, ANTIGRAVITY_MID_TURN_COMPACT_STEP)
 }
 
 pub fn effective_window(provider: &str, model: Option<&str>) -> u64 {

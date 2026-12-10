@@ -3002,7 +3002,7 @@ mod tests {
             .expect("initial prompt");
         let initial = rx.recv().await.expect("initial session/prompt");
 
-        // 156K on a 1M model must NOT trigger premature compaction.
+        // 149K on a 1M model stays below the 150K cap.
         driver.message(json!({
             "jsonrpc": "2.0",
             "method": CLIENT_METHOD_NAMES.session_update,
@@ -3010,14 +3010,14 @@ mod tests {
                 "sessionId": "ses-cap",
                 "update": {
                     "sessionUpdate": "usage_update",
-                    "used": 156_000,
+                    "used": 149_000,
                     "size": 1_000_000
                 }
             }
         }));
         assert_eq!(driver.turns.locked().mid_turn_compact, MidTurnCompact::Idle);
 
-        // Tool call is in progress when usage crosses the 75% window cap (750K): must NOT cancel mid-tool.
+        // Tool call is in progress when usage crosses the 150K cap: must NOT cancel mid-tool.
         driver.message(json!({
             "jsonrpc": "2.0",
             "method": CLIENT_METHOD_NAMES.session_update,
@@ -3038,7 +3038,7 @@ mod tests {
                 "sessionId": "ses-cap",
                 "update": {
                     "sessionUpdate": "usage_update",
-                    "used": 760_000,
+                    "used": 156_000,
                     "size": 1_000_000
                 }
             }
@@ -3159,20 +3159,26 @@ mod tests {
         assert!(!turns.mid_turn_compact_due(184_999));
         assert!(turns.mid_turn_compact_due(185_000));
 
-        // 1M frontier window scales cap to 750K with 100K backoff step.
+        // 1M window caps at 150K with 30K backoff step so long-context sessions stay lean.
         turns.context_window = 1_000_000;
         turns.next_compact_at = turns.compact_threshold();
-        assert!(!turns.mid_turn_compact_due(749_999));
-        assert!(turns.mid_turn_compact_due(750_000));
+        assert!(!turns.mid_turn_compact_due(149_999));
+        assert!(turns.mid_turn_compact_due(150_000));
         turns.next_compact_at = turns
             .compact_threshold()
-            .max(760_000 + turns.compact_step());
-        assert!(!turns.mid_turn_compact_due(859_999));
-        assert!(turns.mid_turn_compact_due(860_000));
+            .max(155_000 + turns.compact_step());
+        assert!(!turns.mid_turn_compact_due(184_999));
+        assert!(turns.mid_turn_compact_due(185_000));
+
+        // Smaller windows scale proportionally.
+        turns.context_window = 128_000;
+        turns.next_compact_at = turns.compact_threshold();
+        assert!(!turns.mid_turn_compact_due(95_999));
+        assert!(turns.mid_turn_compact_due(96_000));
 
         // Reaching max compactions stops further mid-turn triggers.
         turns.mid_turn_compactions = crate::server::chat::cap::ANTIGRAVITY_MAX_MID_TURN_COMPACTIONS;
-        assert!(!turns.mid_turn_compact_due(950_000));
+        assert!(!turns.mid_turn_compact_due(300_000));
     }
 
     #[tokio::test]
@@ -3200,7 +3206,7 @@ mod tests {
                 "sessionId": "ses-cont",
                 "update": {
                     "sessionUpdate": "usage_update",
-                    "used": 760_000,
+                    "used": 156_000,
                     "size": 1_000_000
                 }
             }
@@ -3329,7 +3335,7 @@ mod tests {
                 "sessionId": "ses-handover",
                 "update": {
                     "sessionUpdate": "usage_update",
-                    "used": 760_000,
+                    "used": 156_000,
                     "size": 1_000_000
                 }
             }
@@ -3549,7 +3555,7 @@ mod tests {
             "method": CLIENT_METHOD_NAMES.session_update,
             "params": {
                 "sessionId": "ses-steer-compact",
-                "update": { "sessionUpdate": "usage_update", "used": 760_000, "size": 1_000_000 }
+                "update": { "sessionUpdate": "usage_update", "used": 156_000, "size": 1_000_000 }
             }
         }));
         let _cancel = tokio::time::timeout(Duration::from_secs(1), rx.recv())
@@ -3809,7 +3815,7 @@ mod tests {
             "method": CLIENT_METHOD_NAMES.session_update,
             "params": {
                 "sessionId": "ses-media",
-                "update": { "sessionUpdate": "usage_update", "used": 760_000, "size": 1_000_000 }
+                "update": { "sessionUpdate": "usage_update", "used": 156_000, "size": 1_000_000 }
             }
         }));
         let _cancel = tokio::time::timeout(Duration::from_secs(1), rx.recv())

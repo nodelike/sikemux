@@ -1878,12 +1878,11 @@ fn format_tool_schema_prints_nested_keys_length_caps_variants_and_family_actions
         .filter(|decl| decl.pointer("/_meta/anthropic~1alwaysLoad") == Some(&json!(true)))
         .filter_map(|decl| decl.get("name").and_then(Value::as_str).map(str::to_owned))
         .collect();
-    for expected in ["agent", "git_commit", "browser", "process", "trigger"] {
-        assert!(
-            always_loaded.iter().any(|name| name == expected),
-            "{expected} should have alwaysLoad: true; got {always_loaded:?}"
-        );
-    }
+    assert_eq!(
+        always_loaded,
+        vec!["git_commit".to_owned()],
+        "only minimal standalone tools should be eager; merged families must not promote alwaysLoad"
+    );
 }
 
 #[test]
@@ -1918,7 +1917,28 @@ fn gateway_instructions_inline_compact_signatures_for_top_5_hot_tools_within_bud
         .expect("non-hot tool line without inline signature");
     assert!(!cold_line.contains('{'), "{cold_line}");
 
-    // Total signature bytes across the 5 hot tools stay compact (~300-400 bytes).
+    // Hot family lines inline compact signatures for their hottest actions.
+    for (family, snippets) in [
+        ("browser", &["navigate{url?", "drive{script*"][..]),
+        ("agent", &["send{to*, text*", "spawn{title*, prompt*"][..]),
+        ("page", &["preview{path*", "show{path?"][..]),
+        ("process", &["start{command?", "stop{executionId?"][..]),
+        ("trigger", &["add{title*, prompt*", "remove{trigger*}"][..]),
+        ("task", &["add{title*", "claim{task*}"][..]),
+    ] {
+        let line = gw
+            .lines()
+            .find(|line| line.starts_with(&format!("- {family} (")))
+            .unwrap_or_else(|| panic!("missing family line for {family} in:\n{gw}"));
+        for snippet in snippets {
+            assert!(
+                line.contains(snippet),
+                "{family} family line missing compact action signature {snippet}: {line}"
+            );
+        }
+    }
+
+    // Total signature bytes across the 5 hot standalone tools stay compact (~300-400 bytes).
     let sig_bytes: usize = gw
         .lines()
         .filter_map(|line| {
@@ -1930,6 +1950,30 @@ fn gateway_instructions_inline_compact_signatures_for_top_5_hot_tools_within_bud
     assert!(
         sig_bytes <= 450,
         "inline hot-tool signatures added {sig_bytes} bytes (budget <= 450)"
+    );
+
+    // Total inline family action signature bytes stay within a tight budget (<= 650 bytes).
+    let family_sig_bytes: usize = gw
+        .lines()
+        .filter_map(|line| {
+            let (_, rest) = line.split_once(" (")?;
+            let (inside, _) = rest.split_once("): ")?;
+            let mut sum = 0usize;
+            let mut rem = inside;
+            while let Some((_, after_open)) = rem.split_once('{') {
+                if let Some((sig, tail)) = after_open.split_once('}') {
+                    sum += sig.len() + 2;
+                    rem = tail;
+                } else {
+                    break;
+                }
+            }
+            Some(sum)
+        })
+        .sum();
+    assert!(
+        family_sig_bytes <= 650,
+        "inline hot family action signatures added {family_sig_bytes} bytes (budget <= 650)"
     );
 }
 

@@ -20,6 +20,42 @@ pub const HOT_GATEWAY_TOOLS: &[&str] = &[
     "ui_open",
     "workspace_inspect",
 ];
+pub const HOT_FAMILY_ACTIONS: &[(&str, &str, &[&str])] = &[
+    (
+        "browser",
+        "navigate",
+        &["url", "tabId", "newTab", "profile"],
+    ),
+    ("browser", "state", &["tabId", "selector", "fullText"]),
+    ("browser", "drive", &["tabId", "timeoutMs"]),
+    ("browser", "screenshot", &["tabId", "fullPage", "path"]),
+    ("agent", "list", &["models", "full", "allProjects"]),
+    ("agent", "send", &[]),
+    (
+        "agent",
+        "spawn",
+        &["role", "cli", "model", "effort", "checkout"],
+    ),
+    ("agent", "read", &["cursor", "question"]),
+    ("page", "preview", &["width", "picture", "fullPage"]),
+    ("page", "show", &["path", "title", "id"]),
+    (
+        "process",
+        "start",
+        &["command", "processId", "cwd", "readyWhen", "wake"],
+    ),
+    ("process", "read", &["executionId", "processId", "tail"]),
+    ("process", "stop", &["executionId", "processId"]),
+    (
+        "trigger",
+        "add",
+        &["in", "at", "every", "ci", "process", "agent"],
+    ),
+    ("trigger", "remove", &[]),
+    ("task", "add", &["details", "claim"]),
+    ("task", "claim", &[]),
+    ("task", "update", &["task", "status", "result"]),
+];
 
 static PARSED: LazyLock<Result<Value, String>> =
     LazyLock::new(|| serde_json::from_str(TOOLS).map_err(|error| error.to_string()));
@@ -82,7 +118,7 @@ pub fn built_in_tool_names() -> &'static [String] {
 
 pub fn instructions_for(guide: &str, simulator: bool) -> String {
     let mut instructions = format!(
-        "Sikemux runs the project and desk browser. Read {guide} before your first process or browser call; habits live in editable `sikemux-workflows`.\n\
+        "Sikemux runs the project and desk browser. Call `{guide}` when unsure of parameters or topics; habits live in editable `sikemux-workflows`.\n\
          - Processes & waits: use `process_start` for dev servers, builds, and watchers (project-only: never cd or pass outside paths). For waits >1 min, set `trigger_add` and end turn; never sleep or poll.\n\
          - Browser, auth & visuals: use `browser_navigate`/`browser_drive` on your desk (WebKit, signed in), never headless Chromium or curl. Check desk profiles and `vault_list`/`vault_fill` (passwords + TOTP) first; open CLI auth URLs in `browser_navigate` (`desktop_drive` only for external-only sessions). Embed standalone images/screenshots inline via `![caption](/abs/path.png)` (never raw paths or `page_show`), plus `mermaid`/`dbml`/`<details>` in chat; use `page_preview` -> `page_show` only for rich `.md`/HTML reports, comparisons, or interactive mockups.\n\
          - Connectors & skills: plugin tools use the person's sign-in (call `sign_in`, never prose, never substitute another MCP/CLI/API). Manage skills only via `skills`.\n\
@@ -197,6 +233,35 @@ pub fn compact_tool_signature(
     Some(format!("{{{}}}", params.join(", ")))
 }
 
+pub fn compact_family_action_signature(
+    family: &str,
+    action: &str,
+    properties: &serde_json::Map<String, Value>,
+    required: &[&str],
+) -> Option<String> {
+    let (_, _, key_optionals) = HOT_FAMILY_ACTIONS
+        .iter()
+        .find(|(f, a, _)| *f == family && *a == action)?;
+    if properties.is_empty() {
+        return None;
+    }
+    let mut params = Vec::new();
+    for key in properties.keys() {
+        if required.contains(&key.as_str()) {
+            params.push(format!("{key}*"));
+        }
+    }
+    for key in *key_optionals {
+        if properties.contains_key(*key) && !required.contains(key) {
+            params.push(format!("{key}?"));
+        }
+    }
+    if params.len() < properties.len() {
+        params.push("...".to_owned());
+    }
+    Some(format!("{{{}}}", params.join(", ")))
+}
+
 pub fn format_tool_line(name: &str, actions: &[&str], description: &str) -> String {
     format_tool_line_with_signature(name, actions, None, description)
 }
@@ -291,10 +356,32 @@ pub fn gateway_tool_list(
             .find(|(family, _)| family_action(family, name).is_some())
         {
             if emitted_families.insert(*family) {
-                let actions: Vec<&str> = offered_built_in
-                    .iter()
-                    .filter_map(|other| family_action(family, other.get("name")?.as_str()?))
-                    .collect();
+                let action_labels: Vec<String> =
+                    offered_built_in
+                        .iter()
+                        .filter_map(|other| {
+                            let action = family_action(family, other.get("name")?.as_str()?)?;
+                            let required: Vec<&str> = other
+                                .get("required")
+                                .and_then(Value::as_array)
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str)
+                                .collect();
+                            let sig = other.get("properties").and_then(Value::as_object).and_then(
+                                |props| {
+                                    compact_family_action_signature(
+                                        family, action, props, &required,
+                                    )
+                                },
+                            );
+                            Some(match sig {
+                                Some(sig) => format!("{action}{sig}"),
+                                None => action.to_owned(),
+                            })
+                        })
+                        .collect();
+                let actions: Vec<&str> = action_labels.iter().map(String::as_str).collect();
                 lines.push(format_tool_line(family, &actions, description));
             }
         } else {
