@@ -41,7 +41,7 @@ const MAX_ASKED_QUESTIONS: usize = 16;
 pub const COLLISIONS: &str = "Sikemux overrides these Antigravity built-ins:\n\
 - Questions: call Sikemux `ask` (not `ask_question`) so choices reach Story Deck, your lead, notch, and mobile.\n\
 - Waits and schedules: call Sikemux `trigger_add` (not `schedule`) for waits >1 min or recurring schedules so they survive close and show in the rail.\n\
-- Artifacts and links: ignore Antigravity's `<artifacts>`/`brain/` directory and `file://` link style; embed standalone images inline via `![caption](/abs/path.png)`, use bare file paths (auto-linked with icons), and use `page_preview` then `page_show` only for rich `.md`/HTML reports, interactive mockups, comparisons, or video.\n\
+- Artifacts and links: ignore `<artifacts>`/`brain/` and `file://` links; use bare file paths, `page_show` Artifacts (`page_preview` first for `.html`) + brief summary for plans/specs/reports/mockups, and inline `![caption](/abs/path.png)` for standalone images.\n\
 - Teammates: reach Sikemux agents with `agent_*` tools (prefix `@`), never `send_message` or `swarm`.";
 
 /// Remembers recent live `ask_question` tool inputs so the matching `elicitation/create`

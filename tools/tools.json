@@ -26,7 +26,7 @@
     },
     {
       "name": "page",
-      "description": "Rich .md/HTML artifacts via preview (desktop+mobile) then show; inline markdown for single images/diagrams."
+      "description": "Show .md/HTML artifacts (plans, specs, reports, mockups; preview .html first); inline images/diagrams."
     },
     {
       "name": "task",
@@ -1660,7 +1660,7 @@
       "row": {"verb": "preview", "kind": "read", "icon": "eye", "target": ["{path}"]},
       "method": "browser.page",
       "answer": "image",
-      "description": "Check a .md/HTML artifact off-screen (checks desktop + 390px mobile in one call). Pass picture: false while iterating; omit for final visual check.",
+      "description": "Check a .html/.md artifact off-screen (desktop + 390px mobile in one call). Pass picture: false while iterating; omit for final check.",
       "properties": {
         "path": {
           "description": "Absolute HTML or .md path",
@@ -1699,7 +1699,7 @@
       "name": "page_show",
       "row": {"verb": "show", "kind": "read", "icon": "image", "target": ["{title}"]},
       "method": "page.show",
-      "description": "Open a rich .md/HTML artifact tab (not single images/diagrams).",
+      "description": "Show a .md/HTML artifact (plan, spec, report, mockup; not images).",
       "properties": {
         "path": {
           "description": "Absolute HTML/.md path; with title",
