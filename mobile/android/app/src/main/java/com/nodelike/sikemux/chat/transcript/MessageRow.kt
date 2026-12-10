@@ -151,13 +151,7 @@ fun MessagePartsColumn(
             }
         }
     val mdCallbacks =
-        remember(callbacks) {
-            MarkdownCallbacks(
-                onOpenUrl = callbacks.onOpenUrl,
-                onOpenAgent = callbacks.onOpenAgent,
-                onOpenHostImage = callbacks.onOpenHostImage,
-            )
-        }
+        remember(callbacks, ctx.core, ctx.fileCache) { callbacks.markdownCallbacks(ctx) }
 
     Column(modifier = Modifier.fillMaxWidth()) {
         groups.forEachIndexed { index, group ->

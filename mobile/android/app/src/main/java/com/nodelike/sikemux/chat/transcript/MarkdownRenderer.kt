@@ -12,6 +12,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.MdElement
@@ -44,6 +45,8 @@ data class MarkdownCallbacks(
     val onOpenUrl: (String) -> Unit = {},
     val onOpenAgent: (String) -> Unit = {},
     val onOpenHostImage: (String) -> Unit = {},
+    val onOpenImage: (ImageBitmap, String) -> Unit = { _, _ -> },
+    val pictures: MarkdownPictures? = null,
 )
 
 fun plainBlocks(text: String): List<MdElement> =
@@ -217,7 +220,7 @@ internal fun MdBlockView(
         is MdElement.Details -> DetailsBlock(block, style, crew, whyChips, marks, callbacks)
         is MdElement.P -> {
             val set = if (lead) style.copy(sizeSp = style.sizeSp * 1.07f) else style
-            RichProseText(block.c, set, crew, whyChips, marks, callbacks)
+            ProseWithPictures(block.c, set, crew, whyChips, marks, callbacks)
         }
         else -> RichProseText(listOf(MdNode.Element(block)), style, crew, whyChips, marks, callbacks)
     }
@@ -268,7 +271,7 @@ internal fun MdNodeContents(
                         inQuote = inQuote,
                     )
                 is NodeChunk.Inline ->
-                    RichProseText(group.nodes, style, crew, whyChips, marks?.from(group.start), callbacks)
+                    ProseWithPictures(group.nodes, style, crew, whyChips, marks?.from(group.start), callbacks)
             }
         }
     }
