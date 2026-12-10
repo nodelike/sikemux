@@ -9796,7 +9796,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-app"
-version = "0.6.2"
+version = "0.6.5"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -9927,7 +9927,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-buildinfo"
-version = "0.6.2"
+version = "0.6.5"
 dependencies = [
  "hex",
  "sha2 0.11.0",
@@ -10108,7 +10108,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-desktop"
-version = "0.6.2"
+version = "0.6.5"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -10125,7 +10125,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-desktop-helper"
-version = "0.6.2"
+version = "0.6.5"
 dependencies = [
  "base64 0.22.1",
  "block2 0.6.2",
@@ -10217,7 +10217,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-gpui"
-version = "0.6.2"
+version = "0.6.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -10303,7 +10303,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-host"
-version = "0.6.2"
+version = "0.6.5"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -10357,7 +10357,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-hostkit"
-version = "0.6.2"
+version = "0.6.5"
 dependencies = [
  "backtrace",
  "crash-context",
@@ -10761,7 +10761,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-release"
-version = "0.6.2"
+version = "0.6.5"
 dependencies = [
  "base64 0.22.1",
  "minisign-verify",
@@ -10771,7 +10771,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-remote"
-version = "0.6.2"
+version = "0.6.5"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -10873,7 +10873,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-simulator"
-version = "0.6.2"
+version = "0.6.5"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -10896,7 +10896,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-trust"
-version = "0.6.2"
+version = "0.6.5"
 dependencies = [
  "minisign-verify",
  "semver",
@@ -10919,7 +10919,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-voice"
-version = "0.6.2"
+version = "0.6.5"
 dependencies = [
  "hex",
  "objc2-foundation 0.3.2",
