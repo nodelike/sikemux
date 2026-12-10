@@ -77,11 +77,7 @@ let fixture = #"""
     {"id": "agent:a2", "tier": "progress", "kind": "working", "heading": "Refactor the auth middleware", "about": "Refactor the auth middleware", "agentId": "a2", "name": "Flint", "cli": "codex", "project": "p-server", "projectName": "server",
      "title": "Refactor the auth middleware", "what": "Working", "at": AGO(252)},
     {"id": "agent:a3", "tier": "progress", "kind": "working", "heading": "Draft the notch spec", "about": "Draft the notch spec", "agentId": "a3", "name": "Wren", "cli": "opencode", "project": "p-sikemux", "projectName": "sikemux",
-     "title": "Draft the notch spec", "what": "Working", "at": AGO(48)},
-    {"id": "host-alert:here:memory", "tier": "needs", "kind": "hostAlert", "heading": "mini", "what": "Memory 92% used", "at": AGO(124),
-     "hostAlert": {"kind": "memory", "level": "danger", "since": AGO(124), "percent": 92}},
-    {"id": "host-alert:forge:cpu", "tier": "needs", "kind": "hostAlert", "heading": "forge", "what": "CPU 97% busy", "at": AGO(1231), "host": "forge",
-     "hostAlert": {"kind": "cpu", "level": "warn", "since": AGO(1231), "percent": 97}}
+     "title": "Draft the notch spec", "what": "Working", "at": AGO(48)}
   ]}
 }
 """#
@@ -321,7 +317,7 @@ func standing(_ workspace: Workspace, agents: [AgentShown], calls: [PersonCall])
 let full = DeviceView(
     workspace: standing(decoded.workspace, agents: agents, calls: (decoded.calls ?? []) + demoCalls),
     attentions: decoded.attentions,
-    inbox: Inbox(items: decoded.inbox.items.filter { $0.kind != .hostAlert }, working: decoded.inbox.working, remoteAgents: decoded.inbox.remoteAgents, agents: agents, rollup: decoded.inbox.rollup, teamNeedsYou: decoded.inbox.teamNeedsYou),
+    inbox: Inbox(items: decoded.inbox.items, working: decoded.inbox.working, remoteAgents: decoded.inbox.remoteAgents, agents: agents, rollup: decoded.inbox.rollup, teamNeedsYou: decoded.inbox.teamNeedsYou),
     calls: (decoded.calls ?? []) + demoCalls, now: decoded.now, faceStyle: decoded.faceStyle, load: nil
 )
 

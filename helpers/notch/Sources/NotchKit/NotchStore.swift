@@ -50,7 +50,7 @@ final class NotchStore {
     @ObservationIgnored var onSettings: (() -> Void)?
     @ObservationIgnored var onView: (() -> Void)?
 
-    enum Peek {
+    enum Peek: Equatable {
         case ask(String)
         case call(String)
         case done(String)
@@ -200,17 +200,26 @@ final class NotchStore {
         if !Set(view.inbox.items.compactMap(\.questionId)).isSubset(of: questions.map(\.id)) { readQuestions() }
         defer { heard = true }
         guard heard else { return }
-        let items = view.inbox.items
-        let asks = Set(calls.map(\.id))
-        if let call = calls.first(where: { !waited.contains($0.id) }) {
-            onPeek?(.call(call.id))
-        } else if let ask = items.last(where: {
-            $0.tier == .needs && before[$0.id] == nil && !asks.contains($0.questionId ?? $0.hold?.id ?? "")
-        }) {
-            onPeek?(.ask(ask.id))
-        } else if let done = items.last(where: { before[$0.id] == .working && $0.kind != .working }) {
-            onPeek?(.done(done.id))
+        if let peek = Self.peek(items: view.inbox.items, before: before, entries: entries, calls: calls, waited: waited) {
+            onPeek?(peek)
         }
+    }
+
+    /// What arrived to peek at: a new call, else a new request, else a turn that ended. Only items
+    /// with a row in `entries` peek, since the peek draws its agent from that row.
+    static func peek(items: [InboxItem], before: [String: InboxKind], entries: [Entry], calls: [PersonCall], waited: Set<String>) -> Peek? {
+        if let call = calls.first(where: { !waited.contains($0.id) }) { return .call(call.id) }
+        let rows = Set(entries.map(\.id))
+        let asks = Set(calls.map(\.id))
+        if let ask = items.last(where: {
+            rows.contains($0.id) && $0.tier == .needs && before[$0.id] == nil && !asks.contains($0.questionId ?? $0.hold?.id ?? "")
+        }) {
+            return .ask(ask.id)
+        }
+        if let done = items.last(where: { rows.contains($0.id) && before[$0.id] == .working && $0.kind != .working }) {
+            return .done(done.id)
+        }
+        return nil
     }
 
     /// The open calls, newest first, each with its card's draft; what was done on a card goes
@@ -366,12 +375,9 @@ final class NotchStore {
         }
     }
 
-    /// Shows what the entry is about: its agent in Sikemux, a host's alert on Sikemux's Hosts page, or else its pull
-    /// request.
+    /// Shows what the entry is about: its agent in Sikemux, or else its pull request.
     func open(_ entry: Entry) {
-        if let item = entry.item, item.kind == .hostAlert {
-            openHosts(item.host ?? "this")
-        } else if let agentId = entry.agentId {
+        if let agentId = entry.agentId {
             focus(agentId)
         } else if let url = entry.item?.url.flatMap(URL.init(string:)) {
             NSWorkspace.shared.open(url)
@@ -401,11 +407,6 @@ final class NotchStore {
         NSApp.activate(ignoringOtherApps: true)
         NSApp.yieldActivation(to: running)
         running.activate()
-    }
-
-    /// Opens Sikemux's Hosts page on `host`.
-    func openHosts(_ host: String) {
-        openLink("sikemux://hosts/", host)
     }
 
     /// Opens the artifact a call links on the desk that shows the call, with the call's choices at its foot.
