@@ -961,3 +961,159 @@ async fn polyrepo_agent_without_worktree_record_commits_and_attributes_child_wor
     assert_eq!(left.len(), 1);
     assert_eq!(left[0]["path"], untouched_rel);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn trailers_stay_out_of_external_repos_respect_opt_out_and_preserve_dco_order() {
+    use crate::server::chat::Origin;
+    use crate::server::chat_state::ChatParts;
+    use sikemux_wire::protocol::{ChatLaunch, PermissionMode};
+
+    let repos = TwoRepos::new().await;
+    let wt = repos.folder.join("web.worktrees/feat-web");
+    let _chat = repos
+        .core
+        .chats()
+        .insert(
+            &repos.core,
+            ChatLaunch {
+                agent_id: "agent".into(),
+                provider: "claude".into(),
+                cwd: wt.clone(),
+                program: "/bin/false".into(),
+                args: Vec::new(),
+                env: Default::default(),
+                mcp_servers: Vec::new(),
+                resume_id: None,
+                permission_mode: PermissionMode::Bypass,
+                model: None,
+                model_provider: None,
+                effort: None,
+                account: None,
+                fallbacks: Vec::new(),
+            },
+            Origin::default(),
+            None,
+        )
+        .unwrap();
+    let external_dir = tempfile::tempdir().unwrap();
+    let external = sikemux_process::files::real_path(external_dir.path()).unwrap();
+    git_in(&external, &["init", "-q", "-b", "main"]);
+    git_in(&external, &["config", "user.name", "Test"]);
+    git_in(&external, &["config", "user.email", "test@example.com"]);
+    std::fs::write(external.join("README.md"), "upstream\n").unwrap();
+    git_in(&external, &["add", "README.md"]);
+    git_in(&external, &["commit", "-qm", "initial"]);
+
+    // 1. External repo outside project root: neither hook RPC nor git_commit injects trailers.
+    let wt_file = wt.join("dco.txt");
+    std::fs::write(&wt_file, "change\n").unwrap();
+    repos
+        .core
+        .edits()
+        .record_formatted(&repos.core, &wt, "agent", &wt_file, "", "change\n");
+
+    let ext_file = external.join("fix.txt");
+    std::fs::write(&ext_file, "patch\n").unwrap();
+    repos
+        .core
+        .edits()
+        .record_formatted(&repos.core, &external, "agent", &ext_file, "", "patch\n");
+    git_in(&external, &["add", "fix.txt"]);
+    let footer_req = HarnessRequest {
+        id: "1".into(),
+        project: external.to_string_lossy().into_owned(),
+        agent_id: Some("agent".into()),
+        method: "git.footer".into(),
+        params: serde_json::json!({}),
+    };
+    let ext_answer = crate::server::edits::footer::call(&repos.core, &footer_req, None)
+        .await
+        .unwrap();
+    assert_eq!(ext_answer["footer"], serde_json::json!([]));
+    assert!(ext_answer["note"].is_null());
+
+    let ext_committed = repos
+        .git_commit(serde_json::json!({
+            "message": "Upstream fix\n\nSigned-off-by: Test <test@example.com>",
+            "paths": [ext_file.to_string_lossy()],
+        }))
+        .await
+        .unwrap();
+    let ext_sha = ext_committed["commit"].as_str().unwrap();
+    let ext_msg = git_in(&external, &["log", "-1", "--format=%B", ext_sha]);
+    assert!(
+        !ext_msg.contains("Agent:") && !ext_msg.contains("Agent-Signature:"),
+        "external commit must not contain agent trailers: {ext_msg}"
+    );
+    assert!(
+        git(
+            &external,
+            &["notes", "--ref=refs/notes/committers", "show", ext_sha]
+        )
+        .is_err(),
+        "external repo must not receive sikemux notes"
+    );
+
+    // 2. Project worktree commit with Signed-off-by: trailers ARE added BEFORE Signed-off-by.
+    let wt_footer_req = HarnessRequest {
+        id: "2".into(),
+        project: wt.to_string_lossy().into_owned(),
+        agent_id: Some("agent".into()),
+        method: "git.footer".into(),
+        params: serde_json::json!({}),
+    };
+    let wt_answer = crate::server::edits::footer::call(&repos.core, &wt_footer_req, None)
+        .await
+        .unwrap();
+    assert!(
+        wt_answer["footer"]
+            .as_array()
+            .is_some_and(|lines| lines.iter().any(|line| line
+                .as_str()
+                .is_some_and(|text| text.starts_with("Agent: ")))),
+        "project worktree footer RPC must include Agent trailer: {wt_answer}"
+    );
+
+    let dco_committed = repos
+        .git_commit(serde_json::json!({
+            "message": "Internal fix\n\nSigned-off-by: Test <test@example.com>",
+            "paths": [wt_file.to_string_lossy()],
+        }))
+        .await
+        .unwrap();
+    let dco_sha = dco_committed["commit"].as_str().unwrap();
+    let dco_msg = git_in(&wt, &["log", "-1", "--format=%B", dco_sha]);
+    let trailer_block = dco_msg.trim_end().rsplit("\n\n").next().unwrap();
+    let trailer_lines: Vec<&str> = trailer_block.lines().collect();
+    assert!(
+        trailer_lines.iter().any(|line| line.starts_with("Agent: ")),
+        "project worktree commit must include Agent trailer: {dco_msg}"
+    );
+    assert_eq!(
+        trailer_lines.last().copied(),
+        Some("Signed-off-by: Test <test@example.com>"),
+        "Signed-off-by must remain the final trailer: {dco_msg}"
+    );
+
+    // 3. Project repo with git config --bool sikemux.trailers false: NO Agent trailers added.
+    git_in(&wt, &["config", "--bool", "sikemux.trailers", "false"]);
+    let opt_out_file = wt.join("opt_out.txt");
+    std::fs::write(&opt_out_file, "quiet\n").unwrap();
+    repos
+        .core
+        .edits()
+        .record_formatted(&repos.core, &wt, "agent", &opt_out_file, "", "quiet\n");
+    let opt_out_committed = repos
+        .git_commit(serde_json::json!({
+            "message": "Opt out commit",
+            "paths": [opt_out_file.to_string_lossy()],
+        }))
+        .await
+        .unwrap();
+    let opt_out_sha = opt_out_committed["commit"].as_str().unwrap();
+    let opt_out_msg = git_in(&wt, &["log", "-1", "--format=%B", opt_out_sha]);
+    assert!(
+        !opt_out_msg.contains("Agent:") && !opt_out_msg.contains("Agent-Signature:"),
+        "sikemux.trailers=false must omit agent trailers: {opt_out_msg}"
+    );
+}

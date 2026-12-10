@@ -1129,3 +1129,142 @@ async fn a_message_to_a_closed_agent_starts_its_turn_at_once() {
         "its turn started {took:?} after the send"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn git_shim_skips_trailers_in_external_repos_honors_opt_out_and_keeps_dco_last() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let root = sikemux_process::files::real_path(root.path()).expect("canonical");
+    let project = root.join("project");
+    let external = root.join("external-oss");
+    std::fs::create_dir_all(root.join("home")).expect("home");
+    std::fs::create_dir(&project).expect("project");
+    std::fs::create_dir(&external).expect("external");
+
+    for repo in [&project, &external] {
+        git(repo, &["init", "--quiet", "-b", "main"]);
+        git(repo, &["config", "user.name", "Test"]);
+        git(repo, &["config", "user.email", "test@example.com"]);
+        commit_file(repo, "base.txt", "base\n", "base");
+    }
+
+    let socket: PathBuf = root.join("core.sock");
+    let _core = start_core(&root, &socket);
+    let (app, _events) = CoreClient::connect(&socket).await.expect("connect");
+    let accounts = json!({
+        "profiles": [{
+            "id": "fake",
+            "name": "Fake",
+            "provider": "omp",
+            "accent": "#a277ff",
+            "executablePath": FAKE_AGENT,
+        }],
+    });
+    app.call("setAgentAccounts", accounts)
+        .await
+        .expect("accounts");
+    let added = json!({ "id": "widget", "name": "widget", "path": project });
+    app.call("addProject", added).await.expect("the project");
+    app.call("setAgentDefaults", json!({ "permissionMode": "bypass" }))
+        .await
+        .expect("the defaults");
+
+    let (lead_id, _) = app
+        .start_chat("omp:fake".into(), "widget".into(), None)
+        .await
+        .expect("the lead starts");
+    let mut lead = Agent::open(&socket, &lead_id).await;
+    let spawned = lead
+        .tool(
+            "agent.spawn",
+            json!({ "cli": "omp", "checkout": "own", "title": "Check trailers", "prompt": "hello" }),
+        )
+        .await
+        .expect("a worker");
+    let worker_id = spawned["agentId"].as_str().expect("its id");
+    let worker_name = spawned["name"].as_str().expect("its name").to_owned();
+    let mut worker = Agent::open(&socket, worker_id).await;
+    worker.chat.until_said("hello").await;
+
+    // 1. Raw git commit inside external repo -> ZERO Agent / Agent-Signature trailers.
+    let ext = external.display();
+    worker
+        .run(&format!(
+            "cd '{ext}' && printf 'fix\\n' > patch.txt && git add patch.txt && git commit -qs -m 'upstream fix'"
+        ))
+        .await;
+    let ext_msg = git(&external, &["log", "-1", "--format=%B"]);
+    assert!(
+        !ext_msg.contains("Agent:") && !ext_msg.contains("Agent-Signature:"),
+        "external git commit leaked trailers: {ext_msg}"
+    );
+    assert_eq!(
+        ext_msg.lines().last(),
+        Some("Signed-off-by: Test <test@example.com>"),
+        "{ext_msg}"
+    );
+
+    // 2. Raw git commit -s inside project worktree -> Agent + Agent-Signature BEFORE Signed-off-by.
+    let wt_file = root.join("wt-top.txt");
+    worker
+        .run(&format!(
+            "git rev-parse --show-toplevel > '{}' && printf 'in-project\\n' > work.txt && git add work.txt && git commit -qs -m 'project dco fix'",
+            wt_file.display()
+        ))
+        .await;
+    let wt_top = std::fs::read_to_string(&wt_file).expect("worktree path");
+    let wt_path = PathBuf::from(wt_top.trim());
+    let dco_sha = git(&wt_path, &["rev-parse", "HEAD"]);
+    let wt_msg = git(&wt_path, &["log", "-1", "--format=%B"]);
+    let wt_trailers: Vec<&str> = wt_msg
+        .trim_end()
+        .rsplit("\n\n")
+        .next()
+        .unwrap_or_default()
+        .lines()
+        .collect();
+    assert!(
+        wt_trailers.iter().any(|line| line.starts_with("Agent: ")),
+        "project worktree commit missing Agent trailer: {wt_msg}"
+    );
+    assert!(
+        wt_trailers
+            .iter()
+            .any(|line| line.starts_with("Agent-Signature: ")),
+        "project worktree commit missing Agent-Signature trailer: {wt_msg}"
+    );
+    assert_eq!(
+        wt_trailers.last().copied(),
+        Some("Signed-off-by: Test <test@example.com>"),
+        "Signed-off-by was buried above Agent trailers: {wt_msg}"
+    );
+    let wrote_dco = lead
+        .tool("agent.wrote", json!({ "target": dco_sha }))
+        .await
+        .expect("who wrote dco commit");
+    assert_eq!(
+        owners(&wrote_dco),
+        [("agent".to_owned(), worker_name.clone())],
+        "{wrote_dco}"
+    );
+
+    // 3. Raw git commit inside project worktree with sikemux.trailers = false -> ZERO Agent trailers,
+    //    while who_wrote still tracks the agent via the local signed note.
+    worker
+        .run("git config --bool sikemux.trailers false && printf 'quiet\\n' > quiet.txt && git add quiet.txt && git commit -qm 'opt out'")
+        .await;
+    let opt_out_sha = git(&wt_path, &["rev-parse", "HEAD"]);
+    let opt_out_msg = git(&wt_path, &["log", "-1", "--format=%B"]);
+    assert!(
+        !opt_out_msg.contains("Agent:") && !opt_out_msg.contains("Agent-Signature:"),
+        "sikemux.trailers=false still injected trailers: {opt_out_msg}"
+    );
+    let wrote_opt_out = lead
+        .tool("agent.wrote", json!({ "target": opt_out_sha }))
+        .await
+        .expect("who wrote opt-out commit");
+    assert_eq!(
+        owners(&wrote_opt_out),
+        [("agent".to_owned(), worker_name)],
+        "{wrote_opt_out}"
+    );
+}

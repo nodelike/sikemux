@@ -908,7 +908,8 @@ pub fn commit(
             .map(|me| agent(core, me))
             .or_else(|| known(core, dir, agent_id));
         let key = core.remote().host_key();
-        let attributed = attributed(dir);
+        let managed = super::footer::in_managed_project(core, dir);
+        let attributed = managed && attributed(dir);
         let signed = |commit: &Commit| {
             if !attributed {
                 return message.to_owned();
@@ -935,7 +936,7 @@ pub fn commit(
         );
         match moved {
             Ok(_) => {
-                if let Some(signer) = signer.as_ref().filter(|_| !attributed) {
+                if let Some(signer) = signer.as_ref().filter(|_| managed && !attributed) {
                     committer::record(core, &diff.top, &commit, signer);
                 }
                 tidy(core, &diff.top, agent_id, &commit, &changes, &unformatted);
@@ -943,16 +944,18 @@ pub fn commit(
                 let resolved = !underway.merged.is_empty();
                 let note = share(&diff.top, &changes, &blobs, resolved).err();
                 let paths: Vec<String> = changes.iter().map(|change| change.path.clone()).collect();
-                commit_made(
-                    core,
-                    CommitMade {
-                        agent: agent_id,
-                        top: &diff.top,
-                        sha: &commit,
-                        paths: &paths,
-                        message: &message,
-                    },
-                );
+                if managed {
+                    commit_made(
+                        core,
+                        CommitMade {
+                            agent: agent_id,
+                            top: &diff.top,
+                            sha: &commit,
+                            paths: &paths,
+                            message: &message,
+                        },
+                    );
+                }
                 return Ok(Committed {
                     commit,
                     branch,

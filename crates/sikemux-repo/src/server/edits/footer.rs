@@ -29,14 +29,43 @@ use crate::server::repo_events::CommitMade;
 use crate::server::Core;
 use crate::trailers::{self, Agent, Commit, PendingNote};
 
-/// Whether commits made in `dir` may name the agents that wrote them. Work
-/// repositories turn it off with `git config sikemux.attribution false`.
+fn git_bool_config(dir: &Path, key: &str) -> Option<bool> {
+    git(dir, &["config", "--type=bool", "--get", key])
+        .ok()
+        .map(|value| value.trim() != "false")
+}
+
+/// Whether commits made in `dir` may name the agents that wrote them.
+/// Repositories or global git config turn it off with
+/// `git config --bool sikemux.trailers false` (or `sikemux.attribution false`).
 pub fn attributed(dir: &Path) -> bool {
-    git(
-        dir,
-        &["config", "--type=bool", "--get", "sikemux.attribution"],
-    )
-    .map_or(true, |value| value.trim() != "false")
+    if let Some(enabled) = git_bool_config(dir, "sikemux.trailers") {
+        return enabled;
+    }
+    git_bool_config(dir, "sikemux.attribution").unwrap_or(true)
+}
+
+/// Whether the git checkout `dir` lies in belongs to a Sikemux-managed project
+/// (its main checkout, a linked worktree, a child repository inside it, or a
+/// monorepo containing a project registered at a subfolder).
+pub fn in_managed_project(core: &Core, dir: &Path) -> bool {
+    let Ok(top) = git(dir, &["rev-parse", "--show-toplevel"]) else {
+        return false;
+    };
+    let canonical =
+        |path: &Path| sikemux_process::files::real_path(path).unwrap_or_else(|_| path.to_owned());
+    let top = canonical(Path::new(top.trim()));
+    let main_top = crate::git::main_checkout(&top)
+        .map(|main| canonical(&main))
+        .unwrap_or(top);
+    core.workspaces().project_paths().iter().any(|project| {
+        let project = canonical(project);
+        main_top.starts_with(&project)
+            || (project.starts_with(&main_top)
+                && crate::git::main_checkout(&project)
+                    .map(|main| canonical(&main))
+                    .is_some_and(|main| main == main_top))
+    })
 }
 
 /// The footer of a commit the core makes by itself for `signers`, such as a land check's fix
@@ -561,6 +590,9 @@ pub async fn call(
         serde_json::from_value(request.params.clone()).map_err(|error| error.to_string())?;
     let (core, dir) = (core.clone(), PathBuf::from(&request.project));
     let (footer, note) = blocking(move || {
+        if !in_managed_project(&core, &dir) {
+            return Ok((Vec::new(), None));
+        }
         if let Some(remaking) = (!pending.amend).then(|| remaking(&dir)).flatten() {
             return Ok(remade(&core, &dir, pending.index.as_deref(), &remaking)?);
         }
@@ -606,7 +638,7 @@ pub fn commit(
                 .collect()
         })
         .unwrap_or_default();
-    let signed = !staged.is_empty() || fallback.is_some();
+    let signed = in_managed_project(core, dir) && (!staged.is_empty() || fallback.is_some());
     let mut command = crate::git::git_command(dir);
     command.args(["commit", "-F", "-"]).args(args);
     if signed {
@@ -668,6 +700,9 @@ pub async fn made(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
     let agent = (request.agent_id.clone()).ok_or("only an agent's commits are told")?;
     let (core, dir) = (core.clone(), PathBuf::from(&request.project));
     blocking(move || {
+        if !in_managed_project(&core, &dir) {
+            return Ok(Value::Null);
+        }
         head_made(&core, &agent, &dir)?;
         Ok(Value::Null)
     })
@@ -812,5 +847,20 @@ mod tests {
 
         let blockquote = "Summary:\n> Co-Authored-By: Claude <noreply@anthropic.com>";
         assert!(!credits_claude(blockquote));
+    }
+
+    #[test]
+    fn sikemux_trailers_config_turns_off_trailers_and_overrides_attribution() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = sikemux_process::files::real_path(root.path()).unwrap();
+        git_in(&dir, &["init", "-q", "-b", "main"]);
+        assert!(attributed(&dir));
+
+        git_in(&dir, &["config", "--bool", "sikemux.trailers", "false"]);
+        assert!(!attributed(&dir));
+
+        git_in(&dir, &["config", "--bool", "sikemux.attribution", "false"]);
+        git_in(&dir, &["config", "--bool", "sikemux.trailers", "true"]);
+        assert!(attributed(&dir));
     }
 }
