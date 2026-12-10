@@ -36,7 +36,6 @@ struct State {
     person_at: HashMap<String, u64>,
     tool_at: HashMap<String, u64>,
     boundary_at: HashMap<String, u64>,
-    project_opened_at: HashMap<String, u64>,
     last_boundary: u64,
     /// The clients drawing this host's own window while it is in front.
     windows_in_front: HashSet<ClientId>,
@@ -223,23 +222,9 @@ impl Seen {
         state.boundary_at.insert(agent_id.to_owned(), now);
     }
 
-    pub fn project_opened(&self, project_id: &str) {
-        let mut state = self.state.locked();
-        let now = state.next_boundary();
-        state.project_opened_at.insert(project_id.to_owned(), now);
-    }
-
     /// Last discrete boundary for `agent_id` (turn start/end, ask, or person message).
     pub fn boundary_at(&self, agent_id: &str) -> Option<u64> {
         self.state.locked().boundary_at.get(agent_id).copied()
-    }
-
-    pub fn project_opened_at(&self, project_id: &str) -> Option<u64> {
-        self.state
-            .locked()
-            .project_opened_at
-            .get(project_id)
-            .copied()
     }
 
     pub fn person_at(&self, agent_id: &str) -> Option<u64> {

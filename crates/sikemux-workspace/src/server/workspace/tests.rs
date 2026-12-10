@@ -938,8 +938,8 @@ fn working_projects_stay_frozen_mid_turn_and_only_move_on_discrete_boundaries() 
     seen.person_wrote("agent-sikemux");
     assert_eq!(ordered(&seen), ["sikemux", "benchnode"]);
 
-    seen.project_opened("benchnode");
-    assert_eq!(ordered(&seen), ["benchnode", "sikemux"]);
+    seen.show(1, ["agent-benchnode".to_owned()], true);
+    assert_eq!(ordered(&seen), ["sikemux", "benchnode"]);
 
     let mut ab = ["alpha", "beta"].map(|id| ProjectInfo {
         id: id.into(),

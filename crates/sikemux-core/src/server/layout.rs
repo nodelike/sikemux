@@ -1341,14 +1341,11 @@ async fn owning_project(core: &Arc<Core>, path: &Path, root: &str) -> CoreResult
 }
 
 pub(crate) fn activate_project(core: &Core, params: ActivateProjectParams) -> CoreResult<()> {
-    edit_silent(core, |layout| {
+    edit(core, |layout| {
         strip(layout, &params.project)?;
         bring_forward(layout, &At::project(&params.project));
         Ok(())
-    })?;
-    core.seen().project_opened(&params.project);
-    notify_changed(core);
-    Ok(())
+    })
 }
 
 /// Puts a view beside one of a tab's views: a new view of `kind` showing
@@ -1639,5 +1636,73 @@ mod tests {
                 .is_none_or(|strip| strip.tabs.is_empty()),
             "remote close of empty chat tab must leave no resurrected tab"
         );
+    }
+
+    #[tokio::test]
+    async fn activating_a_lower_ranked_project_preserves_recent_project_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sikemux_dir = dir.path().join("sikemux");
+        let benchnode_dir = dir.path().join("benchnode");
+        std::fs::create_dir_all(&sikemux_dir).expect("sikemux dir");
+        std::fs::create_dir_all(&benchnode_dir).expect("benchnode dir");
+
+        let core = Core::new(BuildIdentity::default(), Some(dir.path())).expect("core");
+        let sikemux = crate::server::workspace::add_project(
+            &core,
+            crate::server::workspace::AddProjectParams::at(sikemux_dir.clone()),
+        )
+        .await
+        .expect("sikemux project");
+        let benchnode = crate::server::workspace::add_project(
+            &core,
+            crate::server::workspace::AddProjectParams::at(benchnode_dir.clone()),
+        )
+        .await
+        .expect("benchnode project");
+
+        for (agent_id, project_id, path) in [
+            ("agent-sikemux", &sikemux.id, &sikemux_dir),
+            ("agent-benchnode", &benchnode.id, &benchnode_dir),
+        ] {
+            let agent = new_agent(
+                agent_id.to_owned(),
+                "claude".to_owned(),
+                project_id.clone(),
+                path.clone(),
+                PermissionMode::WorkspaceWrite,
+            );
+            core.workspaces().put_agent(agent).expect("agent");
+        }
+
+        let recent_order = || {
+            core.workspace_view()
+                .projects
+                .into_iter()
+                .map(|project| project.id)
+                .collect::<Vec<_>>()
+        };
+
+        core.seen().started("agent-sikemux");
+        core.seen().started("agent-benchnode");
+        assert_eq!(
+            recent_order(),
+            vec![benchnode.id.clone(), sikemux.id.clone()]
+        );
+
+        activate_project(
+            &core,
+            ActivateProjectParams {
+                project: sikemux.id.clone(),
+            },
+        )
+        .expect("activate lower-ranked project");
+        assert_eq!(
+            recent_order(),
+            vec![benchnode.id.clone(), sikemux.id.clone()],
+            "merely opening or selecting a project must not reorder Recent projects"
+        );
+
+        core.seen().person_wrote("agent-sikemux");
+        assert_eq!(recent_order(), vec![sikemux.id, benchnode.id]);
     }
 }

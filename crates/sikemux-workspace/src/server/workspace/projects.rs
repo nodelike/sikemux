@@ -361,9 +361,9 @@ impl Workspaces {
         });
     }
 
-    /// When each project was last worked in, by id: its newest saved chat, when the person
-    /// opened it, or the last discrete turn boundary of any of its agents. An agent's chat
-    /// counts for the agent's project, even when it ran in a checkout of another project.
+    /// When each project was last worked in, by id: its newest saved chat or the last discrete
+    /// turn boundary of any of its agents. An agent's chat counts for the agent's project, even
+    /// when it ran in a checkout of another project.
     pub fn last_active(&self, seen: &crate::server::seen::Seen) -> HashMap<String, u64> {
         let published = self.published.locked();
         let saved = &published.saved;
@@ -372,11 +372,6 @@ impl Workspaces {
             let kept = last.entry(project.to_owned()).or_default();
             *kept = (*kept).max(at);
         };
-        for project in &saved.projects {
-            if let Some(opened_at) = seen.project_opened_at(&project.id) {
-                note(&project.id, opened_at);
-            }
-        }
         for chat in &published.recent {
             let held_by = saved.agents.iter().find(|kept| {
                 kept.agent.provider == chat.provider
