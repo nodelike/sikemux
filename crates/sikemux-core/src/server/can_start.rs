@@ -169,14 +169,15 @@ pub(crate) fn room_context(rooms: &[&AgentRoom]) -> Option<ChatContext> {
     if rooms.is_empty() {
         return None;
     }
-    let text = rooms
+    let body = rooms
         .iter()
         .map(|room| format!("{}: {}", room.cli, room.summary))
         .collect::<Vec<_>>()
         .join(" | ");
+    let text = format!("Remaining quota (% left; 100% = full room, 0% = exhausted): {body}");
     Some(crate::sessions::for_agent::sikemux_context(
         "quota-room",
-        "Plan room",
+        "Remaining quota",
         &text,
     ))
 }
@@ -492,19 +493,23 @@ fn ordered_windows(windows: &[UsageWindow]) -> Vec<&UsageWindow> {
 
 fn format_window(window: &UsageWindow, now: u64) -> String {
     let left = (100.0 - window.used_at(now)).clamp(0.0, 100.0).round() as u32;
-    let mut text = format!("{} {left}%", window.label);
-    if left < 15 && !window.is_past_reset(now) {
-        if let Some(at) = window.resets_at.as_ref().and_then(|at| at.unix_ms()) {
+    let reset_when = (left < 15 && !window.is_past_reset(now))
+        .then(|| window.resets_at.as_ref().and_then(|at| at.unix_ms()))
+        .flatten()
+        .map(|at| {
             let hours = at.saturating_sub(now) / 3_600_000;
-            let when = match hours {
+            match hours {
                 0 => "<1h".to_owned(),
                 1..=47 => format!("{hours}h"),
                 _ => format!("{}d", hours / 24),
-            };
-            text.push_str(&format!(" (resets {when})"));
-        }
+            }
+        });
+    match (left, reset_when) {
+        (0, Some(when)) => format!("{} 0% left (exhausted, resets {when})", window.label),
+        (0, None) => format!("{} 0% left (exhausted)", window.label),
+        (_, Some(when)) => format!("{} {left}% left (resets {when})", window.label),
+        (_, None) => format!("{} {left}% left", window.label),
     }
-    text
 }
 
 #[cfg(test)]
@@ -763,7 +768,100 @@ mod tests {
         };
         assert_eq!(
             format_reading(Some(&reading), now),
-            "5h 100%, 7d 5% (resets 3h), Claude and GPT · 5h 90%, Claude and GPT · 7d 100% (stale)"
+            "5h 100% left, 7d 5% left (resets 3h), Claude and GPT · 5h 90% left, Claude and GPT · 7d 100% left (stale)"
+        );
+    }
+
+    #[test]
+    fn room_context_labels_remaining_quota_and_exhausted_windows() {
+        let now = 1_800_000_000_000_u64;
+        let antigravity = Reading {
+            read_at: now,
+            usage: Usage {
+                provider: "antigravity".into(),
+                plan: None,
+                tier: None,
+                windows: vec![
+                    UsageWindow {
+                        label: "5h".into(),
+                        scope: None,
+                        used_percent: 0.0,
+                        resets_at: None,
+                        window_minutes: Some(300),
+                    },
+                    UsageWindow {
+                        label: "7d".into(),
+                        scope: None,
+                        used_percent: 1.0,
+                        resets_at: None,
+                        window_minutes: Some(10_080),
+                    },
+                ],
+                unavailable_reason: None,
+                resets: None,
+                light: false,
+            },
+        };
+        let codex = Reading {
+            read_at: now,
+            usage: Usage {
+                provider: "codex".into(),
+                plan: Some("free".into()),
+                tier: Some("Free".into()),
+                windows: vec![UsageWindow {
+                    label: "30d".into(),
+                    scope: None,
+                    used_percent: 100.0,
+                    resets_at: None,
+                    window_minutes: Some(43_200),
+                }],
+                unavailable_reason: None,
+                resets: None,
+                light: false,
+            },
+        };
+        let claude = Reading {
+            read_at: now,
+            usage: Usage {
+                provider: "claude".into(),
+                plan: Some("ultra".into()),
+                tier: Some("Ultra".into()),
+                windows: vec![UsageWindow {
+                    label: "7d".into(),
+                    scope: None,
+                    used_percent: 100.0,
+                    resets_at: Some(UsageResetAt::Unix((now / 1000) + 3 * 3600 + 60)),
+                    window_minutes: Some(10_080),
+                }],
+                unavailable_reason: None,
+                resets: None,
+                light: false,
+            },
+        };
+        let rooms = [
+            AgentRoom {
+                cli: "claude".into(),
+                summary: format_accounts_room(&[Some(claude)], now),
+                accounts: vec![vec![Some(0)]],
+            },
+            AgentRoom {
+                cli: "codex".into(),
+                summary: format_accounts_room(&[Some(codex)], now),
+                accounts: vec![vec![Some(0)]],
+            },
+            AgentRoom {
+                cli: "antigravity".into(),
+                summary: format_accounts_room(&[Some(antigravity)], now),
+                accounts: vec![vec![Some(100), Some(99)]],
+            },
+        ];
+        let refs: Vec<&AgentRoom> = rooms.iter().collect();
+        let context = room_context(&refs).expect("quota-room context");
+        assert_eq!(context.uri, "sikemux://for-agent/quota-room");
+        assert_eq!(context.title, "Remaining quota");
+        assert_eq!(
+            context.text,
+            "Remaining quota (% left; 100% = full room, 0% = exhausted): claude: Ultra: 7d 0% left (exhausted, resets 3h) | codex: Free: 30d 0% left (exhausted) | antigravity: 5h 100% left, 7d 99% left"
         );
     }
 
