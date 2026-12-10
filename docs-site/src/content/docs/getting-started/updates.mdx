@@ -60,7 +60,7 @@ A server running just the core keeps itself up to date too, on the channel it wa
 
 `sikemux update` installs the newest release now. It waits up to two minutes for chats in the middle of a request; any still busy after that pick up again on their sessions. `sikemux status` shows the version, whether the server updates itself, and when it last looked.
 
-The server's host pill at the top of the side rail (and its card on the **Devices** page) shows when an update is under way or failed; its pill menu, or **⋯** on its detail on the **Devices** page, says why. Root writes how each update ended to `/usr/local/lib/sikemux/update-outcome.json`, so a failure is still there to read after the core restarts. A download only stops when it goes quiet for a minute, however slow it is.
+The server's row in the **Hosts** list at the top of the side rail (and its card on the **Devices** page) shows when an update is under way or failed; its row menu, or **⋯** on its detail on the **Devices** page, says why. Root writes how each update ended to `/usr/local/lib/sikemux/update-outcome.json`, so a failure is still there to read after the core restarts. A download only stops when it goes quiet for a minute, however slow it is.
 
 The server keeps the core it replaced until the new one has run for half a minute. If the new core stops three times before then, it puts the previous one back and reports **update rolled back**; that release is not installed again, and the next one is.
 

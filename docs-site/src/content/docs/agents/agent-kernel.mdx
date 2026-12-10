@@ -105,7 +105,7 @@ Keeping the syscall surface narrow preserves context budget across every harness
 
 Orchestration behavior does not live in hardcoded Rust strings. On first launch, Sikemux seeds editable Markdown skills into its data directory (`<data_dir>/skills/`), including:
 
-- `sikemux-chief/SKILL.md`: delegation discipline, checking existing workers before spawning duplicates, framing clear done criteria, and routing human decisions through `ask`.
+- `sikemux-chief/SKILL.md`: delegation discipline, checking existing workers before spawning duplicates, framing clear done criteria, checking the compact **Workspace Directory** of sibling projects in the same Space (consulting sibling chiefs via `chief:<project>` read-only first while staying strictly isolated across Personal and Org Spaces), and routing human decisions through `ask`.
 - `sikemux-workflows/SKILL.md`: durable task habits, worktree hygiene, and verification checks.
 
 Unmodified bundled defaults refresh automatically on upgrade, while any file you edited is left untouched. You can edit them directly or manage shared skills with the `skills` tool (`list`, `create`, `install`, `remove`) to reshape how your agents coordinate across harnesses (including Antigravity) without modifying the kernel.

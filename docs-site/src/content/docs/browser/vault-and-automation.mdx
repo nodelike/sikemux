@@ -21,7 +21,7 @@ Agent context (zero plaintext)              sikemux-core (host)              Tar
                                             person types secret / attaches file
    <--------------------------------------- returns vault:<id> only
 
-3. vault_fill(ref: "vault:<id>.password") -> checks domain allowlist + Touch ID approval
+3. vault_fill(ref: "vault:<id>.password") -> checks Touch ID approval (payments only)
                                             resolves plaintext / TOTP code inside host
                                             --------------------------------> real OS input
    <--------------------------------------- returns { ok: true } (never value)
@@ -32,7 +32,7 @@ Key guarantees of the Vault pipeline:
 - **Discovery without disclosure:** `vault_list` returns entry IDs, titles, categories, field names, and domain hints, never field contents. Before interrupting you for a login, agents check signed-in desk browser profiles and the Vault (including on-host auto-TOTP), and CLI OAuth URLs route directly into Sikemux's desk browser via `$BROWSER`.
 - **Host-rendered intake (`vault_request`):** Secrets go solely through `vault_request` (never through `ask`). When an entry does not exist yet, `vault_request` opens a native card directly in the chat (blocking up to `waitMs`, default **50,000 ms**, max **55,000 ms**; `waitMs: 0` returns `status: "pending"` without cancelling). Agents may prefill non-sensitive metadata (`email`, `username`, `url`, `document_number`) or suggest a host `filePath` for a document; prefill is rejected outright for `payments` and sensitive fields.
 - **Direct reference injection:** Pass `vault:<id>.<field>` to `vault_fill`, `browser_type`, `browser_drive` (`tab.fill` / `tab.type`), or `desktop_drive`. Pass bare `vault:<id>` to `browser_upload` / `tab.upload` to blind-upload an encrypted document, or to `vault_fill` / `browser_dialog` to answer an HTTP Basic or Digest auth challenge against the challenge's host.
-- **On-host 2FA and approval gates:** TOTP 2FA codes are generated inside the host at fill time. Payment cards (whose CVC is never persisted) and first-time domain secrets require explicit Touch ID or host approval before injection.
+- **On-host 2FA and approval gates:** TOTP 2FA codes are generated inside the host at fill time. Payment cards (whose CVC is never persisted) require explicit Touch ID or host approval before injection; secrets, contact details, and documents blind-fill without an approval prompt.
 - **Cross-origin iframe protection:** Agents cannot inspect DOM fields inside cross-origin frames (such as embedded payment widgets or third-party login iframes), though they can focus and blind-fill at the caret.
 
 ## Lethal-Trifecta egress taint and Write-Promotion Gate
@@ -108,7 +108,7 @@ return { heading, llmsLines: llms };
 - **Vault integration inside scripts:** `tab.fill(target, "vault:<id>.<field>")`, `tab.upload(target, ["vault:<id>"])`, and `tab.dialog("accept", "vault:<id>")` resolve strictly inside the host.
 - **Authenticated downloads:** `tab.download(url, { filename? })` performs a read-only `GET` using the tab's signed-in WebKit session and saves the file into Sikemux's downloads folder, returning `{ path, mimeType, bytes }`.
 - **Full-resolution PNG screenshots:** `browser_screenshot` and `tab.screenshot` accept an optional `path` inside the project or a temporary folder to save a lossless native-resolution PNG to disk, returning its path, dimensions and byte size alongside a compact preview.
-- **Native desktop apps:** Beyond the browser, `desktop_drive` drives macOS, Windows, and Linux apps via the `sikemux-desktop` accessibility helper, with incremental accessibility-tree diffs, automatic macOS browser and Electron Accessibility enablement (plus actionable System Settings guidance when permission is missing), background clicks, Vault blind-fill, and instant abort on `Escape`.
+- **Native desktop apps:** Beyond the browser, `desktop_drive` drives macOS, Windows, and Linux apps via the `sikemux-desktop` accessibility helper, with incremental accessibility-tree diffs, automatic macOS browser and Electron Accessibility enablement (naming **Sikemux Core** and adding it to System Settings automatically when Accessibility permission is missing), background clicks, Vault blind-fill, and instant abort on `Escape`.
 
 ## Live mobile simulator automation (`sim`)
 
