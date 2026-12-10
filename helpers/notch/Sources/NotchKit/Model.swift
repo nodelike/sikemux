@@ -84,6 +84,10 @@ struct Entry: Identifiable, Equatable {
     var depth: Int = 0
     var leadName: String? = nil
     var teamNeedsYou: Bool = false
+    /// The line at each level to its left that hangs it under its lead, as the rail draws them.
+    var lines: [TreeLine] = []
+    /// Rows hang under it right below, so a line drops from its mark.
+    var open = false
 
     init(
         item: InboxItem?,
@@ -146,6 +150,37 @@ struct Entry: Identifiable, Equatable {
     var what: String {
         [item?.about == nil ? nil : item?.what, question?.viaNote]
             .compactMap { $0 }.joined(separator: " · ")
+    }
+}
+
+/// What sits at one level to a row's left, as the rail draws it (`app/src/agents/tree.rs`).
+enum TreeLine: Equatable {
+    /// Nothing at this level.
+    case blank
+    /// A spine passing by to a later row of an agent above.
+    case through
+    /// A tick to this row, with the spine going on to a later sibling.
+    case tick
+    /// A corner to this row, the last of its siblings.
+    case corner
+
+    /// The lines to the left of each row of a tree drawn at `depths`, top to bottom.
+    static func of(_ depths: [Int]) -> [[TreeLine]] {
+        var later = Array(repeating: false, count: depths.max() ?? 0)
+        var lines = Array(repeating: [TreeLine](), count: depths.count)
+        for (index, depth) in depths.enumerated().reversed() {
+            lines[index] = (0..<depth).map { level in
+                switch (level + 1 == depth, later[level]) {
+                case (true, true): .tick
+                case (true, false): .corner
+                case (false, true): .through
+                case (false, false): .blank
+                }
+            }
+            for level in depth..<later.count { later[level] = false }
+            if depth > 0 { later[depth - 1] = true }
+        }
+        return lines
     }
 }
 
@@ -326,11 +361,16 @@ extension DeviceView {
         for ix in rows.indices where !placed[ix] {
             walk(ix, 0)
         }
-        return order.map { ix, depth in
+        let depths = order.map { min(rootDepth + $0.1, Self.maxDepth) }
+        let lines = TreeLine.of(depths)
+        return order.enumerated().map { at, placed in
+            let (ix, depth) = placed
             var entry = rows[ix]
             let raw = rootDepth + depth
-            let drawn = min(raw, Self.maxDepth)
+            let drawn = depths[at]
             entry.depth = drawn
+            entry.lines = lines[at]
+            entry.open = at + 1 < depths.count && depths[at + 1] > drawn
             if let lead = entry.lead, parent[ix] == nil || raw > drawn {
                 entry.leadName = namesById[lead]
             }

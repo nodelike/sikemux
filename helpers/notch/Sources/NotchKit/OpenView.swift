@@ -176,6 +176,9 @@ struct EntryRow: View {
             RowLine(entry: entry, marks: marks)
                 .padding(.horizontal, 12)
                 .frame(height: 36)
+                .background(alignment: .topLeading) {
+                    TreePath(depth: entry.depth, lines: entry.lines, open: entry.open).stroke(Theme.treeSpine, lineWidth: 1)
+                }
                 .background(RoundedRectangle(cornerRadius: 12).fill(hovering ? Theme.hover : .clear))
                 .modifier(CalledWave(calledAt: entry.calledAt))
                 .contentShape(RoundedRectangle(cornerRadius: 12))
@@ -299,8 +302,50 @@ struct RowLine: View {
                 }
             }
         }
-        .padding(.leading, CGFloat(entry.depth) * 14)
+        .padding(.leading, CGFloat(entry.depth) * TreePath.indent)
         .help(entry.host.map { entry.reachable ? "Runs on \($0)" : "Runs on \($0), out of reach" } ?? "")
+    }
+}
+
+/// The spines, ticks and corners that hang a row under its lead, and the line dropping from its
+/// mark to the rows under it.
+struct TreePath: Shape {
+    /// Down the middle of a root row's mark, and how far each level sits right of the one above.
+    static let spine: CGFloat = 22
+    static let indent: CGFloat = 20
+
+    let depth: Int
+    let lines: [TreeLine]
+    let open: Bool
+
+    func path(in rect: CGRect) -> Path {
+        let middle = rect.midY
+        let x = { (level: Int) in Self.spine + Self.indent * CGFloat(level) }
+        var path = Path()
+        for (level, line) in lines.enumerated() {
+            let spine = x(level)
+            switch line {
+            case .blank:
+                break
+            case .through, .tick:
+                path.move(to: CGPoint(x: spine, y: 0))
+                path.addLine(to: CGPoint(x: spine, y: rect.maxY))
+                if line == .tick {
+                    path.move(to: CGPoint(x: spine, y: middle))
+                    path.addLine(to: CGPoint(x: spine + 8, y: middle))
+                }
+            case .corner:
+                path.move(to: CGPoint(x: spine, y: 0))
+                path.addLine(to: CGPoint(x: spine, y: middle - 4))
+                path.addQuadCurve(to: CGPoint(x: spine + 4, y: middle), control: CGPoint(x: spine, y: middle))
+                path.addLine(to: CGPoint(x: spine + 8, y: middle))
+            }
+        }
+        if open {
+            path.move(to: CGPoint(x: x(depth), y: middle + 12))
+            path.addLine(to: CGPoint(x: x(depth), y: rect.maxY))
+        }
+        return path
     }
 }
 
