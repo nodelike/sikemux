@@ -1660,7 +1660,7 @@
       "row": {"verb": "preview", "kind": "read", "icon": "eye", "target": ["{path}"]},
       "method": "browser.page",
       "answer": "image",
-      "description": "Check a .md/HTML artifact off-screen (desktop + 390px mobile).",
+      "description": "Check a .md/HTML artifact off-screen (checks desktop + 390px mobile in one call). Pass picture: false while iterating; omit for final visual check.",
       "properties": {
         "path": {
           "description": "Absolute HTML or .md path",
@@ -1669,6 +1669,7 @@
           "maxLength": 4096
         },
         "width": {
+          "description": "Default 1120 already runs 390px mobileCheck; pass 390 only for a phone shot",
           "type": "integer",
           "minimum": 240,
           "maximum": 1600
@@ -1680,7 +1681,7 @@
           "maxLength": 20000
         },
         "picture": {
-          "description": "false leaves the picture out",
+          "description": "false skips the image and returns compact desktop+mobile lint/console JSON (use while iterating); default true for final visual check",
           "type": "boolean"
         },
         "fullPage": {

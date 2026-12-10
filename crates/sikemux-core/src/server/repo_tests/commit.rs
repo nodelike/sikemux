@@ -1117,3 +1117,111 @@ async fn trailers_stay_out_of_external_repos_respect_opt_out_and_preserve_dco_or
         "sikemux.trailers=false must omit agent trailers: {opt_out_msg}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn isolated_own_worktree_commits_shell_edits_first_try_while_shared_checkout_refuses_unowned()
+{
+    let repos = TwoRepos::new().await;
+    let tree = repos.folder.join("web.worktrees/feat-web");
+    let main_repo = repos.folder.join("web");
+    let project_id = repos.core.workspaces().agent("agent").unwrap().project;
+
+    // An asleep prior agent pointing at the same worktree must not block the sole active owner.
+    let asleep_draft = serde_json::json!({
+        "id": "asleep-prev", "title": "claude", "provider": "claude",
+        "project": project_id, "cwd": tree, "asleep": true,
+        "permissionMode": "bypass",
+        "worktree": {
+            "repo": main_repo, "path": tree,
+            "branch": "feat/web", "base": "main", "startSha": ""
+        },
+    });
+    repos
+        .core
+        .workspaces()
+        .put_agent_draft(serde_json::from_value(asleep_draft).unwrap())
+        .unwrap();
+
+    // Pure shell/generator edits in the isolated worktree (no edit_file/write_file records).
+    std::fs::write(tree.join("a.txt"), "one\nfrom-shell\n").unwrap();
+    std::fs::write(tree.join("generated.rs"), "pub const GEN: u32 = 42;\n").unwrap();
+    std::fs::write(tree.join("empty.rs"), "").unwrap();
+
+    let (traced_owners, _) =
+        crate::server::edits::owners::traced_for_commit(&repos.core, &tree, "agent").unwrap();
+    assert!(
+        traced_owners
+            .authors
+            .iter()
+            .any(|author| author.agent_id == "agent"),
+        "sole worktree owner must be attributed in traced_for_commit: {:?}",
+        traced_owners.authors
+    );
+    assert!(
+        traced_owners.files.iter().any(|f| f.path == "a.txt")
+            && traced_owners.files.iter().any(|f| f.path == "generated.rs"),
+        "changed and untracked shell files must be attributed in traced_for_commit: {:?}",
+        traced_owners
+            .files
+            .iter()
+            .map(|f| &f.path)
+            .collect::<Vec<_>>()
+    );
+
+    let committed = repos
+        .git_commit(serde_json::json!({ "message": "commit isolated shell edits" }))
+        .await
+        .unwrap();
+    assert!(committed.get("commit").is_some(), "{committed}");
+    assert_eq!(committed["left"].as_array().unwrap().len(), 0);
+    assert_eq!(git_in(&tree, &["status", "--porcelain"]), "");
+    assert_eq!(git_in(&tree, &["show", "HEAD:a.txt"]), "one\nfrom-shell");
+    assert_eq!(
+        git_in(&tree, &["show", "HEAD:generated.rs"]),
+        "pub const GEN: u32 = 42;"
+    );
+    assert_eq!(git_in(&tree, &["show", "HEAD:empty.rs"]), "");
+
+    // A shared main checkout still refuses unowned shell edits.
+    let shared_main_agent = serde_json::json!({
+        "id": "main-worker", "title": "claude", "provider": "claude",
+        "project": project_id, "cwd": main_repo, "permissionMode": "bypass",
+    });
+    repos
+        .core
+        .workspaces()
+        .put_agent_draft(serde_json::from_value(shared_main_agent).unwrap())
+        .unwrap();
+    std::fs::write(main_repo.join("a.txt"), "one\nunowned-main\n").unwrap();
+    let refused_main = repos
+        .git_commit_by(
+            "main-worker",
+            serde_json::json!({ "message": "should refuse unowned in main" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        refused_main.contains("None of the uncommitted lines here are yours"),
+        "{refused_main}"
+    );
+
+    // Adding a second active agent to the worktree turns it into a shared checkout and refuses unowned edits.
+    let second_active = serde_json::json!({
+        "id": "co-worker", "title": "claude", "provider": "claude",
+        "project": project_id, "cwd": tree, "permissionMode": "bypass",
+    });
+    repos
+        .core
+        .workspaces()
+        .put_agent_draft(serde_json::from_value(second_active).unwrap())
+        .unwrap();
+    std::fs::write(tree.join("shared_unowned.txt"), "ambiguous\n").unwrap();
+    let refused_shared_wt = repos
+        .git_commit(serde_json::json!({ "message": "should refuse in shared worktree" }))
+        .await
+        .unwrap_err();
+    assert!(
+        refused_shared_wt.contains("None of the uncommitted lines here are yours"),
+        "{refused_shared_wt}"
+    );
+}

@@ -1811,15 +1811,35 @@ impl Collisions {
                 .cloned()
                 .collect();
         }
+        let other_worktree_owner = |agent: &str| {
+            let real_place =
+                sikemux_process::files::real_path(place).unwrap_or_else(|_| place.to_path_buf());
+            core.workspaces().view().agents.iter().any(|other| {
+                other.id != agent
+                    && !other.asleep
+                    && other.worktree.as_ref().is_some_and(|tree| {
+                        let tree_path = sikemux_process::files::real_path(&tree.path)
+                            .unwrap_or_else(|_| tree.path.clone());
+                        real_place.starts_with(&tree_path)
+                    })
+            })
+        };
         found.retain(|agent, commands| {
             in_project(core, project, agent)
-                && core.edits().checkout_of(core, agent).is_none_or(|own| {
-                    place.starts_with(&own)
-                        || commands.iter().any(|command| {
-                            reaches(command, place, &own)
-                                && (saw.contains(agent) || names_file(command, place))
-                        })
-                })
+                && match core.edits().checkout_of(core, agent) {
+                    Some(own) => {
+                        place.starts_with(&own)
+                            || commands.iter().any(|command| {
+                                reaches(command, place, &own)
+                                    && (saw.contains(agent) || names_file(command, place))
+                            })
+                    }
+                    None => {
+                        !other_worktree_owner(agent)
+                            || saw.contains(agent)
+                            || commands.iter().any(|command| names_file(command, place))
+                    }
+                }
         });
         found
     }

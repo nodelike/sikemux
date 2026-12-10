@@ -658,6 +658,63 @@ fn a_page_preview_comes_back_as_an_image_and_its_measurements() {
     );
 }
 
+#[test]
+fn a_page_preview_without_picture_returns_only_compact_diagnostics() {
+    let blocks = content_for(
+        Some("image"),
+        &json!({
+            "width": 1120,
+            "viewportHeight": 800,
+            "contentHeight": 640,
+            "desktopCheck": { "width": 1120, "ok": true },
+            "mobileCheck": { "width": 390, "ok": true },
+            "console": { "messages": [] },
+        }),
+    );
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0]["type"], json!("text"));
+    let parsed: Value = serde_json::from_str(field(&blocks[0], "text")).unwrap();
+    assert_eq!(parsed["desktopCheck"], json!({ "width": 1120, "ok": true }));
+    assert_eq!(parsed["mobileCheck"], json!({ "width": 390, "ok": true }));
+    assert!(parsed.get("data").is_none());
+}
+
+#[test]
+fn shrink_for_model_caps_resolution_and_compresses_page_previews() {
+    use base64::Engine as _;
+    use image::codecs::jpeg::JpegEncoder;
+    use std::io::Cursor;
+
+    let img = image::RgbImage::from_fn(1120, 800, |x, y| {
+        let band = if (y / 24) % 2 == 0 { 24 } else { 36 };
+        let stripe = if (x % 17 == 0) || (y % 19 == 0) {
+            180
+        } else {
+            band
+        };
+        image::Rgb([stripe as u8, ((x + y) % 200) as u8, ((x * 3) % 220) as u8])
+    });
+    let mut raw_q82 = Vec::new();
+    JpegEncoder::new_with_quality(Cursor::new(&mut raw_q82), 82)
+        .encode_image(&img)
+        .unwrap();
+    let input_b64 = base64::engine::general_purpose::STANDARD.encode(&raw_q82);
+    let shrunk = shrink::for_model(&input_b64, "image/jpeg");
+    assert_eq!(shrunk.mime_type, "image/jpeg");
+    assert!(shrunk.scale.is_some());
+    assert!(
+        shrunk.data.len() < input_b64.len(),
+        "expected smaller payload: {} vs {}",
+        shrunk.data.len(),
+        input_b64.len()
+    );
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(&shrunk.data)
+        .unwrap();
+    let parsed = image::load_from_memory(&decoded).unwrap();
+    assert!(parsed.width().max(parsed.height()) <= shrink::LONGEST_SIDE);
+}
+
 /// The numbers drawn on an annotated picture are only useful beside the list
 /// saying what each one is.
 #[test]

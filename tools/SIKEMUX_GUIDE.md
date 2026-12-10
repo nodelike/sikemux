@@ -114,8 +114,10 @@ before you commit.
 When a local page differs from the code, `workspace_inspect` shows which
 checkout serves it.
 
-Use `process_start` for dev servers, watchers, builds and tests rather than
-background shell jobs. `workspace_inspect` lists process ids from
+Use `process_start` strictly for long-running dev servers, watchers, or builds
+expected to take over 1 minute (never background shell jobs). Run fast unit
+tests, linters, and short builds directly in your shell in one turn rather than
+wrapping them in `process_start` + `events_wait` + `process_read`. `workspace_inspect` lists process ids from
 `sikemux.json`, from the build files (`foundIn: "build files"`: Maven, Gradle,
 Go, Cargo, `package.json` scripts, FastAPI/Flask/Django, pytest) and from
 `.sikemux/tasks.json`. Prefer a found Maven or Gradle process to running it
@@ -318,15 +320,17 @@ page a folder of its own). Remote `https` scripts load in desk tabs, not on
 `/p/` shares. Pass absolute paths.
 
 1. Write the file, such as in the system temp folder.
-2. `page_preview` renders it off screen (default `1120×800` desktop viewport;
-   pass `width: 390` for phone, `fullPage: true` for a full-height shot),
-   automatically checks both desktop and `390px` mobile layouts in the same
-   pass, and returns an above-the-fold screenshot, `contentHeight`,
-   `unfoldedWords`, `console`, `mobileCheck`, and `warnings` (missing/fixed
-   viewport meta, desktop or `390px` mobile horizontal overflow, clipped
-   content, crushed narrow columns, unreadable tiny body text, failed fonts,
-   low-contrast text, raw unstyled form controls). Fix any warnings before
-   showing.
+2. `page_preview` renders it off screen and checks **both** desktop (`1120×800`)
+   and mobile (`390px`) layouts in a single call, returning `desktopCheck`,
+   `mobileCheck`, `contentHeight`, `unfoldedWords`, `console`, and `warnings`
+   (missing/fixed viewport meta, desktop or `390px` mobile horizontal overflow,
+   clipped content, crushed narrow columns, unreadable tiny body text, failed
+   fonts, low-contrast text, raw unstyled form controls). Pass `picture: false`
+   during intermediate HTML/CSS iteration to get compact diagnostics with zero
+   image payload, then omit `picture` (default `true`) only on the final visual
+   check before `page_show`. Do not make a second `width: 390` call unless
+   `mobileCheck.ok` is `false` or you specifically need a phone screenshot
+   (`fullPage: true` captures full height). Fix any warnings before showing.
 3. `page_show` opens it in a tab on your desk and puts a card for it in your
    reply. Your following text should add only what the artifact does not say.
    In a turn the person did not start, a shut desk stays shut: raise a call
