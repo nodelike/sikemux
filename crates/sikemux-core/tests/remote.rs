@@ -66,6 +66,8 @@ struct Device {
     key: SecretKey,
     name: &'static str,
     access: DeviceAccess,
+    /// It joined through the account the core is signed in to.
+    owners: bool,
 }
 
 impl Device {
@@ -74,7 +76,13 @@ impl Device {
             key: SecretKey::generate(),
             name,
             access,
+            owners: false,
         }
+    }
+
+    fn owners(mut self) -> Self {
+        self.owners = true;
+        self
     }
 
     fn id(&self) -> String {
@@ -132,6 +140,11 @@ fn start_core_with(core_key: &SecretKey, devices: &[&Device], keeps_data: bool) 
     let stored = json!({
         "enabled": true,
         "owner": "user_2test",
+        "joinedThrough": devices
+            .iter()
+            .filter(|device| device.owners)
+            .map(|device| (device.id(), "user_2test"))
+            .collect::<std::collections::BTreeMap<_, _>>(),
         "devices": devices.iter().map(|device| json!({
             "id": device.id(),
             "name": device.name,
@@ -1068,6 +1081,82 @@ async fn a_device_starts_a_chat_agent_the_app_published_and_talks_to_it() {
     );
 }
 
+/// The app switches a chat that has not started to another agent by stopping it, changing its
+/// record and starting it again, which it does the same way on a host it reaches remotely.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_moves_a_chat_it_has_not_started_to_another_agent() {
+    let core_key = SecretKey::generate();
+    let laptop = Device::new("Laptop", DeviceAccess::Full).owners();
+    let core = start_core(&core_key, &[&laptop]);
+    let (app, _app_events) = CoreClient::connect(&core.socket).await.expect("app");
+    publish_fake_agent(&app).await;
+    let accounts = json!({ "profiles": [
+        { "id": "fake", "name": "Fake", "provider": "omp", "accent": "#a277ff",
+          "executablePath": FAKE_AGENT },
+        { "id": "gem", "name": "Gem", "provider": "antigravity", "accent": "#4285f4",
+          "executablePath": FAKE_AGENT },
+    ] });
+    app.call("setAgentAccounts", accounts)
+        .await
+        .expect("the accounts");
+    let status = listening(&app).await;
+
+    let endpoint = laptop.endpoint().await;
+    let (client, _events) = remote::connect(&endpoint, core_addr(&status))
+        .await
+        .expect("the laptop connects");
+    let (agent_id, _) = client
+        .start_chat("omp:fake".into(), "sess-tmp".into(), None)
+        .await
+        .expect("the laptop starts a chat");
+
+    client
+        .ask(ask::AcpStop {
+            agent_id: agent_id.clone(),
+        })
+        .await
+        .expect("stop");
+    let patch = json!({ "provider": "antigravity", "profileId": "gem" });
+    client
+        .call(
+            "updateAgent",
+            json!({ "agentId": agent_id, "patch": patch }),
+        )
+        .await
+        .expect("updateAgent");
+    client
+        .call(
+            "startChat",
+            json!({ "agentId": agent_id, "waitsForPerson": true }),
+        )
+        .await
+        .expect("startChat");
+
+    let chats = client.ask(ask::AcpList).await.expect("list chats");
+    let chat = chats
+        .iter()
+        .find(|chat| chat.agent_id == agent_id)
+        .expect("listed");
+    assert_eq!(chat.provider, "antigravity");
+    assert_ne!(chat.state, ChatState::Stopped);
+
+    // The new agent is asked what it offers, which is what the model menu then shows.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let offers = workspace_of(&client)
+            .await
+            .launchers
+            .iter()
+            .find(|launcher| launcher.id == "antigravity:gem")
+            .is_some_and(|launcher| launcher.model.is_some());
+        if offers {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the new agent offered no models");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_watching_device_cannot_start_a_chat() {
     let core_key = SecretKey::generate();
@@ -1086,6 +1175,12 @@ async fn a_watching_device_cannot_start_a_chat() {
         .start_chat("omp:fake".into(), "sess-tmp".into(), None)
         .await;
     assert!(refusal(refused).contains("watch"));
+    assert!(refusal(
+        client
+            .call("startChat", json!({ "agentId": "agent-sleepy" }))
+            .await
+    )
+    .contains("watch"));
     assert!(refusal(
         client
             .call("setAgentDefaults", json!({ "permissionMode": "read-only" }))

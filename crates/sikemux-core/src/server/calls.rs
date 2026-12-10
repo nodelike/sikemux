@@ -209,7 +209,7 @@ calls! { core, client, method, params;
     "commandUsed" = CommandUsed: NoDevice => core.activity_log().command_used(&params.id),
     "composing" = Composing: Owner => super::lifecycle::began_writing(&core, client.id, &params.agent_id),
     "readModels" = ReadModels: Watch => super::chat::read_models(&core, &params.agent_id),
-    "startChat" = StartChat: NoDevice, counted => {
+    "startChat" = StartChat: Full, counted => {
         super::launching::start_asked(&core, params).await?
     },
     "resumeSession" = ResumeSession: Full, counted => super::launching::resume_session(&core, params).await?,
