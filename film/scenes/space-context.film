@@ -1,0 +1,34 @@
+# A workspace's shared context: its Settings link, then its Playbook's Memory with each
+# project's card, what @Chief is handed, and a mission pinned by hand.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+project storefront shop
+project checkout checkout-shop
+project ledger line-shop
+project field-notes mods-book
+core memoryAdd "{\"project\":\"$project\",\"entry\":{\"kind\":\"rule\",\"text\":\"Run pnpm check before every commit.\",\"goal\":null,\"sensitive\":false,\"store\":\"space\"}}"
+core memoryAdd "{\"project\":\"$project\",\"entry\":{\"kind\":\"rule\",\"text\":\"Ask before touching the payments schema.\",\"goal\":null,\"sensitive\":false,\"store\":\"space\"}}"
+core memoryAdd "{\"project\":\"$project\",\"entry\":{\"kind\":\"note\",\"text\":\"Staging deploys from the release branch every night at 02:00.\",\"goal\":null,\"sensitive\":false,\"store\":\"space\"}}"
+settle 4
+settings Workspaces
+settle 3
+click "Personal"
+settle 2
+snap space-context-settings
+click "Open in Playbook"
+settle 4
+snap space-context-memory
+click "@Chief sees"
+settle 2
+snap space-context-preview
+click "@Chief sees"
+settle 1
+click "Add a mission"
+settle 1
+type "Notes from the field, published as a book"
+settle 1
+snap space-context-editing
+key enter
+settle 2
+snap space-context-pinned

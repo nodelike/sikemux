@@ -1305,6 +1305,15 @@ impl Workbench {
 
     /// Opens the Playbook (entourage memory, goals, and rules) for `space`.
     pub fn open_space_playbook(&self, space: &str, cx: &mut Context<Self>) {
+        self.open_space_home(space, false, cx);
+    }
+
+    /// Opens `space`'s Playbook on Memory, where its project cards and shared notes are.
+    pub fn open_space_memory(&self, space: &str, cx: &mut Context<Self>) {
+        self.open_space_home(space, true, cx);
+    }
+
+    fn open_space_home(&self, space: &str, on_memory: bool, cx: &mut Context<Self>) {
         let target = self.target();
         let ensuring = target.request_typed::<call::EnsureSpaceHome>(
             sikemux_calls::chief::OpenSpaceChiefParams {
@@ -1313,6 +1322,9 @@ impl Workbench {
         );
         cx.spawn(async move |bench, cx| match ensuring.await {
             Ok(home) => {
+                if on_memory {
+                    let _ = bench.update(cx, |bench, cx| bench.land_on_memory(&home.path, cx));
+                }
                 bring_place_forward(&target);
                 target.call_typed::<call::OpenTab>(OpenTab::new(
                     At::project(&home.project),

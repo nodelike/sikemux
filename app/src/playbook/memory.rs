@@ -17,7 +17,7 @@ use sikemux_view::memory::{MoveOffer, Store};
 use sikemux_view::playbook::{Entry, Playbook};
 
 use super::said::{self, Moment};
-use super::{section_head, PlaybookTab, Tab};
+use super::{section_head, shared, PlaybookTab, Tab};
 use crate::core::Target;
 use crate::icons::Icon;
 use crate::theme::{
@@ -65,16 +65,34 @@ pub(super) fn find_entry(playbook: &Playbook, id: u64) -> Option<&Entry> {
     all_entries(playbook).find(|entry| entry.id == id)
 }
 
-pub(super) fn filter_count(playbook: Option<&Playbook>, query: &str) -> usize {
+pub(super) fn filter_count(
+    settings: &PlaybookTab,
+    playbook: Option<&Playbook>,
+    query: &str,
+) -> usize {
     if query.is_empty() {
         return 0;
     }
     let Some(playbook) = playbook else {
         return 0;
     };
-    all_entries(playbook)
-        .filter(|entry| entry_matches(entry, query))
-        .count()
+    let cards = if shows_space(settings, playbook) {
+        shared::filter_count(settings.shared.context.as_ref(), query)
+    } else {
+        0
+    };
+    cards
+        + all_entries(playbook)
+            .filter(|entry| entry_matches(entry, query))
+            .count()
+}
+
+fn shows_space(settings: &PlaybookTab, playbook: &Playbook) -> bool {
+    match settings.mem_scope {
+        MemoryScope::Space => true,
+        MemoryScope::Project => playbook.space_home,
+        MemoryScope::Yours | MemoryScope::All => false,
+    }
 }
 
 fn entry_matches(entry: &Entry, query: &str) -> bool {
@@ -194,6 +212,12 @@ pub(super) fn page(
     let plain = query.is_empty() && !settings.mem_pinned_only && !settings.mem_stale_only;
 
     let mut out = vec![bar];
+    let mut shows_cards = false;
+    if shows_space(settings, playbook) && !settings.mem_pinned_only && !settings.mem_stale_only {
+        let (sections, cards) = shared::sections(&settings.shared, folder, query, this, cx);
+        shows_cards = cards > 0;
+        out.extend(sections);
+    }
 
     if !rules.is_empty() {
         let agents_md_link = has_project_rules.then(|| {
@@ -269,7 +293,7 @@ pub(super) fn page(
         );
     }
 
-    if rules.is_empty() && knowledge.is_empty() {
+    if rules.is_empty() && knowledge.is_empty() && !shows_cards {
         let empty = if !query.is_empty() {
             t!("Nothing in memory matches “{query}”.", query = query)
         } else if settings.mem_stale_only {

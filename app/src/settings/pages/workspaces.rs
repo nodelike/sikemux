@@ -58,6 +58,12 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
     row(
         Workspaces,
         "Workspaces",
+        "Shared context",
+        "shared context project cards mission owns chief playbook memory",
+    ),
+    row(
+        Workspaces,
+        "Workspaces",
         "Delete workspace",
         "delete remove workspace",
     ),
@@ -407,7 +413,7 @@ fn detail(
     cx: &App,
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
-    let line = |label: &'static str, sub: Option<&'static str>, control: AnyElement| {
+    let line = |label: &'static str, sub: Option<SharedString>, control: AnyElement| {
         div()
             .flex()
             .items_start()
@@ -472,15 +478,20 @@ fn detail(
         .when(!orgs.is_empty(), |col| {
             col.child(line(
                 t!("Org"),
-                Some(t!("Its projects join this org's team")),
+                Some(t!("Its projects join this org's team").into()),
                 org_picker(space, orgs, this),
             ))
         })
         .child(line(t!("Browser profile"), None, profile))
         .child(line(
             t!("Read-only overlap"),
-            Some(t!("Agents here may read these workspaces")),
+            Some(t!("Agents here may read these workspaces").into()),
             overlaps(space, spaces, this, cx),
+        ))
+        .child(line(
+            t!("Shared context"),
+            Some(cards_count(project_count(bench, &space.id)).into()),
+            open_shared_context(space, this),
         ))
         .child(delete_line(fields, space, this, cx))
         .into_any_element()
@@ -650,6 +661,31 @@ fn overlaps(
 }
 
 /// Delete, asking right here first; the workspace's projects stay, under All workspaces.
+fn cards_count(n: usize) -> String {
+    match n {
+        1 => t!("1 project card").to_owned(),
+        n => t!("{n} project cards", n = n),
+    }
+}
+
+fn open_shared_context(space: &SpaceInfo, this: &Entity<Workbench>) -> AnyElement {
+    let (this, id) = (this.clone(), space.id.clone());
+    Button::new(
+        SharedString::from(format!("workspace-shared-context-{}", space.id)),
+        t!("Open in Playbook"),
+        Variant::Outline,
+    )
+    .icon(Icon::ExternalLink)
+    .on_click(move |_, window, cx| {
+        let id = id.clone();
+        this.update(cx, |bench, cx| {
+            crate::settings::close(bench, window, cx);
+            bench.open_space_memory(&id, cx);
+        });
+    })
+    .into_any_element()
+}
+
 fn delete_line(
     fields: &Fields,
     space: &SpaceInfo,

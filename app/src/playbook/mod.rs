@@ -32,6 +32,7 @@ mod new_trigger;
 mod overview;
 pub(crate) mod said;
 mod settings;
+mod shared;
 
 pub(crate) use decisions::{overrule, reopen_card, undo_overrule};
 pub(crate) use memory::{
@@ -99,6 +100,7 @@ pub struct PlaybookTab {
     check: Entity<InputState>,
     new_trigger: Option<new_trigger::NewTrigger>,
     confirm_remove: bool,
+    shared: shared::Shared,
     _inputs: Vec<Subscription>,
 }
 
@@ -130,6 +132,18 @@ impl Workbench {
     pub fn open_playbook(&self) {
         if let Some(project) = self.project().map(|project| project.id.clone()) {
             self.open_project_settings(&project);
+        }
+    }
+
+    pub(crate) fn land_on_memory(&mut self, folder: &str, cx: &mut Context<Self>) {
+        match self.project_settings.get_mut(folder) {
+            Some(tab) => {
+                tab.tab = Tab::Memory;
+                tab.mem_scope = MemoryScope::Project;
+                tab.scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
+                self.parts.redraw_stage(cx);
+            }
+            None => self.playbook_opens_on_memory = Some(folder.to_owned()),
         }
     }
 
@@ -236,9 +250,12 @@ impl Workbench {
                 return;
             };
             let _ = bench.update(cx, |bench, cx| {
-                bench.playbooks.insert(folder, Some(playbook));
+                bench.playbooks.insert(folder.clone(), Some(playbook));
                 bench.parts.redraw_stage(cx);
                 bench.redraw_composers(cx);
+                if bench.project_settings.contains_key(&folder) {
+                    bench.reload_shared(&folder, cx);
+                }
             });
         })
         .detach();
@@ -539,13 +556,21 @@ impl Workbench {
                 check,
                 new_trigger: None,
                 confirm_remove: false,
+                shared: shared::Shared::default(),
                 _inputs: subs,
             },
         );
+        if self.playbook_opens_on_memory.as_deref() == Some(folder) {
+            self.playbook_opens_on_memory = None;
+            if let Some(tab) = self.project_settings.get_mut(folder) {
+                tab.tab = Tab::Memory;
+            }
+        }
         self.want_playbook(folder, cx);
         self.reload_config(folder, window, cx);
         self.reload_setup(folder, cx);
         self.reload_repos(folder, cx);
+        self.reload_shared(folder, cx);
     }
 }
 
@@ -715,7 +740,7 @@ pub fn pane(
                 }
                 let n = match tab {
                     Tab::Overview => overview::filter_count(bench, folder, &query),
-                    Tab::Memory => memory::filter_count(playbook, &query),
+                    Tab::Memory => memory::filter_count(settings, playbook, &query),
                     Tab::Decisions => decisions::filter_count(playbook, &query),
                     Tab::Settings => {
                         settings::filter_count(bench, settings, playbook, folder, &query, cx)

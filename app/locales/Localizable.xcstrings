@@ -1,6 +1,7 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    " and ": {},
     " and {more} more": {
       "localizations": {
         "fr": {
@@ -417,6 +418,7 @@
         }
       }
     },
+    ", and nothing from {who} is ever added.": {},
     ", one window.": {
       "localizations": {
         "fr": {
@@ -2341,6 +2343,7 @@
         }
       }
     },
+    "1 project card": {},
     "1 project comes with you.": {
       "localizations": {
         "fr": {
@@ -3693,6 +3696,7 @@
         }
       }
     },
+    "5 of 5": {},
     "6-digit codes generated on host": {
       "localizations": {
         "fr": {
@@ -3849,6 +3853,7 @@
         }
       }
     },
+    "@Chief sees": {},
     "@{agent} changed the theme to {theme}": {
       "localizations": {
         "fr": {
@@ -7229,6 +7234,7 @@
         }
       }
     },
+    "Add a domain, repo or package": {},
     "Add a folder to continue.": {
       "localizations": {
         "fr": {
@@ -7645,6 +7651,7 @@
         }
       }
     },
+    "Add a mission": {},
     "Add a note to go with your pick…": {
       "localizations": {
         "fr": {
@@ -18929,6 +18936,7 @@
         }
       }
     },
+    "Back to auto": {},
     "Back — {keys}": {
       "localizations": {
         "fr": {
@@ -53509,6 +53517,8 @@
         }
       }
     },
+    "From {source}": {},
+    "From {source}. Click to edit": {},
     "From {who}": {
       "localizations": {
         "fr": {
@@ -82577,6 +82587,7 @@
         }
       }
     },
+    "No projects share it yet.": {},
     "No provider matches.": {
       "localizations": {
         "fr": {
@@ -86477,6 +86488,7 @@
         }
       }
     },
+    "Nothing found in the README or manifest. Click to edit": {},
     "Nothing here matches. Type a whole path to add it.": {
       "localizations": {
         "fr": {
@@ -87725,6 +87737,7 @@
         }
       }
     },
+    "Nothing yet.": {},
     "Nothing yet. Ask any agent to do something on a schedule, or when CI ends, and it shows here.": {
       "localizations": {
         "fr": {
@@ -89285,6 +89298,7 @@
         }
       }
     },
+    "One line on what this project is": {},
     "One more": {
       "localizations": {
         "fr": {
@@ -92093,6 +92107,7 @@
         }
       }
     },
+    "Open in Playbook": {},
     "Open in browser": {
       "localizations": {
         "fr": {
@@ -100465,6 +100480,8 @@
         }
       }
     },
+    "Pinned by you": {},
+    "Pinned by you. Click to edit": {},
     "Pinned schema hash drifted for: {tools}. Calls stay gated until approved.": {
       "localizations": {
         "fr": {
@@ -122669,6 +122686,7 @@
         }
       }
     },
+    "Sent to @Chief in {project}. Its own card is left out": {},
     "Sent to @{name}": {
       "localizations": {
         "fr": {
@@ -122773,6 +122791,7 @@
         }
       }
     },
+    "Sent to this workspace's @Chief": {},
     "Sent to {agent} with {reference}": {
       "localizations": {
         "fr": {
@@ -124541,6 +124560,7 @@
         }
       }
     },
+    "Shared by ": {},
     "Shared by {who}": {
       "localizations": {
         "fr": {
@@ -124593,6 +124613,7 @@
         }
       }
     },
+    "Shared context": {},
     "Shared projects lose their rules. Each member keeps the rules they wrote, as Only you on a host that still has them, and can share them again with a tap. What members already sent stays waiting.": {
       "localizations": {
         "fr": {
@@ -143365,6 +143386,7 @@
         }
       }
     },
+    "The project card was not saved": {},
     "The project preview did not start": {
       "localizations": {
         "fr": {
@@ -155741,6 +155763,7 @@
         }
       }
     },
+    "What each one owns": {},
     "What it does and when an agent should use it": {
       "localizations": {
         "fr": {
@@ -167025,6 +167048,7 @@
         }
       }
     },
+    "domain, repo or package": {},
     "done": {
       "localizations": {
         "fr": {
@@ -173837,6 +173861,7 @@
         }
       }
     },
+    "none found": {},
     "not a project folder": {
       "localizations": {
         "fr": {
@@ -182261,6 +182286,7 @@
         }
       }
     },
+    "tokens": {},
     "tomorrow {time}": {
       "localizations": {
         "fr": {
@@ -199993,6 +200019,7 @@
         }
       }
     },
+    "{n} project cards": {},
     "{n} rule": {
       "localizations": {
         "fr": {
@@ -204673,6 +204700,8 @@
         }
       }
     },
+    "{who} never read it.": {},
+    "{who} never reads it.": {},
     "{who} sent it back": {
       "localizations": {
         "fr": {
