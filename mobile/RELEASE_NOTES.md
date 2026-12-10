@@ -1,6 +1,6 @@
-# 0.2.2
+# 0.2.3
 
-• Android is now a native app with smoother motion, Live Updates, and in-app updates.
-• Unified Home and sidebar across hosts, with Artifacts, Usage & Limits, and live host browser takeover from Chat.
-• Story Deck for asks with single-tap approvals, snoozed and stale asks in sync with Desktop, and clear update prompts.
-• Animated reaction GIFs in chat, faster reconnects with offline sends, and markdown fixes for currency, continued numbered lists, and empty bullets.
+• Pictures embedded in agent replies now render inline on both iPhone and Android; tap any picture to open it full screen.
+• Blockquotes in chat replies now include a Copy button that copies plain text cleanly.
+• Added an All chip in the sidebar's HOSTS header to quickly switch back when multiple hosts are connected.
+• Fixed empty bullets in chat lists and hid internal loopback links from Story Deck asks.
