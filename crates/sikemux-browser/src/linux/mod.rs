@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gtk::glib;
-use gtk::prelude::{Cast, WidgetExt, WidgetExtManual};
+use gtk::prelude::{Cast, WidgetExt};
 use raw_window_handle::{
     HandleError, HasWindowHandle, RawWindowHandle, WindowHandle, XlibWindowHandle,
 };
@@ -137,13 +137,6 @@ impl Page {
 
     pub(crate) fn close(self) {
         let _trap = X11ErrorTrap::new();
-        if let Some(toplevel) = self.view.webview().toplevel() {
-            // SAFETY: on the GTK thread; destroying the toplevel before wry destroys its
-            // X11 window keeps gtk_window.close() from queueing a delete on a gone window.
-            unsafe {
-                toplevel.destroy();
-            }
-        }
         drop(self);
     }
 }
