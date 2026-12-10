@@ -773,6 +773,7 @@ fn card_row(
             .rounded(theme::radius_2())
             .border(theme::border())
             .border_color(t.line)
+            .bg(fill)
             .hover({
                 let strong = t.border_strong;
                 move |s| s.border_color(strong)
@@ -821,6 +822,7 @@ fn card_row(
                 .rounded(theme::radius_2())
                 .border(theme::border())
                 .border_color(t.line)
+                .bg(t.surface)
                 .text_color(t.text_tertiary)
                 .hover({
                     let (hover, ink) = (t.surface_hover, t.text_primary);
@@ -844,19 +846,25 @@ fn card_row(
             .into_any_element(),
     };
 
+    let found: Vec<&str> = card
+        .owned_sources
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty() && *s != "none found")
+        .collect();
     let owned_source = if card.owned_pinned {
-        pinned_tag(
+        Some(pinned_tag(
             format!("shared-reset-owned-{id}"),
             folder,
             card,
             Part::Owned,
             this,
             cx,
-        )
-    } else if card.owned_sources.is_empty() {
-        source_tag(source_label(""), cx)
+        ))
+    } else if found.is_empty() {
+        None
     } else {
-        source_tag(card.owned_sources.join(" · "), cx)
+        Some(source_tag(found.join(" · "), cx))
     };
 
     let line_two = div()
@@ -869,7 +877,7 @@ fn card_row(
         .rounded(theme::radius_2())
         .children(chips)
         .child(add)
-        .child(owned_source);
+        .children(owned_source);
 
     div()
         .flex()
