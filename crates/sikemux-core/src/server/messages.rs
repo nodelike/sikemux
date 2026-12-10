@@ -84,7 +84,7 @@ pub(super) const SETTLE_MS: u64 = 1500;
 /// How long an agent rests after a turn before messages nobody waits on, such as a trigger's or a
 /// teammate's report, start another, so those that come close together are read in one turn.
 pub(super) const AUTO_SETTLE_MS: u64 = 30_000;
-/// How long a calm report waiting on busy siblings waits at most before waking its lead anyway.
+/// How long a calm report waiting on its worker to go idle waits at most before waking its lead anyway.
 pub(super) const CALM_CEILING_MS: u64 = 10 * 60 * 1000;
 /// How long after a worker's turn ends its report to its lead is taken to be on its way,
 /// before the report has begun.

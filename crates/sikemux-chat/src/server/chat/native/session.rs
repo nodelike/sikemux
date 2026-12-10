@@ -852,8 +852,9 @@ impl<B: Backend> Running<'_, B> {
                 stall_later(turn, &self.stalled);
             }
         }
-        if let Some(replay) = replay {
+        if let Some(mut replay) = replay {
             if replay.announce {
+                self.take_calm_reports(&mut replay);
                 self.show(&replay);
             }
             if !crate::server::chat::prompt::is_command(&replay.text) {
@@ -1083,6 +1084,18 @@ impl<B: Backend> Running<'_, B> {
     fn tell_reach(&self) {
         if let Some(reach) = self.backend.reach() {
             self.chat.feed.reached(&self.state.session_id, reach);
+        }
+    }
+
+    fn take_calm_reports(&self, replay: &mut Replay) {
+        if crate::server::chat::prompt::is_command(&replay.text) {
+            return;
+        }
+        if let Some(core) = self.chat.core.upgrade() {
+            replay.context.extend((core.chat_above().calm_reports)(
+                &core,
+                self.chat.agent_id(),
+            ));
         }
     }
 
@@ -1620,7 +1633,7 @@ impl<B: Backend> Running<'_, B> {
             return ControlFlow::Continue(());
         }
         self.state.fresh_turn(chat);
-        let replay = Replay {
+        let mut replay = Replay {
             announce: true,
             message_id,
             text,
@@ -1650,6 +1663,7 @@ impl<B: Backend> Running<'_, B> {
             }
         }
         if !shown {
+            self.take_calm_reports(&mut replay);
             self.show(&replay);
         }
         if self.provider == "claude" && replay.text.split_whitespace().next() == Some("/clear") {
@@ -1704,7 +1718,7 @@ impl<B: Backend> Running<'_, B> {
         }
         let _ = reply.send(Ok(()));
         self.state.fresh_turn(&self.chat);
-        let replay = Replay {
+        let mut replay = Replay {
             announce: false,
             message_id: Some(message_id),
             text,
@@ -1713,6 +1727,7 @@ impl<B: Backend> Running<'_, B> {
             person: true,
             brief_for: None,
         };
+        self.take_calm_reports(&mut replay);
         self.show(&replay);
         self.chat.start_prompted();
         self.send(replay).await;

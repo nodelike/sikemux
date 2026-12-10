@@ -212,10 +212,10 @@ async fn report_noted(
     }
 }
 
-/// A calm report waits while the worker itself is still working or has another land in line;
-/// otherwise it is due at once when the person waits on the worker's work or no sibling of its
-/// lead is still at work, and otherwise waits until siblings go idle or the fallback ceiling
-/// passes.
+/// A calm report waits while the reporting worker itself is still working or has another land in
+/// line, so a mid-turn land coalesces with the worker's turn finish instead of waking its lead
+/// twice. Once the worker itself is idle and clear of the land queue, it is due at once rather
+/// than waiting on unrelated sibling workers.
 fn calm_due(core: &Core, agents: &[Listed], worker: &str, lead: &str, at: u64) -> CalmWait {
     calm_due_in(
         core,
@@ -254,39 +254,30 @@ pub(crate) fn siblings_busy(core: &Core, worker: &str, lead: &str) -> bool {
 pub(super) fn calm_due_in(
     core: &Core,
     turns: &HashMap<String, sikemux_view::turn::TurnState>,
-    agents: &[Listed],
+    _agents: &[Listed],
     worker: &str,
-    lead: &str,
+    _lead: &str,
     at: u64,
 ) -> CalmWait {
     if turns.get(worker).is_some_and(sibling_is_working)
         || crate::server::edits::queue::in_line(core, worker).is_some()
     {
-        return CalmWait::UntilSiblingsIdle {
+        return CalmWait::UntilWorkerIdle {
             capped_at: at.saturating_add(CALM_CEILING_MS),
         };
     }
-    if crate::server::now::asks::person_waits_on(core, worker) {
-        return CalmWait::At { at };
-    }
-    match has_busy_siblings(turns, agents, worker, lead) {
-        true => CalmWait::UntilSiblingsIdle {
-            capped_at: at.saturating_add(CALM_CEILING_MS),
-        },
-        false => CalmWait::At { at },
-    }
+    CalmWait::At { at }
 }
 
-/// Re-evaluates calm reports waiting on `lead_id`'s children when a child stops, closes, or goes
-/// idle. Returns a fallback wake deadline if no child is working but one still has its turn report
-/// on the way, so siblings finishing together still batch into one wake.
+/// Re-evaluates calm reports waiting on their reporting worker to finish when a child stops,
+/// closes, or goes idle. Returns a fallback deadline if a waiting sender's own turn report is
+/// still in flight so a mid-turn land waits for the turn finish report to replace it.
 pub(super) fn recheck_calm_for_lead(core: &Core, lead_id: &str) -> Option<u64> {
     let waiting = core.harness().mailbox.calm_waiting_senders(lead_id);
     if waiting.is_empty() {
         return None;
     }
-    let agents = roster::listed(core);
-    recheck_calm_for_lead_with(core, &agents, lead_id, waiting, |agent_id| {
+    recheck_calm_for_lead_with(core, &[], lead_id, waiting, |agent_id| {
         crate::server::turn_state::now(core, agent_id)
             .as_ref()
             .is_some_and(sibling_is_working)
@@ -295,7 +286,7 @@ pub(super) fn recheck_calm_for_lead(core: &Core, lead_id: &str) -> Option<u64> {
 
 pub(super) fn recheck_calm_for_lead_with(
     core: &Core,
-    agents: &[Listed],
+    _agents: &[Listed],
     lead_id: &str,
     waiting: Vec<String>,
     working: impl Fn(&str) -> bool,
@@ -304,50 +295,45 @@ pub(super) fn recheck_calm_for_lead_with(
     if waiting.is_empty() {
         return None;
     }
-    let children: Vec<&Listed> = agents
-        .iter()
-        .filter(|agent| agent.parent.as_deref() == Some(lead_id))
-        .collect();
-    if children.iter().any(|agent| working(&agent.agent_id)) {
-        let mut ready = Vec::new();
-        let mut earliest_reporting: Option<u64> = None;
-        for sender in waiting {
-            if !crate::server::now::asks::person_waits_on(core, &sender)
-                || working(&sender)
-                || crate::server::edits::queue::in_line(core, &sender).is_some()
-            {
-                continue;
-            }
-            if let Some(until) = mailbox.reporting_until(&sender) {
-                if until != u64::MAX {
-                    earliest_reporting =
-                        Some(earliest_reporting.map_or(until, |best| best.min(until)));
-                }
-                continue;
-            }
-            ready.push(sender);
+    let mut ready = Vec::new();
+    let mut earliest_reporting: Option<u64> = None;
+    for sender in waiting {
+        if working(&sender) || crate::server::edits::queue::in_line(core, &sender).is_some() {
+            continue;
         }
-        mailbox.promote_calm_waiting_for(lead_id, &ready, epoch_ms());
-        return earliest_reporting;
+        if let Some(until) = mailbox.reporting_until(&sender) {
+            if until != u64::MAX {
+                earliest_reporting = Some(earliest_reporting.map_or(until, |best| best.min(until)));
+            }
+            continue;
+        }
+        ready.push(sender);
     }
-    let reporting: Vec<u64> = children
-        .iter()
-        .filter_map(|agent| mailbox.reporting_until(&agent.agent_id))
-        .collect();
-    if !reporting.is_empty() {
-        return reporting
-            .into_iter()
-            .filter(|until| *until != u64::MAX)
-            .min();
-    }
-    let ready: Vec<String> = waiting
-        .into_iter()
-        .filter(|sender| {
-            !working(sender) && crate::server::edits::queue::in_line(core, sender).is_none()
-        })
-        .collect();
     mailbox.promote_calm_waiting_for(lead_id, &ready, epoch_ms());
-    None
+    earliest_reporting
+}
+
+/// If any reporting child of `lead_id` currently has a turn report in flight, returns
+/// `Some(deadline)` (`None` when `report_begins` is actively running and `report_over` will wake
+/// the mailbox, or `Some(until)` for a finite `report_due` timeout) so siblings finishing at the
+/// same moment still batch into one wake.
+pub(super) fn child_reporting_until(core: &Core, lead_id: &str) -> Option<Option<u64>> {
+    let reporting = core.harness().mailbox.reporting_entries();
+    if reporting.is_empty() {
+        return None;
+    }
+    let mut in_flight = false;
+    let mut earliest: Option<u64> = None;
+    for (worker, until) in reporting {
+        if core.names().reports_to(&worker).as_deref() != Some(lead_id) {
+            continue;
+        }
+        in_flight = true;
+        if until != u64::MAX {
+            earliest = Some(earliest.map_or(until, |best| best.min(until)));
+        }
+    }
+    in_flight.then_some(earliest)
 }
 
 pub(crate) fn recheck_calm_for_child(core: &Core, child_id: &str) {
