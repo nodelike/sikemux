@@ -37,7 +37,7 @@ For one area in depth, call `guide` with one of these as `topic`:
 - `processes` — starting, trust prompts, `readyWhen`, restarting, stopping
 - `output` — `process_read` paging, `plain`, `tail`, `search`, `events_wait`
 - `ui` — `ui_open` for files, diffs, terminals and the preview
-- `pages`: inline chat markdown vs rich `.md`/HTML artifacts (`page_preview`, `page_show`)
+- `pages`: artifacts for plans/specs/reports/mockups (`page_show`, `page_preview`) vs inline chat visuals
 - `theme` — restyling Sikemux
 - `browser-reading` — page state, report modes, element numbers, `browser_find`, frames
 - `browser-input` — clicking, typing, `browser_drive`, keys, drag, upload, dialogs
@@ -114,8 +114,10 @@ before you commit.
 When a local page differs from the code, `workspace_inspect` shows which
 checkout serves it.
 
-Use `process_start` for dev servers, watchers, builds and tests rather than
-background shell jobs. `workspace_inspect` lists process ids from
+Use `process_start` strictly for long-running dev servers, watchers, or builds
+expected to take over 1 minute (never background shell jobs). Run fast unit
+tests, linters, and short builds directly in your shell in one turn rather than
+wrapping them in `process_start` + `events_wait` + `process_read`. `workspace_inspect` lists process ids from
 `sikemux.json`, from the build files (`foundIn: "build files"`: Maven, Gradle,
 Go, Cargo, `package.json` scripts, FastAPI/Flask/Django, pytest) and from
 `.sikemux/tasks.json`. Prefer a found Maven or Gradle process to running it
@@ -297,16 +299,14 @@ person sees a note naming you, with Undo. The answer's `undo` is the
 `theme_set` call that puts back what was there before. Change a little at a
 time and check with the person before going further.
 
-## pages: Inline chat visuals and rich artifacts
+## pages: Artifacts and inline chat visuals
 
-Use **inline chat markdown by default** for single visuals and structured content:
+Use **Artifacts (`page_show`, `.md` or `.html`) by default** for structured documents the person will read, review, or revisit: plans, implementation specs, proposals, audits, research reports, walkthroughs, design reviews, comparisons, interactive UI mockups, video playback, and multi-section write-ups. Keep the chat reply to a tight 2-3 line summary and takeaway pointing to the artifact so the transcript stays scannable.
+
+Use **inline chat markdown** for conversational replies and lightweight visuals:
 - Standalone images, screenshots, or charts: `![caption](/abs/path.png)` (renders inline up to 620x440 with click-to-zoom lightbox; never paste raw paths or open a `page_show` desk tab for a single image).
-- Diagrams: `` ```mermaid `` and `` ```dbml `` fenced blocks (render natively as interactive SVG cards with Diagram/Source toggle).
-- Math: `$inline$`, `$$display$$`, or `` ```math `` fences.
-- Long logs, diffs, or evidence: collapsible `<details><summary>...</summary>...</details>` blocks.
-- Named code blocks: `` ```rust:src/main.rs ``, plus GFM tables and bare file paths.
-
-Use **`page_preview` -> `page_show` ONLY** for rich multi-part `.md`/HTML reports, interactive UI mockups, side-by-side comparisons, or video playback.
+- Quick diagrams: `` ```mermaid `` and `` ```dbml `` fenced blocks (render natively as interactive SVG cards with Diagram/Source toggle).
+- Math (`$inline$`, `$$display$$`, `` ```math ``), named code blocks (`` ```rust:src/main.rs ``), small GFM tables, bare file paths, and `<details><summary>` folds for logs or diffs inside a brief reply.
 
 An artifact is either a Markdown file (`.md`) for write-ups or an HTML file
 (`.html`) for interactive tools, mockups, charts, and dashboards. Local
@@ -318,19 +318,25 @@ page a folder of its own). Remote `https` scripts load in desk tabs, not on
 `/p/` shares. Pass absolute paths.
 
 1. Write the file, such as in the system temp folder.
-2. `page_preview` renders it off screen (default `1120×800` desktop viewport;
-   pass `width: 390` for phone, `fullPage: true` for a full-height shot),
-   automatically checks both desktop and `390px` mobile layouts in the same
-   pass, and returns an above-the-fold screenshot, `contentHeight`,
-   `unfoldedWords`, `console`, `mobileCheck`, and `warnings` (missing/fixed
-   viewport meta, desktop or `390px` mobile horizontal overflow, clipped
-   content, crushed narrow columns, unreadable tiny body text, failed fonts,
-   low-contrast text, raw unstyled form controls). Fix any warnings before
-   showing.
+2. For custom `.html` artifacts (mandatory) or `.md` files with custom images or
+   wide tables (optional), run `page_preview` off screen: it checks **both**
+   desktop (`1120×800`) and mobile (`390px`) layouts in a single call, returning
+   `desktopCheck`, `mobileCheck`, `contentHeight`, `unfoldedWords`, `console`,
+   and `warnings` (missing/fixed viewport meta, desktop or `390px` mobile
+   horizontal overflow, clipped content, crushed narrow columns, unreadable tiny
+   body text, failed fonts, low-contrast text, raw unstyled form controls). Pass
+   `picture: false` during intermediate HTML/CSS iteration to get compact
+   diagnostics with zero image payload, then omit `picture` (default `true`)
+   only on the final visual check before `page_show`. Do not make a second
+   `width: 390` call unless `mobileCheck.ok` is `false` or you specifically need
+   a phone screenshot (`fullPage: true` captures full height). Fix any warnings
+   before showing. Plain `.md` write-ups use Sikemux's built-in responsive sheet
+   and can go straight to `page_show`.
 3. `page_show` opens it in a tab on your desk and puts a card for it in your
-   reply. Your following text should add only what the artifact does not say.
-   In a turn the person did not start, a shut desk stays shut: raise a call
-   with `ask` and the artifact's id in `page` when they should look.
+   reply. Keep your chat reply to a crisp 2-3 line summary and takeaway; do not
+   restate the artifact. In a turn the person did not start, a shut desk stays
+   shut: raise a call with `ask` and the artifact's id in `page` when they
+   should look.
 
 Never hand the person an artifact as a file path, yours or a teammate's:
 `page_show` it. Say "artifact" to the person, never "page" (the tools keep
@@ -338,14 +344,14 @@ Never hand the person an artifact as a file path, yours or a teammate's:
 
 ### Write-ups (`.md` preferred)
 
-For reports, audits, briefs, research, and comparisons, write `.md` unless the
-job needs interactive JS. Optional YAML frontmatter sets `title:`, `subtitle:`,
-`eyebrow:`, `date:`, `author:`, and `theme: light | dark` (defaults to crisp
-light paper). Supports GFM tables, callouts (`> [!NOTE]`, `> [!TIP]`,
-`> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]`), code blocks, `<details>`
-folds, and inline `<svg>`. Open with the point and what to do in plain words
-(~2 minutes / <=500 unfolded words); fold evidence, paths, and counts under
-`<details>`.
+For plans, specs, proposals, audits, reports, walkthroughs, reviews, and
+comparisons, write `.md` unless the job needs interactive JS. Optional YAML
+frontmatter sets `title:`, `subtitle:`, `eyebrow:`, `date:`, `author:`, and
+`theme: light | dark` (defaults to crisp light paper). Supports GFM tables,
+callouts (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`,
+`> [!CAUTION]`), code blocks, `<details>` folds, and inline `<svg>`. Open with
+the point and what to do in plain words (~2 minutes / <=500 unfolded words);
+fold evidence, paths, and counts under `<details>`.
 
 ### Visual craft (`.html` artifacts)
 
@@ -1012,9 +1018,7 @@ person or the task asks for one.
 
 A turn of its that fails, stops or asks something, and a land of its sent back,
 reach you at once, its final answer cut to about 6 KB, and so does a turn that
-changed nothing. A turn that finished calmly with its work landed, or a land that went in, is one line that comes with your next turn, and
-wakes you at once when it is on work the person asked for, else only once no other
-worker of yours is at work;
+changed nothing. A turn that finished calmly with its work landed, or a land that went in, is one line that wakes you promptly once that worker is idle (or rides on your next turn if you are busy);
 `agent_read` has the rest. A turn it ends on
 something set to wake it, such as a trigger, a run or a land in line, sends you
 nothing; `agent_list` says what it waits on. `report: false` turns reports off.

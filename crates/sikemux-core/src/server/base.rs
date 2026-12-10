@@ -342,6 +342,7 @@ pub(super) fn chat_above() -> ChatAbove {
                 context
             })
         },
+        calm_reports: messages::calm_reports,
         turn_digest_result: |core, agent, ok| {
             chief::digest_delivered(core, agent, ok);
         },

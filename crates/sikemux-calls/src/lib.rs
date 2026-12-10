@@ -85,6 +85,7 @@ pub mod settling;
 pub mod setup;
 pub mod share;
 pub mod skill_library;
+pub mod space_context;
 pub mod spare;
 pub mod ssh;
 pub mod stash;

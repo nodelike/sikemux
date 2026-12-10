@@ -55,7 +55,7 @@ pub fn run(gateway: bool, omit_instructions: bool) -> i32 {
         }
     };
     watch_parent();
-    let simulator = simulator_offered(&agent_id);
+    let simulator = (!(gateway && omit_instructions)).then(|| simulator_offered(&agent_id));
     let resources = std::env::current_dir()
         .is_ok_and(|cwd| sikemux_core::tasks::config::names_resources_near(&cwd));
     serve(
@@ -118,12 +118,12 @@ fn watch_parent() {}
 /// fall back to this binary's own tools and no plugin tools. The watcher waits
 /// out a restart and asks again.
 struct Offer {
-    simulator: bool,
+    simulator: Mutex<Option<bool>>,
     /// The agent's project names things only one agent uses at a time.
     resources: bool,
     gateway: bool,
     omit_instructions: bool,
-    built: Arc<Manifest>,
+    built: Mutex<Arc<Manifest>>,
     served: Mutex<Option<Arc<Manifest>>>,
     plugins: Mutex<Option<Arc<Vec<Tool>>>>,
     /// What the agent was last given by `tools/list`.
@@ -138,21 +138,49 @@ struct Offer {
 }
 
 impl Offer {
-    fn new(simulator: bool, resources: bool, gateway: bool, omit_instructions: bool) -> Self {
-        let built = (Manifest::load().with_resources(resources)).offering(simulator);
+    fn new(
+        simulator: Option<bool>,
+        resources: bool,
+        gateway: bool,
+        omit_instructions: bool,
+    ) -> Self {
+        let built = Manifest::load()
+            .with_resources(resources)
+            .offering(simulator.unwrap_or(false));
         Self {
-            simulator,
+            simulator: Mutex::new(simulator),
             resources,
             gateway,
             omit_instructions,
             told_guide: Mutex::default(),
-            built: Arc::new(built),
+            built: Mutex::new(Arc::new(built)),
             served: Mutex::default(),
             plugins: Mutex::default(),
             given: Mutex::default(),
             setup: AtomicBool::new(false),
             guide_news: Mutex::default(),
         }
+    }
+
+    fn resolve_simulator(&self, check: &dyn Fn() -> bool) -> bool {
+        if let Some(offered) = *self.simulator.locked() {
+            return offered;
+        }
+        let offered = check();
+        let mut slot = self.simulator.locked();
+        if let Some(existing) = *slot {
+            return existing;
+        }
+        *slot = Some(offered);
+        drop(slot);
+        if offered {
+            let built = Manifest::load()
+                .with_resources(self.resources)
+                .offering(true);
+            *self.built.locked() = Arc::new(built);
+            *self.served.locked() = None;
+        }
+        offered
     }
 
     #[cfg(test)]
@@ -168,11 +196,11 @@ impl Offer {
     #[cfg(test)]
     fn with_mode(manifest: Manifest, plugins: Option<Vec<Tool>>, gateway: bool) -> Self {
         Self {
-            simulator: true,
+            simulator: Mutex::new(Some(true)),
             resources: false,
             gateway,
             omit_instructions: false,
-            built: Arc::new(Manifest::load()),
+            built: Mutex::new(Arc::new(Manifest::load())),
             told_guide: Mutex::new(Some(manifest.guide_source().to_owned())),
             served: Mutex::new(Some(Arc::new(manifest))),
             plugins: Mutex::new(plugins.map(Arc::new)),
@@ -185,7 +213,7 @@ impl Offer {
     fn built_in(&self, relay: &Relay<'_>) -> Arc<Manifest> {
         held(&self.served)
             .or_else(|| Some(self.hold(self.ask_manifest(relay)?)))
-            .unwrap_or_else(|| Arc::clone(&self.built))
+            .unwrap_or_else(|| Arc::clone(&self.built.locked()))
     }
 
     fn plugin_tools(&self, relay: &Relay<'_>) -> Arc<Vec<Tool>> {
@@ -196,8 +224,9 @@ impl Offer {
 
     fn ask_manifest(&self, relay: &Relay<'_>) -> Option<Manifest> {
         let answer = relay(TOOLS_MANIFEST_METHOD, &json!({})).ok()?;
+        let simulator = self.simulator.locked().unwrap_or(false);
         let served = Manifest::served(&answer)?.with_resources(self.resources);
-        Some(served.offering(self.simulator))
+        Some(served.offering(simulator))
     }
 
     /// Holds what the app serves, noting the parts of its guide that changed
@@ -282,7 +311,7 @@ impl Offer {
     }
 
     fn manifest(&self) -> Arc<Manifest> {
-        held(&self.served).unwrap_or_else(|| Arc::clone(&self.built))
+        held(&self.served).unwrap_or_else(|| Arc::clone(&self.built.locked()))
     }
 }
 
@@ -320,11 +349,13 @@ type Relay<'a> = dyn Fn(&str, &Value) -> Result<Value, String> + Send + Sync + '
 struct Relays {
     patient: Box<Relay<'static>>,
     quick: Box<Relay<'static>>,
+    simulator: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl Relays {
     fn new(agent_id: String) -> Self {
         let quick_id = agent_id.clone();
+        let sim_id = agent_id.clone();
         Self {
             patient: Box::new(move |method: &str, params: &Value| {
                 harness::call(&agent_id, method, params)
@@ -338,6 +369,7 @@ impl Relays {
                     Duration::ZERO,
                 )
             }),
+            simulator: Box::new(move || simulator_offered(&sim_id)),
         }
     }
 }
@@ -367,7 +399,10 @@ fn serve(offer: Arc<Offer>, agent_id: String) {
                 "notifications/initialized" => {
                     if !initialized.swap(true, Ordering::AcqRel) {
                         let (offer, relays) = (Arc::clone(&offer), Arc::clone(&relays));
-                        std::thread::spawn(move || watch(&offer, &*relays.patient, &*relays.quick));
+                        std::thread::spawn(move || {
+                            offer.resolve_simulator(&*relays.simulator);
+                            watch(&offer, &*relays.patient, &*relays.quick);
+                        });
                     }
                 }
                 "notifications/cancelled" => {
@@ -695,13 +730,14 @@ fn initialize(
 }
 
 fn list(offer: &Offer, relay: &Relay<'_>) -> Vec<Value> {
+    if offer.gateway {
+        let tools = offer.manifest().gateway_declarations();
+        *offer.given.locked() = Some(tools.clone());
+        return tools;
+    }
     let manifest = offer.built_in(relay);
     let plugins = offer.plugin_tools(relay);
-    let tools = if offer.gateway {
-        manifest.gateway_declarations()
-    } else {
-        declarations(&manifest, &plugins, offer.setup.load(Ordering::Relaxed))
-    };
+    let tools = declarations(&manifest, &plugins, offer.setup.load(Ordering::Relaxed));
     *offer.given.locked() = Some(tools.clone());
     tools
 }
@@ -760,6 +796,7 @@ fn call_by_deadline(
     };
     let (answer, answered) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        offer.resolve_simulator(&*relays.simulator);
         let _ = answer.send(call(
             &offer,
             &*relays.quick,

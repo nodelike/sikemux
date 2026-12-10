@@ -536,19 +536,21 @@ impl Picture {
         })
     }
 
-    /// The size its thumbnail draws at inside `room`, once that thumbnail has loaded.
+    /// The size its thumbnail draws at inside `room`: known before the thumbnail loads for a
+    /// file or a sent picture, and after it loads for one on the web.
     fn fitted(&self, room: Size<Pixels>, cx: &mut App) -> Option<Size<Pixels>> {
         let thumb = self.thumb(room.width.max(room.height))?;
-        let loaded = cx.fetch_asset::<Thumbnail>(&thumb)?.ok()?;
-        let pixels = loaded.image.size(0);
-        let natural = size(
-            px(pixels.width.0 as f32 / loaded.scale),
-            px(pixels.height.0 as f32 / loaded.scale),
-        );
+        let natural = natural_size(&thumb, cx)?;
         let scale = (room.width / natural.width)
             .min(room.height / natural.height)
             .min(1.);
         Some(size(natural.width * scale, natural.height * scale))
+    }
+
+    /// The picture's own size: read from its header for a file or a sent picture, and known
+    /// once it has loaded for one on the web.
+    pub fn natural(&self, cx: &mut App) -> Option<Size<Pixels>> {
+        natural_size(&self.thumb(px(1.))?, cx)
     }
 
     /// The picture's own size, once it has loaded.
@@ -579,6 +581,63 @@ impl Picture {
                 }))
             }
         }
+    }
+}
+
+/// Pictures' own sizes, kept after their pixels are dropped, so a picture in a transcript
+/// has its height before it loads and a row never grows as it scrolls into view.
+#[derive(Default)]
+struct NaturalSizes(HashMap<u64, Size<Pixels>>);
+
+impl Global for NaturalSizes {}
+
+fn natural_size(thumb: &Thumb, cx: &mut App) -> Option<Size<Pixels>> {
+    let mut hasher = DefaultHasher::new();
+    thumb.picture.hash(&mut hasher);
+    let key = hasher.finish();
+    if let Some(known) = cx
+        .try_global::<NaturalSizes>()
+        .and_then(|sizes| sizes.0.get(&key))
+    {
+        return Some(*known);
+    }
+    let natural = match thumb.picture.header_size() {
+        Some(natural) => natural,
+        None => {
+            let loaded = cx.fetch_asset::<Thumbnail>(thumb)?.ok()?;
+            let pixels = loaded.image.size(0);
+            size(
+                px(pixels.width.0 as f32 / loaded.scale),
+                px(pixels.height.0 as f32 / loaded.scale),
+            )
+        }
+    };
+    let sizes = cx.default_global::<NaturalSizes>();
+    if sizes.0.len() >= 4096 {
+        sizes.0.clear();
+    }
+    sizes.0.insert(key, natural);
+    Some(natural)
+}
+
+impl Shrunk {
+    /// The picture's size as its header gives it, read without decoding the picture.
+    fn header_size(&self) -> Option<Size<Pixels>> {
+        let (width, height) = match self {
+            Shrunk::File(path) => image::ImageReader::open(path)
+                .ok()?
+                .with_guessed_format()
+                .ok()?
+                .into_dimensions()
+                .ok()?,
+            Shrunk::Sent(image) => image::ImageReader::new(std::io::Cursor::new(&image.bytes))
+                .with_guessed_format()
+                .ok()?
+                .into_dimensions()
+                .ok()?,
+            Shrunk::Remote(_) => return None,
+        };
+        Some(size(px(width as f32), px(height as f32)))
     }
 }
 
@@ -626,6 +685,96 @@ pub fn thumb(
                 .into_any_element()
         }));
     div().flex().child(clickable)
+}
+
+/// A picture in a reply's text, filling the room its strip gives it, framed with a hairline
+/// that brightens under the pointer, which opens over the window when clicked.
+pub fn tile(
+    id: impl Into<ElementId>,
+    picture: Picture,
+    bench: WeakEntity<Workbench>,
+    cx: &mut App,
+) -> AnyElement {
+    let t = theme::Tokens::get(cx).clone();
+    let id = id.into();
+    let group = SharedString::from(format!("{id}"));
+    let longest = match picture.natural(cx) {
+        Some(natural) if natural.height > natural.width => px(440.),
+        _ => px(sikemux_browser::REPLY_COLUMN_WIDTH),
+    };
+    let source = picture.source_at(longest);
+    let corner = theme::radius_3();
+    div()
+        .id(id)
+        .group(group.clone())
+        .relative()
+        .size_full()
+        .rounded(corner)
+        .overflow_hidden()
+        .bg(t.surface_raised)
+        .cursor_pointer()
+        .clicks({
+            let picture = picture.clone();
+            move |_, window, cx| {
+                bench
+                    .update(cx, |bench, cx| {
+                        bench.show_picture(picture.clone(), window, cx)
+                    })
+                    .ok();
+            }
+        })
+        .child(
+            img(source)
+                .size_full()
+                .rounded(corner)
+                .object_fit(ObjectFit::Contain)
+                .with_fallback({
+                    let quiet = t.text_tertiary;
+                    move || {
+                        div()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                ui::text(
+                                    t!("Couldn't load the picture"),
+                                    TEXT_XS,
+                                    FontWeight::NORMAL,
+                                )
+                                .text_color(quiet),
+                            )
+                            .into_any_element()
+                    }
+                }),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(corner)
+                .border_1()
+                .border_color(t.border)
+                .group_hover(group.clone(), |frame| frame.border_color(t.border_strong)),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(8.))
+                .right(px(8.))
+                .size(px(26.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(theme::radius_2())
+                .bg(t.surface_overlay.opacity(0.9))
+                .border_1()
+                .border_color(t.border_strong)
+                .opacity(0.)
+                .group_hover(group, |open| open.opacity(1.))
+                .child(ui::icon(Icon::Maximize, 13.).text_color(t.text_secondary)),
+        )
+        .into_any_element()
 }
 
 /// Room the picture viewer keeps beside the picture, and above and below it for its
@@ -1394,6 +1543,169 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(scroll.max_offset().y, settled);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct Shot {
+        id: String,
+        picture: Option<PathBuf>,
+        pair: Option<Rc<Markdown>>,
+    }
+
+    impl gpui_transcript::Row for Shot {
+        fn id(&self) -> &str {
+            &self.id
+        }
+    }
+
+    struct Reader(gpui_kit::Entity<gpui_transcript::Transcript<Shot>>);
+
+    impl Render for Reader {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.0.clone())
+        }
+    }
+
+    /// Scrolling up through a chat whose agent had put screenshots in its replies, alone or
+    /// side by side in its text, jumped the view as each screenshot came in from the top.
+    #[gpui::test]
+    fn scrolling_up_past_screenshots_moves_the_view_by_the_swipe_alone(cx: &mut TestAppContext) {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            theme::install(cx);
+        });
+        let dir = std::env::temp_dir().join(format!("sikemux-scroll-shots-{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let count = 40;
+        let shot = |name: String, width, height, ix: usize| {
+            let shot = dir.join(name);
+            image::RgbaImage::from_pixel(width, height, image::Rgba([ix as u8, 60, 90, 255]))
+                .save(&shot)
+                .unwrap();
+            shot.to_string_lossy().into_owned()
+        };
+        let rows = (0..count)
+            .map(|ix| Shot {
+                id: format!("row {ix}"),
+                picture: (ix % 4 == 1)
+                    .then(|| PathBuf::from(shot(format!("screenshot {ix}.png"), 1440, 900, ix))),
+                pair: (ix % 4 == 3).then(|| {
+                    let desktop = shot(format!("desktop {ix}.png"), 1440, 900, ix);
+                    let phone = shot(format!("phone {ix}.png"), 390, 844, ix);
+                    Rc::new(Markdown::new(
+                        &json!([{ "t": "p", "c": [
+                            { "t": "img", "src": desktop, "alt": "desktop" },
+                            { "t": "img", "src": phone, "alt": "phone" },
+                        ] }]),
+                        0,
+                    ))
+                }),
+            })
+            .collect();
+        let strip = Rc::new(TranscriptStyle {
+            image: Some(Rc::new(|pic: &MdPicture, _, cx| {
+                tile(
+                    pic.src.clone(),
+                    Picture::File(PathBuf::from(pic.src.as_ref())),
+                    WeakEntity::new_invalid(),
+                    cx,
+                )
+            })),
+            picture_size: Some(Rc::new(|pic: &MdPicture, cx| {
+                Picture::File(PathBuf::from(pic.src.as_ref())).natural(cx)
+            })),
+            ..TranscriptStyle::default()
+        });
+        let draw = move |rows: &[Shot],
+                         ix: usize,
+                         pen: &gpui_transcript::Pen,
+                         window: &mut Window,
+                         cx: &mut App| {
+            let Some(row) = rows.get(ix) else {
+                return div().into_any_element();
+            };
+            div()
+                .w_full()
+                .debug_selector(|| row.id.clone())
+                .child(div().h(px(60. + (ix % 3) as f32 * 25.)))
+                .children(
+                    row.pair
+                        .as_ref()
+                        .map(|pair| pen.markdown_with(&strip, row.id.clone(), pair, window, cx)),
+                )
+                .children(row.picture.clone().map(|path| {
+                    thumb(
+                        SharedString::from(row.id.clone()),
+                        Picture::File(path),
+                        px(620.),
+                        px(440.),
+                        WeakEntity::new_invalid(),
+                        Hsla::default(),
+                        cx,
+                    )
+                }))
+                .into_any_element()
+        };
+        let transcript = gpui_kit::AppContext::new(cx, |cx| {
+            gpui_transcript::Transcript::new(rows, Rc::new(TranscriptStyle::default()), draw, cx)
+        });
+        let (_, cx) = cx.add_window_view(|_, _| Reader(transcript));
+        cx.simulate_resize(size(px(800.), px(600.)));
+        cx.run_until_parked();
+
+        let names: Vec<&'static str> = (0..count)
+            .map(|ix| &*Box::leak(format!("row {ix}").into_boxed_str()))
+            .collect();
+        let tops = |cx: &mut gpui_kit::VisualTestContext| {
+            names
+                .iter()
+                .enumerate()
+                .filter_map(|(ix, name)| {
+                    let bounds = cx.debug_bounds(name)?;
+                    Some((ix, bounds.top(), bounds.bottom()))
+                })
+                .collect::<Vec<_>>()
+        };
+        let step = px(23.);
+        let at_top = |tops: &[(usize, Pixels, Pixels)]| {
+            tops.iter().any(|(ix, top, _)| *ix == 0 && *top > -step)
+        };
+        for swipe in 0..800 {
+            let before = tops(cx);
+            if at_top(&before) {
+                break;
+            }
+            cx.simulate_event(gpui_kit::ScrollEvent {
+                position: point(px(400.), px(300.)),
+                delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), step)),
+                touch_phase: gpui_kit::TouchPhase::Moved,
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            let after = tops(cx);
+            let watched = before
+                .iter()
+                .filter(|(_, top, bottom)| *top >= px(0.) && *bottom <= px(600.))
+                .find_map(|(ix, top, _)| {
+                    let (_, now, _) = after.iter().find(|(shown, _, _)| shown == ix)?;
+                    Some((*ix, *top, *now))
+                });
+            if let Some((ix, top, now)) = watched {
+                assert_eq!(
+                    now - top,
+                    step,
+                    "swipe {swipe} moved row {ix} from {top:?} to {now:?}"
+                );
+            }
+        }
+        assert!(at_top(&tops(cx)));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

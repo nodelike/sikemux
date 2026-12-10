@@ -32,6 +32,7 @@ pub mod sent;
 pub mod share;
 pub mod shown;
 pub mod slice;
+pub mod space_context;
 pub mod start;
 pub mod task_list;
 pub mod teammates;

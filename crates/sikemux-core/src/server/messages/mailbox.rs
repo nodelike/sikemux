@@ -10,8 +10,9 @@ use sikemux_process::sync::Locked;
 use super::format::{digest, joined, wrapped, Letter, Sender};
 use super::log::MessageLog;
 use super::{
-    AUTO_SETTLE_MS, FILE, LOOP_MESSAGES, MAX_HELD, MAX_WAITING, PAIR_LIMIT, PAIR_WINDOW_MS,
-    REMOTE_UNREAD_MAX_MS, REPEAT_WINDOW_MS, REPORTED_MS, REPORT_DUE_MS, SETTLE_MS, TASK,
+    AUTO_SETTLE_MS, CONSULT_HOP_WINDOW_MS, FILE, LOOP_MESSAGES, MAX_CONSULT_HOPS, MAX_HELD,
+    MAX_WAITING, PAIR_LIMIT, PAIR_WINDOW_MS, REMOTE_UNREAD_MAX_MS, REPEAT_WINDOW_MS, REPORTED_MS,
+    REPORT_DUE_MS, SETTLE_MS, TASK,
 };
 use crate::server::kept::Kept;
 use crate::server::wake::Wake;
@@ -34,14 +35,14 @@ pub(super) struct MailboxRecord {
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub(super) enum CalmWait {
     At { at: u64 },
-    UntilSiblingsIdle { capped_at: u64 },
+    UntilWorkerIdle { capped_at: u64 },
 }
 
 impl CalmWait {
     fn due_at(self) -> u64 {
         match self {
             CalmWait::At { at } => at,
-            CalmWait::UntilSiblingsIdle { capped_at } => capped_at,
+            CalmWait::UntilWorkerIdle { capped_at } => capped_at,
         }
     }
 }
@@ -136,7 +137,7 @@ pub(super) fn prompt_wake<'a>(
                 || origin.from == person
                 || origin.kind == MessageKind::Answer
                 || origin.kind == MessageKind::Question
-                || (origin.kind == MessageKind::Report && origin.calm.is_none())
+                || origin.kind == MessageKind::Report
                 || crate::server::now::asks::person_waits_on(core, &origin.from)
                 || in_charge(core, &origin.from, agent_id)
         })
@@ -197,6 +198,12 @@ pub(super) struct RemoteReport {
     pub(super) at: u64,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct ConsultHop {
+    pub(super) depth: u8,
+    pub(super) at: u64,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub(super) waiting: HashMap<String, Vec<Queued>>,
@@ -233,6 +240,8 @@ pub(super) struct State {
     /// Workers here whose non-calm report went to a lead on a linked host that has not yet
     /// finished reading it.
     pub(super) remote_unread: HashMap<String, RemoteReport>,
+    /// Active inbound cross-project consult hop depth per agent, cleared on person intervention.
+    pub(super) consult_hops: HashMap<String, ConsultHop>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -425,13 +434,47 @@ impl Mailbox {
     }
 
     pub(super) fn note_sent(&self, letter: &Letter, to: &str) {
-        self.state.locked().sent.push_back(Sent {
+        let mut state = self.state.locked();
+        state.sent.push_back(Sent {
             from: letter.from_id.clone(),
             to: to.to_owned(),
             kind: letter.kind,
             digest: digest(&wrapped(letter)),
             at: letter.at,
         });
+        if let Some(depth) = letter.consult_hop {
+            let now = letter.at;
+            state
+                .consult_hops
+                .retain(|_, hop| now.saturating_sub(hop.at) < CONSULT_HOP_WINDOW_MS);
+            state
+                .consult_hops
+                .insert(to.to_owned(), ConsultHop { depth, at: now });
+        }
+    }
+
+    pub(super) fn next_consult_hop(
+        &self,
+        from: &str,
+        to_name: &str,
+        now: u64,
+    ) -> Result<u8, String> {
+        let mut state = self.state.locked();
+        state
+            .consult_hops
+            .retain(|_, hop| now.saturating_sub(hop.at) < CONSULT_HOP_WINDOW_MS);
+        let current = state.consult_hops.get(from).map_or(0, |hop| hop.depth);
+        let next = current.saturating_add(1);
+        if next > MAX_CONSULT_HOPS {
+            return Err(format!(
+                "Cross-project consult limit ({MAX_CONSULT_HOPS} hops) reached with {to_name}: stop bouncing and proceed with your own work, use read-only agent_read(question), or wait for the person."
+            ));
+        }
+        Ok(next)
+    }
+
+    pub(super) fn clear_consult_hop(&self, agent_id: &str) {
+        self.state.locked().consult_hops.remove(agent_id);
     }
 
     /// Holds a message of a loop, keeping the newest few each pair sent.
@@ -521,8 +564,8 @@ impl Mailbox {
         self.state.locked().waiting.contains_key(agent_id)
     }
 
-    /// Whether a report from `worker` still waits for its lead to read. A calm one, read
-    /// only with the lead's next turn, does not count.
+    /// Whether a report from `worker` still waits for its lead to read. A mid-turn calm report
+    /// held until the worker itself finishes does not count once idle.
     pub(crate) fn report_unread(&self, worker: &str) -> bool {
         let now = epoch_ms();
         let state = self.state.locked();
@@ -544,10 +587,11 @@ impl Mailbox {
             .flatten()
             .chain(offered)
             .any(|queued| {
-                !queued.is_calm()
-                    && queued.origin.as_ref().is_some_and(|origin| {
-                        origin.kind == MessageKind::Report && origin.from == worker
-                    })
+                queued.origin.as_ref().is_some_and(|origin| {
+                    origin.kind == MessageKind::Report
+                        && origin.from == worker
+                        && !matches!(origin.calm, Some(CalmWait::UntilWorkerIdle { .. }))
+                })
             })
     }
 
@@ -616,7 +660,9 @@ impl Mailbox {
 
     /// The worker's report waits for its lead, or none is coming.
     pub(crate) fn report_over(&self, worker: &str) {
-        self.state.locked().reporting.remove(worker);
+        if self.state.locked().reporting.remove(worker).is_some() {
+            self.wake.now();
+        }
     }
 
     /// Until when `worker`'s report of its just-ended turn is still on its way, if it is.
@@ -628,6 +674,21 @@ impl Mailbox {
             .get(worker)
             .copied()
             .filter(|until| *until > now)
+    }
+
+    /// Workers whose turn report is currently on its way, with their deadlines.
+    pub(super) fn reporting_entries(&self) -> Vec<(String, u64)> {
+        let state = self.state.locked();
+        if state.reporting.is_empty() {
+            return Vec::new();
+        }
+        let now = epoch_ms();
+        state
+            .reporting
+            .iter()
+            .filter(|(_, until)| **until > now)
+            .map(|(worker, until)| (worker.clone(), *until))
+            .collect()
     }
 
     /// Leaves a report from `worker` waiting for `lead`, as one sent while the lead is mid-turn.
@@ -682,13 +743,13 @@ impl Mailbox {
         Some(first)
     }
 
-    pub(super) fn has_calm_waiting_on_siblings(&self, agent_id: &str) -> bool {
+    pub(super) fn has_calm_waiting_on_worker(&self, agent_id: &str) -> bool {
         let state = self.state.locked();
         state.waiting.get(agent_id).is_some_and(|waiting| {
             waiting.iter().any(|queued| {
                 matches!(
                     queued.origin.as_ref().and_then(|origin| origin.calm),
-                    Some(CalmWait::UntilSiblingsIdle { .. })
+                    Some(CalmWait::UntilWorkerIdle { .. })
                 )
             })
         })
@@ -703,7 +764,7 @@ impl Mailbox {
             .iter()
             .filter_map(|queued| {
                 let origin = queued.origin.as_ref()?;
-                matches!(origin.calm, Some(CalmWait::UntilSiblingsIdle { .. }))
+                matches!(origin.calm, Some(CalmWait::UntilWorkerIdle { .. }))
                     .then(|| origin.from.clone())
             })
             .collect()
@@ -719,7 +780,7 @@ impl Mailbox {
             };
             for queued in waiting.iter_mut() {
                 if let Some(origin) = queued.origin.as_mut() {
-                    if matches!(origin.calm, Some(CalmWait::UntilSiblingsIdle { .. }))
+                    if matches!(origin.calm, Some(CalmWait::UntilWorkerIdle { .. }))
                         && senders.iter().any(|sender| sender == &origin.from)
                     {
                         origin.calm = Some(CalmWait::At { at: now });

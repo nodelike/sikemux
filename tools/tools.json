@@ -4,7 +4,7 @@
     "file": "SIKEMUX_GUIDE.md",
     "name": "guide",
     "row": {"verb": "guide", "kind": "read", "icon": "book", "target": ["{topic}", "the index"]},
-    "description": "Read before your first process or browser click. Topics go deeper.",
+    "description": "Inspect workflow topics or tool details when unsure of parameters.",
     "comment": "The tools MCP server answers it from the guide the core serves with this manifest, so it has no harness method."
   },
   "families": [
@@ -26,7 +26,7 @@
     },
     {
       "name": "page",
-      "description": "Rich .md/HTML artifacts via preview (desktop+mobile) then show; inline markdown for single images/diagrams."
+      "description": "Show .md/HTML artifacts (plans, specs, reports, mockups; preview .html first); inline images/diagrams."
     },
     {
       "name": "task",
@@ -335,7 +335,6 @@
     },
     {
       "name": "browser_drive",
-      "alwaysLoad": true,
       "row": {"verb": "drive", "kind": "edit", "icon": "steps", "target": ["{script}"]},
       "method": "browser.drive",
       "description": "Drive tabs with async JS (parallel).",
@@ -1411,7 +1410,6 @@
     },
     {
       "name": "process_start",
-      "alwaysLoad": true,
       "row": {"verb": "start", "kind": "execute", "icon": "run", "target": ["{processId}", "{label}", "{command}"], "detail": ["{command}"]},
       "method": "process.start",
       "description": "Start a sikemux.json process or a command.",
@@ -1662,7 +1660,7 @@
       "row": {"verb": "preview", "kind": "read", "icon": "eye", "target": ["{path}"]},
       "method": "browser.page",
       "answer": "image",
-      "description": "Check a .md/HTML artifact off-screen (desktop + 390px mobile).",
+      "description": "Check a .html/.md artifact off-screen (desktop + 390px mobile in one call). Pass picture: false while iterating; omit for final check.",
       "properties": {
         "path": {
           "description": "Absolute HTML or .md path",
@@ -1671,6 +1669,7 @@
           "maxLength": 4096
         },
         "width": {
+          "description": "Default 1120 already runs 390px mobileCheck; pass 390 only for a phone shot",
           "type": "integer",
           "minimum": 240,
           "maximum": 1600
@@ -1682,7 +1681,7 @@
           "maxLength": 20000
         },
         "picture": {
-          "description": "false leaves the picture out",
+          "description": "false skips the image and returns compact desktop+mobile lint/console JSON (use while iterating); default true for final visual check",
           "type": "boolean"
         },
         "fullPage": {
@@ -1700,7 +1699,7 @@
       "name": "page_show",
       "row": {"verb": "show", "kind": "read", "icon": "image", "target": ["{title}"]},
       "method": "page.show",
-      "description": "Open a rich .md/HTML artifact tab (not single images/diagrams).",
+      "description": "Show a .md/HTML artifact (plan, spec, report, mockup; not images).",
       "properties": {
         "path": {
           "description": "Absolute HTML/.md path; with title",
@@ -1825,7 +1824,6 @@
     },
     {
       "name": "agent_send",
-      "alwaysLoad": true,
       "row": {"verb": "message", "kind": "edit", "icon": "message", "target": ["{to}"], "detail": ["{text}"]},
       "method": "agent.send",
       "description": "Message a Sikemux agent.",
@@ -2055,7 +2053,6 @@
     },
     {
       "name": "agent_read",
-      "alwaysLoad": true,
       "row": {"verb": "read", "kind": "read", "icon": "message", "target": ["{agent}"]},
       "method": "agent.read",
       "description": "Read an agent or ask a teammate read-only.",
@@ -2665,7 +2662,6 @@
     },
     {
       "name": "trigger_add",
-      "alwaysLoad": true,
       "row": {"verb": "trigger", "kind": "edit", "icon": "bolt", "target": ["{title}"], "detail": ["after CI on {ci}", "after Rundeck run {rundeck}", "for {process}", "for {agent}", "daily at {daily}"]},
       "method": "trigger.add",
       "description": "Prompt this chat later.",

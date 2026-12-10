@@ -403,6 +403,32 @@ impl Workspaces {
         last
     }
 
+    /// Saved-chat `active_at` timestamp (Unix ms) by agent id for held agents whose session
+    /// appears in the last saved-chat scan. Used only as an idle fallback when `Seen` has no
+    /// discrete boundary yet.
+    pub fn saved_active_times(&self) -> HashMap<String, u64> {
+        let published = self.published.locked();
+        let mut by_session: HashMap<(&str, &str), u64> = HashMap::new();
+        for chat in &published.recent {
+            let entry = by_session
+                .entry((chat.provider.as_str(), chat.session_id.as_str()))
+                .or_default();
+            *entry = (*entry).max(chat.active_at);
+        }
+        let mut out = HashMap::new();
+        for kept in &published.saved.agents {
+            let Some(resume_id) = kept.agent.resume_id.as_deref() else {
+                continue;
+            };
+            if let Some(&at) = by_session.get(&(kept.agent.provider.as_str(), resume_id)) {
+                if at > 0 {
+                    out.insert(kept.agent.id.clone(), at);
+                }
+            }
+        }
+        out
+    }
+
     /// Lists the projects in the order of `ids`, leaving any it misses after them.
     pub(super) fn order_projects(&self, ids: &[String]) -> CoreResult<()> {
         self.change(|saved| {

@@ -1,22 +1,18 @@
 package com.nodelike.sikemux.chat.transcript
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.MdElement
@@ -49,6 +45,8 @@ data class MarkdownCallbacks(
     val onOpenUrl: (String) -> Unit = {},
     val onOpenAgent: (String) -> Unit = {},
     val onOpenHostImage: (String) -> Unit = {},
+    val onOpenImage: (ImageBitmap, String) -> Unit = { _, _ -> },
+    val pictures: MarkdownPictures? = null,
 )
 
 fun plainBlocks(text: String): List<MdElement> =
@@ -186,31 +184,16 @@ internal fun MdBlockView(
     lead: Boolean,
     depth: Int,
     callbacks: MarkdownCallbacks,
+    inQuote: Boolean = false,
 ) {
     val palette = SikemuxTheme.palette
     when (block) {
         is MdElement.Pre -> CodeBlockCard(lang = block.lang.orEmpty(), name = block.name, text = block.v)
         is MdElement.H -> HeadingBlock(block, style, crew, whyChips, marks, first, callbacks)
-        is MdElement.Ul -> ListBlock(block.c, null, style, crew, whyChips, marks, depth, callbacks)
+        is MdElement.Ul -> ListBlock(block.c, null, style, crew, whyChips, marks, depth, callbacks, inQuote)
         is MdElement.Ol ->
-            ListBlock(block.c, (block.start ?: 1L).toInt(), style, crew, whyChips, marks, depth, callbacks)
-        is MdElement.Quote -> {
-            val quoted = style.copy(italic = true)
-            Row(modifier = Modifier.fillMaxWidth()) {
-                Box(modifier = Modifier.width(2.dp).height(22.dp).background(palette.accent))
-                Spacer(modifier = Modifier.width(14.dp))
-                MdNodeContents(
-                    nodes = block.c,
-                    style = quoted,
-                    crew = crew,
-                    whyChips = whyChips,
-                    marks = marks,
-                    separated = true,
-                    depth = depth,
-                    callbacks = callbacks,
-                )
-            }
-        }
+            ListBlock(block.c, (block.start ?: 1L).toInt(), style, crew, whyChips, marks, depth, callbacks, inQuote)
+        is MdElement.Quote -> QuoteBlock(block, style, crew, whyChips, marks, depth, inQuote, callbacks)
         MdElement.Hr -> Hairline(color = palette.borderStrong, modifier = Modifier.padding(vertical = 4.dp))
         is MdElement.Table -> TableBlock(block, style, crew, whyChips, callbacks)
         is MdElement.Fndef -> {
@@ -229,6 +212,7 @@ internal fun MdBlockView(
                     marks = marks,
                     separated = false,
                     depth = depth,
+                    inQuote = inQuote,
                     callbacks = callbacks,
                 )
             }
@@ -236,13 +220,13 @@ internal fun MdBlockView(
         is MdElement.Details -> DetailsBlock(block, style, crew, whyChips, marks, callbacks)
         is MdElement.P -> {
             val set = if (lead) style.copy(sizeSp = style.sizeSp * 1.07f) else style
-            RichProseText(block.c, set, crew, whyChips, marks, callbacks)
+            ProseWithPictures(block.c, set, crew, whyChips, marks, callbacks)
         }
         else -> RichProseText(listOf(MdNode.Element(block)), style, crew, whyChips, marks, callbacks)
     }
 }
 
-private fun isBlockNode(node: MdNode): Boolean {
+internal fun isBlockNode(node: MdNode): Boolean {
     val el = (node as? MdNode.Element)?.value ?: return false
     return el is MdElement.P || el is MdElement.H || el is MdElement.Quote || el is MdElement.Ul ||
         el is MdElement.Ol || el is MdElement.Pre || el is MdElement.Hr || el is MdElement.Table ||
@@ -259,6 +243,7 @@ internal fun MdNodeContents(
     separated: Boolean,
     depth: Int,
     callbacks: MarkdownCallbacks,
+    inQuote: Boolean = false,
 ) {
     val starts =
         remember(nodes, marks, separated) {
@@ -283,9 +268,10 @@ internal fun MdNodeContents(
                         lead = false,
                         depth = depth,
                         callbacks = callbacks,
+                        inQuote = inQuote,
                     )
                 is NodeChunk.Inline ->
-                    RichProseText(group.nodes, style, crew, whyChips, marks?.from(group.start), callbacks)
+                    ProseWithPictures(group.nodes, style, crew, whyChips, marks?.from(group.start), callbacks)
             }
         }
     }

@@ -18,7 +18,7 @@ use crate::hosts::install_pane::{SetUp, Words};
 use crate::hosts::HostChoice;
 use crate::icons::Icon;
 use crate::keymap;
-use crate::theme::{radius_2, Tokens, SPACE_2, SPACE_2H};
+use crate::theme::{radius_2, Tokens, SPACE_1H, SPACE_2H};
 use crate::ui::{self, Group, Row, Tone};
 use crate::workbench::actions as wb_actions;
 use crate::workbench::Workbench;
@@ -155,8 +155,7 @@ const SHOWN_ROWS: f32 = 5.;
 pub(super) fn host_list(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
     let t = Tokens::get(cx).clone();
     let shown = bench.rails.host_filter.then(|| bench.chosen_host());
-    let entries: Vec<HostEntry> = [all_entry(cx), this_host_entry(bench, cx)]
-        .into_iter()
+    let entries: Vec<HostEntry> = std::iter::once(this_host_entry(bench, cx))
         .chain(
             bench
                 .reads
@@ -165,27 +164,44 @@ pub(super) fn host_list(bench: &Workbench, cx: &mut Context<Workbench>) -> impl 
                 .map(|host| host_entry(bench, host, cx)),
         )
         .collect();
-    let lit = entries
-        .iter()
-        .position(|entry| entry.choice == shown)
-        .unwrap_or(0);
+    let many = entries.len() > 1;
+    let lit = shown.and_then(|shown| {
+        entries
+            .iter()
+            .position(|entry| entry.choice.as_ref() == Some(&shown))
+    });
     let list = &bench.rails.host_list;
     let scroll = &list.scroll;
-    if list.brought_into_view.replace(Some(lit)) != Some(lit) {
-        scroll.scroll_to_item(lit);
+    if list.brought_into_view.replace(lit) != lit {
+        scroll.scroll_to_item(lit.unwrap_or(0));
     }
     let row_height = crate::theme::dense(27.);
+    let weak = cx.weak_entity();
     div()
         .flex_none()
-        .pt(SPACE_2H)
-        .px(SPACE_2H)
-        .pb(SPACE_2)
+        .p(SPACE_2H)
         .border_b(crate::theme::border())
         .border_color(t.border)
         .child(
             Group::new(t!("Hosts"), t!("no hosts"))
                 .first()
-                .actions(add_host_button(cx.weak_entity()))
+                .actions(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(SPACE_1H)
+                        .when(many, |actions| {
+                            actions.child(
+                                ui::Toggle::new("all-hosts", t!("All"), lit.is_none())
+                                    .small()
+                                    .on_click(move |_, _, cx| {
+                                        let _ =
+                                            weak.update(cx, |bench, cx| bench.show_host(None, cx));
+                                    }),
+                            )
+                        })
+                        .child(add_host_button()),
+                )
                 .child(
                     div()
                         .id("host-list")
@@ -198,25 +214,10 @@ pub(super) fn host_list(bench: &Workbench, cx: &mut Context<Workbench>) -> impl 
                             entries
                                 .into_iter()
                                 .enumerate()
-                                .map(|(at, entry)| draw_entry(entry, at == lit, cx)),
+                                .map(|(at, entry)| draw_entry(entry, Some(at) == lit, cx)),
                         ),
                 ),
         )
-}
-
-fn all_entry(cx: &App) -> HostEntry {
-    HostEntry {
-        key: "all".into(),
-        choice: None,
-        label: t!("All hosts").into(),
-        glyph: ui::icon(Icon::Globe, crate::theme::ROW_GLYPH)
-            .text_color(Tokens::get(cx).text_secondary)
-            .into_any_element(),
-        detail: None,
-        tip: Some(t!("Every host's projects").into()),
-        tone: None,
-        menu: None,
-    }
 }
 
 fn this_host_entry(bench: &Workbench, cx: &mut Context<Workbench>) -> HostEntry {
@@ -377,7 +378,9 @@ fn draw_entry(entry: HostEntry, lit: bool, cx: &mut Context<Workbench>) -> AnyEl
     })
     .when_some(entry.detail, |row, detail| row.detail(detail))
     .status(entry.tone.map(|tone| ui::dot(tone, cx)))
-    .on_click(cx.listener(move |bench, _, _, cx| bench.show_host(choice.clone(), cx)));
+    .on_click(
+        cx.listener(move |bench, _, _, cx| bench.show_host(choice.clone().filter(|_| !lit), cx)),
+    );
     match entry.menu {
         Some(menu) => with_menu(
             SharedString::from(format!("host-menu-{}", entry.key)),
@@ -389,45 +392,10 @@ fn draw_entry(entry: HostEntry, lit: bool, cx: &mut Context<Workbench>) -> AnyEl
     }
 }
 
-/// The list's `+`: finding a host, editing ~/.ssh/config, and every host's overview.
-fn add_host_button(bench: WeakEntity<Workbench>) -> impl IntoElement {
-    ui::menu_button(
-        "host-actions",
-        Anchor::TopRight,
-        crate::ui::IconButton::new("host-actions-button", Icon::Plus, t!("Hosts")),
-        move |popup, _, cx| {
-            let bench = bench.clone();
-            let find = keymap::hint(wb_actions::OpenHost::ID, cx);
-            let overview = keymap::hint(wb_actions::FocusHosts::ID, cx);
-            popup
-                .item(
-                    ui::MenuRow::new(t!("Find a host"))
-                        .icon(Icon::Plus)
-                        .when_some(find, |row, keys| row.hint(keys))
-                        .item(cx)
-                        .on_click(|_, window, cx| {
-                            keymap::dispatch(wb_actions::OpenHost::ID, window, cx)
-                        }),
-                )
-                .item(
-                    ui::MenuRow::new(t!("Edit ~/.ssh/config"))
-                        .icon(Icon::Pencil)
-                        .item(cx)
-                        .on_click(move |_, _, cx| {
-                            let _ = bench.update(cx, |bench, cx| bench.edit_ssh_config(None, cx));
-                        }),
-                )
-                .item(
-                    ui::MenuRow::new(t!("Hosts overview").to_owned())
-                        .icon(Icon::Gauge)
-                        .when_some(overview, |row, keys| row.hint(keys))
-                        .item(cx)
-                        .on_click(|_, window, cx| {
-                            keymap::dispatch(wb_actions::FocusHosts::ID, window, cx)
-                        }),
-                )
-        },
-    )
+fn add_host_button() -> impl IntoElement {
+    crate::ui::IconButton::new("add-host", Icon::Plus, t!("Find or add a host"))
+        .small()
+        .on_click(|_, window, cx| keymap::dispatch(wb_actions::OpenHost::ID, window, cx))
 }
 
 pub(super) fn host_row_detail(

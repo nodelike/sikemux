@@ -35,6 +35,8 @@ pub(super) struct Letter {
     /// When a worker's turn that ended with nothing for its lead to act on may start a lead's
     /// turn; until then it waits as one line for the lead's next turn.
     pub(super) calm: Option<CalmWait>,
+    /// Depth of a cross-project peer consult chain (`1` = initial ask, `2` = terminal reply).
+    pub(super) consult_hop: Option<u8>,
 }
 
 /// A question the person answered, and the agent that asked it.
@@ -151,6 +153,7 @@ impl Letter {
             waits: false,
             awaited: false,
             calm: None,
+            consult_hop: None,
         }
     }
 
@@ -308,6 +311,7 @@ pub(crate) fn task(
         waits: false,
         awaited: false,
         calm: None,
+        consult_hop: None,
         note: Some(format!(
             "{lead_shown}, another agent in Sikemux, started you to do this; it is your lead, not the person: report to it. If blocked on the person (missing credentials/secrets → vault_request; access, manual step or choice → ask), call the tool and end your turn instead of writing a prose blocker. {answer}"
         )),
@@ -348,5 +352,6 @@ pub(super) fn letter_from(
         waits: false,
         awaited: false,
         calm: None,
+        consult_hop: None,
     }
 }

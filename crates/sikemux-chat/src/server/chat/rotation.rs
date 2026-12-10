@@ -55,7 +55,7 @@ fn full_tokens(chat: &Chat) -> u64 {
         model.as_deref(),
         chat.meter.window(),
     );
-    sikemux_drivers::server::chat::cap::window_pct(window, 65, 120_000, 650_000)
+    sikemux_drivers::server::chat::cap::window_pct(window, 65, 120_000, 200_000)
 }
 
 struct BriefBudget {

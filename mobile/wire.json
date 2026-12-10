@@ -60,6 +60,7 @@
     "readModels",
     "recentChats",
     "releaseOutboundBundle",
+    "remoteImage",
     "removeStash",
     "reopenAgent",
     "requireApproval",

@@ -1,0 +1,31 @@
+# Pictures in replies: a desktop and a phone screenshot back to back in one strip, a lone wide
+# screenshot filling the column, and a lone phone screenshot centred, on Aura Noir.
+stage 1440 1000
+window 1440 1000
+replies chat-pictures.json
+project storefront tasks
+prefer themeId aura-noir
+chat Wren
+title "Check the cart on both sizes"
+say "Check the cart page on desktop and phone."
+settle 8
+front Wren
+settle 2
+snap pair
+move 560,520 0.3
+wait 0.8
+snap pair-hover
+chat Mika
+title "Screenshot the invoice"
+say "Screenshot the invoice page on desktop."
+settle 8
+front Mika
+settle 2
+snap wide
+chat Juno
+title "Screenshot the phone invoice"
+say "Screenshot the invoice page on a phone."
+settle 8
+front Juno
+settle 2
+snap portrait

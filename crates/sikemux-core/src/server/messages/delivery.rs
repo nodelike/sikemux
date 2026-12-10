@@ -514,6 +514,7 @@ pub(crate) fn person_wrote(core: &Core, agent_id: &str) {
     core.seen().person_wrote(agent_id);
     core.inbox().may_start(agent_id);
     core.harness().questions.steered(agent_id);
+    core.harness().mailbox.clear_consult_hop(agent_id);
     let_go(core, agent_id);
     core.changed(What::View);
 }
@@ -713,7 +714,7 @@ pub(crate) fn settle(core: &Arc<Core>) {
         if core.inbox().stopped_by(&agent_id).is_some() && !core.workspaces().closed(&agent_id) {
             continue;
         }
-        if mailbox.has_calm_waiting_on_siblings(&agent_id) {
+        if mailbox.has_calm_waiting_on_worker(&agent_id) {
             if let Some(until) = super::reports::recheck_calm_for_lead(core, &agent_id) {
                 next = sooner(next, Some(until));
             }
@@ -724,6 +725,12 @@ pub(crate) fn settle(core: &Arc<Core>) {
         {
             next = sooner(next, Some(until));
             continue;
+        }
+        if !mailbox.has_urgent_waiting(&agent_id) {
+            if let Some(until) = super::reports::child_reporting_until(core, &agent_id) {
+                next = sooner(next, until);
+                continue;
+            }
         }
         let rest = mailbox.rest_for(core, &agent_id);
         if let Some(chat) = core.chats().get(&agent_id) {
@@ -809,6 +816,9 @@ pub(crate) fn drop_waiting(core: &Core, agent_id: &str) -> usize {
             .collect::<Vec<Queued>>()
     });
     log(core, agent_id, &dropped, MessageOutcome::Dropped);
+    if !dropped.is_empty() {
+        finished::moved(core);
+    }
     dropped.len()
 }
 

@@ -967,17 +967,50 @@ pub(crate) async fn read(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
     }
     super::hosts::peers::find(core, &agent).await;
     let target = {
-        let (core, request, caller) = (core.clone(), request.clone(), caller.clone());
+        let (core, request, caller, has_question) = (
+            core.clone(),
+            request.clone(),
+            caller.clone(),
+            question.is_some(),
+        );
         blocking(move || {
             let project = super::caller::project_of(&core, &request);
-            let target =
-                match roster::resolve(&core, &roster::listed(&core), &agent, &project, &caller) {
-                    Ok(target) => target,
-                    Err(why) => closed_worker(&core, &caller, &agent).ok_or(why)?,
-                };
+            let target = match roster::resolve_for(
+                &core,
+                &roster::listed(&core),
+                &agent,
+                &project,
+                &caller,
+                roster::AccessMode::Read,
+            ) {
+                Ok(target) => target,
+                Err(why) => {
+                    if has_question {
+                        if let Some(slug) = roster::parse_chief_alias(&agent) {
+                            if let Ok(target_project) = roster::resolve_chief_project(
+                                &core,
+                                slug,
+                                &project,
+                                &caller,
+                                roster::AccessMode::Read,
+                            ) {
+                                if target_project.chief.is_none() {
+                                    let synth_id = format!("unopened-chief:{}", target_project.id);
+                                    let synth =
+                                        roster::synthetic_chief_listed(&target_project, synth_id);
+                                    mark_cross_space_read(&core, &caller, &project, &synth.project);
+                                    return Ok(synth);
+                                }
+                            }
+                        }
+                    }
+                    closed_worker(&core, &caller, &agent).ok_or(why)?
+                }
+            };
             if target.agent_id == caller {
                 return Err("That agent is you".into());
             }
+            mark_cross_space_read(&core, &caller, &project, &target.project);
             Ok(target)
         })
         .await
@@ -1002,6 +1035,26 @@ pub(crate) async fn read(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
 }
 
 /// A worker `lead` started that has closed, read where it stopped rather than reopened.
+fn mark_cross_space_read(core: &Core, caller: &str, caller_project: &str, target_project: &str) {
+    if caller.is_empty() || caller_project == target_project || target_project.is_empty() {
+        return;
+    }
+    let caller_space = core
+        .workspaces()
+        .space_of_path(std::path::Path::new(caller_project));
+    let Some(target_space) = core
+        .workspaces()
+        .space_of_path(std::path::Path::new(target_project))
+    else {
+        return;
+    };
+    if caller_space.as_ref().map(|space| space.id.as_str()) != Some(target_space.id.as_str()) {
+        core.space()
+            .taint()
+            .mark_space(caller, &target_space.id, target_space.org_id.as_deref());
+    }
+}
+
 fn closed_worker(core: &Core, lead: &str, wanted: &str) -> Option<Listed> {
     let wanted = wanted.trim().trim_start_matches('@');
     let (agent_id, ran) = core.names().closed_worker(lead, wanted)?;

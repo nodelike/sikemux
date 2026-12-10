@@ -1,0 +1,412 @@
+//! Live WKWebView regression test for full-page screenshots with CSS `mask-image`.
+//! Verifies that `full_page_jpeg` and `snapshot_png(..., full_page: true, ...)`:
+//! 1. Render `mask-image` / `-webkit-mask-image` elements faithfully (not solid black) above and below the fold
+//! 2. Keep `100vh` sections at viewport height without reflow
+//! 3. Do not repeat `position: fixed` or `position: sticky` bars across stitched tiles
+//! 4. Restore scroll position and inline styles after capture
+//! 5. Handle single-viewport short pages on the fast path
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "a failing test helper is meant to panic"
+)]
+
+const TEST: &str = "full_page_snapshot_renders_mask_image_and_stitches_cleanly";
+
+fn listing() -> bool {
+    let args: Vec<String> = std::env::args().collect();
+    if !args.iter().any(|arg| arg == "--list") {
+        return false;
+    }
+    if cfg!(target_os = "macos") && !args.iter().any(|arg| arg == "--ignored") {
+        println!("{TEST}: test");
+    }
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn main() {
+    if listing() {
+        return;
+    }
+
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use objc2::rc::Retained;
+    use objc2::{MainThreadMarker, MainThreadOnly};
+    use objc2_app_kit::{
+        NSApplication, NSBackingStoreType, NSBitmapImageRep, NSWindow, NSWindowStyleMask,
+    };
+    use objc2_foundation::{NSData, NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString};
+    use objc2_web_kit::WKWebView;
+
+    use sikemux_browser::macos::{
+        call_async, forget, full_page_jpeg, keep_running_when_covered, open, snapshot_png, Parent,
+        Start, World,
+    };
+    use sikemux_browser::{DocumentEvent, Opener, PageDialog, PageLoad, Tab, TabEvents, TabStall};
+
+    struct NoopEvents;
+    impl TabEvents for NoopEvents {
+        fn may_load(&self, _url: &str) -> bool {
+            true
+        }
+        fn loaded(&self, _load: PageLoad) {}
+        fn titled(&self, _title: String) {}
+        fn moved(&self, _url: String, _can_go_back: bool, _can_go_forward: bool) {}
+        fn new_window(&self, _url: String, _opener: Option<Opener>) -> Option<Tab> {
+            None
+        }
+        fn closed(&self) {}
+        fn download_started(&self, _url: String, _suggested: &Path) -> Option<PathBuf> {
+            None
+        }
+        fn download_finished(&self, _url: String, _saved: bool) {}
+        fn dialog(&self, _dialog: Option<PageDialog>) {}
+        fn upload(&self, _cross_origin_frame: bool) -> Option<Vec<PathBuf>> {
+            None
+        }
+        fn document(&self, _event: DocumentEvent) {}
+        fn health(&self, _stall: Option<TabStall>) {}
+    }
+
+    let mtm = MainThreadMarker::new().expect("runs on the main thread");
+    let _app = NSApplication::sharedApplication(mtm);
+
+    let spin = |until: &dyn Fn() -> bool, limit: Duration| {
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            if until() {
+                return true;
+            }
+            NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.01));
+        }
+        false
+    };
+
+    let eval_helper = |webview: &WKWebView, body: &str| -> String {
+        let answer: Arc<Mutex<Option<Result<String, String>>>> = Arc::default();
+        let sink = Arc::clone(&answer);
+        call_async(
+            webview,
+            body,
+            World::Helper,
+            Box::new(move |res| {
+                *sink.lock().expect("lock") = Some(res);
+            }),
+        );
+        assert!(
+            spin(
+                &|| answer.lock().expect("lock").is_some(),
+                Duration::from_secs(5)
+            ),
+            "script timed out"
+        );
+        let out = answer
+            .lock()
+            .expect("lock")
+            .take()
+            .expect("answer")
+            .expect("script ok");
+        out
+    };
+
+    let wait_loaded = |webview: &WKWebView| {
+        assert!(
+            spin(
+                &|| {
+                    // SAFETY: main thread, and `webview` is alive for this call.
+                    unsafe { !webview.isLoading() }
+                },
+                Duration::from_secs(5),
+            ),
+            "webview did not finish loading"
+        );
+        let deadline = Instant::now() + Duration::from_millis(120);
+        while Instant::now() < deadline {
+            NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.01));
+        }
+    };
+
+    let sample_rgb =
+        |rep: &NSBitmapImageRep, css_x: f64, css_y: f64, css_w: f64| -> (f64, f64, f64) {
+            let px_per_css = rep.pixelsWide() as f64 / css_w;
+            let x = ((css_x * px_per_css).round() as isize).clamp(0, rep.pixelsWide() - 1);
+            let y = ((css_y * px_per_css).round() as isize).clamp(0, rep.pixelsHigh() - 1);
+            let color = rep.colorAtX_y(x, y).expect("pixel in bounds");
+            (
+                color.redComponent(),
+                color.greenComponent(),
+                color.blueComponent(),
+            )
+        };
+
+    // SAFETY: main thread, owned window never released on close.
+    let win: Retained<NSWindow> = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            NSRect::new(NSPoint::new(100.0, 100.0), NSSize::new(800.0, 600.0)),
+            NSWindowStyleMask::Titled,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    // SAFETY: the window is owned here, so AppKit must not release it on close.
+    unsafe { win.setReleasedWhenClosed(false) };
+    win.orderBack(None);
+    let content = win.contentView().expect("content view");
+
+    let tab_id = "test-fullpage-mask".to_owned();
+    let wv = open(
+        Parent {
+            view: &content,
+            beneath: true,
+        },
+        "agent-test".into(),
+        tab_id.clone(),
+        Start::Load("about:blank"),
+        sikemux_browser::user_agent(),
+        (800.0, 600.0),
+        Arc::new(NoopEvents),
+    );
+    keep_running_when_covered(&wv, true);
+    wv.setHidden(false);
+
+    let tall_html = r#"<!doctype html>
+<html>
+<head><style>
+  html { scroll-behavior: smooth; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #141418; }
+  .fixed-nav { position: fixed; top: 0; left: 0; width: 800px; height: 40px; background: rgb(230, 30, 30); z-index: 10; }
+  .hero { height: 100vh; padding-top: 80px; background: #1c2434; }
+  .masked-top {
+    width: 600px; height: 160px; margin-left: 40px;
+    background: rgb(40, 220, 120);
+    mask-image: linear-gradient(to right, transparent 0%, black 20%, black 80%, transparent 100%);
+    -webkit-mask-image: linear-gradient(to right, transparent 0%, black 20%, black 80%, transparent 100%);
+  }
+  .sticky-bar { position: sticky; top: 0; width: 800px; height: 40px; background: rgb(30, 120, 240); }
+  .spacer { height: 900px; background: #222230; }
+  .masked-bottom {
+    width: 600px; height: 160px; margin-left: 40px;
+    background: rgb(245, 160, 20);
+    mask-image: linear-gradient(to right, transparent 0%, black 20%, black 80%, transparent 100%);
+    -webkit-mask-image: linear-gradient(to right, transparent 0%, black 20%, black 80%, transparent 100%);
+  }
+  .tail { height: 200px; background: #141418; }
+</style></head>
+<body>
+  <div class="fixed-nav"></div>
+  <div class="hero"><div class="masked-top"></div></div>
+  <div class="sticky-bar"></div>
+  <div class="spacer"></div>
+  <div class="masked-bottom"></div>
+  <div class="tail"></div>
+</body>
+</html>"#;
+
+    // SAFETY: main thread, and `wv` is alive.
+    unsafe { wv.loadHTMLString_baseURL(&NSString::from_str(tall_html), None) };
+    wait_loaded(&wv);
+
+    // Pre-scroll to verify scroll position is restored after full-page capture.
+    eval_helper(
+        &wv,
+        "window.scrollTo({ left: 0, top: 250, behavior: 'instant' }); return String(window.scrollY);",
+    );
+    let page_height: f64 = eval_helper(
+        &wv,
+        "return String(Math.max(document.documentElement.scrollHeight, document.body.scrollHeight));",
+    )
+    .parse()
+    .expect("page height");
+    assert!(
+        (page_height - 1900.0).abs() < 2.0,
+        "expected ~1900px page height, got {page_height}"
+    );
+
+    type BytesSlot = Arc<Mutex<Option<Result<Vec<u8>, String>>>>;
+
+    // 1. Capture full_page_jpeg
+    let jpg_slot: BytesSlot = Arc::default();
+    let jpg_sink = Arc::clone(&jpg_slot);
+    full_page_jpeg(
+        &wv,
+        page_height,
+        14_400.0,
+        Box::new(move |res| {
+            *jpg_sink.lock().expect("lock") = Some(res);
+        }),
+    );
+    assert!(
+        spin(
+            &|| jpg_slot.lock().expect("lock").is_some(),
+            Duration::from_secs(10)
+        ),
+        "full_page_jpeg timed out"
+    );
+    let jpg = jpg_slot
+        .lock()
+        .expect("lock")
+        .take()
+        .expect("jpg")
+        .expect("jpg bytes");
+    let jpg_rep =
+        NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(&jpg)).expect("jpeg bitmap rep");
+    assert!(
+        (jpg_rep.pixelsWide() - 800).abs() <= 2 && (jpg_rep.pixelsHigh() - 1900).abs() <= 4,
+        "expected ~800x1900 1x JPEG, got {}x{}",
+        jpg_rep.pixelsWide(),
+        jpg_rep.pixelsHigh()
+    );
+
+    // Verify top masked card (y = 80..240) is bright green, NOT solid black.
+    let (r, g, b) = sample_rgb(&jpg_rep, 340.0, 160.0, 800.0);
+    assert!(
+        g > 0.7 && r < 0.3 && b < 0.6,
+        "expected green top masked card in full_page_jpeg, got rgb({r:.2}, {g:.2}, {b:.2})"
+    );
+    // Verify below-the-fold masked card (y = 1540..1700) is bright orange, NOT solid black.
+    let (r, g, b) = sample_rgb(&jpg_rep, 340.0, 1620.0, 800.0);
+    assert!(
+        r > 0.8 && g > 0.45 && b < 0.25,
+        "expected orange bottom masked card in full_page_jpeg, got rgb({r:.2}, {g:.2}, {b:.2})"
+    );
+    // Verify fixed red navbar appears on tile 0 (y = 20) and does NOT repeat on tile 1 (y = 620) or tile 2 (y = 1220).
+    let (r, g, b) = sample_rgb(&jpg_rep, 200.0, 20.0, 800.0);
+    assert!(
+        r > 0.75 && g < 0.25 && b < 0.25,
+        "expected red fixed navbar at y=20, got rgb({r:.2}, {g:.2}, {b:.2})"
+    );
+    let (r, g, b) = sample_rgb(&jpg_rep, 200.0, 620.0, 800.0);
+    assert!(
+        b > 0.7 && r < 0.3,
+        "expected blue sticky bar (not repeated red fixed nav) at y=620, got rgb({r:.2}, {g:.2}, {b:.2})"
+    );
+    let (r, g, b) = sample_rgb(&jpg_rep, 200.0, 1220.0, 800.0);
+    assert!(
+        r < 0.25 && g < 0.25 && b < 0.3,
+        "expected dark spacer (not repeated fixed/sticky bar) at y=1220, got rgb({r:.2}, {g:.2}, {b:.2})"
+    );
+
+    // Wait briefly for fire-and-forget restore script, then verify scrollY & hero height.
+    let restored_y: f64 = eval_helper(&wv, "return String(window.scrollY);")
+        .parse()
+        .expect("restored scrollY");
+    assert!(
+        (restored_y - 250.0).abs() < 2.0,
+        "expected scrollY restored to 250, got {restored_y}"
+    );
+    let hero_h: f64 = eval_helper(
+        &wv,
+        "return String(document.querySelector('.hero').getBoundingClientRect().height);",
+    )
+    .parse()
+    .expect("hero height");
+    assert!(
+        (hero_h - 600.0).abs() < 2.0,
+        "expected 100vh hero height to stay 600px, got {hero_h}"
+    );
+
+    // 2. Capture full_page PNG
+    let png_slot: BytesSlot = Arc::default();
+    let png_sink = Arc::clone(&png_slot);
+    snapshot_png(
+        &wv,
+        true,
+        page_height,
+        14_400.0,
+        None,
+        Box::new(move |res| {
+            *png_sink.lock().expect("lock") = Some(res);
+        }),
+    );
+    assert!(
+        spin(
+            &|| png_slot.lock().expect("lock").is_some(),
+            Duration::from_secs(10)
+        ),
+        "full_page snapshot_png timed out"
+    );
+    let png = png_slot
+        .lock()
+        .expect("lock")
+        .take()
+        .expect("png")
+        .expect("png bytes");
+    assert_eq!(png.get(0..8), Some(b"\x89PNG\r\n\x1a\n".as_slice()));
+    let png_rep =
+        NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(&png)).expect("png bitmap rep");
+    let (r, g, b) = sample_rgb(&png_rep, 340.0, 160.0, 800.0);
+    assert!(
+        g > 0.7 && r < 0.3 && b < 0.6,
+        "expected green top masked card in full_page PNG, got rgb({r:.2}, {g:.2}, {b:.2})"
+    );
+    let (r, g, b) = sample_rgb(&png_rep, 340.0, 1620.0, 800.0);
+    assert!(
+        r > 0.8 && g > 0.45 && b < 0.25,
+        "expected orange bottom masked card in full_page PNG, got rgb({r:.2}, {g:.2}, {b:.2})"
+    );
+
+    // 3. Single-viewport short page fast path with mask-image
+    let short_html = r#"<!doctype html>
+<html>
+<head><style>
+  * { margin: 0; padding: 0; }
+  body { background: #ffffff; }
+  .masked {
+    width: 600px; height: 200px; margin: 40px;
+    background: rgb(220, 40, 180);
+    mask-image: linear-gradient(to right, transparent 0%, black 20%, black 80%, transparent 100%);
+    -webkit-mask-image: linear-gradient(to right, transparent 0%, black 20%, black 80%, transparent 100%);
+  }
+</style></head>
+<body><div class="masked"></div></body>
+</html>"#;
+    // SAFETY: main thread, and `wv` is alive.
+    unsafe { wv.loadHTMLString_baseURL(&NSString::from_str(short_html), None) };
+    wait_loaded(&wv);
+    let short_slot: BytesSlot = Arc::default();
+    let short_sink = Arc::clone(&short_slot);
+    full_page_jpeg(
+        &wv,
+        600.0,
+        14_400.0,
+        Box::new(move |res| {
+            *short_sink.lock().expect("lock") = Some(res);
+        }),
+    );
+    assert!(
+        spin(
+            &|| short_slot.lock().expect("lock").is_some(),
+            Duration::from_secs(5)
+        ),
+        "short full_page_jpeg timed out"
+    );
+    let short_jpg = short_slot
+        .lock()
+        .expect("lock")
+        .take()
+        .expect("short jpg")
+        .expect("short jpg bytes");
+    let short_rep = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(&short_jpg))
+        .expect("short jpeg rep");
+    let (r, g, b) = sample_rgb(&short_rep, 340.0, 140.0, 800.0);
+    assert!(
+        r > 0.75 && g < 0.3 && b > 0.6,
+        "expected magenta masked card on short page fast path, got rgb({r:.2}, {g:.2}, {b:.2})"
+    );
+
+    forget(&tab_id);
+    wv.removeFromSuperview();
+    win.orderOut(None);
+    println!("test {TEST} ... ok");
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    let _ = listing();
+}

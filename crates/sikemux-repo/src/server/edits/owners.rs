@@ -4,10 +4,11 @@
 //! those of a file something the record does not know of changed, are left
 //! without an owner.
 
+use crate::server::chat_state::ChatParts;
 use crate::server::repo_state::RepoParts;
 use crate::server::workspace_state::WorkspaceCore;
 use crate::server::workspace_state::WorkspaceParts;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -146,7 +147,7 @@ pub struct Diff {
 
 pub fn traced(core: &Core, dir: &Path, staged: bool) -> Result<(Owners, Diff), String> {
     let diff = read_diff(dir, staged, false, None, false)?;
-    let (owners, _) = record_over_traced(core, dir, staged, &diff, false);
+    let (owners, _) = record_over_traced(core, dir, staged, &diff, false, None);
     Ok((owners, diff))
 }
 
@@ -163,7 +164,8 @@ pub fn traced_for_commit(
         .map(|path| super::join_git_path(&diff.top, path))
         .collect();
     core.edits().flush_for(&diff.top, agent_id, changed);
-    let (owners, uncertain) = record_over_traced(core, dir, false, &diff, true);
+    let sole_owner = sole_in_own_checkout(core, agent_id, &diff.top).then_some(agent_id);
+    let (owners, uncertain) = record_over_traced(core, dir, false, &diff, true, sole_owner);
     diff.uncertain = uncertain;
     Ok((owners, diff))
 }
@@ -370,7 +372,7 @@ fn top_and_base(dir: &Path, amend: bool) -> Result<(PathBuf, Option<String>), St
 
 /// The record of agents' edits laid over what `diff` says changed.
 fn record_over(core: &Core, dir: &Path, staged: bool, diff: &Diff) -> Owners {
-    record_over_traced(core, dir, staged, diff, false).0
+    record_over_traced(core, dir, staged, diff, false, None).0
 }
 
 fn record_over_traced(
@@ -379,6 +381,7 @@ fn record_over_traced(
     staged: bool,
     diff: &Diff,
     need_uncertain: bool,
+    sole_owner: Option<&str>,
 ) -> (Owners, HashMap<String, Vec<usize>>) {
     let Diff {
         top,
@@ -486,10 +489,13 @@ fn record_over_traced(
             }
         }
         owners = agents.owners(core, files, &mut uncertain);
+        if let Some(owner_id) = sole_owner {
+            attribute_unowned_for_sole_owner(core, dir, diff, owner_id, &mut owners, &uncertain);
+        }
         for file in &mut owners.files {
             let changes: Vec<(u64, u64)> = match changed.get(&file.path) {
                 Some(hunks) => hunks.iter().map(|hunk| (hunk.start, hunk.count)).collect(),
-                None => read_text(&top.join(&file.path))
+                None => read_text(&super::join_git_path(top, &file.path))
                     .as_deref()
                     .map(|text| vec![(1, line_count(text))])
                     .unwrap_or_default(),
@@ -498,6 +504,253 @@ fn record_over_traced(
         }
     }
     (owners, uncertain)
+}
+
+fn same_session(core: &Core, a: &str, b: &str) -> bool {
+    a == b
+        || core.names().last_session(a).is_some_and(|session| {
+            core.names().last_session(b).as_deref() == Some(session.as_str())
+        })
+}
+
+/// Whether `top` is `agent_id`'s own isolated worktree with no other active agent sharing it.
+pub fn sole_in_own_checkout(core: &Core, agent_id: &str, top: &Path) -> bool {
+    let top = sikemux_process::files::real_path(top).unwrap_or_else(|_| top.to_owned());
+    let own_top = match super::land::own_checkout_of(core, agent_id, &top) {
+        Some(own) => super::land::top(&own.path)
+            .ok()
+            .map(|path| sikemux_process::files::real_path(&path).unwrap_or(path))
+            .unwrap_or_else(|| top.clone()),
+        None => {
+            if super::push::is_main_checkout(&top) {
+                return false;
+            }
+            let agent_in_top = core.workspaces().agent(agent_id).is_some_and(|agent| {
+                let real = sikemux_process::files::real_path(&agent.cwd).unwrap_or(agent.cwd);
+                real.starts_with(&top)
+            }) || core.chats().get(agent_id).is_some_and(|chat| {
+                let real = sikemux_process::files::real_path(&chat.launch.cwd)
+                    .unwrap_or_else(|_| chat.launch.cwd.clone());
+                real.starts_with(&top)
+            });
+            if !agent_in_top {
+                return false;
+            }
+            top.clone()
+        }
+    };
+    let inside = |path: &Path| {
+        let real = sikemux_process::files::real_path(path).unwrap_or_else(|_| path.to_owned());
+        real.starts_with(&own_top) || real.starts_with(&top)
+    };
+    let running = core.running_agents();
+    let another_in_workspace = core.workspaces().view().agents.iter().any(|other| {
+        !same_session(core, agent_id, &other.id)
+            && (!other.asleep || running.contains(&other.id))
+            && (inside(&other.cwd)
+                || other
+                    .worktree
+                    .as_ref()
+                    .is_some_and(|tree| inside(&tree.path)))
+    });
+    if another_in_workspace {
+        return false;
+    }
+    !core
+        .chats()
+        .all()
+        .iter()
+        .any(|chat| !same_session(core, agent_id, chat.agent_id()) && inside(&chat.launch.cwd))
+}
+
+fn author_for(core: &Core, dir: &Path, agent_id: &str) -> Author {
+    if let Some(found) = latest(core, dir, agent_id) {
+        return found;
+    }
+    let open = core.names().open_with(core.open_agents());
+    let name = core
+        .names()
+        .name(agent_id)
+        .unwrap_or_else(|| agent_id.to_owned());
+    let (cli, model, feed) = match core.chats().get(agent_id) {
+        Some(chat) => (
+            chat.provider().to_owned(),
+            chat.current_launch().model,
+            chat.feed.id().to_owned(),
+        ),
+        None => match core.workspaces().agent(agent_id) {
+            Some(agent) => (agent.provider, None, String::new()),
+            None => (String::new(), None, String::new()),
+        },
+    };
+    Author {
+        agent_id: agent_id.to_owned(),
+        name,
+        cli,
+        model,
+        feed,
+        shared: Vec::new(),
+        open: core.names().still_open(agent_id, &open),
+    }
+}
+
+/// Attributes unowned changed lines and untracked files in an isolated single-owner worktree to
+/// its sole owning agent while leaving any lines or uncertain files belonging to another open
+/// agent untouched.
+fn attribute_unowned_for_sole_owner(
+    core: &Core,
+    dir: &Path,
+    diff: &Diff,
+    owner_id: &str,
+    owners: &mut Owners,
+    uncertain: &HashMap<String, Vec<usize>>,
+) {
+    let mine = standing_for(owners, core, owner_id);
+    let other_open: HashSet<usize> = owners
+        .authors
+        .iter()
+        .enumerate()
+        .filter(|(idx, writer)| !mine.contains(idx) && writer.shared.is_empty() && writer.open)
+        .map(|(idx, _)| idx)
+        .collect();
+    let mut owner_idx = owners
+        .authors
+        .iter()
+        .position(|author| author.agent_id == owner_id && author.shared.is_empty());
+    let mut ensure_owner = |owners: &mut Owners| -> usize {
+        *owner_idx.get_or_insert_with(|| {
+            owners.authors.push(author_for(core, dir, owner_id));
+            owners.authors.len() - 1
+        })
+    };
+    let mut by_path: HashMap<String, usize> = owners
+        .files
+        .iter()
+        .enumerate()
+        .map(|(idx, file)| (file.path.clone(), idx))
+        .collect();
+    let all_paths: BTreeSet<&str> = diff
+        .changed
+        .keys()
+        .chain(&diff.untracked)
+        .map(String::as_str)
+        .collect();
+    for path in all_paths {
+        if uncertain
+            .get(path)
+            .is_some_and(|lost| lost.iter().any(|idx| other_open.contains(idx)))
+        {
+            continue;
+        }
+        let existing_idx = by_path.get(path).copied();
+        let existing_lines: HashMap<u64, usize> = existing_idx
+            .and_then(|idx| owners.files.get(idx))
+            .into_iter()
+            .flat_map(|file| &file.lines)
+            .flat_map(|run| (run.start..run.start + run.count).map(|line| (line, run.author)))
+            .collect();
+        let existing_removed: HashSet<u64> = existing_idx
+            .and_then(|idx| owners.files.get(idx))
+            .into_iter()
+            .flat_map(|file| &file.removed)
+            .map(|removal| removal.at)
+            .collect();
+        let mut add_lines = Vec::new();
+        let mut add_removed = Vec::new();
+        match diff.changed.get(path) {
+            Some(hunks) => {
+                for hunk in hunks {
+                    if hunk.count == 0 && hunk.removed > 0 {
+                        if !existing_removed.contains(&hunk.start) {
+                            add_removed.push(hunk.start);
+                        }
+                        continue;
+                    }
+                    let range = hunk.start..hunk.start + hunk.count;
+                    if range.clone().any(|line| {
+                        existing_lines
+                            .get(&line)
+                            .is_some_and(|author| other_open.contains(author))
+                    }) {
+                        continue;
+                    }
+                    for line in range {
+                        if !existing_lines.contains_key(&line) {
+                            add_lines.push(line);
+                        }
+                    }
+                }
+            }
+            None => {
+                let total = read_text(&super::join_git_path(&diff.top, path))
+                    .as_deref()
+                    .map(line_count)
+                    .unwrap_or(0);
+                if total > 0
+                    && !existing_lines
+                        .values()
+                        .any(|author| other_open.contains(author))
+                {
+                    for line in 1..=total {
+                        if !existing_lines.contains_key(&line) {
+                            add_lines.push(line);
+                        }
+                    }
+                }
+            }
+        }
+        if add_lines.is_empty() && add_removed.is_empty() {
+            continue;
+        }
+        let author = ensure_owner(owners);
+        if let Some(file) = existing_idx.and_then(|idx| owners.files.get_mut(idx)) {
+            if !add_lines.is_empty() {
+                let mut merged: Vec<Line> = file
+                    .lines
+                    .iter()
+                    .flat_map(|run| {
+                        (run.start..run.start + run.count).map(|at| Line {
+                            at,
+                            author: run.author,
+                            over: run.over,
+                            written_at: 0,
+                        })
+                    })
+                    .chain(add_lines.into_iter().map(|at| Line {
+                        at,
+                        author,
+                        over: None,
+                        written_at: 0,
+                    }))
+                    .collect();
+                merged.sort_unstable_by_key(|line| line.at);
+                file.lines = runs(merged);
+            }
+            for at in add_removed {
+                file.removed.push(Removal { at, author });
+            }
+        } else {
+            let lines = runs(add_lines.into_iter().map(|at| Line {
+                at,
+                author,
+                over: None,
+                written_at: 0,
+            }));
+            let removed = add_removed
+                .into_iter()
+                .map(|at| Removal { at, author })
+                .collect();
+            let idx = owners.files.len();
+            owners.files.push(FileOwners {
+                path: path.to_owned(),
+                lines,
+                removed,
+                notes: Vec::new(),
+            });
+            by_path.insert(path.to_owned(), idx);
+        }
+    }
+    owners.files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
 }
 
 /// When `path` was last committed up to `base`, in seconds since the epoch.

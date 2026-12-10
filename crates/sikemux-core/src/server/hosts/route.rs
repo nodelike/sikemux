@@ -367,7 +367,7 @@ pub(super) fn happened_here(core: &Core, host: &str, params: HappenedParams) -> 
         kind => Happened::of(kind),
     };
     let closed = params.kind == Happened::Gone.kind();
-    if params.said.is_none() {
+    if params.said.is_none() && happened.is_some() {
         core.hosts().team.update(&foreign.agent_id, |foreign| {
             foreign.active_at = Some(epoch_ms());
         });

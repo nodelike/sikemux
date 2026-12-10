@@ -107,8 +107,13 @@ fn own_checkout(params: &Value) -> Result<bool, String> {
 /// Default thinking effort for a newly spawned worker when the caller left `effort` out.
 /// Chats the person opens and explicit effort or model-level choices stay as they are.
 fn default_worker_effort(provider: &str, model: Option<&str>) -> Option<String> {
-    let neon = model.is_none_or(|model| model == "gemini-4-neon");
-    (provider == "antigravity" && neon).then(|| "medium".to_owned())
+    match provider {
+        "antigravity" => model
+            .is_none_or(|model| model == "gemini-4-neon")
+            .then(|| "medium".to_owned()),
+        "claude" | "codex" => Some("medium".to_owned()),
+        _ => None,
+    }
 }
 
 /// The reasoning effort asked for, when `provider`'s CLI takes it.
@@ -1714,12 +1719,14 @@ fn plan_terminal(core: &Core, request: &HarnessRequest) -> Result<Opening, Strin
             .filter(|_| same)
             .and_then(|launch| launch.model.clone())
     });
-    let effort = effort_param(params, &provider)?.or_else(|| {
-        resolved_role
-            .as_ref()
-            .and_then(|role| role.effort.as_deref())
-            .and_then(|effort| crate::agent_accounts::defaults::clean_effort(&provider, effort))
-    });
+    let effort = effort_param(params, &provider)?
+        .or_else(|| {
+            resolved_role
+                .as_ref()
+                .and_then(|role| role.effort.as_deref())
+                .and_then(|effort| crate::agent_accounts::defaults::clean_effort(&provider, effort))
+        })
+        .or_else(|| default_worker_effort(&provider, model.as_deref()));
     let agent_id = crate::server::names::new_agent_id();
     let named = hire_held(
         core,
@@ -1868,7 +1875,7 @@ async fn spawn_terminal(
 }
 
 /// What a lead is told of a worker it starts that reports to it.
-const REPORTS: &str = " When its turn fails, stops or asks something, or its land is sent back, you hear at once. A turn that finished calmly with its work landed, or a land that went in, comes as one line with your next turn, and wakes you at once when it is on work the person asked for, else only once no other worker of yours is at work. A turn that ends on something set to wake it sends nothing.";
+const REPORTS: &str = " When its turn fails, stops or asks something, or its land is sent back, you hear at once. A turn that finished calmly with its work landed, or a land that went in, comes as one line and wakes you promptly once that worker is idle (or rides on your next turn if you are busy). A turn that ends on something set to wake it sends nothing.";
 
 /// Sends a worker's lead how its turn ended, unless it finished on something set to wake it, or
 /// with a background command or subagent of its running, and asks nothing: its row says what it

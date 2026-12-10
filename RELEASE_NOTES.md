@@ -1,189 +1,29 @@
-# Sikemux v0.6.5
+# Sikemux v0.6.1-nightly.22
 
-Promoted from `v0.6.5-nightly.273`.
+Nightlies are signed and delivered exactly like stable releases, but they carry unreleased work and can break. Switch back to stable in Settings → About whenever you want; you keep the build you are on until a stable release passes it.
 
-## What's New
+## Before you update
 
-- Delete memory dreaming heuristics and fix cap mid-word clipping
-- Add Project Model Memory Tree substrate and zero-LLM linter
-- Move chief and workflow behavioral coaching to editable default skills
-- Use model-window relative budgets and pointer-friendly handoffs
-- Satisfy workspace clippy lints in memory/chat/playbook changes
-- Add Shared Space primitive unifying LWW-CRDT docs, blobs and leases
-- Extend Rooms with Team envelopes, HLC ordering, and wake breakers
-- Unify Person Rules and Decisions into signed Kernel Spec ledger
-- Exposed the `space` syscall and grouped built-in MCP tools into canonical families (browser, process, agent, page, task, memory, trigger, vault, mod, theme)
-- Retire LLM goal_summary and add unspoofable Verifier Ledger
-- Add SHA-256 hash-chained chat audit logs and Lethal-Trifecta egress taint
-- The sidebar Rooms section starts collapsed by default and displays expanded rooms as a nested subtree under Rooms
-- Seat linking from the Mac app now finishes cleanly in-app and shows plain one-account completion copy on the web
-- Sim screenshot: allow /tmp on macOS and add fullResolution
-- Vault: reliably wake agents on Vault approvals and prevent races
-- Browser: succeed on cross-origin iframe browser_upload choosers
-- Enforce visible length guardrail on ask tool questions
-- The aws connector now supports Route 53 hosted zones, DNS record listing, and person-approved DNS record upserts
-- Dedupe Ask link row when pinned tab is on the same site
-- Split mixed-kind letter turns so agent messages still fold
-- Added engineering guides for the Agent Kernel, parallel git worktrees & cross-harness handoffs, and Vault blind-fill, taint guards, browser_drive…
-- Fix desk handover banner showing raw agent IDs
-- Show memory text and right-aligned actions on transcript notice rows
-- Add stateless OAuth broker for non-DCR Remote MCP providers
-- Settings > Connectors adds Slack MCP, Gmail, Google Drive, and Google Calendar Remote MCP presets, and updates Asana and Railway to their current MCP endpoints
-- Wake waiting agents reliably when sign-in cards complete
-- Add header and Settings link to Plan limits popover
-- Switch Rust TLS and iroh QUIC to aws-lc-rs with X25519MLKEM768
-- On an artifact linked to an ask, a left-side back arrow icon beside the artifact icon replaces the right-side Open in Asks button to return to the ask
-- Add hybrid X25519 + ML-KEM-768 Vault Envelope v3 and auto key rotation
-- Green-landed tasks with passing verification proof now auto-fold into a collapsible Verified section in Tasks while failed checks, unverified changes…
-- Add `sikemux_drive` for multi-step sandboxed JS orchestration across Sikemux tools and `browser_handoff` plus desk controls for zero-reload live tab handoffs between agents and people
-- Android 16 devices now show running agents as promoted Live Updates (including HyperOS 3 HyperIsland and Pixel status bar chips)…
-- Adds OutboundBudget send limits and holds, AttentionPolicy quiet hours and twice-daily taste Decision Deck batching…
-- agent_spawn accepts role for Playbook-driven model routing with cross-lab quota failover…
-- Telemetry: add daily ask outcome and attention kernel counters
-- Exempt verified page IDs in Space taint gate and enrich agent_spawn
-- Flag crushed narrow prose columns in page preview mobileCheck
-- Headless linked hosts now route browser tools and localhost ports to your awake Browser Home…
-- Add Phase 1 Core and macOS WKWebView E2EE browser streaming
-- Drop dead memory space module and filter personal vault cards
-- Fix workspace-hack, restore unwoken hooks, and let who_wrote read in-progress failures
-- Add Mac composer guard, page_preview copy checks, and runtime tool guards
-- Memory: preserve global rules, JIT sidebands, and check graduation
-- Usage: add governance telemetry counters for rules and checks
-- Size: drop ring, pack app assets, tune cold crates for 33 MB DMG
-- Adds the Story Deck review flow for Asks (with keyboard shortcuts, hold-to-confirm on gated actions, inline Snooze presets, Undo grace window…
-- Removed Project Rooms, the Rooms sidebar section, room MCP tools, and the score CLI command
-- Push already-landed commits on land+push and unwrap Box`<T>` in wiregen
-- Remove opaque side bar behind artifact composer and add guard
-- On the phones, an ask with checks behind it shows a verified, failed or unverified badge, and a kept rule's line quotes its words
-- Fix recorded team film scenes and page_preview font loading
-- Prune obsolete Team strings from Localizable.xcstrings
-- Rail: a peeking rail keeps its clicks from the stage beneath it
-- Spaces now include a top-level Space `@Chief`, Space Playbook memory scope, and opt-in read-only Space overlap
-- Clean up Playbook new-entry scope selector in memory.rs
-- Added Resumable Baton Handoffs so you can snapshot an agent's worktree and task packet and resume it in one tap on another account, model, linked host…
-- Asks deck shows each option on one line; option details and the ask's body open under PICK/WHY (Space)
-- Keep the Story deck's actions inside a narrow pane
-- Size: drop duplicate font, libgit2, wgsl, cookies for 33 MB DMG
-- Arch: avoid ldconfig SIGPIPE under pipefail in release check
-- OutboundBudget default limits now apply only to external messaging, CRM, calendar, billing, and public broadcast connectors rather than dev, PR, issue…
-- Harden core secret scanner, taint lifecycle, and browser_drive guards
-- Normal asks now arrive immediately until the daily cap is hit, default external send limits are 5/24h per recipient and 20/24h per channel…
-- Harden core P2P frames, notifications, asks, vault, and guards
-- Keep Question struct shape compatible with latest main
-- Chat: keep non-person prompts in handoff, rotation, side, and baton
-- Route automatic board triggers through role routing
-- Export PDF on the desk now saves A4 or Letter pages instead of one long page
-- Pages: print rules for Markdown artifacts
-- Browser: print backgrounds and fall back on a failed PDF export
-- Export PDF keeps a page's background colours, and says when another print or PDF export is still running
-- Browser: fix macOS PDF export selector, timeout and table wrap
-- Public /p/ shared artifacts now display a subtle, dismissible "Made with Sikemux" footer that can also be hidden via ?hideAttribution=1 or ?attribution=0
-- Windows: settle local_peer starter at startup for core_restarts
-- Agents in YOLO mode now run non-destructive Remote MCP connector tools without per-call approval prompts while keeping read-only, schema-drift, destructive…
-- Improved agent CLI detection on Windows and Linux, including WSL detection during first-run setup
-- GitHub README now puts 1-line install commands above the fold with looping WebP demos for the workspace, cross-harness handoff, MacBook notch island…
-- Rail: a peeking rail stays out while the pointer is on a menu it opened
-- Fix page_show desk opening for top-level and chief chats
-- Strip duplicate ask option prefixes and drop Deck done screen
-- Fixed Settings -> Agents hanging on "Looking for agents..." when linked hosts or slow CLI status checks stall, and added a Try again action if loading fails
-- Share one timeout helper in setup.rs and update app-sleeps baseline
-- The agents rail's harness picker now lists harnesses that are not installed, with Install, and an Update pill on installed ones behind
-- Pass setup::read straight to the picker's deferred read
-- Fix linked-host session focus, empty chat close, and host reachability
-- Split app/src/desk.rs into focused desk submodules
-- Scope ask proof badges to worker Look calls only
-- Align expanded asks rows with the card header
-- Split sikemux-browser/src/tools.rs into focused submodules
-- Core: prevent false-positive rule nudges on generic offer verbs
-- An artifact's composer no longer shows the linked ask's choices as pills above it; pick on the ask instead
-- Split sikemux-core memory/mod.rs into mutate, tools, and person
-- Split app/src/rail.rs into focused rail submodules
-- Split app/src/calls.rs into actions, card, and popover submodules
-- Render incoming project panes live during cross-project swipes
-- Rail rows no longer show a host icon; hover a row to see its host
-- Approval asks now confirm with a single click or tap instead of press-and-hold
-- Repo: attribute Bash edits and isolated own worktree hunks in git_commit
-- Spaces are called workspaces
-- Commit: a non-git folder holding repositories commits through git, not a snapshot
-- Commit: a path found in two repositories goes to the one where it changed
-- Drop the empty icon column from menu headings and notes
-- Crash: capture native fatal stderr and write local crash autopsies
-- Editor: the find field keeps every character typed
-- Give host pills a visible border and the ⋯ its own slot
-- Worktree: derive own-checkout branch names from title before prompt
-- Commit: agents whose lines were committed stop holding back unplaced lines (#255)
-- Commit: scope uncertain cutoff to abandoned edits on commit
-- Worktree: fix 4 disk-leak bugs in build-output cleaner
-- Chat header gains a browser button that opens the agent's host browser live, with a tab grid to switch, open and close tabs
-- browser_screenshot and browser_drive tab.screenshot now accept an optional path parameter to save a full-resolution lossless PNG to disk inside the project or temp folder
-- Asks on the Mac step between asks with arrows beside the ask and the left and right arrow keys; the header shows a small count instead of "1 of N"
-- A webhook trigger now shows in the chat as a card with the sender's mark, what happened, and Prompt and Payload folds, instead of the raw request
-- Commit: resolve child-repo worktrees and Bash edits after cwd drift
-- Exclude artifact tabs from host browser streaming
-- Ask for team presence again when the front project changes
-- Browser: wake parked tabs and warn on hidden screenshots
-- Quiet the host pill borders to --border
-- Turns: a turn refused for its account keeps its remedies while its agent asks the person
-- Turns: guard NeedsYou failure against mid-turn and stop_by
-- Fix simulator leak, macOS zombie reaping, and project run cleanup
-- Workspaces: a folder added while a workspace is shown joins it
-- Workspaces: keep inherited spaces and scope new/cloned projects
-- Fix orphaned browser_record capture backlog and writer leak
-- Fix private-interfaces visibility in recording.rs on Linux/Windows
-- Commit: normalize git path separators on Windows
-- Chat ### headings show as numbered sentence-case titles with a quiet italic aside
-- Agents now check signed-in desk browser profiles and Vault (including auto-TOTP) before asking, route CLI OAuth URLs into Sikemux's desk browser via $BROWSER…
-- Fold Antigravity ACP built-in tools cleanly in adapter and fold
-- Projects under a folder assigned to a workspace now inherit the nearest ancestor's workspace automatically
-- Scope desk driving highlight per browser tab and exclude artifacts
-- Antigravity error banners no longer show stray prefix or suffix bytes
-- Agents now embed standalone images, screenshots, and charts inline in chat replies with click-to-zoom lightbox…
-- Agents now see richer tool descriptions (including all connectors on sign_in and a new space guide topic)…
-- Asks now use one unified ask card: ask.kind (money, taste, access, do, look) and ask.secret are removed, passing tabId triggers live browser takeover directly…
-- Remove stale AgentLetter.secret UI in server web app
-- A chat in a folder macOS keeps Sikemux out of now says to turn on Sikemux Core in Privacy & Security > Files and Folders…
-- An Antigravity chat that Google asks to verify now shows a Verify account button next to Retry
-- "Reply to this part" now works on each nested bullet on its own
-- Asks show a clickable row for the browser tab or simulator the agent has in front; agents pass tabId "simulator" to hand the person the simulator
-- A shared artifact page no longer has a "Made with Sikemux" footer, so ?hideAttribution=1 and ?attribution=0 no longer do anything
-- Signing in to a Sikemux account works on Windows
-- Accounts: add windows minimum versions and platform formatting
-- Browser: find in page with ⌘F, ⌘G and ⇧⌘G
-- Find in a desk browser page with ⌘F, ⌘G, and ⇧⌘G (Ctrl+F, Ctrl+G, and Ctrl+Shift+G on Linux and Windows)
-- Copy public link on an artifact makes and copies the link in one click, with Stop sharing beside it
-- Antigravity chats retry once by themselves when Google drops an answer mid-stream, and otherwise say that nothing in it ran
-- Defer swipe cancellation on window deactivation to avoid re-entrant lease
-- Credit an agent's chat to its own project in Recent sort
-- Put a project first under Recent when its agents work
-- Hosts are a list at the top of the side rail again (All hosts, This host and linked hosts), above Projects; it stays in place when workspaces swipe
-- Accessibility onboarding for desktop control now names Sikemux Core and adds it to System Settings automatically
-- Give long one-paragraph asks a short headline
-- Vault blind autofill now asks for approval on payment entries only; the "Ask before filling" setting is gone
-- Start Mac child processes without fork
-- Antigravity chats now retry once silently when Google asks to verify a request, showing the Verify account banner only if the retry also asks to verify
-- Keep memory in SQLite with a persistent full-text index
-- Antigravity chats now load Sikemux tools eagerly, retry transient mid-turn 404 errors once…
-- Markdown: keep currency dollars and code spans out of inline math
-- Keep desk tab titles clear of their hover actions
-- Collisions: prevent false conflicts and 0-byte truncation
-- Agents can permanently delete Rundeck jobs with rundeck delete
-- Updated and new artifacts now load on the desk at once, with no "New · View" prompt
-- Fix mobile stale and snoozed asks across core, Android, and iOS
-- Stop Project Recent sort from jumping mid-turn while agents work
-- Let a film scene give the stand-in Claude an old release
-- Line up the harness picker on one left and one right edge
-- Tick the moving-view clock with the display
-- Spring drawers and folds; wrap once on rail slides
-- Time motion by the app's clock
-- Hold landing widths on whole pixels; hold views beside a desk
-- Exclude artifact tabs and paged asks from ask browser auto-attach
-- Stop chip gaps overflowing the row's underline and selection
-- Quotes in a chat answer have a Copy button on hover
-- Chat: eliminate empty purple bullet leaks in markdown, fold, and UI
-- The notch island no longer lists host alerts such as a linked host being out of reach; the app's Hosts page still shows them
-- Keep a new call's notch peek up for its full six seconds
-- Keep the notch's asks line in view as a call card opens
-- Workers in the notch island hang under their lead with tree lines, as in the tab rail
-- Parse continued numbered lists after labels without a blank line
-- Agent and Agent-Signature commit trailers are only added inside Sikemux-managed projects, placed before Signed-off-by…
-- Stop opening a project from bumping it in Recent sort
+- **Your phone needs 0.2.0-nightly.13 or later**, from TestFlight on iPhone or the Google Play testing track on Android.
+- **This nightly links only with hosts on the 0.6.1 nightlies.** Hosts on stable 0.6.0 can't reach it.
+
+## New since nightly.20
+
+- **Agents show as chips in the chief's turn line and in an agent's header.** "Waiting on @Mujika" and the lead crumbs open the agent you click.
+- **A chief's agents are root rows in the rail**, under the chief's own row, with no indent.
+- **A chat coming to the front puts the keys in its composer**, so you can type straight away after opening, resuming or picking a chat.
+- **A project with nothing open opens on a new chat** instead of an empty stage.
+- **Agents can start teammates without limits** on how deep or how many, and the agent guide is half as long.
+
+## Fixes
+
+- A project's chief can close any finished agent in its project, not only the ones it started.
+- Browser tabs an agent opens lay out at desktop size from their first frame, not at the width of the narrow desk pane.
+- A push from another repository no longer asks to change this project's Stable releases, and each GitHub write's call says what it writes.
+- Landing an agent's work runs Clippy only on the crates it changes and leaves the tests to CI, so lands go through much faster.
+- Only places known to be production hold an agent's action for you; a name that says nothing no longer does.
+- An agent's desk shuts when its last tab closes, even while its tab is out of sight.
+- `git_commit` no longer refuses a commit over a missing import or a line crediting the model; it warns or drops the line instead.
+- The daily usage ping counts each agent's chats, terminals, turns and time.
+
+For the complete patch history, compare [`v0.6.1-nightly.20...v0.6.1-nightly.22`](https://github.com/nodelike/sikemux/compare/v0.6.1-nightly.20...v0.6.1-nightly.22).

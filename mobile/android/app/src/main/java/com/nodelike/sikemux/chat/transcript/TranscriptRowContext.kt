@@ -29,7 +29,16 @@ data class MessageRowCallbacks(
     val onOpenArtifact: ((String, String) -> Unit)? = null,
     val onOpenImage: (ImageBitmap, String) -> Unit = { _, _ -> },
     val onOpenHostImage: (String) -> Unit = {},
-)
+) {
+    fun markdownCallbacks(ctx: TranscriptRowContext): MarkdownCallbacks =
+        MarkdownCallbacks(
+            onOpenUrl = onOpenUrl,
+            onOpenAgent = onOpenAgent,
+            onOpenHostImage = onOpenHostImage,
+            onOpenImage = onOpenImage,
+            pictures = ctx.core?.let { core -> ctx.fileCache?.let { files -> MarkdownPictures(core, files) } },
+        )
+}
 
 @Immutable
 data class TranscriptRowContext(

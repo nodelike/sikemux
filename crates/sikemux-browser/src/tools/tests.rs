@@ -346,7 +346,7 @@ fn preview_mobile_check_catches_desktop_only_overflow_and_passes_responsive_and_
         let lint: Value = serde_json::from_str(&lint_raw).unwrap();
         let mobile: Value = serde_json::from_str(&mobile_raw).unwrap();
         let warnings = lint["warnings"].as_array().cloned().unwrap_or_default();
-        let mut result = json!({});
+        let mut result = json!({ "width": 1120 });
         merge_mobile_check(&mut result, warnings, Some(mobile));
         result
     };
@@ -435,6 +435,7 @@ fn preview_mobile_check_catches_desktop_only_overflow_and_passes_responsive_and_
             { parent: "bodyp", text: "Clean responsive write-up rendered at sixteen pixels with an inner horizontally scrollable table wrapper." }
         ]"#,
     );
+    assert_eq!(clean["desktopCheck"], json!({ "width": 1120, "ok": true }));
     assert_eq!(clean["mobileCheck"], json!({ "width": 390, "ok": true }));
     assert!(clean.get("warnings").is_none());
 
@@ -481,6 +482,10 @@ fn preview_mobile_check_catches_desktop_only_overflow_and_passes_responsive_and_
             { tag: "TD", id: "cell-stacked", parent: "cmp", text: "Runs on your awake Mac with residential IP and signed-in sessions", style: { display: "block", fontSize: "14px", lineHeight: "19px" }, rect: { left: 16, right: 374, width: 358, height: 48 } }
         ]"#,
         r#"[]"#,
+    );
+    assert_eq!(
+        stacked["desktopCheck"],
+        json!({ "width": 1120, "ok": true })
     );
     assert_eq!(stacked["mobileCheck"], json!({ "width": 390, "ok": true }));
     assert!(stacked.get("warnings").is_none());

@@ -423,10 +423,7 @@ fn picture(
     asks: Option<&UnboundedSender<Ask>>,
     quiet: Hsla,
 ) -> AnyElement {
-    let src = match dark {
-        true => pic.dark.as_deref().unwrap_or(pic.src.as_ref()),
-        false => pic.light.as_deref().unwrap_or(pic.src.as_ref()),
-    };
+    let src = pic.themed(dark);
     let picture = if src.starts_with("http://") || src.starts_with("https://") {
         asks.map(|asks| Picture::Remote(Remote::new(src.to_owned(), asks.clone())))
     } else {

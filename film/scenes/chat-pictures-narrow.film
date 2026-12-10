@@ -1,0 +1,21 @@
+# Pictures in replies in a narrow window: a desktop and a phone screenshot back to back, then a
+# lone wide screenshot, both within the column, on Aura Noir.
+stage 860 1000
+window 860 1000
+replies chat-pictures.json
+project storefront tasks
+prefer themeId aura-noir
+chat Wren
+title "Check the cart on both sizes"
+say "Check the cart page on desktop and phone."
+settle 8
+front Wren
+settle 2
+snap narrow-pair
+chat Mika
+title "Screenshot the invoice"
+say "Screenshot the invoice page on desktop."
+settle 8
+front Mika
+settle 2
+snap narrow-wide

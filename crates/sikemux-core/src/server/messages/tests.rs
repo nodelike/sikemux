@@ -65,7 +65,11 @@ fn a_calm_report_on_the_persons_work_wakes_its_lead_while_another_worker_works()
     );
     assert_eq!(
         calm_due_in(&core, &turns, &agents, "kiki", "chief", 7),
-        CalmWait::UntilSiblingsIdle {
+        CalmWait::At { at: 7 }
+    );
+    assert_eq!(
+        calm_due_in(&core, &turns, &agents, "shun", "chief", 7),
+        CalmWait::UntilWorkerIdle {
             capped_at: 7 + CALM_CEILING_MS
         }
     );
@@ -154,15 +158,15 @@ fn persons_work_mark_survives_follow_up_restart_and_resume() {
         Ok(json!({ "agentId": "koizumi" })),
     )
     .unwrap();
+    assert!(super::super::now::asks::person_waits_on(&core, "koizumi"));
+    assert!(!super::super::now::asks::person_waits_on(&core, "upkeep"));
     assert_eq!(
         calm_due_in(&core, &turns, &agents, "koizumi", "chief", 10),
         CalmWait::At { at: 10 }
     );
     assert_eq!(
         calm_due_in(&core, &turns, &agents, "upkeep", "chief", 10),
-        CalmWait::UntilSiblingsIdle {
-            capped_at: 10 + CALM_CEILING_MS
-        }
+        CalmWait::At { at: 10 }
     );
 
     // A follow-up agent_send without work keeps the mark.
@@ -175,10 +179,7 @@ fn persons_work_mark_survives_follow_up_restart_and_resume() {
         Ok(json!({ "agentId": "koizumi" })),
     )
     .unwrap();
-    assert_eq!(
-        calm_due_in(&core, &turns, &agents, "koizumi", "chief", 11),
-        CalmWait::At { at: 11 }
-    );
+    assert!(super::super::now::asks::person_waits_on(&core, "koizumi"));
 
     // Closing and restarting the core (update/handover) preserves the mark on disk.
     core.names().settle(open(&["chief", "upkeep"]));
@@ -205,16 +206,12 @@ fn persons_work_mark_survives_follow_up_restart_and_resume() {
             open(&["chief", "upkeep"]),
         )
         .unwrap();
-    assert_eq!(
-        calm_due_in(&restarted, &turns, &agents, "koizumi", "chief", 12),
-        CalmWait::At { at: 12 }
-    );
-    assert_eq!(
-        calm_due_in(&restarted, &turns, &agents, "upkeep", "chief", 12),
-        CalmWait::UntilSiblingsIdle {
-            capped_at: 12 + CALM_CEILING_MS
-        }
-    );
+    assert!(super::super::now::asks::person_waits_on(
+        &restarted, "koizumi"
+    ));
+    assert!(!super::super::now::asks::person_waits_on(
+        &restarted, "upkeep"
+    ));
 
     // Resuming the same session under a fresh id also inherits the mark.
     restarted
@@ -236,22 +233,10 @@ fn persons_work_mark_survives_follow_up_restart_and_resume() {
             open(&["chief", "upkeep"]),
         )
         .unwrap();
-    let resumed_agents = [
-        worker_listed("koizumi-resumed"),
-        worker_listed("upkeep"),
-        worker_listed("shun"),
-    ];
-    assert_eq!(
-        calm_due_in(
-            &restarted,
-            &turns,
-            &resumed_agents,
-            "koizumi-resumed",
-            "chief",
-            13
-        ),
-        CalmWait::At { at: 13 }
-    );
+    assert!(super::super::now::asks::person_waits_on(
+        &restarted,
+        "koizumi-resumed"
+    ));
 
     // Several due calm reports arriving together are taken and joined into one wake.
     let mailbox = &restarted.harness().mailbox;
@@ -428,19 +413,11 @@ async fn persons_work_mark_clears_when_task_closes_or_reaches_running_build() {
         },
     )
     .unwrap();
-    assert_eq!(
-        calm_due_in(&core, &turns, &agents, "koizumi", "chief", 10),
-        CalmWait::At { at: 10 }
-    );
+    assert!(asks::person_waits_on(&core, "koizumi"));
     asks::turn_reported(&core, "koizumi");
-    assert_eq!(
-        calm_due_in(&core, &turns, &agents, "koizumi", "chief", 11),
-        CalmWait::UntilSiblingsIdle {
-            capped_at: 11 + CALM_CEILING_MS
-        }
-    );
+    assert!(!asks::person_waits_on(&core, "koizumi"));
 
-    // 2. Lead closes a worker's task while idle: clears immediately; new work: true wakes again.
+    // 2. Lead closes a worker's task while idle: clears immediately; new work: true marks again.
     super::super::harness::handing(
         &core,
         &hand_request(json!({ "to": "koizumi", "work": true })),
@@ -478,15 +455,10 @@ async fn persons_work_mark_clears_when_task_closes_or_reaches_running_build() {
         },
     )
     .unwrap();
-    assert_eq!(
-        calm_due_in(&core, &turns, &agents, "koizumi", "chief", 12),
-        CalmWait::UntilSiblingsIdle {
-            capped_at: 12 + CALM_CEILING_MS
-        }
-    );
+    assert!(!asks::person_waits_on(&core, "koizumi"));
 
     // 3. An ask whose commit reaches the running build clears the mark, unless another open
-    // ask remains; once that ask closes too, later upkeep stays held.
+    // ask remains; once that ask closes too, the mark clears.
     let ask1 = asks::asked(&core, "chief", "First ask", &[], None).unwrap();
     asks::handed(
         &core,
@@ -520,10 +492,7 @@ async fn persons_work_mark_clears_when_task_closes_or_reaches_running_build() {
         });
     }
     asks::build_moved(&core, &project.path);
-    assert_eq!(
-        calm_due_in(&core, &turns, &agents, "koizumi", "chief", 14),
-        CalmWait::At { at: 14 }
-    );
+    assert!(asks::person_waits_on(&core, "koizumi"));
     asks::done(
         &core,
         &HarnessRequest {
@@ -535,12 +504,7 @@ async fn persons_work_mark_clears_when_task_closes_or_reaches_running_build() {
         },
     )
     .unwrap();
-    assert_eq!(
-        calm_due_in(&core, &turns, &agents, "koizumi", "chief", 15),
-        CalmWait::UntilSiblingsIdle {
-            capped_at: 15 + CALM_CEILING_MS
-        }
-    );
+    assert!(!asks::person_waits_on(&core, "koizumi"));
 
     // 4. Single ask reaching the running build clears the mark on its own; new work: true
     // sets it again.
@@ -555,10 +519,7 @@ async fn persons_work_mark_clears_when_task_closes_or_reaches_running_build() {
         true,
     );
     asks::turn_ended(&core, "chief");
-    assert_eq!(
-        calm_due_in(&core, &turns, &agents, "koizumi", "chief", 16),
-        CalmWait::At { at: 16 }
-    );
+    assert!(asks::person_waits_on(&core, "koizumi"));
     {
         let mut state = core.boards().state.locked();
         let board = state.of_mut(&folder).unwrap();
@@ -570,22 +531,15 @@ async fn persons_work_mark_clears_when_task_closes_or_reaches_running_build() {
         });
     }
     asks::build_moved(&core, &project.path);
-    assert_eq!(
-        calm_due_in(&core, &turns, &agents, "koizumi", "chief", 17),
-        CalmWait::UntilSiblingsIdle {
-            capped_at: 17 + CALM_CEILING_MS
-        }
-    );
+    assert!(!asks::person_waits_on(&core, "koizumi"));
     super::super::harness::handing(
         &core,
         &hand_request(json!({ "to": "koizumi", "work": true })),
         Ok(json!({ "agentId": "koizumi" })),
     )
     .unwrap();
-    assert_eq!(
-        calm_due_in(&core, &turns, &agents, "koizumi", "chief", 18),
-        CalmWait::At { at: 18 }
-    );
+    assert!(asks::person_waits_on(&core, "koizumi"));
+    let _ = (&turns, &agents);
 }
 
 /// A lead's chat drew a worker's report as the person's own message, raw tags and all,
@@ -623,6 +577,7 @@ async fn a_report_from_a_worker_a_call_is_open_about_still_reads_as_its_letter()
         waits: false,
         awaited: false,
         calm: None,
+        consult_hop: None,
     };
 
     let text = read_as(&core, "lead", &mut letter);
@@ -918,13 +873,17 @@ async fn sleeping_timer_and_done_workers_do_not_block_calm_report_wake() {
     );
     assert_eq!(
         calm_due_in(&core, &active_turns, &agents, "kanan", "chief", 100),
-        CalmWait::UntilSiblingsIdle {
+        CalmWait::At { at: 100 }
+    );
+    assert_eq!(
+        calm_due_in(&core, &active_turns, &agents, "dongsoo", "chief", 100),
+        CalmWait::UntilWorkerIdle {
             capped_at: 100 + CALM_CEILING_MS
         }
     );
 
-    // End-to-end promotion with real timer-waiting @Masaki and done @Miko:
-    // 1. @Dongsoo finishes while @Kanan is still working -> held as UntilSiblingsIdle.
+    // End-to-end promotion and concurrent-finish batching:
+    // 1. @Dongsoo has a mid-turn calm report held while @Dongsoo is working.
     let now = epoch_ms();
     let mailbox = &core.harness().mailbox;
     mailbox.wait(
@@ -935,7 +894,7 @@ async fn sleeping_timer_and_done_workers_do_not_block_calm_report_wake() {
                 from: "dongsoo".to_owned(),
                 kind: MessageKind::Report,
                 awaited: false,
-                calm: Some(CalmWait::UntilSiblingsIdle {
+                calm: Some(CalmWait::UntilWorkerIdle {
                     capped_at: now + CALM_CEILING_MS,
                 }),
             }),
@@ -943,15 +902,15 @@ async fn sleeping_timer_and_done_workers_do_not_block_calm_report_wake() {
             paths: Vec::new(),
         },
     );
-    assert!(mailbox.has_calm_waiting_on_siblings("chief"));
+    assert!(mailbox.has_calm_waiting_on_worker("chief"));
 
-    // 2. While @Kanan's own turn report is in flight, recheck holds promotion so both batch.
+    // 2. While @Kanan's own turn report is in flight, child_reporting_until holds calm delivery
+    //    briefly so @Dongsoo and @Kanan finishing together batch into one wake.
     mailbox.report_begins("kanan");
-    recheck_calm_for_child(&core, "kanan");
-    assert!(mailbox.has_calm_waiting_on_siblings("chief"));
+    assert!(super::reports::child_reporting_until(&core, "chief").is_some());
 
-    // 3. @Kanan delivers its calm report and finishes reporting -> no sibling is actively Working
-    //    (@Masaki is Waiting on a timer, @Miko is Done), so both reports are immediately due!
+    // 3. @Kanan delivers its calm report and finishes reporting; @Dongsoo is idle too ->
+    //    both reports are immediately due and batch into one wake!
     report_calm(
         &core,
         "kanan".to_owned(),
@@ -960,9 +919,10 @@ async fn sleeping_timer_and_done_workers_do_not_block_calm_report_wake() {
     )
     .await;
     mailbox.report_over("kanan");
-    recheck_calm_for_child(&core, "kanan");
+    recheck_calm_for_child(&core, "dongsoo");
 
-    assert!(!mailbox.has_calm_waiting_on_siblings("chief"));
+    assert!(super::reports::child_reporting_until(&core, "chief").is_none());
+    assert!(!mailbox.has_calm_waiting_on_worker("chief"));
     let due = mailbox.calm_until("chief").expect("calm reports waiting");
     assert!(
         due <= epoch_ms(),
@@ -976,8 +936,7 @@ async fn sleeping_timer_and_done_workers_do_not_block_calm_report_wake() {
     assert!(combined.contains("Settings Vault UI"));
     assert_eq!(combined.matches("<agent-message").count(), 1);
 
-    // 4. Even when the last active worker ends quietly without sending its own report,
-    //    recheck promotes the waiting sibling despite sleeping timer workers.
+    // 4. When @Dongsoo finishes quietly, recheck promotes its waiting calm report.
     let now = epoch_ms();
     mailbox.wait(
         "chief",
@@ -987,7 +946,7 @@ async fn sleeping_timer_and_done_workers_do_not_block_calm_report_wake() {
                 from: "dongsoo".to_owned(),
                 kind: MessageKind::Report,
                 awaited: false,
-                calm: Some(CalmWait::UntilSiblingsIdle {
+                calm: Some(CalmWait::UntilWorkerIdle {
                     capped_at: now + CALM_CEILING_MS,
                 }),
             }),
@@ -995,12 +954,12 @@ async fn sleeping_timer_and_done_workers_do_not_block_calm_report_wake() {
             paths: Vec::new(),
         },
     );
-    recheck_calm_for_child(&core, "kanan");
-    assert!(!mailbox.has_calm_waiting_on_siblings("chief"));
+    recheck_calm_for_child(&core, "dongsoo");
+    assert!(!mailbox.has_calm_waiting_on_worker("chief"));
     assert!(mailbox.calm_until("chief").expect("due") <= epoch_ms());
     let _ = mailbox.take("chief");
 
-    // 5. settle() itself self-heals a persisted UntilSiblingsIdle when no sibling is working.
+    // 5. settle() itself self-heals a persisted UntilWorkerIdle once its worker is idle.
     let now = epoch_ms();
     mailbox.wait(
         "chief",
@@ -1010,7 +969,7 @@ async fn sleeping_timer_and_done_workers_do_not_block_calm_report_wake() {
                 from: "dongsoo".to_owned(),
                 kind: MessageKind::Report,
                 awaited: false,
-                calm: Some(CalmWait::UntilSiblingsIdle {
+                calm: Some(CalmWait::UntilWorkerIdle {
                     capped_at: now + CALM_CEILING_MS,
                 }),
             }),
@@ -1019,7 +978,7 @@ async fn sleeping_timer_and_done_workers_do_not_block_calm_report_wake() {
         },
     );
     settle(&core);
-    assert!(!mailbox.has_calm_waiting_on_siblings("chief"));
+    assert!(!mailbox.has_calm_waiting_on_worker("chief"));
     assert!(mailbox.calm_until("chief").expect("due") <= epoch_ms());
 }
 
@@ -1238,7 +1197,7 @@ async fn mid_turn_land_waits_until_worker_finishes_before_waking_lead() {
 
     assert_eq!(
         calm_due_in(&core, &turns_kei_working, &agents, "kei", "chief", 100),
-        CalmWait::UntilSiblingsIdle {
+        CalmWait::UntilWorkerIdle {
             capped_at: 100 + CALM_CEILING_MS
         }
     );
@@ -1253,7 +1212,7 @@ async fn mid_turn_land_waits_until_worker_finishes_before_waking_lead() {
                 from: "kei".to_owned(),
                 kind: MessageKind::Report,
                 awaited: false,
-                calm: Some(CalmWait::UntilSiblingsIdle {
+                calm: Some(CalmWait::UntilWorkerIdle {
                     capped_at: now + CALM_CEILING_MS,
                 }),
             }),
@@ -1265,11 +1224,11 @@ async fn mid_turn_land_waits_until_worker_finishes_before_waking_lead() {
     super::reports::recheck_calm_for_lead_with(&core, &agents, "chief", waiting, |id| {
         id == "kei" || id == "shun"
     });
-    assert!(mailbox.has_calm_waiting_on_siblings("chief"));
+    assert!(mailbox.has_calm_waiting_on_worker("chief"));
 
     let waiting = mailbox.calm_waiting_senders("chief");
     super::reports::recheck_calm_for_lead_with(&core, &agents, "chief", waiting, |id| id == "shun");
-    assert!(!mailbox.has_calm_waiting_on_siblings("chief"));
+    assert!(!mailbox.has_calm_waiting_on_worker("chief"));
     assert!(mailbox.calm_until("chief").expect("due") <= epoch_ms());
 
     let turns_shun_only = HashMap::from([("shun".to_owned(), working)]);
@@ -1377,7 +1336,8 @@ fn worker_reports_person_work_and_lead_messages_wake_in_settle_ms_not_30s() {
     assert_eq!(mailbox.rest_for(&core, "upkeep"), SETTLE_MS);
     let _ = mailbox.take("upkeep");
 
-    // 6. Background upkeep calm reports and triggers still coalesce over AUTO_SETTLE_MS (30 s).
+    // 6. Calm completion reports from non-work:true workers also wake in SETTLE_MS (1.5 s),
+    //    while background triggers still coalesce over AUTO_SETTLE_MS (30 s).
     mailbox.wait(
         "chief",
         queued(
@@ -1386,7 +1346,7 @@ fn worker_reports_person_work_and_lead_messages_wake_in_settle_ms_not_30s() {
             Some(CalmWait::At { at: now }),
         ),
     );
-    assert_eq!(mailbox.rest_for(&core, "chief"), AUTO_SETTLE_MS);
+    assert_eq!(mailbox.rest_for(&core, "chief"), SETTLE_MS);
     let _ = mailbox.take("chief");
 
     mailbox.wait(
@@ -1497,4 +1457,426 @@ async fn agent_stop_allows_stopping_worker_after_person_answers_its_ask() {
         refused,
         Err("the person is talking to @agent-kiyota".into())
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cross_project_consult_enforces_two_hop_guard_and_resets_on_person_write() {
+    use super::super::chat::Origin as ChatOrigin;
+    use super::super::workspace::{
+        add_project, set_spaces, update_project, AddProjectParams, AddProjectParamsExt,
+        SpacesParams, UpdateProjectParams,
+    };
+    use sikemux_view::workspace::SpaceInfo;
+    use sikemux_wire::protocol::ChatLaunch;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    set_spaces(
+        &core,
+        SpacesParams {
+            spaces: vec![SpaceInfo {
+                id: "space-personal".into(),
+                name: "Personal".into(),
+                icon: "user".into(),
+                browser_profile: None,
+                org_id: None,
+                chief: None,
+                overlap_spaces: Vec::new(),
+            }],
+        },
+    )
+    .unwrap();
+
+    let root = tempfile::tempdir().unwrap();
+    let make = |name: &str| {
+        let dir = root.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    };
+    let proj_a = add_project(&core, AddProjectParams::at(make("benchnode")))
+        .await
+        .unwrap();
+    let proj_b = add_project(&core, AddProjectParams::at(make("react-portfolio")))
+        .await
+        .unwrap();
+    let proj_c = add_project(&core, AddProjectParams::at(make("sikemux")))
+        .await
+        .unwrap();
+
+    for proj in [&proj_a, &proj_b, &proj_c] {
+        update_project(
+            &core,
+            UpdateProjectParams::space(proj.id.clone(), Some("space-personal".into())),
+        )
+        .unwrap();
+    }
+
+    let seat_chat = |agent_id: &str, proj: &sikemux_view::workspace::ProjectInfo| {
+        let proj_path = proj.path.to_string_lossy().into_owned();
+        core.workspaces().set_chief(&proj.id, agent_id, 1).unwrap();
+        let launch = ChatLaunch {
+            agent_id: agent_id.into(),
+            provider: "claude".into(),
+            cwd: proj_path.clone().into(),
+            program: "/bin/false".into(),
+            args: Vec::new(),
+            env: Default::default(),
+            mcp_servers: Vec::new(),
+            resume_id: None,
+            permission_mode: PermissionMode::WorkspaceWrite,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        core.chats()
+            .insert(&core, launch, ChatOrigin::default(), None)
+            .unwrap();
+        core.names().adopt(
+            crate::server::names::Adopted {
+                agent_id,
+                name: "Chief",
+                project: proj_path,
+                parent: None,
+                provider: "claude",
+                reports: false,
+                task: None,
+            },
+            [agent_id.to_owned()].into(),
+        );
+    };
+
+    seat_chat("chief-a", &proj_a);
+    seat_chat("chief-b", &proj_b);
+    seat_chat("chief-c", &proj_c);
+
+    let send_req =
+        |from: &str, from_proj: &sikemux_view::workspace::ProjectInfo, to: &str, text: &str| {
+            HarnessRequest {
+                id: "req".into(),
+                project: from_proj.path.to_string_lossy().into_owned(),
+                agent_id: Some(from.into()),
+                method: "agent.send".into(),
+                params: json!({ "to": to, "text": text }),
+            }
+        };
+
+    // Hop 1: Chief A consults Chief B via chief:<project>.
+    let hop1 = send(
+        &core,
+        &send_req(
+            "chief-a",
+            &proj_a,
+            "chief:react-portfolio",
+            "Do you own nodelike.com?",
+        ),
+    )
+    .await
+    .expect("hop 1 allowed");
+    assert_eq!(hop1["agentId"], json!("chief-b"));
+    let b_waiting = waiting_texts(&core, "chief-b");
+    assert!(
+        b_waiting
+            .iter()
+            .any(|t| t.contains("Cross-project consult (hop 1/2)")),
+        "hop 1 should carry consult framing: {b_waiting:?}"
+    );
+
+    // Hop 2: Chief B replies once back to Chief A (terminal reply).
+    let hop2 = send(
+        &core,
+        &send_req(
+            "chief-b",
+            &proj_b,
+            "chief:benchnode",
+            "Yes, nodelike.com is ours.",
+        ),
+    )
+    .await
+    .expect("hop 2 reply allowed");
+    assert_eq!(hop2["agentId"], json!("chief-a"));
+    let a_waiting = waiting_texts(&core, "chief-a");
+    assert!(
+        a_waiting
+            .iter()
+            .any(|t| t.contains("Cross-project consult reply (hop 2/2, terminal)")),
+        "hop 2 should carry terminal reply framing: {a_waiting:?}"
+    );
+
+    // Hop 3: Chief A trying to bounce back to Chief B OR chain to Chief C is blocked.
+    let hop3_bounce = send(
+        &core,
+        &send_req(
+            "chief-a",
+            &proj_a,
+            "chief:react-portfolio",
+            "Thanks, one more thing",
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        hop3_bounce.contains("2 hops"),
+        "expected 2-hop guard refusal: {hop3_bounce}"
+    );
+    let hop3_chain = send(
+        &core,
+        &send_req("chief-a", &proj_a, "chief:sikemux", "Passing this along"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        hop3_chain.contains("2 hops"),
+        "expected 2-hop chain refusal: {hop3_chain}"
+    );
+
+    // Person intervention resets Chief A's consult hop depth so a fresh consult works.
+    person_wrote(&core, "chief-a");
+    let fresh = send(
+        &core,
+        &send_req(
+            "chief-a",
+            &proj_a,
+            "chief:sikemux",
+            "Fresh question after person turn",
+        ),
+    )
+    .await
+    .expect("fresh consult allowed after person wrote");
+    assert_eq!(fresh["agentId"], json!("chief-c"));
+}
+
+/// Reproduces the live `benchnode` bug where `@Sakon` ("Fix OMLX PR 6236", spawned with
+/// `work: false`) finished cleanly while 4 unrelated sibling workers (`@Goku`, `@Iceburg`,
+/// `@Burter`, `@Suika`) were actively `Working` under an idle `@Chief`:
+/// 1. `@Sakon`'s calm report was held behind the 4 working siblings for 10 minutes instead of
+///    being due at once.
+/// 2. Its settle delay hit 30 s `AUTO_SETTLE_MS` instead of 1.5 s `SETTLE_MS`.
+/// 3. `report_unread` ignored calm reports so `@Sakon` self-closed before `@Chief` read it.
+/// 4. When Kishore typed `"status?"` while a calm report waited, the calm report rendered AFTER
+///    Kishore's `"status?"` bubble instead of before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn sakon_work_false_finish_wakes_idle_chief_despite_working_siblings_and_orders_before_person_prompt(
+) {
+    use super::super::access::Peer;
+    use super::super::connection::ClientConn;
+    use super::super::names::{Starting, Worker};
+    use super::super::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use sikemux_chat::server::chat::feed::Standing;
+    use sikemux_chat::server::chat::{Origin as ChatOrigin, Whose};
+    use sikemux_chat::server::chat_state::ChatParts;
+    use sikemux_view::chat::{ChatPart, ChatRole, ChatView};
+    use sikemux_wire::protocol::{ChatAttachment, ChatLaunch, Response, ServerMessage};
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("benchnode");
+    std::fs::create_dir_all(&repo).unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let project = add_project(&core, AddProjectParams::at(repo.clone()))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+
+    let open =
+        |ids: &[&str]| -> HashSet<String> { ids.iter().map(|id| (*id).to_owned()).collect() };
+    let register = |id: &str, lead: Option<&str>| {
+        let mut draft = json!({
+            "id": id,
+            "provider": "antigravity",
+            "project": project.id,
+            "cwd": project.path,
+            "title": id,
+            "permissionMode": "auto",
+            "asleep": false,
+        });
+        if let Some(lead) = lead {
+            draft
+                .as_object_mut()
+                .unwrap()
+                .insert("lead".into(), lead.into());
+        }
+        core.workspaces()
+            .put_agent_draft(draft.as_object().cloned().unwrap())
+            .unwrap();
+    };
+    let all_ids = ["chief", "sakon", "goku", "iceburg", "burter", "suika"];
+    register("chief", None);
+    for worker in ["sakon", "goku", "iceburg", "burter", "suika"] {
+        register(worker, Some("chief"));
+    }
+    core.names().give(
+        Starting {
+            agent_id: "chief",
+            project: folder.clone(),
+            provider: Some("antigravity"),
+            resume_id: None,
+        },
+        open(&["chief"]),
+    );
+    for worker in ["sakon", "goku", "iceburg", "burter", "suika"] {
+        core.names()
+            .hire(
+                Worker {
+                    agent_id: worker,
+                    lead: "chief",
+                    project: None,
+                    provider: "antigravity",
+                    session: Some(&format!("ses-{worker}")),
+                    reports: true,
+                    task: None,
+                },
+                open(&all_ids),
+            )
+            .unwrap();
+    }
+    core.names().settle(open(&all_ids));
+
+    // @Sakon was spawned with `work: false` (autonomous PR fix), while @Burter/@Suika have
+    // `work: true` and all 4 siblings are actively Working.
+    core.names().mark_for_person("sakon", false);
+    core.names().mark_for_person("burter", true);
+    core.names().mark_for_person("suika", true);
+
+    let listed = |id: &str| Listed {
+        name: Some(id.to_owned()),
+        project: folder.clone(),
+        cli: "antigravity".to_owned(),
+        title: None,
+        status: sikemux_wire::protocol::AgentStatus::Idle,
+        parent: Some("chief".to_owned()),
+        active_at: None,
+        rank: 0,
+        reach: Reach::Chat,
+        agent_id: id.to_owned(),
+    };
+    let working = TurnState {
+        state: TurnPhase::Working,
+        since: 1,
+        on: None,
+        wait: None,
+        call: None,
+        done: None,
+        stopped: None,
+        failed: None,
+        seen: false,
+    };
+    let agents: Vec<Listed> = ["sakon", "goku", "iceburg", "burter", "suika"]
+        .into_iter()
+        .map(listed)
+        .collect();
+    let turns = HashMap::from([
+        ("goku".to_owned(), working.clone()),
+        ("iceburg".to_owned(), working.clone()),
+        ("burter".to_owned(), working.clone()),
+        ("suika".to_owned(), working),
+    ]);
+
+    // 1. @Sakon's calm finish report must be due at once despite 4 actively Working siblings.
+    assert_eq!(
+        calm_due_in(&core, &turns, &agents, "sakon", "chief", 1_000),
+        CalmWait::At { at: 1_000 }
+    );
+
+    // 2. Delivering @Sakon's calm report queues it with SETTLE_MS (1.5 s), not AUTO_SETTLE_MS,
+    //    and keeps @Sakon's report counted as unread so finished.rs will not close @Sakon early.
+    report_calm(
+        &core,
+        "sakon".to_owned(),
+        "chief".to_owned(),
+        "finished its turn on \"Fix OMLX PR 6236\": \"Redesigned and fixed jundot/omlx#6236.\""
+            .to_owned(),
+    )
+    .await;
+    let mailbox = &core.harness().mailbox;
+    assert!(
+        mailbox.calm_until("chief").expect("calm waiting") <= epoch_ms(),
+        "sakon's calm report must be immediately due"
+    );
+    assert_eq!(mailbox.rest_for(&core, "chief"), SETTLE_MS);
+    assert!(
+        mailbox.report_unread("sakon"),
+        "sakon must stay open until chief reads its calm finish report"
+    );
+
+    // 3. If a person prompt ("status?") is recorded while @Sakon's calm report is buffered
+    //    (e.g. arriving during the 1.5 s settle window), @Sakon's report must appear ABOVE
+    //    the person's bubble in chronological order.
+    let launch = ChatLaunch {
+        agent_id: "chief".into(),
+        provider: "antigravity".into(),
+        cwd: project.path.clone(),
+        program: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::Auto,
+        model: None,
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let running = core
+        .chats()
+        .insert(&core, launch, ChatOrigin::default(), None)
+        .unwrap();
+    // Simulate a chat with history in place (`resume_id: None`, not yet ready) where
+    // `chat::prompt` records immediately onto the feed.
+    let _ = sikemux_chat::server::chat::prompt(
+        &core,
+        "chief",
+        None,
+        "status?".to_owned(),
+        Vec::new(),
+        Vec::new(),
+        Whose::PERSON,
+    );
+    let (client, mut frames) = ClientConn::inside(&core, Peer::Local);
+    running.chat.feed.attach(
+        &client,
+        1,
+        Standing {
+            turned: true,
+            draft: None,
+        },
+        None,
+    );
+    let mut rows = Vec::new();
+    while let Ok(frame) = frames.try_recv() {
+        let frame = sikemux_wire::protocol::read_frame_sync(&mut &frame[..])
+            .unwrap()
+            .unwrap();
+        if let Ok(ServerMessage::Response {
+            response:
+                Response::ChatAttached {
+                    attachment: ChatAttachment::Live { view, .. },
+                },
+            ..
+        }) = serde_json::from_slice(&frame.payload)
+        {
+            let view: ChatView = serde_json::from_value(view).unwrap();
+            rows = view.rows;
+            break;
+        }
+    }
+    let letter_pos = rows
+        .iter()
+        .position(|row| row.letters.iter().any(|l| l.agent_id == "sakon"))
+        .expect("sakon calm letter row rendered");
+    let person_pos = rows
+        .iter()
+        .position(|row| {
+            row.role == ChatRole::User
+                && row.parts.iter().any(|part| match part {
+                    ChatPart::Text { text, .. } => text.contains("status?"),
+                    _ => false,
+                })
+        })
+        .expect("person status? row rendered");
+    assert!(
+        letter_pos < person_pos,
+        "buffered calm report must render before the person's status? prompt (letter={letter_pos}, person={person_pos})"
+    );
+    assert!(!mailbox.report_unread("sakon"));
 }

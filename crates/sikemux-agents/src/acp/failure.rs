@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 pub const LOST_CONNECTION: &str = "Lost the connection to the model provider";
 
 /// Words an agent's error uses when the network, not the request, was at fault.
-const CONNECTION_WORDS: [&str; 10] = [
+const CONNECTION_WORDS: [&str; 11] = [
     "connection error",
     "connection refused",
     "connection reset",
@@ -19,6 +19,7 @@ const CONNECTION_WORDS: [&str; 10] = [
     "enotfound",
     "etimedout",
     "fetch failed",
+    "no such host",
     "socket hang up",
     "network is unreachable",
 ];
@@ -179,6 +180,9 @@ mod tests {
             "request to https://api.anthropic.com failed: getaddrinfo ENOTFOUND"
         ));
         assert!(sounds_offline("TypeError: fetch failed"));
+        assert!(sounds_offline(
+            "dial tcp: lookup daily-cloudcode-pa.googleapis.com: no such host"
+        ));
         assert!(!sounds_offline("Invalid request: prompt is too long"));
     }
 

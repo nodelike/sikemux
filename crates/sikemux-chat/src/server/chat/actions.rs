@@ -296,6 +296,9 @@ pub fn prompt(
     chat.note_message_waiting();
     let shown = !chat.is_ready() && chat.history_in_place();
     if shown {
+        if !super::prompt::is_command(&text) {
+            context.extend((core.chat_above().calm_reports)(core, agent_id));
+        }
         chat.record_prompt(Some(&message_id), &text, &paths, &context, whose);
     }
     chat.send(ChatCommand::Prompt {

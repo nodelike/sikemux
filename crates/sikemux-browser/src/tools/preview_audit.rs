@@ -639,6 +639,15 @@ pub(super) fn merge_mobile_check(
     mut warnings: Vec<Value>,
     mobile: Option<Value>,
 ) {
+    let desktop_width = result
+        .get("width")
+        .and_then(Value::as_u64)
+        .filter(|w| *w > MOBILE_PREVIEW_WIDTH);
+    let desktop_issues: Vec<String> = warnings
+        .iter()
+        .filter_map(|w| w.get("kind").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect();
     let mut mobile_issues: Vec<String> = warnings
         .iter()
         .filter_map(|w| w.get("kind").and_then(Value::as_str))
@@ -667,6 +676,15 @@ pub(super) fn merge_mobile_check(
 
     if !warnings.is_empty() {
         put(result, "warnings", Value::Array(warnings));
+    }
+
+    if let Some(width) = desktop_width {
+        let summary = if desktop_issues.is_empty() {
+            json!({ "width": width, "ok": true })
+        } else {
+            json!({ "width": width, "ok": false, "issues": desktop_issues })
+        };
+        put(result, "desktopCheck", summary);
     }
 
     if let Some(checked_width) = checked_width {

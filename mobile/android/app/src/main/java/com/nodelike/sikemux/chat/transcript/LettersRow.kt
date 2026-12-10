@@ -56,9 +56,7 @@ internal fun LettersMessageRow(
     val mineShape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomStart = 16.dp, bottomEnd = 6.dp)
     val mineFill = palette.accent.mixedWith(palette.ink, 0.25f).mixedWith(palette.sunken, 0.1f)
     val mdCallbacks =
-        remember(callbacks) {
-            MarkdownCallbacks(callbacks.onOpenUrl, callbacks.onOpenAgent, callbacks.onOpenHostImage)
-        }
+        remember(callbacks, ctx.core, ctx.fileCache) { callbacks.markdownCallbacks(ctx) }
     val crew = remember(ctx.crew, message.named) { ctx.crew.naming(message.named.orEmpty()) }
     var prevWasMessage = followsTeamLetter
 

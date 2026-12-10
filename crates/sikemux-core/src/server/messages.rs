@@ -23,7 +23,7 @@ use crate::cli::protocol::HarnessRequest;
 use self::log::{MessageEntry, MessageOutcome};
 use super::chat::{self, Delivery};
 use super::connection::blocking;
-use super::roster::{listed, resolve, Listed, Reach};
+use super::roster::{listed, resolve_for, AccessMode, Listed, Reach};
 use super::{launching, Core, CoreResult};
 
 mod delivery;
@@ -70,6 +70,9 @@ pub(super) const PAIR_LIMIT: usize = 30;
 /// neither doing anything else in between, have their messages to each other
 /// held for the person.
 pub(super) const LOOP_MESSAGES: usize = 4;
+/// Cross-project peer consult chain depth cap (`1` = consult ask, `2` = terminal reply).
+pub(super) const MAX_CONSULT_HOPS: u8 = 2;
+pub(super) const CONSULT_HOP_WINDOW_MS: u64 = PAIR_WINDOW_MS;
 /// The messages held between one pair of agents.
 pub(super) const MAX_HELD: usize = 10;
 /// The tools that only talk to other agents, so calling them is no other work.
@@ -81,7 +84,7 @@ pub(super) const SETTLE_MS: u64 = 1500;
 /// How long an agent rests after a turn before messages nobody waits on, such as a trigger's or a
 /// teammate's report, start another, so those that come close together are read in one turn.
 pub(super) const AUTO_SETTLE_MS: u64 = 30_000;
-/// How long a calm report waiting on busy siblings waits at most before waking its lead anyway.
+/// How long a calm report waiting on its worker to go idle waits at most before waking its lead anyway.
 pub(super) const CALM_CEILING_MS: u64 = 10 * 60 * 1000;
 /// How long after a worker's turn ends its report to its lead is taken to be on its way,
 /// before the report has begun.
@@ -350,9 +353,30 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         blocking(move || {
             let project = super::caller::project_of(&core, &request);
             let agents = listed(&core);
-            let target = match resolve(&core, &agents, &to, &project, &from) {
+            let target = match resolve_for(
+                &core,
+                &agents,
+                &to,
+                &project,
+                &from,
+                AccessMode::Send { explicit_id: false },
+            ) {
                 Ok(target) => target,
                 Err(why) => {
+                    if let Some(slug) = super::roster::parse_chief_alias(&to) {
+                        if let Ok(target_project) = super::roster::resolve_chief_project(
+                            &core,
+                            slug,
+                            &project,
+                            &from,
+                            AccessMode::Send { explicit_id: false },
+                        ) {
+                            if target_project.chief.is_none() {
+                                return Ok(Found::UnseatedChief(Box::new(target_project)));
+                            }
+                        }
+                        return Err(why.into());
+                    }
                     let (wanted, on) = on_host(to.trim().trim_start_matches('@'));
                     if on.is_some() {
                         return Err(why.into());
@@ -378,7 +402,8 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             if target.agent_id == from {
                 return Err("That agent is you".into());
             }
-            let mut letter = letter_from(&core, &agents, MessageKind::Message, from, text, None);
+            let mut letter =
+                letter_from(&core, &agents, MessageKind::Message, from.clone(), text, None);
             if let Some(Answering { id, .. }) =
                 answers.as_ref().filter(|_| target.reach != Reach::Remote)
             {
@@ -394,6 +419,39 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                     })?;
                 letter.kind = MessageKind::Answer;
                 letter.note = Some(lead_answer_note(&letter.from_name, &asked));
+            } else if letter.kind == MessageKind::Message
+                && Sender::of(&letter.from_id).is_none()
+                && !project.is_empty()
+                && !target.project.is_empty()
+                && target.project != project
+                && !super::roster::same_team(&core, &letter.from_id, &target.agent_id)
+            {
+                let target_shown = target
+                    .name
+                    .as_deref()
+                    .map(at_name)
+                    .unwrap_or_else(|| target.agent_id.clone());
+                let hop = core
+                    .harness()
+                    .mailbox
+                    .next_consult_hop(&letter.from_id, &target_shown, letter.at)
+                    .map_err(crate::server::CoreError::from)?;
+                letter.consult_hop = Some(hop);
+                let from_proj = Path::new(&project)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(&project);
+                let sender = called(&letter.from_name, &letter.from_id);
+                let framing = if hop >= MAX_CONSULT_HOPS {
+                    format!(
+                        "Cross-project consult reply (hop {hop}/{MAX_CONSULT_HOPS}, terminal) from {sender} ({from_proj}), not by the person. Do not reply back; proceed with your own work or ask the person."
+                    )
+                } else {
+                    format!(
+                        "Cross-project consult (hop {hop}/{MAX_CONSULT_HOPS}) from {sender} ({from_proj}), not by the person. Answer concisely if needed; do not ping back for pleasantries or chain to other project chiefs."
+                    )
+                };
+                letter.note = Some(framing);
             }
             Ok(Found::Open(target, Box::new(letter)))
         })
@@ -419,6 +477,22 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         }
         Found::Closed(name, ran) => return reopen(core, request, &name, ran).await,
         Found::ClosedElsewhere(name) => return reopen_elsewhere(core, request, &name).await,
+        Found::UnseatedChief(target_project) => {
+            let chief_id = super::chief::seat_project(core, &target_project)
+                .await
+                .map_err(|why| {
+                    format!(
+                        "chief:{} ({}) could not be seated: {why}",
+                        super::project_cards::slug_of(&target_project.name),
+                        target_project.name
+                    )
+                })?;
+            let mut retry = request.clone();
+            if let Some(params) = retry.params.as_object_mut() {
+                params.insert("to".into(), Value::String(chief_id));
+            }
+            return Box::pin(send(core, &retry)).await;
+        }
     };
     let from = letter.from_id.clone();
     if answers.is_none() && run_on.is_none() {
@@ -492,6 +566,8 @@ enum Found {
     Closed(String, super::names::RanSession),
     /// A worker of the sender's that closed on a linked host, by its name.
     ClosedElsewhere(String),
+    /// A sibling project targeted via `chief:<project>` whose `@Chief` has not been seated yet.
+    UnseatedChief(Box<sikemux_view::workspace::ProjectInfo>),
 }
 
 /// Reopens on its host a worker of the sender's that closed on a linked host, with the message
@@ -745,6 +821,7 @@ pub(crate) async fn from_host(
         waits: false,
         awaited: false,
         calm: None,
+        consult_hop: None,
     };
     if let Some((branch, count)) = landed {
         letter.text.push_str(&format!(
@@ -887,6 +964,7 @@ pub(crate) async fn answer(
             waits: false,
             awaited: false,
             calm: None,
+            consult_hop: None,
         }
     });
     let mut letter = letters.next().ok_or("there is no answer to send")?;

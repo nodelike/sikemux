@@ -54,7 +54,9 @@ mod mutate;
 mod person;
 mod tools;
 pub(crate) use anchor::{check_stale, on_land_diff};
-pub(crate) use brief::{after_compaction, brief, for_chat, jit_for_paths, jit_for_text};
+pub(crate) use brief::{
+    after_compaction, brief, for_chat, jit_for_paths, jit_for_text, space_brief_preview,
+};
 pub(crate) use check::settle;
 pub(crate) use now_check::{set_aside, why as set_aside_why, SetAside};
 pub(crate) use personal_sync::{sync_personal, COLLECTION as PERSONAL_SYNC_COLLECTION};
@@ -734,14 +736,18 @@ pub(crate) fn rekey(core: &Core, renamed: &[(String, String)]) {
     let space_overlaps: HashMap<String, Vec<String>> = all_spaces
         .iter()
         .map(|s| {
-            let allowed = s
-                .overlap_spaces
-                .iter()
-                .filter(|other| {
-                    **other != s.id && space_orgs.get(other.as_str()).is_some_and(Option::is_none)
-                })
-                .cloned()
-                .collect();
+            let allowed = if s.org_id.is_some() {
+                Vec::new()
+            } else {
+                s.overlap_spaces
+                    .iter()
+                    .filter(|other| {
+                        **other != s.id
+                            && space_orgs.get(other.as_str()).is_some_and(Option::is_none)
+                    })
+                    .cloned()
+                    .collect()
+            };
             (s.id.clone(), allowed)
         })
         .collect();
@@ -1266,6 +1272,129 @@ pub(crate) fn stale(core: &Core) -> Vec<StaleKnowledge> {
         }
     }
     listed
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CardMemorySignals {
+    pub(crate) project_texts: Vec<String>,
+    pub(crate) project_decisions: Vec<String>,
+    pub(crate) space_texts: Vec<String>,
+}
+
+fn is_vault_card_text(text: &str) -> bool {
+    text.contains("vault:vlt_") || text.to_ascii_lowercase().contains("stored in vault as")
+}
+
+/// Non-sensitive, non-vault pinned memory and standing decisions for a project and its Space,
+/// used for lazy Project Card extraction and read-only sibling chief consults.
+pub(crate) fn card_memory_signals(
+    core: &Core,
+    project_path: &str,
+    space_id: Option<&str>,
+) -> CardMemorySignals {
+    let state = core.memory().state.locked();
+    let mut signals = CardMemorySignals::default();
+    if let Some(held) = state.own(project_path) {
+        for known in held
+            .knowledge
+            .iter()
+            .filter(|known| known.pinned)
+            .chain(held.knowledge.iter().filter(|known| !known.pinned))
+        {
+            if known.superseded_by.is_some()
+                || known.stale.is_some()
+                || known.sensitive
+                || is_vault_card_text(&known.text)
+            {
+                continue;
+            }
+            if known.pinned || known.learned.agent.is_none() {
+                signals.project_texts.push(known.text.clone());
+            }
+        }
+        for rule in &held.rules {
+            if rule.superseded_by.is_some()
+                || rule.stale.is_some()
+                || rule.sensitive
+                || is_vault_card_text(&rule.text)
+            {
+                continue;
+            }
+            if rule.pinned || rule.learned.agent.is_none() {
+                signals.project_texts.push(rule.text.clone());
+            }
+        }
+        for decision in &held.decisions {
+            if decision.retired.is_some() || is_vault_card_text(&decision.text) {
+                continue;
+            }
+            signals.project_decisions.push(decision.text.clone());
+        }
+    }
+    let resolved_space = space_id.or_else(|| state.space_id_of(project_path));
+    if let Some(sid) = resolved_space {
+        if let Some(held) = state.held.get(&space_key(sid)) {
+            for known in held
+                .knowledge
+                .iter()
+                .filter(|known| known.pinned)
+                .chain(held.knowledge.iter().filter(|known| !known.pinned))
+            {
+                if known.superseded_by.is_some()
+                    || known.stale.is_some()
+                    || known.sensitive
+                    || is_vault_card_text(&known.text)
+                {
+                    continue;
+                }
+                signals.space_texts.push(known.text.clone());
+            }
+            for rule in &held.rules {
+                if rule.superseded_by.is_some()
+                    || rule.stale.is_some()
+                    || rule.sensitive
+                    || is_vault_card_text(&rule.text)
+                {
+                    continue;
+                }
+                signals.space_texts.push(rule.text.clone());
+            }
+        }
+    }
+    signals
+}
+
+/// Whether an active personal rule or pinned personal fact explicitly names `agent_id`
+/// (e.g. a person's cross-project bug-report rule targeting Sikemux's `@Chief`).
+pub(crate) fn personal_rule_mentions_agent(core: &Core, agent_id: &str) -> bool {
+    let needle = agent_id.trim();
+    if needle.len() < 6 {
+        return false;
+    }
+    let matches_token = |text: &str| {
+        text.match_indices(needle).any(|(at, _)| {
+            let before = text.get(..at).and_then(|head| head.chars().next_back());
+            let after = text
+                .get(at + needle.len()..)
+                .and_then(|tail| tail.chars().next());
+            let is_id_char = |ch: char| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_';
+            !before.is_some_and(is_id_char) && !after.is_some_and(is_id_char)
+        })
+    };
+    let state = core.memory().state.locked();
+    let Some(personal) = state.held.get(PERSONAL) else {
+        return false;
+    };
+    personal
+        .rules
+        .iter()
+        .any(|rule| rule.superseded_by.is_none() && matches_token(&rule.text))
+        || personal.knowledge.iter().any(|known| {
+            known.superseded_by.is_none()
+                && known.stale.is_none()
+                && known.pinned
+                && matches_token(&known.text)
+        })
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     canvas, div, px, relative, AnyElement, App, AppContext, Bounds, Context, CursorStyle, Div,
     DragMoveEvent, EmptyView, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Pixels, Point, SharedString, Size, Stateful, StatefulInteractiveElement, Styled, Window,
+    Pixels, Point, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
 };
 use sikemux_view::layout::{Pane, PaneKind, SplitDir, Tab};
 
@@ -58,8 +58,6 @@ pub struct Panes {
     pub widening: Option<String>,
     /// Where each view of the tab in front was last drawn, by id.
     drawn: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
-    /// How big each split, and each tab in front, was last laid, by id.
-    laid_sizes: Rc<RefCell<HashMap<String, Size<Pixels>>>>,
     /// Views sliding open or shut, by id: a desk, or the agent beside a desk filling its tab.
     slides: RefCell<HashMap<String, DeskSlide>>,
     /// The desks each tab held when last drawn, so a desk new to its tab slides open.
@@ -249,9 +247,6 @@ pub struct DrawnTab<'a> {
     pub strip: &'a Strip,
     pub tab: &'a Tab,
     pub in_front: bool,
-    /// How much farther this view will reach before its start and past its end once what
-    /// slides beside it lands, so its text wraps once.
-    pub lands_wider: [f32; 2],
 }
 
 pub fn tab(
@@ -269,31 +264,7 @@ pub fn tab(
         .zoomed
         .as_deref()
         .and_then(|id| view_in(&drawn.tab.pane, id));
-    div()
-        .relative()
-        .flex()
-        .size_full()
-        .child(pane(
-            bench,
-            drawn,
-            zoomed.unwrap_or(&drawn.tab.pane),
-            window,
-            cx,
-        ))
-        .child(keep_laid_size(bench, &drawn.tab.id))
-        .into_any_element()
-}
-
-fn keep_laid_size(bench: &Workbench, id: &str) -> impl IntoElement {
-    let (sizes, id) = (Rc::clone(&bench.panes.laid_sizes), id.to_owned());
-    canvas(
-        move |bounds, _, _| {
-            sizes.borrow_mut().insert(id, bounds.size);
-        },
-        |_, _, _, _| {},
-    )
-    .absolute()
-    .size_full()
+    pane(bench, drawn, zoomed.unwrap_or(&drawn.tab.pane), window, cx)
 }
 
 /// A view in a tab's pane tree: its id, its kind and what it shows.
@@ -572,8 +543,6 @@ fn split(
     let sizes = bench.panes.sizes(id, kept).to_vec();
     let mut row = div()
         .id(SharedString::from(id.to_owned()))
-        .relative()
-        .child(keep_laid_size(bench, id))
         .flex()
         .when(!across, |row| row.flex_col())
         .size_full()
@@ -615,89 +584,37 @@ fn split(
         .iter()
         .map(|share| f32::from((*share).max(1)))
         .collect();
-    let mut lands = grows.clone();
     let mut reach = vec![(0., true); panes.len()];
-    let mut lands_reaching = vec![0.; panes.len()];
     for (at, out) in shown
         .iter()
         .copied()
         .enumerate()
         .filter(|(_, out)| *out < 1.)
     {
-        let landing = match panes.get(at) {
-            Some(Pane::View { id, .. }) if bench.panes.shutting(id) => 0.,
-            _ => 1.,
-        };
         let beside = if at > 0 { at - 1 } else { at + 1 };
-        let (Some(grow), Some(lands_at)) = (grows.get(at).copied(), lands.get(at).copied()) else {
+        let Some(grow) = grows.get(at).copied() else {
             continue;
         };
-        if let (Some(grows), Some(lands), Some(reach), Some(reaching)) = (
-            grows.get_mut(beside),
-            lands.get_mut(beside),
-            reach.get_mut(beside),
-            lands_reaching.get_mut(beside),
-        ) {
-            *grows += grow * (1. - out);
-            *lands += lands_at * (1. - landing);
-            *reach = (theme::gap() * (1. - out), beside < at);
-            *reaching = theme::gap() * (1. - landing);
+        if beside < panes.len() {
+            if let Some(grown) = grows.get_mut(beside) {
+                *grown += grow * (1. - out);
+            }
+            if let Some(reached) = reach.get_mut(beside) {
+                *reached = (theme::gap() * (1. - out), beside < at);
+            }
         }
-        if let (Some(grow), Some(lands)) = (grows.get_mut(at), lands.get_mut(at)) {
+        if let Some(grow) = grows.get_mut(at) {
             *grow *= out;
-            *lands *= landing;
         }
     }
-    let grown: f32 = grows.iter().sum::<f32>().max(f32::EPSILON);
-    let scale = window.scale_factor();
-    let snap = |length: f32| theme::on_pixels(length, scale);
-    // While a desk slides, the views that stay are laid on whole pixels, so the one beside it
-    // can be held at exactly the width it lands at.
-    let room = shown.iter().any(|out| *out < 1.).then(|| {
-        let laid = bench.panes.laid_sizes.borrow();
-        let root = matches!(&drawn.tab.pane, Pane::Split { id: root, .. } if root == id);
-        let size = (laid.get(id))
-            .or_else(|| root.then(|| laid.get(&drawn.tab.id)).flatten())
-            .copied()?;
-        let length = f32::from(if across { size.width } else { size.height });
-        Some(length - theme::gap() * panes.len().saturating_sub(1) as f32)
-    });
-    let room = room.flatten().filter(|_| across);
-    let laid = (panes.iter().zip(grows.iter().zip(&lands)))
-        .zip(reach.iter().zip(shown.iter().zip(&lands_reaching)));
-    for (at, ((child, (&grow, &lands)), (&(reach, toward_end), (&shown, &lands_reaching)))) in
-        laid.enumerate()
-    {
+    let laid = (panes.iter().zip(&grows)).zip(reach.iter().zip(&shown));
+    for (at, ((child, &grow), (&(reach, toward_end), &shown))) in laid.enumerate() {
         if at > 0 {
             row = row.child(divider(&drawn.tab.id, id, at - 1, across));
         }
-        let reach = snap(reach);
         let mut cell = div().flex().min_w_0().min_h_0().flex_basis(px(0.));
         cell.style().flex_grow = Some(grow);
-        let mut lands_wider = drawn.lands_wider;
-        if across {
-            lands_wider = lands_wider.map(|wider| snap(wider * lands / grown));
-        }
-        if let Some(room) = room.filter(|_| shown >= 1.) {
-            let width = snap(room * grow / grown);
-            cell = cell.flex_none().w(px(width));
-            // The view beside a sliding desk is held at the width it lands at, from the edge
-            // away from the desk.
-            let beside_desk = snap(room * lands / grown) - width + lands_reaching - reach;
-            if let Some(wider) = lands_wider.get_mut(usize::from(toward_end)) {
-                *wider += beside_desk;
-            }
-        }
-        let child_drawn = pane(
-            bench,
-            DrawnTab {
-                lands_wider,
-                ..drawn
-            },
-            child,
-            window,
-            cx,
-        );
+        let child_drawn = pane(bench, drawn, child, window, cx);
         // A sliding desk keeps its full width and shows only what its cell has room for, and
         // the view beside it covers the gap the desk will close, so neither lays out again.
         let child_drawn = if shown < 1. {

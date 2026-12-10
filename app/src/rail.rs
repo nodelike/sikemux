@@ -112,8 +112,6 @@ impl Rails {
             side_width: SIDE_RAIL.initial,
             tab_width: crate::agents::TAB_RAIL.initial,
             drawn: [SIDE_RAIL.initial, crate::agents::TAB_RAIL.initial],
-            drawers: [0.; 2],
-            stage_lands_wider: [0.; 2],
             resizers: [cx.focus_handle(), cx.focus_handle()],
             peeking: None,
             unpeek: None,
@@ -183,11 +181,6 @@ pub struct Rails {
     pub(crate) tab_width: f32,
     /// How wide each rail was last drawn, by [`Rail`]: as kept, unless the window is narrow.
     pub(crate) drawn: [f32; 2],
-    /// How much room each docked rail takes from the stage now, gap included, by [`Rail`].
-    pub(crate) drawers: [f32; 2],
-    /// How much farther the stage will reach before its start and past its end once sliding
-    /// rails land: less than zero while one opens.
-    pub(crate) stage_lands_wider: [f32; 2],
     /// The handles beside the rails, which arrow keys move once focused.
     pub(crate) resizers: [gpui_kit::FocusHandle; 2],
     pub(crate) peeking: Option<Rail>,
@@ -767,7 +760,7 @@ impl Workbench {
             })
             .flex_none()
             .h_full()
-            .w(px(*rail.of(&self.rails.drawers)))
+            .w(px((width + crate::theme::gap()) * (1. - tuck)))
             .overflow_hidden()
             .flex()
             .opacity(1. - tuck)

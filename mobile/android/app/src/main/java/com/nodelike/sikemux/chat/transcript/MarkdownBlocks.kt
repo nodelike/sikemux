@@ -213,31 +213,40 @@ internal fun ListBlock(
     marks: FindMarks?,
     depth: Int,
     callbacks: MarkdownCallbacks,
+    inQuote: Boolean = false,
 ) {
     val palette = SikemuxTheme.palette
+    val visible =
+        remember(items) {
+            items.mapIndexedNotNull { origIndex, node ->
+                val li = (node as? MdNode.Element)?.value as? MdElement.Li ?: return@mapIndexedNotNull null
+                if (hasVisibleContent(li.c)) origIndex to li else null
+            }
+        }
+    if (visible.isEmpty()) return
     val starts =
         remember(items, marks) {
             if (marks != null) FindText.starts(items, separated = true, top = false, at = marks.base) else emptyList()
         }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-        items.forEachIndexed { index, node ->
-            val li = (node as? MdNode.Element)?.value as? MdElement.Li ?: return@forEachIndexed
+        visible.forEachIndexed { visibleIndex, (origIndex, li) ->
             Row(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.Top,
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                ListMarker(checked = li.checked, number = firstNumber?.plus(index), depth = depth, style = style)
+                ListMarker(checked = li.checked, number = firstNumber?.plus(visibleIndex), depth = depth, style = style)
                 val itemStyle = if (li.checked == true) style.copy(color = palette.tertiary) else style
                 MdNodeContents(
                     nodes = li.c,
                     style = itemStyle,
                     crew = crew,
                     whyChips = whyChips,
-                    marks = if (index in starts.indices) marks?.from(starts[index]) else marks,
+                    marks = if (origIndex in starts.indices) marks?.from(starts[origIndex]) else marks,
                     separated = false,
                     depth = depth + 1,
                     callbacks = callbacks,
+                    inQuote = inQuote,
                 )
             }
         }

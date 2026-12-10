@@ -1,13 +1,10 @@
 package com.nodelike.sikemux.core
 
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.util.Base64
 import android.util.LruCache
 import androidx.compose.runtime.Stable
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
-import androidx.compose.ui.graphics.asImageBitmap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -17,6 +14,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import uniffi.sikemux_mobile.ConnectionInterface
 import java.io.File
 import java.security.MessageDigest
 import kotlin.math.max
@@ -48,13 +46,78 @@ class HostFiles(
     suspend fun read(
         core: String,
         path: String,
+    ): File? =
+        fetchOnce(core, path, savedFile(core, path)) { conn, target ->
+            conn.callToFile(
+                spec = PhoneCall.ChatFile,
+                params = ChatFileParams(path = path),
+                field = "data",
+                destination = target,
+            )
+        }
+
+    suspend fun readImage(
+        core: String,
+        path: String,
+        maxDimensionPx: Int = DEFAULT_MAX_IMAGE_PX,
+    ): ImageBitmap? = decodeOnce("$core|$path|$maxDimensionPx", maxDimensionPx) { read(core, path) }
+
+    fun cachedPicture(
+        core: String,
+        picture: HostPicture,
+        maxEdgePx: Int,
+    ): ImageBitmap? = memoryImages.get(pictureMemKey(core, picture, maxEdgePx))
+
+    suspend fun readPicture(
+        core: String,
+        picture: HostPicture,
+        maxEdgePx: Int,
+    ): ImageBitmap? =
+        decodeOnce(pictureMemKey(core, picture, maxEdgePx), maxEdgePx) {
+            when (picture) {
+                is HostPicture.OnHost -> {
+                    val key = "${picture.path}@$maxEdgePx"
+                    fetchOnce(core, key, savedFile(core, key)) { conn, target ->
+                        val params = ChatFileParams(path = picture.path, maxEdge = maxEdgePx.toLong())
+                        conn.callToFile(
+                            spec = PhoneCall.ChatFile,
+                            params = params,
+                            field = "data",
+                            destination = target,
+                        )
+                    }
+                }
+                is HostPicture.OnWeb ->
+                    fetchOnce(core, picture.url, savedFile(core, picture.url)) { conn, target ->
+                        val answer = conn.call(PhoneCall.RemoteImage, ImageParams(url = picture.url))
+                        target.writeBytes(Base64.decode(answer.data, Base64.DEFAULT))
+                    }
+            }
+        }
+
+    private suspend fun decodeOnce(
+        memKey: String,
+        maxDimensionPx: Int,
+        file: suspend () -> File?,
+    ): ImageBitmap? {
+        memoryImages.get(memKey)?.let { return it }
+        val found = file() ?: return null
+        val decoded = ImageDecoders.decodeFile(found, maxDimensionPx = maxDimensionPx, ioDispatcher = ioDispatcher)
+        if (decoded != null) memoryImages.put(memKey, decoded)
+        return decoded
+    }
+
+    private suspend fun fetchOnce(
+        core: String,
+        name: String,
+        target: File,
+        fetch: suspend (ConnectionInterface, File) -> Unit,
     ): File? {
-        val target = savedFile(core, path)
         if (target.exists() && target.length() > 0L) {
             runCatching { target.setLastModified(clockMs()) }
             return target
         }
-        val key = "$core/$path"
+        val key = "$core/$name"
         val existing: Deferred<File?> =
             mutex.withLock {
                 val lastFail = failedAt[key]
@@ -65,12 +128,7 @@ class HostFiles(
                     scope.async(ioDispatcher) {
                         try {
                             target.parentFile?.mkdirs()
-                            conn.callToFile(
-                                spec = PhoneCall.ChatFile,
-                                params = ChatFileParams(path = path),
-                                field = "data",
-                                destination = target,
-                            )
+                            fetch(conn, target)
                             if (target.exists() && target.length() > 0L) {
                                 evictDiskToCap()
                                 target
@@ -95,19 +153,6 @@ class HostFiles(
         return result
     }
 
-    suspend fun readImage(
-        core: String,
-        path: String,
-        maxDimensionPx: Int = DEFAULT_MAX_IMAGE_PX,
-    ): ImageBitmap? {
-        val memKey = "$core|$path|$maxDimensionPx"
-        memoryImages.get(memKey)?.let { return it }
-        val file = read(core, path) ?: return null
-        val decoded = ImageDecoders.decodeFile(file, maxDimensionPx = maxDimensionPx, ioDispatcher = ioDispatcher)
-        if (decoded != null) memoryImages.put(memKey, decoded)
-        return decoded
-    }
-
     fun cachedPagePicture(
         core: String,
         pageId: String,
@@ -118,14 +163,10 @@ class HostFiles(
         core: String,
         pageId: String,
         maxDimensionPx: Int = DEFAULT_PAGE_PICTURE_PX,
-    ): ImageBitmap? {
-        val memKey = pagePictureMemKey(core, pageId, maxDimensionPx)
-        memoryImages.get(memKey)?.let { return it }
-        val file = readPagePictureFile(core, pageId) ?: return null
-        val decoded = ImageDecoders.decodeFile(file, maxDimensionPx = maxDimensionPx, ioDispatcher = ioDispatcher)
-        if (decoded != null) memoryImages.put(memKey, decoded)
-        return decoded
-    }
+    ): ImageBitmap? =
+        decodeOnce(pagePictureMemKey(core, pageId, maxDimensionPx), maxDimensionPx) {
+            readPagePictureFile(core, pageId)
+        }
 
     private suspend fun readPagePictureFile(
         core: String,
@@ -177,7 +218,7 @@ class HostFiles(
         }
 
     private suspend fun fetchPagePictureBytes(
-        conn: uniffi.sikemux_mobile.ConnectionInterface,
+        conn: ConnectionInterface,
         pageId: String,
         target: File,
     ): PagePictureFetch {
@@ -221,6 +262,16 @@ class HostFiles(
         memoryImages.evictAll()
     }
 
+    private fun pictureMemKey(
+        core: String,
+        picture: HostPicture,
+        maxEdgePx: Int,
+    ): String =
+        when (picture) {
+            is HostPicture.OnHost -> "$core|thumb|${picture.path}|$maxEdgePx"
+            is HostPicture.OnWeb -> "$core|web|${picture.url}|$maxEdgePx"
+        }
+
     private fun pagePictureMemKey(
         core: String,
         pageId: String,
@@ -242,7 +293,7 @@ class HostFiles(
     ): File {
         val digest = MessageDigest.getInstance("SHA-256").digest(path.toByteArray(Charsets.UTF_8))
         val folder = digest.take(8).joinToString("") { "%02x".format(it) }
-        val fileName = path.substringAfterLast('/').ifEmpty { "image.png" }
+        val fileName = path.substringAfterLast('/').substringBefore('?').take(80).ifEmpty { "image.png" }
         return File(cacheRoot, "chat-files/${core.take(16)}/$folder/$fileName")
     }
 
@@ -285,64 +336,9 @@ class HostFiles(
     }
 }
 
-object ImageDecoders {
-    suspend fun decodeFile(
-        file: File,
-        maxDimensionPx: Int = 1_600,
-        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    ): ImageBitmap? =
-        withContext(ioDispatcher) {
-            runCatching { decodeBitmapFromFile(file, maxDimensionPx)?.asImageBitmap() }.getOrNull()
-        }
+/** A picture a reply's markdown shows: a file on the host, or a page on the web the host fetches. */
+sealed interface HostPicture {
+    data class OnHost(val path: String) : HostPicture
 
-    suspend fun decodeBase64(
-        base64: String,
-        maxDimensionPx: Int = 1_600,
-        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    ): ImageBitmap? =
-        withContext(ioDispatcher) {
-            runCatching {
-                val bytes = Base64.decode(base64, Base64.DEFAULT)
-                decodeBitmapFromBytes(bytes, maxDimensionPx)?.asImageBitmap()
-            }.getOrNull()
-        }
-
-    private fun decodeBitmapFromFile(
-        file: File,
-        maxDimensionPx: Int,
-    ): Bitmap? {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(file.absolutePath, bounds)
-        val sample = computeInSampleSize(bounds.outWidth, bounds.outHeight, maxDimensionPx)
-        val options = BitmapFactory.Options().apply { inSampleSize = sample }
-        return BitmapFactory.decodeFile(file.absolutePath, options)
-    }
-
-    private fun decodeBitmapFromBytes(
-        bytes: ByteArray,
-        maxDimensionPx: Int,
-    ): Bitmap? {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        val sample = computeInSampleSize(bounds.outWidth, bounds.outHeight, maxDimensionPx)
-        val options = BitmapFactory.Options().apply { inSampleSize = sample }
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
-    }
-
-    private fun computeInSampleSize(
-        width: Int,
-        height: Int,
-        maxDim: Int,
-    ): Int {
-        if (width <= 0 || height <= 0 || maxDim <= 0) return 1
-        var sample = 1
-        var halfW = width
-        var halfH = height
-        while (halfW > maxDim || halfH > maxDim) {
-            sample *= 2
-            halfW /= 2
-            halfH /= 2
-        }
-        return sample
-    }
+    data class OnWeb(val url: String) : HostPicture
 }

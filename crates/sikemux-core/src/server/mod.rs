@@ -123,6 +123,7 @@ pub(crate) use sikemux_serve::server::prepare;
 pub use sikemux_workspace::server::preferences;
 pub use sikemux_workspace::server::project_files;
 pub use sikemux_workspace::server::project_roots;
+pub(crate) mod project_cards;
 pub mod questions;
 pub use sikemux_remote::server::remote;
 pub(crate) use sikemux_remote::server::remote_above;
@@ -594,6 +595,7 @@ impl ServerCore for Core {
                     agent_vault: agent_vault::AgentVault::new(data_dir),
                     space: space::SharedSpace::new(data_dir),
                     batons: batons::Batons::new(data_dir),
+                    project_cards: project_cards::ProjectCards::new(data_dir),
                 }) as sikemux_kernel::Parts,
             ]
         });

@@ -182,8 +182,9 @@ fn focus(window: c_ulong) -> bool {
     let Some(display) = xdisplay() else {
         return false;
     };
-    // SAFETY: a live connection, and X answers a window that is gone with an error event
-    // rather than failing the call.
+    let _trap = crate::linux::X11ErrorTrap::new();
+    // SAFETY: a live connection; GDK's error trap absorbs BadWindow/BadMatch if the window
+    // is gone or unmapped.
     unsafe {
         x11::xlib::XSetInputFocus(
             display,
@@ -198,6 +199,7 @@ fn focus(window: c_ulong) -> bool {
 
 fn parent_of(window: c_ulong) -> Option<c_ulong> {
     let display = xdisplay()?;
+    let _trap = crate::linux::X11ErrorTrap::new();
     let (mut root, mut parent, mut children, mut count) = (0, 0, std::ptr::null_mut(), 0 as c_uint);
     // SAFETY: a live connection; X fills the out-pointers, and the children list it hands
     // back is freed here.

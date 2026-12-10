@@ -630,6 +630,7 @@ pub fn carry_on(
                 exhausted: Vec::new(),
                 signed_in_again: false,
                 poisoned_recovered: false,
+                catalog_restarted: false,
                 notice,
             })),
             notice: None,

@@ -183,11 +183,26 @@ fn collect_space(
     include_vault: bool,
 ) -> Option<SpaceBlock> {
     let space_id = state.space_id_of(project)?;
+    let fallback_name = state
+        .space_names
+        .get(space_id)
+        .map(String::as_str)
+        .unwrap_or(space_id);
+    collect_space_for_id(state, space_id, fallback_name, fresh_since, include_vault)
+}
+
+fn collect_space_for_id(
+    state: &State,
+    space_id: &str,
+    fallback_name: &str,
+    fresh_since: Option<u64>,
+    include_vault: bool,
+) -> Option<SpaceBlock> {
     let name = state
         .space_names
         .get(space_id)
         .cloned()
-        .unwrap_or_else(|| space_id.to_owned());
+        .unwrap_or_else(|| fallback_name.to_owned());
     let held = state.held.get(&super::space_key(space_id))?;
     let mut lines = Vec::new();
     let mut agent_notes = Vec::new();
@@ -297,6 +312,9 @@ fn collect_space_overlaps(state: &State, project: &str) -> Vec<(String, Vec<Stri
     let Some(space_id) = state.space_id_of(project) else {
         return Vec::new();
     };
+    if state.space_orgs.get(space_id).is_some_and(Option::is_some) {
+        return Vec::new();
+    }
     let Some(overlaps) = state.space_overlaps.get(space_id) else {
         return Vec::new();
     };
@@ -315,33 +333,7 @@ fn collect_space_overlaps(state: &State, project: &str) -> Vec<(String, Vec<Stri
         let Some(held) = state.held.get(&super::space_key(other_id)) else {
             continue;
         };
-        let mut lines = Vec::new();
-        let mut used_chars = 0usize;
-        for known in held
-            .knowledge
-            .iter()
-            .filter(|k| k.pinned)
-            .chain(held.knowledge.iter().filter(|k| !k.pinned))
-        {
-            if known.superseded_by.is_some()
-                || known.stale.is_some()
-                || known.sensitive
-                || known.learned.agent.is_some()
-                || is_personal_vault_card(&known.text)
-            {
-                continue;
-            }
-            if lines.len() >= MAX_OVERLAP_FACTS {
-                break;
-            }
-            let line = format!("- #{} {}", known.id, crate::text::one_line(&known.text));
-            let add = line.chars().count() + usize::from(!lines.is_empty());
-            if !lines.is_empty() && used_chars + add > MAX_OVERLAP_CHARS {
-                break;
-            }
-            used_chars += add;
-            lines.push(line);
-        }
+        let lines = collect_overlap_lines(held);
         if !lines.is_empty() {
             let name = state
                 .space_names
@@ -352,6 +344,83 @@ fn collect_space_overlaps(state: &State, project: &str) -> Vec<(String, Vec<Stri
         }
     }
     out
+}
+
+fn collect_overlap_lines(held: &super::Held) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut used_chars = 0usize;
+    for known in held
+        .knowledge
+        .iter()
+        .filter(|k| k.pinned)
+        .chain(held.knowledge.iter().filter(|k| !k.pinned))
+    {
+        if known.superseded_by.is_some()
+            || known.stale.is_some()
+            || known.sensitive
+            || known.learned.agent.is_some()
+            || is_personal_vault_card(&known.text)
+        {
+            continue;
+        }
+        if lines.len() >= MAX_OVERLAP_FACTS {
+            break;
+        }
+        let line = format!("- #{} {}", known.id, crate::text::one_line(&known.text));
+        let add = line.chars().count() + usize::from(!lines.is_empty());
+        if !lines.is_empty() && used_chars + add > MAX_OVERLAP_CHARS {
+            break;
+        }
+        used_chars += add;
+        lines.push(line);
+    }
+    lines
+}
+
+/// Exact `Space (<name>):` memory block (plus opt-in non-org overlap blocks) injected into a
+/// `@Chief` brief for `space`.
+pub(crate) fn space_brief_preview(
+    core: &Core,
+    space: &sikemux_view::workspace::SpaceInfo,
+) -> Option<String> {
+    let overlap_targets: Vec<(String, String)> = if space.org_id.is_some() {
+        Vec::new()
+    } else {
+        space
+            .overlap_spaces
+            .iter()
+            .filter(|other_id| *other_id != &space.id)
+            .filter_map(|other_id| {
+                let other = core.workspaces().space_info(other_id)?;
+                other.org_id.is_none().then_some((other.id, other.name))
+            })
+            .collect()
+    };
+    let state = core.memory().state.locked();
+    let mut sections = Vec::new();
+    if let Some(block) = collect_space_for_id(&state, &space.id, &space.name, None, true) {
+        if !block.lines.is_empty() {
+            sections.push(format!(
+                "Space ({}):\n{}",
+                crate::text::one_line(&block.name),
+                block.lines.join("\n")
+            ));
+        }
+    }
+    for (other_id, other_name) in overlap_targets {
+        let Some(held) = state.held.get(&super::space_key(&other_id)) else {
+            continue;
+        };
+        let lines = collect_overlap_lines(held);
+        if !lines.is_empty() {
+            sections.push(format!(
+                "Shared from {} space (read-only):\n{}",
+                crate::text::one_line(&other_name),
+                lines.join("\n")
+            ));
+        }
+    }
+    (!sections.is_empty()).then(|| sections.join("\n\n"))
 }
 
 /// Who wrote an entry, for one an agent wrote.

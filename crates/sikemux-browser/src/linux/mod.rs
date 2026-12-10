@@ -113,6 +113,7 @@ impl Page {
     /// Shows the part of the page that falls in `shown` (x, y, width, height), the page itself
     /// being at `page`, both in device pixels top-down in the app's window.
     pub(crate) fn place(&self, shown: (f64, f64, f64, f64), page: (f64, f64, f64, f64)) {
+        let _trap = X11ErrorTrap::new();
         let (x, y, width, height) = shown;
         let (x, y) = (x.max(PARKED), y.max(PARKED));
         let (left, top) = (page.0.max(PARKED), page.1.max(PARKED));
@@ -124,12 +125,45 @@ impl Page {
     }
 
     pub(crate) fn show(&self, shown: bool) {
+        let _trap = X11ErrorTrap::new();
         if shown {
             self.clip.show(true);
             let _ = self.view.set_visible(true);
         } else {
             let _ = self.view.set_visible(false);
             self.clip.show(false);
+        }
+    }
+
+    pub(crate) fn close(self) {
+        let _trap = X11ErrorTrap::new();
+        drop(self);
+    }
+}
+
+/// Absorbs X11 protocol errors on GTK's display so a closed window does not trip GDK's fatal
+/// error handler.
+pub(crate) struct X11ErrorTrap(Option<gdkx11::X11Display>);
+
+impl X11ErrorTrap {
+    pub(crate) fn new() -> Self {
+        let display = gtk::gdk::Display::default()
+            .and_then(|display| display.downcast::<gdkx11::X11Display>().ok());
+        if let Some(display) = &display {
+            display.error_trap_push();
+        }
+        Self(display)
+    }
+
+    pub(crate) fn pop(mut self) -> i32 {
+        self.0.take().map_or(0, |display| display.error_trap_pop())
+    }
+}
+
+impl Drop for X11ErrorTrap {
+    fn drop(&mut self) {
+        if let Some(display) = self.0.take() {
+            display.error_trap_pop_ignored();
         }
     }
 }
@@ -144,6 +178,7 @@ impl Clip {
     /// Adds a clip window to `parent`, out of sight. It draws nothing of its own.
     pub(crate) fn new(parent: c_ulong, ground: Option<[u8; 3]>) -> Result<Self, String> {
         let display = crate::linux::page::xdisplay().ok_or("GTK has no X11 display")?;
+        let trap = X11ErrorTrap::new();
         // SAFETY: GTK's live X11 display on the GTK thread, and `parent` is the app's live window.
         let window = unsafe {
             let window = xlib::XCreateSimpleWindow(
@@ -161,6 +196,9 @@ impl Clip {
             xlib::XFlush(display);
             window
         };
+        if trap.pop() != 0 {
+            return Err("the window went away".to_string());
+        }
         if let Some(ground) = ground {
             paint(display, window, ground);
         }
@@ -168,6 +206,7 @@ impl Clip {
     }
 
     fn place(&self, x: f64, y: f64, width: f64, height: f64) {
+        let _trap = X11ErrorTrap::new();
         // SAFETY: our live window on GTK's display, on the GTK thread.
         unsafe {
             xlib::XMoveResizeWindow(
@@ -183,6 +222,7 @@ impl Clip {
     }
 
     fn show(&self, shown: bool) {
+        let _trap = X11ErrorTrap::new();
         // SAFETY: as above.
         unsafe {
             if shown {
@@ -199,10 +239,13 @@ impl Clip {
 fn paint(display: *mut Display, window: c_ulong, ground: [u8; 3]) {
     let [red, green, blue] = ground.map(c_ulong::from);
     let colour = red << 16 | green << 8 | blue;
+    let _trap = X11ErrorTrap::new();
     // SAFETY: a live window on GTK's display, on the GTK thread; X fills the attributes.
     unsafe {
         let mut attributes: xlib::XWindowAttributes = std::mem::zeroed();
-        xlib::XGetWindowAttributes(display, window, &mut attributes);
+        if xlib::XGetWindowAttributes(display, window, &mut attributes) == 0 {
+            return;
+        }
         let opaque = if attributes.depth == 32 {
             0xff << 24
         } else {
@@ -216,6 +259,7 @@ fn paint(display: *mut Display, window: c_ulong, ground: [u8; 3]) {
 
 impl Drop for Clip {
     fn drop(&mut self) {
+        let _trap = X11ErrorTrap::new();
         // SAFETY: as above; nothing uses the window after this.
         unsafe {
             xlib::XDestroyWindow(self.display, self.window);
@@ -234,8 +278,12 @@ unsafe impl Sync for Held {}
 impl Drop for Held {
     fn drop(&mut self) {
         if let Some(page) = self.0.locked().take() {
-            let held = Held::new(page);
-            on_gtk(move || drop(held));
+            if glib::MainContext::default().is_owner() {
+                page.close();
+            } else {
+                let held = Held::new(page);
+                on_gtk(move || drop(held));
+            }
         }
     }
 }
@@ -374,6 +422,7 @@ impl Tab {
             );
             let attached = events.clone();
             let clip = Clip::new(c_ulong::from(window), parent.ground)?;
+            let _trap = X11ErrorTrap::new();
             clip.place(PARKED, PARKED, size.0, size.1);
             let build = |builder: wry::WebViewBuilder<'_>| {
                 builder
@@ -487,7 +536,11 @@ impl Tab {
 
     pub fn close(&self) {
         let view = self.view.clone();
-        on_gtk(move || drop(view.0.locked().take()));
+        on_gtk(move || {
+            if let Some(page) = view.0.locked().take() {
+                page.close();
+            }
+        });
     }
 
     pub fn set_zoom(&self, zoom: f64) {

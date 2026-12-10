@@ -41,7 +41,7 @@ const MAX_ASKED_QUESTIONS: usize = 16;
 pub const COLLISIONS: &str = "Sikemux overrides these Antigravity built-ins:\n\
 - Questions: call Sikemux `ask` (not `ask_question`) so choices reach Story Deck, your lead, notch, and mobile.\n\
 - Waits and schedules: call Sikemux `trigger_add` (not `schedule`) for waits >1 min or recurring schedules so they survive close and show in the rail.\n\
-- Artifacts and links: ignore Antigravity's `<artifacts>`/`brain/` directory and `file://` link style; embed standalone images inline via `![caption](/abs/path.png)`, use bare file paths (auto-linked with icons), and use `page_preview` then `page_show` only for rich `.md`/HTML reports, interactive mockups, comparisons, or video.\n\
+- Artifacts and links: ignore `<artifacts>`/`brain/` and `file://` links; use bare file paths, `page_show` Artifacts (`page_preview` first for `.html`) + brief summary for plans/specs/reports/mockups, and inline `![caption](/abs/path.png)` for standalone images.\n\
 - Teammates: reach Sikemux agents with `agent_*` tools (prefix `@`), never `send_message` or `swarm`.";
 
 /// Remembers recent live `ask_question` tool inputs so the matching `elicitation/create`
@@ -869,6 +869,65 @@ pub(super) fn is_mid_turn_not_found(error: &TurnError) -> bool {
     lower.contains("not_found")
         || lower.contains("(code 404)")
         || (lower.contains("404") && lower.contains("not found"))
+}
+
+pub(super) const CATALOG_RESTART_BACKOFF: Duration = Duration::from_secs(2);
+
+/// agy flips `UseAICodeMendel` and kicks off its async remote flags fetch right before answering
+/// `session/new` and `session/load`. Waiting briefly before the first prompt prevents Turn 1 from
+/// building an executor while `enable-customization-kind-mcp` is still false.
+pub(super) const MCP_SETTLE: Duration = Duration::from_secs(1);
+pub(super) const MCP_RETRY_BACKOFF: Duration = Duration::from_secs(1);
+pub(super) const MCP_PRELOAD_FAILED_ERROR: &str = "Antigravity could not attach Sikemux's tools (sikemux-tools MCP preload failed). Try starting the chat again.";
+pub(super) const MCP_ATTACHED_AGAIN: &str = "Sikemux's MCP tools (sikemux-tools: guide and call) are now attached. Continue your task from where you left off without repeating completed work.";
+
+pub(super) fn is_missing_sikemux_tools_error(update: &Value) -> bool {
+    if update.get("status").and_then(Value::as_str) != Some("failed") {
+        return false;
+    }
+    let mut texts = Vec::new();
+    if let Some(raw) = update.get("rawOutput") {
+        if let Some(text) = raw.as_str() {
+            texts.push(text);
+        }
+        for key in ["output", "error", "message"] {
+            if let Some(text) = raw.get(key).and_then(Value::as_str) {
+                texts.push(text);
+            }
+        }
+    }
+    if let Some(blocks) = update.get("content").and_then(Value::as_array) {
+        for block in blocks {
+            if let Some(text) = block.pointer("/content/text").and_then(Value::as_str) {
+                texts.push(text);
+            }
+            if let Some(text) = block.get("text").and_then(Value::as_str) {
+                texts.push(text);
+            }
+        }
+    }
+    texts.into_iter().any(|text| {
+        let lower = text.to_ascii_lowercase();
+        (lower.contains("unknown tool:")
+            && (lower.contains("mcp_sikemux-tools_") || lower.contains("\"call_mcp_tool\"")))
+            || ((lower.contains("server sikemux is not allowed")
+                || lower.contains("server sikemux-tools is not allowed"))
+                && lower.contains("not allowed in this context"))
+    })
+}
+
+pub(super) fn is_unknown_model_key_text(said: &str) -> bool {
+    let lower = said.to_lowercase();
+    lower.contains("failed to construct executor")
+        && ((lower.contains("unknown model key") && lower.contains("model not found"))
+            || lower.contains("plan model not specified"))
+}
+
+pub(super) fn is_unknown_model_key(error: &TurnError) -> bool {
+    if error.verify_at.is_some() || error.after_answer || error.had_response_id || error.ran_tools {
+        return false;
+    }
+    is_unknown_model_key_text(&error.said)
 }
 
 pub(super) fn is_poisoned_session(error: &TurnError) -> bool {

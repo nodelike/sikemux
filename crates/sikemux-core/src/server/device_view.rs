@@ -110,6 +110,16 @@ pub(crate) trait DeviceViewCore {
     /// person has seen what the agent last did.
     fn session_infos(&self) -> Vec<sikemux_wire::protocol::SessionInfo>;
 
+    /// Last discrete recency timestamp for `agent_id` (Unix ms): `Seen::boundary_at` once any
+    /// turn/ask/message boundary has occurred, else the persisted turn timestamp or (while idle)
+    /// the saved chat's timestamp. Never ticks mid-turn on streaming, tool calls, or disk polls.
+    fn agent_boundary_at(
+        &self,
+        agent_id: &str,
+        working: bool,
+        saved: &HashMap<String, u64>,
+    ) -> Option<u64>;
+
     /// Whether what the agent is doing waits on the person, as Needs you lists it.
     fn needs_person(&self, agent_id: &str) -> bool;
 
@@ -195,6 +205,27 @@ impl DeviceViewCore for Core {
         }
     }
 
+    fn agent_boundary_at(
+        &self,
+        agent_id: &str,
+        working: bool,
+        saved: &HashMap<String, u64>,
+    ) -> Option<u64> {
+        if let Some(boundary) = self.seen().boundary_at(agent_id) {
+            return Some(boundary);
+        }
+        let ended = self
+            .inbox()
+            .ending(agent_id)
+            .and_then(|ended| ended.at.or(Some(ended.started_at)))
+            .filter(|&at| at > 0);
+        if working {
+            return ended;
+        }
+        let saved_at = saved.get(agent_id).copied().filter(|&at| at > 0);
+        ended.max(saved_at)
+    }
+
     fn session_infos(&self) -> Vec<sikemux_wire::protocol::SessionInfo> {
         let mut sessions: Vec<_> = self
             .all_sessions()
@@ -204,12 +235,14 @@ impl DeviceViewCore for Core {
             .collect();
         sessions.sort_by_key(|info| info.id);
         self.workspaces().place(&mut sessions);
+        let saved = self.workspaces().saved_active_times();
         for info in &mut sessions {
             if let Some(agent_id) = &info.agent_id {
+                let working = info.agent_state == Some(sikemux_wire::protocol::AgentState::Working);
                 info.agent_name = self.names().name(agent_id);
                 info.title = self.workspaces().title(agent_id);
                 info.unread = self.seen().unread(agent_id);
-                info.active_at = self.seen().active_at(agent_id);
+                info.active_at = self.agent_boundary_at(agent_id, working, &saved);
                 info.next_trigger = self.triggers().next_at(agent_id);
                 info.called_at = self.seen().called_at(agent_id);
             }
@@ -241,6 +274,7 @@ impl DeviceViewCore for Core {
     fn chat_infos(&self) -> Vec<sikemux_wire::protocol::ChatInfo> {
         let mut chats = self.workspaces().listed(self.chats().list());
         let chiefs = super::chief::all(self);
+        let saved = self.workspaces().saved_active_times();
         for chat in &mut chats {
             if chiefs.contains(&chat.agent_id) {
                 chat.title = Some(sikemux_view::chat::CHIEF_ROLE.to_owned());
@@ -248,17 +282,18 @@ impl DeviceViewCore for Core {
             chat.name = self.names().name(&chat.agent_id);
             chat.pending_permissions.sort();
             chat.unread = self.seen().unread(&chat.agent_id);
-            let streamed_at = self
-                .chats()
-                .get(&chat.agent_id)
-                .and_then(|live| live.streamed_at());
-            chat.active_at = self.seen().active_at(&chat.agent_id).max(streamed_at);
+            let working = chat.status == sikemux_wire::protocol::AgentStatus::Working;
+            chat.active_at = self.agent_boundary_at(&chat.agent_id, working, &saved);
             chat.next_trigger = self.triggers().next_at(&chat.agent_id);
             chat.called_at = self.seen().called_at(&chat.agent_id);
             let asking = self.needs_person(&chat.agent_id);
             display::show_chat(chat, asking);
         }
-        chats.sort_by_key(|chat| std::cmp::Reverse(chat.active_at));
+        chats.sort_by(|a, b| {
+            std::cmp::Reverse(a.active_at)
+                .cmp(&std::cmp::Reverse(b.active_at))
+                .then_with(|| a.agent_id.cmp(&b.agent_id))
+        });
         chats
     }
 

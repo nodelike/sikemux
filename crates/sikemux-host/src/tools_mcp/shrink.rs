@@ -8,9 +8,10 @@ use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView, ImageFormat};
 
-/// UI text still reads at this size; the model is charged about one token per 750 pixels.
-pub const LONGEST_SIDE: u32 = 1000;
-const JPEG_QUALITY: u8 = 82;
+/// UI text still reads crisply at this size; the model is charged about one token per 750 pixels.
+pub const LONGEST_SIDE: u32 = 900;
+const JPEG_QUALITY: u8 = 72;
+const RECOMPRESS_MIN_BYTES: usize = 24 * 1024;
 
 pub struct Picture {
     pub data: String,
@@ -76,20 +77,31 @@ fn shrunk(data: &str, mime_type: &str) -> Option<Picture> {
     let bytes = engine.decode(data).ok()?;
     let picture = image::load_from_memory_with_format(&bytes, format).ok()?;
     let (width, height) = picture.dimensions();
-    if width.max(height) <= LONGEST_SIDE || has_transparency(&picture) {
+    if has_transparency(&picture) {
         return None;
     }
-    let small = picture
-        .resize(LONGEST_SIDE, LONGEST_SIDE, FilterType::CatmullRom)
-        .into_rgb8();
+    let needs_resize = width.max(height) > LONGEST_SIDE;
+    if !needs_resize && bytes.len() <= RECOMPRESS_MIN_BYTES {
+        return None;
+    }
+    let small = if needs_resize {
+        picture
+            .resize(LONGEST_SIDE, LONGEST_SIDE, FilterType::CatmullRom)
+            .into_rgb8()
+    } else {
+        picture.into_rgb8()
+    };
     let mut jpeg = Vec::new();
     JpegEncoder::new_with_quality(Cursor::new(&mut jpeg), JPEG_QUALITY)
         .encode_image(&small)
         .ok()?;
+    if !needs_resize && jpeg.len() >= bytes.len() {
+        return None;
+    }
     Some(Picture {
         data: engine.encode(jpeg),
         mime_type: "image/jpeg".to_owned(),
-        scale: Some(f64::from(small.width()) / f64::from(width)),
+        scale: needs_resize.then(|| f64::from(small.width()) / f64::from(width)),
     })
 }
 

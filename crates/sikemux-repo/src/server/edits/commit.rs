@@ -3,7 +3,6 @@
 //! moves only if no one moved it meanwhile. The checkout's files stay as they
 //! are, and the shared index takes in only what was committed.
 
-use crate::server::chat_state::ChatParts;
 use crate::server::remote_state::RemoteParts;
 use crate::server::repo_state::RepoParts;
 use crate::server::workspace_state::WorkspaceParts;
@@ -875,7 +874,7 @@ pub fn commit(
         let underway = Underway::of(&diff.top)?;
         let merging = underway.paths(&diff)?;
         let mine = super::owners::standing_for(&owners, core, agent_id);
-        let sole_own = sole_in_own_checkout(core, agent_id, &diff.top);
+        let sole_own = super::owners::sole_in_own_checkout(core, agent_id, &diff.top);
         let Plan {
             mut changes,
             left,
@@ -1163,54 +1162,6 @@ pub fn names(paths: &[String], file: &str) -> bool {
                 .strip_prefix(path.as_str())
                 .is_some_and(|rest| rest.starts_with('/'))
     })
-}
-
-/// Whether `top` is `agent_id`'s own isolated worktree with no other open agent working in it.
-fn sole_in_own_checkout(core: &Core, agent_id: &str, top: &Path) -> bool {
-    let top = sikemux_process::files::real_path(top).unwrap_or_else(|_| top.to_owned());
-    let own_top = match super::land::own_checkout_of(core, agent_id, &top) {
-        Some(own) => super::land::top(&own.path)
-            .ok()
-            .map(|path| sikemux_process::files::real_path(&path).unwrap_or(path))
-            .unwrap_or_else(|| top.clone()),
-        None => {
-            if super::push::is_main_checkout(&top) {
-                return false;
-            }
-            let agent_in_top = core.workspaces().agent(agent_id).is_some_and(|agent| {
-                let real = sikemux_process::files::real_path(&agent.cwd).unwrap_or(agent.cwd);
-                real.starts_with(&top)
-            }) || core.chats().get(agent_id).is_some_and(|chat| {
-                let real = sikemux_process::files::real_path(&chat.launch.cwd)
-                    .unwrap_or_else(|_| chat.launch.cwd.clone());
-                real.starts_with(&top)
-            });
-            if !agent_in_top {
-                return false;
-            }
-            top.clone()
-        }
-    };
-    let inside = |path: &Path| {
-        let real = sikemux_process::files::real_path(path).unwrap_or_else(|_| path.to_owned());
-        real.starts_with(&own_top) || real.starts_with(&top)
-    };
-    let another_in_workspace = core.workspaces().view().agents.iter().any(|other| {
-        other.id != agent_id
-            && (inside(&other.cwd)
-                || other
-                    .worktree
-                    .as_ref()
-                    .is_some_and(|tree| inside(&tree.path)))
-    });
-    if another_in_workspace {
-        return false;
-    }
-    !core
-        .chats()
-        .all()
-        .iter()
-        .any(|chat| chat.agent_id() != agent_id && inside(&chat.launch.cwd))
 }
 
 /// What the commit holds of each changed file, what it leaves out, and the
@@ -1545,7 +1496,7 @@ impl Planner<'_> {
             }
             leave(std::mem::take(&mut tally.left), left);
         }
-        if tally.added + tally.removed == 0 {
+        if tally.added + tally.removed == 0 && !(whole && entry.is_none()) {
             return Ok(());
         }
         changes.push(Change {

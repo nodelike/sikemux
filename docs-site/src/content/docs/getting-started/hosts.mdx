@@ -1,15 +1,15 @@
 ---
 title: Devices
-description: "Manage every Mac, Linux host, and paired phone on your Sikemux account, check host load and waiting asks, and set Full access or Watch permissions."
+description: "Manage every Mac, Linux, and Windows host and paired phone on your Sikemux account, check host load and waiting asks, and set Full access or Watch permissions."
 ---
 
 The **Devices** page shows every host on your account that runs Sikemux: this one and the [hosts you've linked](/agents/linked-hosts/). For each one it shows whether your agents can still run there, and what is using up the machine.
 
-Open it from the **Devices** button at the right of the top bar, which shows the chosen host at a glance and the hosts to switch to, then **Open Devices**. The **+** at the end of the host pills at the top of the side rail opens it too, as do **Devices** in the footer's account menu, **Devices** in the command palette or under **New…**, and ⌘⇧H (Ctrl+Shift+H on Linux). To open it on one host, hover or right-click that host's pill in the side rail and pick **Host details**. Clicking a host pill filters the side rail to that host's projects and opens one there. Each host wears a laptop or a server icon, by what kind of computer it is, plain SSH hosts included, in the side rail's host pills, the host pickers, the switcher and on **Devices**; project and agent rows in the rails no longer show a host icon (hover a row to see its host).
+Open it from the **Devices** button at the right of the top bar, which shows the chosen host at a glance and the hosts to switch to, then **Open Devices**. **Devices** in the footer's account menu, **Devices** in the command palette or under **New…**, and ⌘⇧H (Ctrl+Shift+H on Linux and Windows) open it too. To open it on one host, hover or right-click that host's row in the side rail's **Hosts** list and pick **Host details**. Clicking a host row filters the side rail to that host's projects and opens one there; clicking a selected host again, or the **All** chip in the **Hosts** header, returns to every host. Each host wears a laptop or a server icon, by what kind of computer it is, plain SSH hosts included, in the side rail's **Hosts** list, the host pickers, the switcher and on **Devices**; project and agent rows in the rails no longer show a host icon (hover a row to see its host).
 
 ## The hosts
 
-The top of the page counts how many hosts are online and how many agents are running across them. Search by a host's name or model, an agent's name, or a device's name. **Add host** finds another host to set up, the same as **+** at the end of the side rail's host pills. **Pair device** shows the code a phone scans to join, as [Your phone](/getting-started/phone/) describes.
+The top of the page counts how many hosts are online and how many agents are running across them. Search by a host's name or model, an agent's name, or a device's name. **Add host** finds another host to set up, the same as **+** in the side rail's **Hosts** header (which opens **Find a host** directly, ending with **Edit ~/.ssh/config** and offering **Add “name”** for a host not in your config). **Pair device** shows the code a phone scans to join, as [Your phone](/getting-started/phone/) describes.
 
 **All** shows every host and **Needs you** shows only those with an alert or out of reach. The hosts that need you come first.
 
@@ -30,7 +30,7 @@ Under the hosts, **Devices** lists each phone or browser paired with this host: 
 
 ## A host's detail
 
-Click a host to see its detail over the hosts; **✕** or a second click closes it. Its header has **Terminal** for a new terminal there, **+** for a new chat in the project in front there, and **⋯** for the same menu its pill has in the side rail. Below come its cores, memory, disk and system.
+Click a host to see its detail over the hosts; **✕** or a second click closes it. Its header has **Terminal** for a new terminal there, **+** for a new chat in the project in front there, and **⋯** for the same menu its row has in the side rail. Below come its cores, memory, disk and system.
 
 ### Needs you
 
@@ -47,7 +47,7 @@ When the host out of reach is where a project's @Chief lives, the chief's row in
 
 When a host's last update failed or was undone, or its set-up over SSH stopped, a card says why, shows the last lines the tool printed, and offers **Try again** and **Copy output**.
 
-Its alerts show here first, and also at the top of the notch's list. Clicking either opens this page on that host. In the side rail, a host with a serious alert only turns its dot red. When an alert comes from an agent's work, it names the agent using the most. If another host has room, it offers **Move @Name to** that host, which sends the agent's project, with its chats, tabs and uncommitted changes, to the healthy host with the most memory free, in gigabytes, once you confirm. When other agents work in the same project, the button names the project instead, since they all go with it. With no host to move to, the alert only explains.
+Its alerts show here on the **Devices** page (the notch island no longer lists host alerts such as a linked host being out of reach). In the side rail, a host with a serious alert only turns its dot red. When an alert comes from an agent's work, it names the agent using the most. If another host has room, it offers **Move @Name to** that host, which sends the agent's project, with its chats, tabs and uncommitted changes, to the healthy host with the most memory free, in gigabytes, once you confirm. When other agents work in the same project, the button names the project instead, since they all go with it. With no host to move to, the alert only explains.
 
 ### Resources
 

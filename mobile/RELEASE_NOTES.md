@@ -1,7 +1,6 @@
-# 0.2.1
+# 0.2.3
 
-• Sign in with Apple works on iPhone again.
-• Signing in asks "Already on Sikemux?", so a phone joins the account you already have.
-• The agent list follows the Mac's tree: teammates under their lead, with working and waiting marks.
-• Calls show what the agent asks you to do or look at, folded when answered.
-• Signing out on Android no longer loops back to the account screen.
+• Pictures embedded in agent replies now render inline on both iPhone and Android; tap any picture to open it full screen.
+• Blockquotes in chat replies now include a Copy button that copies plain text cleanly.
+• Added an All chip in the sidebar's HOSTS header to quickly switch back when multiple hosts are connected.
+• Fixed empty bullets in chat lists and hid internal loopback links from Story Deck asks.

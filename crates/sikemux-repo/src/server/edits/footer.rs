@@ -45,20 +45,17 @@ pub fn attributed(dir: &Path) -> bool {
     git_bool_config(dir, "sikemux.attribution").unwrap_or(true)
 }
 
-/// Whether the git checkout `dir` lies in belongs to a Sikemux-managed project
-/// (its main checkout, a linked worktree, a child repository inside it, or a
-/// monorepo containing a project registered at a subfolder).
-pub fn in_managed_project(core: &Core, dir: &Path) -> bool {
-    let Ok(top) = git(dir, &["rev-parse", "--show-toplevel"]) else {
-        return false;
-    };
+/// Whether the git checkout rooted at `top` belongs to one of `projects`
+/// (a project's main checkout, a linked worktree, a child repository inside it,
+/// or a monorepo containing a project registered at a subfolder).
+pub(crate) fn is_managed_checkout(top: &Path, projects: &[PathBuf]) -> bool {
     let canonical =
         |path: &Path| sikemux_process::files::real_path(path).unwrap_or_else(|_| path.to_owned());
-    let top = canonical(Path::new(top.trim()));
+    let top = canonical(top);
     let main_top = crate::git::main_checkout(&top)
         .map(|main| canonical(&main))
         .unwrap_or(top);
-    core.workspaces().project_paths().iter().any(|project| {
+    projects.iter().any(|project| {
         let project = canonical(project);
         main_top.starts_with(&project)
             || (project.starts_with(&main_top)
@@ -66,6 +63,16 @@ pub fn in_managed_project(core: &Core, dir: &Path) -> bool {
                     .map(|main| canonical(&main))
                     .is_some_and(|main| main == main_top))
     })
+}
+
+/// Whether the git checkout `dir` lies in belongs to a Sikemux-managed project
+/// (its main checkout, a linked worktree, a child repository inside it, or a
+/// monorepo containing a project registered at a subfolder).
+pub fn in_managed_project(core: &Core, dir: &Path) -> bool {
+    let Ok(top) = git(dir, &["rev-parse", "--show-toplevel"]) else {
+        return false;
+    };
+    is_managed_checkout(Path::new(top.trim()), &core.workspaces().project_paths())
 }
 
 /// The footer of a commit the core makes by itself for `signers`, such as a land check's fix

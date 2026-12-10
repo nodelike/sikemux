@@ -29,6 +29,7 @@ const SAME_QUESTION_MS: u64 = 2 * 60 * 1000;
 const EXCHANGES: usize = 8;
 const LONGEST_SAID: usize = 1_500;
 const DIGEST_CHARS: usize = 12_000;
+const PROJECT_CONTEXT_CHARS: usize = 2_500;
 /// One-shot CLIs whose answer keeps no session, uses no tools and runs no hooks.
 const ASKED: [AgentKind; 2] = [AgentKind::Claude, AgentKind::Codex];
 
@@ -140,16 +141,26 @@ fn answer_with(
             "Sikemux cannot read {shown}'s transcript to answer a question. Call agent_read on {shown} without one to see its screen."
         ));
     }
-    let said = said(core, &target.agent_id)?;
+    let project_context = sibling_chief_context(core, target);
+    let said = match said(core, &target.agent_id) {
+        Ok(words) => words,
+        Err(_) if project_context.is_some() => Vec::new(),
+        Err(error) => return Err(error),
+    };
     let started = Instant::now();
-    let answer = if said.is_empty() {
+    let answer = if said.is_empty() && project_context.is_none() {
         format!("{shown} has said nothing yet that can be passed on.")
     } else {
         let mut prompt = format!("{PROMPT}\n\nThe agent is {shown}, {status} now.");
         if let Some(title) = &target.title {
             prompt.push_str(&format!(" Its chat is called: {title}"));
         }
-        prompt.push_str(&quoted(&said, question));
+        let mut combined = Vec::new();
+        if let Some(context) = &project_context {
+            combined.push(context.clone());
+        }
+        combined.extend(said);
+        prompt.push_str(&quoted(&combined, question));
         ask_model(&prompt, &shown)?
     };
     let seconds = started.elapsed().as_secs_f32();
@@ -307,6 +318,46 @@ pub(super) fn said(core: &Core, agent_id: &str) -> Result<Vec<String>, String> {
     }
     kept.reverse();
     Ok(kept)
+}
+
+/// Project card and pinned memory/decisions for a sibling `@Chief`, so read-only consults
+/// work even when the target chief is asleep or has an empty transcript.
+fn sibling_chief_context(core: &Core, target: &Listed) -> Option<String> {
+    let is_chief_target = target.agent_id.starts_with("unopened-chief:")
+        || super::chief::is_chief(core, &target.agent_id)
+        || target
+            .name
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case("chief"));
+    if !is_chief_target || target.project.is_empty() {
+        return None;
+    }
+    let mut projects = core.workspaces().projects();
+    core.workspaces().reaches.follow(&mut projects);
+    let project = projects
+        .into_iter()
+        .find(|project| project.path.to_string_lossy() == target.project)?;
+    let card = super::project_cards::card_for(core, &project);
+    let mut lines = vec![format!(
+        "Project card: {}",
+        super::project_cards::format_directory_line(&card, false, None)
+    )];
+    let signals =
+        super::memory::card_memory_signals(core, &target.project, project.space.as_deref());
+    for entry in signals
+        .project_texts
+        .iter()
+        .chain(signals.project_decisions.iter())
+    {
+        if entry.trim().is_empty() || may_hold_secret(entry) {
+            continue;
+        }
+        lines.push(format!("- {}", crate::text::one_line(entry)));
+    }
+    Some(crate::text::clipped(
+        &lines.join("\n"),
+        PROJECT_CONTEXT_CHARS,
+    ))
 }
 
 /// The agent's words and the question, each between the tags the prompt calls quoted data.
@@ -521,5 +572,89 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.contains("without one to see its screen"), "{err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn asleep_sibling_chief_consult_includes_project_card_and_pinned_memory() {
+        use crate::server::access::Peer;
+        use crate::server::memory::{person_add, MemoryAddParams, NewMemory};
+        use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+        use sikemux_view::memory::Store;
+
+        let core = Arc::new(Core::new(Default::default(), None).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let portfolio_dir = dir.path().join("react-portfolio");
+        std::fs::create_dir_all(portfolio_dir.join("src/lib")).unwrap();
+        std::fs::write(
+            portfolio_dir.join("next.config.mjs"),
+            "export default { async redirects() { return [{ destination: 'https://nodelike.com', has: [{ type: 'host', value: 'kishorely.com' }] }]; } };",
+        )
+        .unwrap();
+
+        let project = add_project(&core, AddProjectParams::at(portfolio_dir))
+            .await
+            .unwrap();
+        let project_path = project.path.to_string_lossy().into_owned();
+        person_add(
+            &core,
+            Peer::Local,
+            MemoryAddParams {
+                project: project_path.clone(),
+                entry: NewMemory::Knowledge {
+                    text: "Canonical personal blog and brand site lives at nodelike.com.".into(),
+                    about: Vec::new(),
+                    sensitive: false,
+                    check: None,
+                    store: Store::Project,
+                    pinned: true,
+                    supersedes: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+        let asleep_chief = Listed {
+            agent_id: format!("unopened-chief:{}", project.id),
+            name: Some("Chief".to_owned()),
+            project: project_path,
+            cli: "claude".to_owned(),
+            title: Some("@Chief (react-portfolio)".to_owned()),
+            status: AgentStatus::Asleep,
+            parent: None,
+            active_at: None,
+            rank: u32::MAX,
+            reach: Reach::Asleep,
+        };
+
+        let mut captured_prompt = String::new();
+        let reply = answer_with(
+            &core,
+            "agent-chief-benchnode",
+            &asleep_chief,
+            "Do you own nodelike.com?",
+            |prompt, _| {
+                captured_prompt = prompt.to_owned();
+                Ok("Yes, react-portfolio owns nodelike.com and kishorely.com.".to_owned())
+            },
+        )
+        .expect("asleep sibling chief consult should succeed without waking");
+
+        assert!(
+            captured_prompt.contains("nodelike.com"),
+            "{captured_prompt}"
+        );
+        assert!(
+            captured_prompt.contains("kishorely.com"),
+            "{captured_prompt}"
+        );
+        assert!(
+            captured_prompt.contains("Canonical personal blog"),
+            "{captured_prompt}"
+        );
+        assert_eq!(
+            reply["answer"],
+            json!("Yes, react-portfolio owns nodelike.com and kishorely.com.")
+        );
     }
 }
