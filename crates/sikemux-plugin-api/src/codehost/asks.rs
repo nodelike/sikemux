@@ -121,6 +121,8 @@ pub struct RunQuery {
     pub page: Option<u32>,
     #[serde(default)]
     pub per_page: Option<u32>,
+    #[serde(default)]
+    pub fresh: bool,
 }
 
 /// A request a code host's webhook sent about CI, with the secret the hook was made with.
@@ -153,6 +155,8 @@ pub struct RunRef {
     pub repo: RepoRef,
     #[serde(deserialize_with = "id_text")]
     pub run_id: String,
+    #[serde(default)]
+    pub fresh: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

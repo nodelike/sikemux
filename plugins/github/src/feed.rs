@@ -41,6 +41,7 @@ struct Kept {
     jobs: BTreeMap<u64, Job>,
     /// Its jobs were read whole from GitHub once it ended, so none can be missing.
     whole: bool,
+    stale: bool,
     touched: Option<Instant>,
 }
 
@@ -109,15 +110,14 @@ pub fn take(event: CiEvent) -> GithubResult<Option<CiMoved>> {
     let (repository, run_moved) = match event.event.as_str() {
         "workflow_run" => {
             let event: RunEvent = serde_json::from_str(&event.body).map_err(parse)?;
-            let attempt = event.workflow_run.run_attempt.unwrap_or(1);
             let run = Run::from(event.workflow_run);
             change(
                 &event.repository,
                 run.id.parse().unwrap_or_default(),
                 |kept| {
-                    kept.attempt_is(attempt);
-                    kept.whole &= is_finished(&run.status);
-                    kept.run = Some(run);
+                    if kept.accept_run(run, false) {
+                        kept.touched = Some(Instant::now());
+                    }
                 },
             );
             (event.repository, true)
@@ -128,8 +128,9 @@ pub fn take(event: CiEvent) -> GithubResult<Option<CiMoved>> {
             let job_id = event.workflow_job.row.id;
             let job = Job::from(event.workflow_job.row);
             change(&event.repository, event.workflow_job.run_id, |kept| {
-                kept.attempt_is(attempt);
-                kept.jobs.insert(job_id, job);
+                if kept.accept_job(attempt, job_id, job) {
+                    kept.touched = Some(Instant::now());
+                }
             });
             (event.repository, false)
         }
@@ -150,12 +151,60 @@ impl Kept {
     }
 
     /// A run started again is a new attempt, whose jobs are new.
-    fn attempt_is(&mut self, attempt: u64) {
+    fn advance_attempt(&mut self, attempt: u64) -> bool {
+        if attempt < self.attempt {
+            return false;
+        }
         if attempt > self.attempt {
             self.attempt = attempt;
             self.jobs.clear();
             self.whole = false;
+            self.stale = true;
         }
+        true
+    }
+
+    fn accept_run(&mut self, run: Run, from_api: bool) -> bool {
+        if !self.advance_attempt(run.attempt) {
+            return false;
+        }
+        if let Some(held) = &self.run {
+            if held.attempt == run.attempt {
+                let duplicate_stale_done = self.stale
+                    && is_finished(&held.status)
+                    && held.status == run.status
+                    && held.conclusion == run.conclusion
+                    && held.updated_at == run.updated_at;
+                if duplicate_stale_done {
+                    return false;
+                }
+                if (!from_api || !self.stale)
+                    && (run.updated_at < held.updated_at
+                        || (is_finished(&held.status) && !is_finished(&run.status)))
+                {
+                    return false;
+                }
+            }
+        }
+        self.whole &= is_finished(&run.status);
+        self.stale = false;
+        self.run = Some(run);
+        true
+    }
+
+    fn accept_job(&mut self, attempt: u64, job_id: u64, job: Job) -> bool {
+        if !self.advance_attempt(attempt) {
+            return false;
+        }
+        if self
+            .jobs
+            .get(&job_id)
+            .is_some_and(|held| is_finished(&held.status) && !is_finished(&job.status))
+        {
+            return false;
+        }
+        self.jobs.insert(job_id, job);
+        true
     }
 }
 
@@ -168,7 +217,6 @@ fn change(repository: &Repository, run_id: u64, change: impl FnOnce(&mut Kept)) 
     fed.heard = Instant::now();
     let kept = fed.runs.entry(run_id).or_default();
     change(kept);
-    kept.touched = Some(Instant::now());
     while fed.runs.len() > RUNS_KEPT {
         fed.runs.pop_first();
     }
@@ -216,7 +264,7 @@ pub fn runs(query: &RunQuery, per_page: u32) -> Option<RunPage> {
             return None;
         }
         let page: Vec<&Kept> = found.iter().take(per_page as usize).copied().collect();
-        if page.iter().any(|kept| kept.quiet()) {
+        if page.iter().any(|kept| kept.stale || kept.quiet()) {
             return None;
         }
         let runs: Vec<Run> = page.iter().filter_map(|kept| kept.run.clone()).collect();
@@ -237,12 +285,9 @@ pub fn listed(repo: &RepoRef, runs: &[Run]) {
                 continue;
             };
             let kept = fed.runs.entry(id).or_default();
-            let newer = (kept.run.as_ref()).is_none_or(|held| held.updated_at < run.updated_at);
-            if newer {
-                kept.attempt_is(run.attempt);
-                kept.run = Some(run.clone());
+            if kept.accept_run(run.clone(), true) {
+                kept.touched = Some(Instant::now());
             }
-            kept.touched = Some(Instant::now());
         }
         while fed.runs.len() > RUNS_KEPT {
             fed.runs.pop_first();
@@ -256,6 +301,9 @@ pub fn listed(repo: &RepoRef, runs: &[Run]) {
 pub fn detail(repo: &RepoRef, run_id: u64) -> Option<RunDetail> {
     with_live(repo, |fed| {
         let kept = fed.runs.get(&run_id)?;
+        if kept.stale {
+            return None;
+        }
         let run = kept.run.clone()?;
         let holds = if is_finished(&run.status) {
             kept.whole
@@ -274,8 +322,9 @@ pub fn read(repo: &RepoRef, detail: &RunDetail) {
     with_live(repo, |fed| {
         let id = detail.run.id.parse::<u64>().ok()?;
         let kept = fed.runs.entry(id).or_default();
-        kept.attempt_is(detail.run.attempt);
-        kept.run = Some(detail.run.clone());
+        if !kept.accept_run(detail.run.clone(), true) {
+            return Some(());
+        }
         kept.jobs = (detail.jobs.iter())
             .filter_map(|job| Some((job.id.parse().ok()?, job.clone())))
             .collect();
@@ -283,6 +332,39 @@ pub fn read(repo: &RepoRef, detail: &RunDetail) {
         kept.touched = Some(Instant::now());
         Some(())
     });
+}
+
+pub fn invalidate(repo: &RepoRef, run_id: u64) {
+    let Ok(mut fed) = FED.lock() else { return };
+    if let Some(fed) = fed.get_mut(&key(&repo.owner, &repo.name)) {
+        if let Some(kept) = fed.runs.get_mut(&run_id) {
+            kept.stale = true;
+            kept.whole = false;
+            kept.touched = None;
+        }
+    }
+}
+
+pub fn invalidate_job(repo: &RepoRef, job_id: u64) {
+    let Ok(mut fed) = FED.lock() else { return };
+    if let Some(fed) = fed.get_mut(&key(&repo.owner, &repo.name)) {
+        if let Some(kept) = fed
+            .runs
+            .values_mut()
+            .find(|kept| kept.jobs.contains_key(&job_id))
+        {
+            kept.stale = true;
+            kept.whole = false;
+            kept.touched = None;
+        }
+    }
+}
+
+pub fn remove(repo: &RepoRef, run_id: u64) {
+    let Ok(mut fed) = FED.lock() else { return };
+    if let Some(fed) = fed.get_mut(&key(&repo.owner, &repo.name)) {
+        fed.runs.remove(&run_id);
+    }
 }
 
 /// Whether a job has ended, as far as its events told.
@@ -316,4 +398,268 @@ pub async fn add_hook(data_dir: &Path, ask: CiHookAdd) -> GithubResult<String> {
         .send_json(data_dir, Method::POST, &path, &body)
         .await?;
     Ok(hook.id.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sikemux_plugin_api::codehost::Outcome;
+
+    fn sign(secret: &str, body: &str) -> String {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+        let tag = hmac::sign(&key, body.as_bytes());
+        let mut hex = String::from("sha256=");
+        for byte in tag.as_ref() {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        hex
+    }
+
+    fn run_event(
+        owner: &str,
+        name: &str,
+        run_id: u64,
+        attempt: u64,
+        status: &str,
+        conclusion: Option<&str>,
+        updated_at: &str,
+    ) -> CiEvent {
+        let secret = "test-secret";
+        let body = json!({
+            "repository": { "name": name, "owner": { "login": owner } },
+            "workflow_run": {
+                "id": run_id,
+                "name": "CI",
+                "workflow_id": 1,
+                "run_number": 100,
+                "run_attempt": attempt,
+                "event": "push",
+                "status": status,
+                "conclusion": conclusion,
+                "head_branch": "main",
+                "head_sha": "deadbeef",
+                "html_url": format!("https://github.com/{owner}/{name}/actions/runs/{run_id}"),
+                "created_at": "2026-12-10T19:00:00Z",
+                "updated_at": updated_at,
+            }
+        })
+        .to_string();
+        CiEvent {
+            event: "workflow_run".into(),
+            signature: Some(sign(secret, &body)),
+            secret: secret.into(),
+            body,
+        }
+    }
+
+    fn job_event(
+        owner: &str,
+        name: &str,
+        run_id: u64,
+        attempt: u64,
+        job_id: u64,
+        status: &str,
+        conclusion: Option<&str>,
+    ) -> CiEvent {
+        let secret = "test-secret";
+        let body = json!({
+            "repository": { "name": name, "owner": { "login": owner } },
+            "workflow_job": {
+                "id": job_id,
+                "run_id": run_id,
+                "run_attempt": attempt,
+                "name": "verify",
+                "status": status,
+                "conclusion": conclusion,
+            }
+        })
+        .to_string();
+        CiEvent {
+            event: "workflow_job".into(),
+            signature: Some(sign(secret, &body)),
+            secret: secret.into(),
+            body,
+        }
+    }
+
+    fn sample_run(
+        run_id: u64,
+        attempt: u64,
+        status: &str,
+        conclusion: Option<&str>,
+        updated_at: &str,
+    ) -> Run {
+        Run {
+            id: run_id.to_string(),
+            name: "CI".into(),
+            title: "CI".into(),
+            workflow_id: "1".into(),
+            path: None,
+            run_number: 100,
+            attempt,
+            event: "push".into(),
+            status: status.into(),
+            conclusion: conclusion.map(str::to_owned),
+            outcome: Outcome::of(status, conclusion),
+            branch: Some("main".into()),
+            sha: "deadbeef".into(),
+            short_sha: "deadbee".into(),
+            actor: None,
+            avatar_url: None,
+            created_at: "2026-12-10T19:00:00Z".into(),
+            started_at: None,
+            updated_at: updated_at.into(),
+            pull_requests: Vec::new(),
+            url: format!("https://github.com/o/r/actions/runs/{run_id}"),
+        }
+    }
+
+    fn sample_job(job_id: u64, status: &str, conclusion: Option<&str>) -> Job {
+        Job {
+            id: job_id.to_string(),
+            name: "verify".into(),
+            status: status.into(),
+            conclusion: conclusion.map(str::to_owned),
+            outcome: Outcome::of(status, conclusion),
+            started_at: None,
+            completed_at: None,
+            runner: None,
+            url: None,
+            check_run_id: None,
+            steps: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn rerun_invalidates_completed_cache_and_ignores_stale_attempt_events() {
+        let owner = "feed-test-owner";
+        let name = "rerun-pending-regression";
+        let repo = RepoRef {
+            owner: owner.into(),
+            name: name.into(),
+        };
+        let run_id = 48602402633;
+
+        take(run_event(
+            owner,
+            name,
+            run_id,
+            7,
+            "completed",
+            Some("failure"),
+            "2026-12-10T19:45:38Z",
+        ))
+        .expect("accepts attempt 7 webhook");
+        read(
+            &repo,
+            &RunDetail {
+                run: sample_run(
+                    run_id,
+                    7,
+                    "completed",
+                    Some("failure"),
+                    "2026-12-10T19:45:38Z",
+                ),
+                jobs: vec![sample_job(701, "completed", Some("cancelled"))],
+            },
+        );
+        let cached = detail(&repo, run_id).expect("attempt 7 is cached whole");
+        assert_eq!(cached.run.attempt, 7);
+        assert_eq!(cached.run.status, "completed");
+
+        invalidate(&repo, run_id);
+        assert!(detail(&repo, run_id).is_none());
+
+        take(run_event(
+            owner,
+            name,
+            run_id,
+            7,
+            "completed",
+            Some("failure"),
+            "2026-12-10T19:45:38Z",
+        ))
+        .expect("ignores duplicate stale attempt 7 webhook");
+        assert!(detail(&repo, run_id).is_none());
+
+        read(
+            &repo,
+            &RunDetail {
+                run: sample_run(run_id, 8, "pending", None, "2026-12-10T19:46:12Z"),
+                jobs: Vec::new(),
+            },
+        );
+        let fresh = detail(&repo, run_id).expect("attempt 8 pending is cached");
+        assert_eq!(fresh.run.attempt, 8);
+        assert_eq!(fresh.run.status, "pending");
+        assert!(fresh.jobs.is_empty());
+
+        take(run_event(
+            owner,
+            name,
+            run_id,
+            7,
+            "completed",
+            Some("failure"),
+            "2026-12-10T19:45:38Z",
+        ))
+        .expect("delayed attempt 7 run event does not clobber attempt 8");
+        take(job_event(
+            owner,
+            name,
+            run_id,
+            7,
+            702,
+            "completed",
+            Some("failure"),
+        ))
+        .expect("delayed attempt 7 job event does not inject stale jobs");
+        let still_attempt_8 = detail(&repo, run_id).expect("attempt 8 remains intact");
+        assert_eq!(still_attempt_8.run.attempt, 8);
+        assert_eq!(still_attempt_8.run.status, "pending");
+        assert!(still_attempt_8.jobs.is_empty());
+
+        take(job_event(owner, name, run_id, 9, 901, "queued", None))
+            .expect("attempt 9 job arrives before attempt 9 run");
+        assert!(
+            detail(&repo, run_id).is_none(),
+            "stale attempt 8 metadata must not be served once attempt 9 jobs arrive"
+        );
+    }
+
+    #[test]
+    fn listed_updates_newer_attempt_even_with_same_updated_at() {
+        let owner = "feed-test-owner";
+        let name = "listed-same-timestamp";
+        let repo = RepoRef {
+            owner: owner.into(),
+            name: name.into(),
+        };
+        let run_id = 48602402634;
+
+        take(run_event(
+            owner,
+            name,
+            run_id,
+            7,
+            "completed",
+            Some("failure"),
+            "2026-12-10T19:45:38Z",
+        ))
+        .expect("seed attempt 7");
+        listed(
+            &repo,
+            &[sample_run(
+                run_id,
+                8,
+                "pending",
+                None,
+                "2026-12-10T19:45:38Z",
+            )],
+        );
+        let updated = detail(&repo, run_id).expect("attempt 8 pending is served");
+        assert_eq!(updated.run.attempt, 8);
+        assert_eq!(updated.run.status, "pending");
+    }
 }

@@ -306,7 +306,7 @@ pub(crate) struct Triggers {
     /// Mod triggers gathering a burst of changes before they fire.
     gathering: Mutex<HashSet<u64>>,
     parked: Mutex<park::ParkIndex>,
-    ci_looking: Mutex<HashMap<u64, bool>>,
+    ci_looking: Mutex<HashMap<u64, Option<bool>>>,
     ci_recently_fired: Mutex<VecDeque<(String, String, u64)>>,
 }
 
@@ -1061,7 +1061,7 @@ async fn look(core: Arc<Core>, id: u64) {
     match (checks, rundeck) {
         (true, _) => check::look(core, id).await,
         (_, true) => rundeck::look(core, id).await,
-        _ => ci::look(core, id).await,
+        _ => ci::look(core, id, true).await,
     }
 }
 
@@ -1296,11 +1296,15 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             {
                 return Err("A CI trigger prompts this chat once CI ends, so give it no time, webhook or board".into());
             }
-            let (watch, shown) = ci::watch(core, &request.project, on.trim()).await?;
-            if let ci::Ci::Ended(said, _) = ci::ended(core, &watch).await? {
-                return Ok(
-                    json!({ "ended": said, "note": "It already ended, so no trigger was set." }),
-                );
+            let (mut watch, shown) = ci::watch(core, &request.project, on.trim()).await?;
+            match ci::ended(core, &watch, true).await? {
+                ci::Ci::Ended(said, _) => {
+                    return Ok(
+                        json!({ "ended": said, "note": "It already ended, so no trigger was set." }),
+                    );
+                }
+                ci::Ci::Going { running: true } => watch.mark_running(now),
+                ci::Ci::Going { running: false } => {}
             }
             Some((watch, shown))
         }

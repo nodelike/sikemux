@@ -427,14 +427,37 @@ pub async fn commit_checks(
     sha: &str,
     workflows: &[String],
 ) -> Result<Checks, String> {
-    let runs = runs_on(repo, branch, sha, workflows).await?;
+    commit_checks_inner(repo, branch, sha, workflows, false).await
+}
+
+pub async fn commit_checks_fresh(
+    repo: &Repo,
+    branch: Option<&str>,
+    sha: &str,
+    workflows: &[String],
+) -> Result<Checks, String> {
+    commit_checks_inner(repo, branch, sha, workflows, true).await
+}
+
+async fn commit_checks_inner(
+    repo: &Repo,
+    branch: Option<&str>,
+    sha: &str,
+    workflows: &[String],
+    fresh: bool,
+) -> Result<Checks, String> {
+    let runs = runs_on(repo, branch, sha, workflows, fresh).await?;
     let mut ends = Vec::with_capacity(runs.len());
     for run in &runs {
         ends.push(if going(run) {
-            failed_so_far(repo, run).await
+            if run["status"].as_str() == Some("in_progress") {
+                failed_so_far(repo, run, fresh).await
+            } else {
+                None
+            }
         } else {
             match conclusion(run) {
-                Some(Conclusion::Failed) => Some(failed_or_stopped(repo, run).await),
+                Some(Conclusion::Failed) => Some(failed_or_stopped(repo, run, fresh).await),
                 other => other,
             }
         });
@@ -497,11 +520,12 @@ async fn runs_on(
     branch: Option<&str>,
     sha: &str,
     workflows: &[String],
+    fresh: bool,
 ) -> Result<Vec<Value>, String> {
     let page = repo
         .call(
             "runs",
-            json!({ "headSha": sha, "branch": branch, "perPage": 50 }),
+            json!({ "headSha": sha, "branch": branch, "perPage": 50, "fresh": fresh }),
         )
         .await?;
     let listed = page.get("runs").and_then(Value::as_array);
@@ -546,8 +570,13 @@ fn conclusion(run_or_job: &Value) -> Option<Conclusion> {
 
 /// A run GitHub calls failed whose jobs were only cancelled, as when a newer
 /// push supersedes it, says nothing of the change.
-async fn failed_or_stopped(repo: &Repo, run: &Value) -> Conclusion {
-    match self::run(repo, &run["id"]).await {
+async fn failed_or_stopped(repo: &Repo, run: &Value, fresh: bool) -> Conclusion {
+    let read = if fresh {
+        self::run_fresh(repo, &run["id"]).await
+    } else {
+        self::run(repo, &run["id"]).await
+    };
+    match read {
         Ok(detail) => jobs_conclusion(&detail),
         Err(_) => Conclusion::Failed,
     }
@@ -555,11 +584,20 @@ async fn failed_or_stopped(repo: &Repo, run: &Value) -> Conclusion {
 
 /// `Failed` once a job of the running `run` has failed, so its commit's CI
 /// fails without waiting on the rest.
-async fn failed_so_far(repo: &Repo, run: &Value) -> Option<Conclusion> {
-    let detail = self::run(repo, &run["id"]).await.ok()?;
+async fn failed_so_far(repo: &Repo, run: &Value, fresh: bool) -> Option<Conclusion> {
+    let detail = if fresh {
+        self::run_fresh(repo, &run["id"]).await.ok()?
+    } else {
+        self::run(repo, &run["id"]).await.ok()?
+    };
     let jobs = detail.get("jobs")?.as_array()?;
     (jobs.iter())
-        .any(|job| conclusion(job) == Some(Conclusion::Failed))
+        .any(|job| {
+            job.get("status")
+                .and_then(Value::as_str)
+                .is_none_or(|status| status == "completed")
+                && conclusion(job) == Some(Conclusion::Failed)
+        })
         .then_some(Conclusion::Failed)
 }
 
@@ -600,7 +638,7 @@ pub struct FailedJob {
 pub async fn failed_jobs(repo: &Repo, sha: &str, workflows: &[String]) -> Option<Vec<FailedJob>> {
     let read = async {
         let mut failed = Vec::new();
-        let runs = runs_on(repo, None, sha, workflows).await?;
+        let runs = runs_on(repo, None, sha, workflows, false).await?;
         for run in runs
             .iter()
             .filter(|run| conclusion(run) == Some(Conclusion::Failed))
@@ -693,6 +731,12 @@ pub async fn workflows(repo: &Repo) -> Result<Vec<Value>, String> {
 /// One run, `{ run, jobs }`.
 pub async fn run(repo: &Repo, id: &Value) -> Result<Value, String> {
     Ok(repo.call("run", json!({ "runId": id })).await?)
+}
+
+pub async fn run_fresh(repo: &Repo, id: &Value) -> Result<Value, String> {
+    Ok(repo
+        .call("run", json!({ "runId": id, "fresh": true }))
+        .await?)
 }
 
 /// The last `lines` lines of a job's log.
