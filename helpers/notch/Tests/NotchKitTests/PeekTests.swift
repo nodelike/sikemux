@@ -41,3 +41,22 @@ final class PeekTests: XCTestCase {
             """), .ask("input:a1"))
     }
 }
+
+/// A new call's card folded within a second of peeking: the check for a pointer that left
+/// unnoticed closed it before the person could read it.
+final class CallPeekTests: XCTestCase {
+    func testCallPeekOutlastsThePointerCheck() {
+        let island = IslandModel(geometry: NotchGeometry(notchWidth: 180, height: 32, centerX: 700))
+        island.peek(.call("c1"), for: 6)
+        island.checkPointer()
+        XCTAssertEqual(island.mode, .call("c1"))
+    }
+
+    func testOpenedCallStillFoldsOncePointerLeaves() {
+        let island = IslandModel(geometry: NotchGeometry(notchWidth: 180, height: 32, centerX: 700))
+        island.peek(.call("c1"), for: 6)
+        island.pointer(entered: true, opensOnHover: false)
+        island.checkPointer()
+        XCTAssertEqual(island.mode, .closed)
+    }
+}

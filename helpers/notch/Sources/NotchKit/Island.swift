@@ -95,6 +95,9 @@ final class IslandModel {
     @ObservationIgnored private var peekTimer: DispatchWorkItem?
     @ObservationIgnored private var hoverTimer: DispatchWorkItem?
     @ObservationIgnored private var pointerCheckTimer: Timer?
+    /// The call on show came up by itself and the pointer has not been over it yet, so only its
+    /// peek's timer folds it.
+    @ObservationIgnored private var callPeeked = false
 
     init(geometry: NotchGeometry) {
         self.geometry = geometry
@@ -117,6 +120,7 @@ final class IslandModel {
     func set(_ mode: Mode, animation: Animation? = nil) {
         guard self.mode != mode else { return }
         Debug.log("set \(mode)")
+        callPeeked = false
         withAnimation(animation ?? (mode == .closed ? Motion.close : Motion.open)) {
             self.mode = mode
             if mode != .open { menu = nil }
@@ -159,6 +163,7 @@ final class IslandModel {
         switch peek {
         case .call(let id):
             set(.call(id))
+            callPeeked = true
         case .ask(let id):
             set(.peekAsk(id))
         case .done(let id):
@@ -206,6 +211,7 @@ final class IslandModel {
         Debug.log("pointer entered \(entered) hovering \(hovering) mode \(mode)")
         hoverTimer?.cancel()
         if entered {
+            callPeeked = false
             if !hovering, mode == .closed { Haptics.tick() }
             withAnimation(Motion.hover) { hovering = true }
             updatePointerWatch()
@@ -224,7 +230,7 @@ final class IslandModel {
     /// Catches a leave macOS never reported, as when the island shrinks or hides under a still pointer.
     func checkPointer() {
         guard !pointerInside else { return }
-        if hovering || ((mode == .open || showsCall) && !holdsOpen) {
+        if hovering || ((mode == .open || (showsCall && !callPeeked)) && !holdsOpen) {
             Debug.log("pointer left unreported, mode \(mode)")
             hoverTimer?.cancel()
             left()
