@@ -10,8 +10,9 @@ use sikemux_process::sync::Locked;
 use super::format::{digest, joined, wrapped, Letter, Sender};
 use super::log::MessageLog;
 use super::{
-    AUTO_SETTLE_MS, FILE, LOOP_MESSAGES, MAX_HELD, MAX_WAITING, PAIR_LIMIT, PAIR_WINDOW_MS,
-    REMOTE_UNREAD_MAX_MS, REPEAT_WINDOW_MS, REPORTED_MS, REPORT_DUE_MS, SETTLE_MS, TASK,
+    AUTO_SETTLE_MS, CONSULT_HOP_WINDOW_MS, FILE, LOOP_MESSAGES, MAX_CONSULT_HOPS, MAX_HELD,
+    MAX_WAITING, PAIR_LIMIT, PAIR_WINDOW_MS, REMOTE_UNREAD_MAX_MS, REPEAT_WINDOW_MS, REPORTED_MS,
+    REPORT_DUE_MS, SETTLE_MS, TASK,
 };
 use crate::server::kept::Kept;
 use crate::server::wake::Wake;
@@ -197,6 +198,12 @@ pub(super) struct RemoteReport {
     pub(super) at: u64,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct ConsultHop {
+    pub(super) depth: u8,
+    pub(super) at: u64,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub(super) waiting: HashMap<String, Vec<Queued>>,
@@ -233,6 +240,8 @@ pub(super) struct State {
     /// Workers here whose non-calm report went to a lead on a linked host that has not yet
     /// finished reading it.
     pub(super) remote_unread: HashMap<String, RemoteReport>,
+    /// Active inbound cross-project consult hop depth per agent, cleared on person intervention.
+    pub(super) consult_hops: HashMap<String, ConsultHop>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -425,13 +434,47 @@ impl Mailbox {
     }
 
     pub(super) fn note_sent(&self, letter: &Letter, to: &str) {
-        self.state.locked().sent.push_back(Sent {
+        let mut state = self.state.locked();
+        state.sent.push_back(Sent {
             from: letter.from_id.clone(),
             to: to.to_owned(),
             kind: letter.kind,
             digest: digest(&wrapped(letter)),
             at: letter.at,
         });
+        if let Some(depth) = letter.consult_hop {
+            let now = letter.at;
+            state
+                .consult_hops
+                .retain(|_, hop| now.saturating_sub(hop.at) < CONSULT_HOP_WINDOW_MS);
+            state
+                .consult_hops
+                .insert(to.to_owned(), ConsultHop { depth, at: now });
+        }
+    }
+
+    pub(super) fn next_consult_hop(
+        &self,
+        from: &str,
+        to_name: &str,
+        now: u64,
+    ) -> Result<u8, String> {
+        let mut state = self.state.locked();
+        state
+            .consult_hops
+            .retain(|_, hop| now.saturating_sub(hop.at) < CONSULT_HOP_WINDOW_MS);
+        let current = state.consult_hops.get(from).map_or(0, |hop| hop.depth);
+        let next = current.saturating_add(1);
+        if next > MAX_CONSULT_HOPS {
+            return Err(format!(
+                "Cross-project consult limit ({MAX_CONSULT_HOPS} hops) reached with {to_name}: stop bouncing and proceed with your own work, use read-only agent_read(question), or wait for the person."
+            ));
+        }
+        Ok(next)
+    }
+
+    pub(super) fn clear_consult_hop(&self, agent_id: &str) {
+        self.state.locked().consult_hops.remove(agent_id);
     }
 
     /// Holds a message of a loop, keeping the newest few each pair sent.

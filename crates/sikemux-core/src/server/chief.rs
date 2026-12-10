@@ -205,6 +205,9 @@ struct Seat {
     /// Linked hosts band summary last told, and when.
     #[serde(default)]
     hosts_told: Option<(String, u64)>,
+    /// Sibling workspace directory last told, and when.
+    #[serde(default)]
+    workspace_dir: Option<(String, u64)>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -424,6 +427,12 @@ pub(crate) async fn take_over(
     core.chats()
         .running(&agent_id)
         .and_then(|chat| chat.send(ask))?;
+    Ok(agent_id)
+}
+
+pub(crate) async fn seat_project(core: &Arc<Core>, project: &ProjectInfo) -> CoreResult<String> {
+    let agent_id = seat(core, project).await?;
+    ensure_seat(core, &agent_id, &project.id);
     Ok(agent_id)
 }
 
@@ -769,6 +778,7 @@ pub(crate) async fn digest(core: &Arc<Core>, chief: &str) -> Vec<ChatContext> {
             .into_iter()
             .chain(standing_roles_untold(&core, &chief))
             .chain(hosts_untold(&core, &chief))
+            .chain(workspace_directory_untold(&core, &chief))
             .chain(digest)
             .collect())
     })
@@ -970,6 +980,129 @@ fn hosts_untold(core: &Core, chief: &str) -> Option<ChatContext> {
     });
     (told != Some(true))
         .then(|| crate::sessions::for_agent::sikemux_context("hosts", "Linked hosts", &text))
+}
+
+pub(crate) const WORKSPACE_DIR_CHARS: usize = 1_200;
+
+/// Cache-stable sibling project directory for a chief's Space (plus opt-in non-org overlap
+/// spaces), deduped against `forgot_at` and hard-capped at `WORKSPACE_DIR_CHARS`.
+pub(crate) fn workspace_directory_untold(core: &Core, chief: &str) -> Option<ChatContext> {
+    let project = project_of_chief(core, chief)?;
+    let Some(space) = core.workspaces().space_of_path(&project.path) else {
+        core.chiefs().seat(chief, |seat| {
+            seat.workspace_dir = None;
+        });
+        return None;
+    };
+    let mut seen_paths: HashSet<std::path::PathBuf> = HashSet::from([project.path.clone()]);
+    let mut siblings: Vec<(bool, Option<String>, ProjectInfo)> = Vec::new();
+
+    for member in core.workspaces().projects_in_space(&space.id) {
+        if member.id == project.id || !seen_paths.insert(member.path.clone()) {
+            continue;
+        }
+        siblings.push((false, None, member));
+    }
+
+    if space.org_id.is_none() {
+        for other_id in &space.overlap_spaces {
+            if other_id == &space.id {
+                continue;
+            }
+            let Some(other) = core.workspaces().space_info(other_id) else {
+                continue;
+            };
+            if other.org_id.is_some() {
+                continue;
+            }
+            for member in core.workspaces().projects_in_space(&other.id) {
+                let member_path = member.path.to_string_lossy();
+                if super::shares::effective_shared_org(core, &member_path).is_some() {
+                    continue;
+                }
+                if member.id == project.id || !seen_paths.insert(member.path.clone()) {
+                    continue;
+                }
+                siblings.push((true, Some(other.name.clone()), member));
+            }
+        }
+    }
+
+    if siblings.is_empty() {
+        core.chiefs().seat(chief, |seat| {
+            seat.workspace_dir = None;
+        });
+        return None;
+    }
+
+    siblings.sort_by(|(a_ov, _, a), (b_ov, _, b)| {
+        a_ov.cmp(b_ov)
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    let space_name = crate::text::one_line(&space.name);
+    let header = format!(
+        "Workspace \"{space_name}\" sibling projects (consult read-only with agent_read(agent: \"chief:<project>\", question: \"...\") before proposing overlapping domains, brands, APIs, or shared assets):"
+    );
+    let mut out = header;
+    let total = siblings.len();
+    let mut included = 0usize;
+    for (idx, (_, overlap_name, sibling)) in siblings.iter().enumerate() {
+        let card = super::project_cards::card_for(core, sibling);
+        let line =
+            super::project_cards::format_directory_line(&card, false, overlap_name.as_deref());
+        let remaining = total.saturating_sub(idx + 1);
+        let suffix_reserve = if remaining > 0 {
+            format!("\n+{remaining} more via agent_list(allProjects: true)")
+                .chars()
+                .count()
+        } else {
+            0
+        };
+        let candidate_chars = out.chars().count() + 1 + line.chars().count() + suffix_reserve;
+        if candidate_chars > WORKSPACE_DIR_CHARS {
+            break;
+        }
+        out.push('\n');
+        out.push_str(&line);
+        included += 1;
+    }
+    let omitted = total.saturating_sub(included);
+    if omitted > 0 {
+        let more = format!("\n+{omitted} more via agent_list(allProjects: true)");
+        if out.chars().count() + more.chars().count() <= WORKSPACE_DIR_CHARS {
+            out.push_str(&more);
+        }
+    }
+    let text = if out.chars().count() > WORKSPACE_DIR_CHARS {
+        crate::text::clipped(&out, WORKSPACE_DIR_CHARS)
+    } else {
+        out
+    };
+
+    ensure_seat(core, chief, &project.id);
+    let forgot = (core.chats().get(chief)).map_or(0, |chat| chat.meter.forgot_at());
+    let now = epoch_ms();
+    let told = core.chiefs().seat(chief, |seat| {
+        let told =
+            (seat.workspace_dir.as_ref()).is_some_and(|(was, at)| *was == text && *at > forgot);
+        if !told {
+            seat.workspace_dir = Some((text.clone(), now));
+        }
+        told
+    });
+    (told != Some(true)).then(|| {
+        crate::sessions::for_agent::sikemux_context(
+            "workspace-directory",
+            "Workspace directory",
+            &text,
+        )
+    })
 }
 
 /// Confirms or rolls back a chief's in-flight digest depending on whether the prompt was sent.
@@ -2084,6 +2217,195 @@ mod tests {
         assert!(
             core.chiefs().state.locked().lines.is_empty(),
             "child page_show must not inject standalone lines into any lead transcript"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn workspace_directory_dedups_caps_at_1200_chars_and_isolates_org_spaces() {
+        use crate::server::parts::Parts;
+        use crate::server::workspace::{
+            add_project, set_spaces, update_project, AddProjectParams, AddProjectParamsExt,
+            SpacesParams, UpdateProjectParams,
+        };
+        use crate::server::workspace_state::WorkspaceParts;
+        use crate::server::ServerCore;
+        use sikemux_view::workspace::SpaceInfo;
+
+        let core = super::Core::new(Default::default(), None).unwrap();
+        set_spaces(
+            &core,
+            SpacesParams {
+                spaces: vec![
+                    SpaceInfo {
+                        id: "space-personal".into(),
+                        name: "Personal".into(),
+                        icon: "user".into(),
+                        browser_profile: None,
+                        org_id: None,
+                        chief: None,
+                        overlap_spaces: vec!["space-labs".into(), "space-work".into()],
+                    },
+                    SpaceInfo {
+                        id: "space-labs".into(),
+                        name: "Labs".into(),
+                        icon: "flask".into(),
+                        browser_profile: None,
+                        org_id: None,
+                        chief: None,
+                        overlap_spaces: Vec::new(),
+                    },
+                    SpaceInfo {
+                        id: "space-work".into(),
+                        name: "SwishX".into(),
+                        icon: "briefcase".into(),
+                        browser_profile: None,
+                        org_id: Some("org-swishx".into()),
+                        chief: None,
+                        overlap_spaces: vec!["space-personal".into()],
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        let root = tempfile::tempdir().unwrap();
+        let make_proj = |name: &str| {
+            let dir = root.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+
+        let benchnode_dir = make_proj("benchnode");
+        let portfolio_dir = make_proj("react-portfolio");
+        std::fs::write(
+            portfolio_dir.join("next.config.mjs"),
+            "export default { async redirects() { return [{ destination: 'https://nodelike.com', has: [{ type: 'host', value: 'kishorely.com' }] }]; } };",
+        )
+        .unwrap();
+        let lab_dir = make_proj("toy-lab");
+        std::fs::write(lab_dir.join("CNAME"), "lab.nodelike.com\n").unwrap();
+        let work_dir = make_proj("marketingiq-web");
+        std::fs::write(work_dir.join("CNAME"), "internal.swishx.com\n").unwrap();
+        let work_sibling_dir = make_proj("swishx-api");
+        std::fs::write(work_sibling_dir.join("CNAME"), "api.swishx.com\n").unwrap();
+
+        let benchnode = add_project(&core, AddProjectParams::at(benchnode_dir))
+            .await
+            .unwrap();
+        let portfolio = add_project(&core, AddProjectParams::at(portfolio_dir))
+            .await
+            .unwrap();
+        let lab = add_project(&core, AddProjectParams::at(lab_dir))
+            .await
+            .unwrap();
+        let work = add_project(&core, AddProjectParams::at(work_dir))
+            .await
+            .unwrap();
+        let work_sib = add_project(&core, AddProjectParams::at(work_sibling_dir))
+            .await
+            .unwrap();
+
+        for (proj, space_id) in [
+            (&benchnode, "space-personal"),
+            (&portfolio, "space-personal"),
+            (&lab, "space-labs"),
+            (&work, "space-work"),
+            (&work_sib, "space-work"),
+        ] {
+            update_project(
+                &core,
+                UpdateProjectParams::space(proj.id.clone(), Some(space_id.into())),
+            )
+            .unwrap();
+        }
+
+        core.workspaces()
+            .set_chief(&benchnode.id, "chief-benchnode", 1)
+            .unwrap();
+        core.workspaces()
+            .set_chief(&work.id, "chief-work", 1)
+            .unwrap();
+
+        // Personal chief sees Personal sibling + non-org overlap sibling, NEVER SwishX org project.
+        let first = super::workspace_directory_untold(&core, "chief-benchnode")
+            .expect("personal chief receives directory");
+        assert_eq!(first.uri, "sikemux://for-agent/workspace-directory");
+        assert!(
+            first.text.contains("chief:react-portfolio"),
+            "{}",
+            first.text
+        );
+        assert!(first.text.contains("nodelike.com"), "{}", first.text);
+        assert!(first.text.contains("kishorely.com"), "{}", first.text);
+        assert!(first.text.contains("chief:toy-lab"), "{}", first.text);
+        assert!(
+            !first.text.contains("marketingiq-web"),
+            "org leaked: {}",
+            first.text
+        );
+        assert!(
+            !first.text.contains("swishx.com"),
+            "org domain leaked: {}",
+            first.text
+        );
+        assert!(first.text.chars().count() <= super::WORKSPACE_DIR_CHARS);
+
+        // Cache stability: second call with no changes returns None.
+        assert!(super::workspace_directory_untold(&core, "chief-benchnode").is_none());
+
+        // Simulating compaction (forgot_at after seat timestamp) re-injects once cleanly.
+        core.chiefs().seat("chief-benchnode", |seat| {
+            seat.workspace_dir = Some((first.text.clone(), 0));
+        });
+        assert!(super::workspace_directory_untold(&core, "chief-benchnode").is_some());
+
+        // Work org chief sees only Work org sibling, NEVER Personal or Labs projects even when overlap_spaces names Personal.
+        let work_dir_ctx = super::workspace_directory_untold(&core, "chief-work")
+            .expect("work chief receives work directory");
+        assert!(
+            work_dir_ctx.text.contains("chief:swishx-api"),
+            "{}",
+            work_dir_ctx.text
+        );
+        assert!(
+            !work_dir_ctx.text.contains("react-portfolio"),
+            "personal leaked: {}",
+            work_dir_ctx.text
+        );
+        assert!(
+            !work_dir_ctx.text.contains("nodelike.com"),
+            "personal domain leaked: {}",
+            work_dir_ctx.text
+        );
+
+        // Hard 1,200-char cap holds with 20 noisy sibling projects.
+        for i in 0..20 {
+            let dir = make_proj(&format!("sibling-project-number-{i:02}"));
+            std::fs::write(
+                dir.join("package.json"),
+                format!(
+                    r#"{{"name":"pkg-{i}","homepage":"https://app-{i:02}.nodelike.com","description":"Long mission description for sibling service number {i:02} doing lots of work"}}"#
+                ),
+            )
+            .unwrap();
+            let p = add_project(&core, AddProjectParams::at(dir)).await.unwrap();
+            update_project(
+                &core,
+                UpdateProjectParams::space(p.id, Some("space-personal".into())),
+            )
+            .unwrap();
+        }
+        let capped = super::workspace_directory_untold(&core, "chief-benchnode")
+            .expect("directory refreshes when siblings change");
+        assert!(
+            capped.text.chars().count() <= super::WORKSPACE_DIR_CHARS,
+            "directory exceeded 1200 chars: {}",
+            capped.text.chars().count()
+        );
+        assert!(
+            capped.text.contains("more via agent_list"),
+            "expected overflow note: {}",
+            capped.text
         );
     }
 }

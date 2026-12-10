@@ -623,6 +623,7 @@ async fn a_report_from_a_worker_a_call_is_open_about_still_reads_as_its_letter()
         waits: false,
         awaited: false,
         calm: None,
+        consult_hop: None,
     };
 
     let text = read_as(&core, "lead", &mut letter);
@@ -1497,4 +1498,191 @@ async fn agent_stop_allows_stopping_worker_after_person_answers_its_ask() {
         refused,
         Err("the person is talking to @agent-kiyota".into())
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cross_project_consult_enforces_two_hop_guard_and_resets_on_person_write() {
+    use super::super::chat::Origin as ChatOrigin;
+    use super::super::workspace::{
+        add_project, set_spaces, update_project, AddProjectParams, AddProjectParamsExt,
+        SpacesParams, UpdateProjectParams,
+    };
+    use sikemux_view::workspace::SpaceInfo;
+    use sikemux_wire::protocol::ChatLaunch;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    set_spaces(
+        &core,
+        SpacesParams {
+            spaces: vec![SpaceInfo {
+                id: "space-personal".into(),
+                name: "Personal".into(),
+                icon: "user".into(),
+                browser_profile: None,
+                org_id: None,
+                chief: None,
+                overlap_spaces: Vec::new(),
+            }],
+        },
+    )
+    .unwrap();
+
+    let root = tempfile::tempdir().unwrap();
+    let make = |name: &str| {
+        let dir = root.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    };
+    let proj_a = add_project(&core, AddProjectParams::at(make("benchnode")))
+        .await
+        .unwrap();
+    let proj_b = add_project(&core, AddProjectParams::at(make("react-portfolio")))
+        .await
+        .unwrap();
+    let proj_c = add_project(&core, AddProjectParams::at(make("sikemux")))
+        .await
+        .unwrap();
+
+    for proj in [&proj_a, &proj_b, &proj_c] {
+        update_project(
+            &core,
+            UpdateProjectParams::space(proj.id.clone(), Some("space-personal".into())),
+        )
+        .unwrap();
+    }
+
+    let seat_chat = |agent_id: &str, proj: &sikemux_view::workspace::ProjectInfo| {
+        let proj_path = proj.path.to_string_lossy().into_owned();
+        core.workspaces().set_chief(&proj.id, agent_id, 1).unwrap();
+        let launch = ChatLaunch {
+            agent_id: agent_id.into(),
+            provider: "claude".into(),
+            cwd: proj_path.clone().into(),
+            program: "/bin/false".into(),
+            args: Vec::new(),
+            env: Default::default(),
+            mcp_servers: Vec::new(),
+            resume_id: None,
+            permission_mode: PermissionMode::WorkspaceWrite,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        core.chats()
+            .insert(&core, launch, ChatOrigin::default(), None)
+            .unwrap();
+        core.names().adopt(
+            crate::server::names::Adopted {
+                agent_id,
+                name: "Chief",
+                project: proj_path,
+                parent: None,
+                provider: "claude",
+                reports: false,
+                task: None,
+            },
+            [agent_id.to_owned()].into(),
+        );
+    };
+
+    seat_chat("chief-a", &proj_a);
+    seat_chat("chief-b", &proj_b);
+    seat_chat("chief-c", &proj_c);
+
+    let send_req =
+        |from: &str, from_proj: &sikemux_view::workspace::ProjectInfo, to: &str, text: &str| {
+            HarnessRequest {
+                id: "req".into(),
+                project: from_proj.path.to_string_lossy().into_owned(),
+                agent_id: Some(from.into()),
+                method: "agent.send".into(),
+                params: json!({ "to": to, "text": text }),
+            }
+        };
+
+    // Hop 1: Chief A consults Chief B via chief:<project>.
+    let hop1 = send(
+        &core,
+        &send_req(
+            "chief-a",
+            &proj_a,
+            "chief:react-portfolio",
+            "Do you own nodelike.com?",
+        ),
+    )
+    .await
+    .expect("hop 1 allowed");
+    assert_eq!(hop1["agentId"], json!("chief-b"));
+    let b_waiting = waiting_texts(&core, "chief-b");
+    assert!(
+        b_waiting
+            .iter()
+            .any(|t| t.contains("Cross-project consult (hop 1/2)")),
+        "hop 1 should carry consult framing: {b_waiting:?}"
+    );
+
+    // Hop 2: Chief B replies once back to Chief A (terminal reply).
+    let hop2 = send(
+        &core,
+        &send_req(
+            "chief-b",
+            &proj_b,
+            "chief:benchnode",
+            "Yes, nodelike.com is ours.",
+        ),
+    )
+    .await
+    .expect("hop 2 reply allowed");
+    assert_eq!(hop2["agentId"], json!("chief-a"));
+    let a_waiting = waiting_texts(&core, "chief-a");
+    assert!(
+        a_waiting
+            .iter()
+            .any(|t| t.contains("Cross-project consult reply (hop 2/2, terminal)")),
+        "hop 2 should carry terminal reply framing: {a_waiting:?}"
+    );
+
+    // Hop 3: Chief A trying to bounce back to Chief B OR chain to Chief C is blocked.
+    let hop3_bounce = send(
+        &core,
+        &send_req(
+            "chief-a",
+            &proj_a,
+            "chief:react-portfolio",
+            "Thanks, one more thing",
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        hop3_bounce.contains("2 hops"),
+        "expected 2-hop guard refusal: {hop3_bounce}"
+    );
+    let hop3_chain = send(
+        &core,
+        &send_req("chief-a", &proj_a, "chief:sikemux", "Passing this along"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        hop3_chain.contains("2 hops"),
+        "expected 2-hop chain refusal: {hop3_chain}"
+    );
+
+    // Person intervention resets Chief A's consult hop depth so a fresh consult works.
+    person_wrote(&core, "chief-a");
+    let fresh = send(
+        &core,
+        &send_req(
+            "chief-a",
+            &proj_a,
+            "chief:sikemux",
+            "Fresh question after person turn",
+        ),
+    )
+    .await
+    .expect("fresh consult allowed after person wrote");
+    assert_eq!(fresh["agentId"], json!("chief-c"));
 }

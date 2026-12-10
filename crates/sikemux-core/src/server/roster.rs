@@ -259,7 +259,11 @@ pub(crate) async fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         .map_err(|error| error.to_string());
     }
     let all = match request.params.get("allProjects") {
-        None | Some(Value::Null) => false,
+        None | Some(Value::Null) => request
+            .params
+            .get("scope")
+            .and_then(Value::as_str)
+            .is_some_and(|scope| scope.eq_ignore_ascii_case("space")),
         Some(Value::Bool(all)) => *all,
         Some(_) => return Err("allProjects must be a boolean".into()),
     };
@@ -268,7 +272,12 @@ pub(crate) async fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
     blocking(move || {
         let project = super::caller::project_of(&core, &request);
         let caller = request.agent_id.clone().unwrap_or_default();
-        let rows = rows(&core, (!all).then_some(project.as_str()), &caller);
+        let rows = rows_in_scope(
+            &core,
+            (!all).then_some(project.as_str()),
+            Some(project.as_str()),
+            &caller,
+        );
         let now = super::now::text_of_path(&core, &project, full);
         let hosts = hosts_summary(&core, full);
         let org = shared_org_summary(&core, &project);
@@ -554,6 +563,15 @@ fn hosts_summary(core: &Core, full: bool) -> Option<Value> {
 /// The agents in `project`, or in every project without one, as `agent_list` answers
 /// `caller`.
 pub(crate) fn rows(core: &Core, project: Option<&str>, caller: &str) -> Vec<Value> {
+    rows_in_scope(core, project, project, caller)
+}
+
+pub(crate) fn rows_in_scope(
+    core: &Core,
+    only_project: Option<&str>,
+    caller_project: Option<&str>,
+    caller: &str,
+) -> Vec<Value> {
     let agents = listed(core);
     let names: HashMap<String, String> = agents
         .iter()
@@ -572,7 +590,20 @@ pub(crate) fn rows(core: &Core, project: Option<&str>, caller: &str) -> Vec<Valu
     let turns = super::turn_state::all(core);
     agents
         .iter()
-        .filter(|agent| project.is_none_or(|project| reaches(core, agent, project, caller)))
+        .filter(|agent| match only_project {
+            Some(project) => reaches(core, agent, project, caller),
+            None => caller_project.is_none_or(|cproj| {
+                check_space_access(
+                    core,
+                    caller,
+                    cproj,
+                    &agent.project,
+                    &agent.agent_id,
+                    AccessMode::List,
+                )
+                .is_ok()
+            }),
+        })
         .map(|agent| {
             let host = host_of(core, agent);
             let foreign = core.hosts().team.get(&agent.agent_id);
@@ -641,7 +672,7 @@ pub(crate) fn rows(core: &Core, project: Option<&str>, caller: &str) -> Vec<Valu
                 if let Some(host) = host {
                     fields.insert("host".into(), host.into());
                 }
-                if project.is_none_or(|project| agent.project != project) {
+                if only_project.is_none_or(|project| agent.project != project) {
                     fields.insert("project".into(), agent.project.clone().into());
                 }
             }
@@ -877,7 +908,232 @@ fn closable(
     ))
 }
 
-/// The agent `to` names: an agent id, or a name held in the caller's project
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AccessMode {
+    List,
+    Read,
+    Send { explicit_id: bool },
+}
+
+pub(crate) fn same_team(core: &Core, caller: &str, target_agent_id: &str) -> bool {
+    if caller.is_empty() || target_agent_id.is_empty() {
+        return false;
+    }
+    if caller == target_agent_id {
+        return true;
+    }
+    core.names().team_of(target_agent_id) == core.names().team_of(caller)
+        || started_by(core, target_agent_id, caller)
+        || started_by(core, caller, target_agent_id)
+}
+
+/// Enforces Space and Work/Personal org boundaries on cross-project agent discovery, reading,
+/// and messaging, while preserving explicit-ID reports authorized in personal rules (e.g. Rule #83).
+pub(crate) fn check_space_access(
+    core: &Core,
+    caller: &str,
+    caller_project: &str,
+    target_project: &str,
+    target_agent_id: &str,
+    mode: AccessMode,
+) -> Result<(), String> {
+    if caller_project.is_empty()
+        || target_project.is_empty()
+        || caller_project == target_project
+        || same_team(core, caller, target_agent_id)
+    {
+        return Ok(());
+    }
+    if matches!(mode, AccessMode::Send { explicit_id: true })
+        && super::memory::personal_rule_mentions_agent(core, target_agent_id)
+    {
+        return Ok(());
+    }
+
+    let caller_space = core
+        .workspaces()
+        .space_of_path(std::path::Path::new(caller_project));
+    let target_space = core
+        .workspaces()
+        .space_of_path(std::path::Path::new(target_project));
+    let caller_org = caller_space
+        .as_ref()
+        .and_then(|space| space.org_id.clone())
+        .or_else(|| super::shares::effective_shared_org(core, caller_project).map(|org| org.org));
+    let target_org = target_space
+        .as_ref()
+        .and_then(|space| space.org_id.clone())
+        .or_else(|| super::shares::effective_shared_org(core, target_project).map(|org| org.org));
+
+    if caller_org != target_org {
+        return Err(
+            "Home/Work boundary guard refused cross-org agent access across isolated Spaces."
+                .into(),
+        );
+    }
+
+    let taint = if caller.is_empty() {
+        Default::default()
+    } else {
+        core.space().taint().state(caller)
+    };
+    match target_org.as_deref() {
+        None => {
+            if !taint.read_orgs.is_empty() {
+                return Err(format!(
+                    "Home/Work boundary guard refused access to personal project from session holding work org context ({}).",
+                    taint.read_orgs.join(", ")
+                ));
+            }
+        }
+        Some(target_org) => {
+            if taint.read_private || taint.read_personal_vault {
+                return Err(
+                    "Home/Work boundary guard refused access to org project from session holding private personal or vault data."
+                        .into(),
+                );
+            }
+            if let Some(other_org) = taint
+                .read_orgs
+                .iter()
+                .find(|org| org.as_str() != target_org)
+            {
+                return Err(format!(
+                    "Org boundary guard refused access to org {target_org} from session holding org {other_org} context."
+                ));
+            }
+        }
+    }
+
+    match (caller_space, target_space) {
+        (Some(caller_space), Some(target_space)) => {
+            if caller_space.id == target_space.id {
+                return Ok(());
+            }
+            let overlap_allowed = caller_space.org_id.is_none()
+                && target_space.org_id.is_none()
+                && caller_space.overlap_spaces.contains(&target_space.id);
+            if overlap_allowed {
+                return Ok(());
+            }
+            Err(format!(
+                "Space boundary guard refused access from Space '{}' to Space '{}': enable Space overlap between non-org Spaces to share context.",
+                caller_space.name, target_space.name
+            ))
+        }
+        (Some(caller_space), None) => Err(format!(
+            "Space boundary guard refused access from Space '{}' to an unassigned project outside that Space.",
+            caller_space.name
+        )),
+        (None, Some(target_space)) => Err(format!(
+            "Space boundary guard refused access from an unassigned project into Space '{}'.",
+            target_space.name
+        )),
+        (None, None) => Ok(()),
+    }
+}
+
+pub(crate) fn parse_chief_alias(to: &str) -> Option<&str> {
+    let trimmed = to.trim().trim_start_matches('@');
+    let prefix = trimmed.get(..6)?;
+    if !prefix.eq_ignore_ascii_case("chief:") {
+        return None;
+    }
+    let rest = trimmed.get(6..)?.trim();
+    (!rest.is_empty()).then_some(rest)
+}
+
+pub(crate) fn resolve_chief_project(
+    core: &Core,
+    slug_or_name: &str,
+    caller_project: &str,
+    caller: &str,
+    mode: AccessMode,
+) -> Result<sikemux_view::workspace::ProjectInfo, String> {
+    let wanted_slug = super::project_cards::slug_of(slug_or_name);
+    let mut projects = core.workspaces().projects();
+    core.workspaces().reaches.follow(&mut projects);
+    let matches: Vec<sikemux_view::workspace::ProjectInfo> = projects
+        .into_iter()
+        .filter(|project| !project.space_home)
+        .filter(|project| {
+            let folder = project
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            project.name.eq_ignore_ascii_case(slug_or_name)
+                || folder.eq_ignore_ascii_case(slug_or_name)
+                || super::project_cards::slug_of(&project.name) == wanted_slug
+                || super::project_cards::slug_of(folder) == wanted_slug
+        })
+        .collect();
+    if matches.is_empty() {
+        return Err(format!(
+            "No sibling project in this workspace matches chief:{slug_or_name}."
+        ));
+    }
+    let mut allowed = Vec::new();
+    let mut blocked_reason: Option<String> = None;
+    for project in matches {
+        let target_path = project.path.to_string_lossy().into_owned();
+        let target_chief = project.chief.as_deref().unwrap_or_default();
+        match check_space_access(
+            core,
+            caller,
+            caller_project,
+            &target_path,
+            target_chief,
+            mode,
+        ) {
+            Ok(()) => allowed.push(project),
+            Err(why) => {
+                blocked_reason.get_or_insert(why);
+            }
+        }
+    }
+    match allowed.as_slice() {
+        [single] => Ok(single.clone()),
+        [] => Err(blocked_reason.unwrap_or_else(|| {
+            format!("Space boundary guard refused access to chief:{slug_or_name}.")
+        })),
+        many => Err(format!(
+            "More than one project matches chief:{slug_or_name}: {}. Pass the chief's agent id instead.",
+            many.iter()
+                .map(|project| project.path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+pub(crate) fn synthetic_chief_listed(
+    project: &sikemux_view::workspace::ProjectInfo,
+    chief_id: String,
+) -> Listed {
+    Listed {
+        agent_id: chief_id,
+        name: Some("Chief".to_owned()),
+        project: project.path.to_string_lossy().into_owned(),
+        cli: project
+            .launcher
+            .as_deref()
+            .map(|launcher| {
+                super::workspace::LauncherId::parse(launcher)
+                    .kind
+                    .to_owned()
+            })
+            .unwrap_or_else(|| "claude".to_owned()),
+        title: Some(format!("@Chief ({})", project.name)),
+        status: AgentStatus::Asleep,
+        parent: None,
+        active_at: None,
+        rank: u32::MAX,
+        reach: Reach::Asleep,
+    }
+}
+
+/// The agent `to` names: an agent id, `chief:<project>`, or a name held in the caller's project
 /// or on its team, preferring the caller's project. `Name on host` names the
 /// agent of that name on that host.
 pub(crate) fn resolve(
@@ -887,8 +1143,47 @@ pub(crate) fn resolve(
     project: &str,
     caller: &str,
 ) -> Result<Listed, String> {
+    resolve_for(core, agents, to, project, caller, AccessMode::Read)
+}
+
+pub(crate) fn resolve_for(
+    core: &Core,
+    agents: &[Listed],
+    to: &str,
+    project: &str,
+    caller: &str,
+    mode: AccessMode,
+) -> Result<Listed, String> {
     let wanted = to.trim().trim_start_matches('@');
+    if let Some(slug) = parse_chief_alias(to) {
+        let target_project = resolve_chief_project(core, slug, project, caller, mode)?;
+        let Some(chief_id) = target_project.chief.clone() else {
+            return Err(format!(
+                "chief:{slug} ({}) has no chief seated yet.",
+                target_project.name
+            ));
+        };
+        if chief_id == caller {
+            return Err("That agent is you".into());
+        }
+        if let Some(open) = agents.iter().find(|agent| agent.agent_id == chief_id) {
+            return Ok(open.clone());
+        }
+        return Ok(synthetic_chief_listed(&target_project, chief_id));
+    }
     if let Some(agent) = agents.iter().find(|agent| agent.agent_id == wanted) {
+        let id_mode = match mode {
+            AccessMode::Send { .. } => AccessMode::Send { explicit_id: true },
+            other => other,
+        };
+        check_space_access(
+            core,
+            caller,
+            project,
+            &agent.project,
+            &agent.agent_id,
+            id_mode,
+        )?;
         return Ok(agent.clone());
     }
     let (wanted, on) = super::messages::on_host(wanted);
@@ -908,7 +1203,19 @@ pub(crate) fn resolve(
     if called.is_empty() && !yours.is_empty() {
         return Err("That agent is you".into());
     }
-    let reachable: Vec<&Listed> = called
+    let allowed: Vec<&Listed> = called
+        .iter()
+        .copied()
+        .filter(|agent| {
+            check_space_access(core, caller, project, &agent.project, &agent.agent_id, mode).is_ok()
+        })
+        .collect();
+    if allowed.is_empty() && !called.is_empty() {
+        if let Some(first) = called.first() {
+            check_space_access(core, caller, project, &first.project, &first.agent_id, mode)?;
+        }
+    }
+    let reachable: Vec<&Listed> = allowed
         .iter()
         .copied()
         .filter(|agent| on.is_some() || reaches(core, agent, project, caller))
@@ -918,7 +1225,7 @@ pub(crate) fn resolve(
         .copied()
         .filter(|agent| agent.project == project)
         .collect();
-    match (here.as_slice(), reachable.as_slice(), called.as_slice()) {
+    match (here.as_slice(), reachable.as_slice(), allowed.as_slice()) {
         ([agent], _, _) | ([], [agent], _) => Ok((*agent).clone()),
         ([], [], []) => Err(teammates_work(core, project, wanted).unwrap_or_else(|| format!(
             "No open agent is called {wanted}; agent_list shows the agents you can message. One you started that closed is read by agent_read and reopened by agent_send; any other is found by agent_sessions, or who_wrote for its commit, and reopened by agent_spawn with resume set to its sessionId"
@@ -1156,5 +1463,261 @@ mod tests {
         let project_ports = ports::for_project(&core, listening, &parent_project.path);
         let port_numbers: Vec<u16> = project_ports.iter().map(|p| p.listening.port).collect();
         assert_eq!(port_numbers, vec![4100]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn chief_alias_space_fence_and_rule83_explicit_id_reporting() {
+        use crate::server::access::Peer;
+        use crate::server::memory::{person_add, MemoryAddParams, NewMemory};
+        use crate::server::workspace::{
+            add_project, set_spaces, update_project, SpacesParams, UpdateProjectParams,
+        };
+        use sikemux_view::memory::Store;
+        use sikemux_view::workspace::SpaceInfo;
+
+        let core = Core::new(Default::default(), None).unwrap();
+        set_spaces(
+            &core,
+            SpacesParams {
+                spaces: vec![
+                    SpaceInfo {
+                        id: "space-personal".into(),
+                        name: "Personal".into(),
+                        icon: "user".into(),
+                        browser_profile: None,
+                        org_id: None,
+                        chief: None,
+                        overlap_spaces: Vec::new(),
+                    },
+                    SpaceInfo {
+                        id: "space-work".into(),
+                        name: "SwishX".into(),
+                        icon: "briefcase".into(),
+                        browser_profile: None,
+                        org_id: Some("org-swishx".into()),
+                        chief: None,
+                        overlap_spaces: Vec::new(),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        let root = tempfile::tempdir().unwrap();
+        let make = |name: &str| {
+            let dir = root.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+        let bench = add_project(&core, AddProjectParams::at(make("benchnode")))
+            .await
+            .unwrap();
+        let portfolio = add_project(&core, AddProjectParams::at(make("react-portfolio")))
+            .await
+            .unwrap();
+        let sikemux = add_project(&core, AddProjectParams::at(make("sikemux")))
+            .await
+            .unwrap();
+        let work = add_project(&core, AddProjectParams::at(make("marketingiq-web")))
+            .await
+            .unwrap();
+
+        for (proj, space_id) in [
+            (&bench, "space-personal"),
+            (&portfolio, "space-personal"),
+            (&sikemux, "space-personal"),
+            (&work, "space-work"),
+        ] {
+            update_project(
+                &core,
+                UpdateProjectParams::space(proj.id.clone(), Some(space_id.into())),
+            )
+            .unwrap();
+        }
+
+        let bench_path = bench.path.to_string_lossy().into_owned();
+        let sikemux_path = sikemux.path.to_string_lossy().into_owned();
+        let work_path = work.path.to_string_lossy().into_owned();
+
+        core.workspaces()
+            .set_chief(&bench.id, "agent-chief-bench", 1)
+            .unwrap();
+        core.workspaces()
+            .set_chief(&portfolio.id, "agent-chief-portfolio", 1)
+            .unwrap();
+        core.workspaces()
+            .set_chief(&sikemux.id, "agent-chief-sikemux", 1)
+            .unwrap();
+        core.workspaces()
+            .set_chief(&work.id, "agent-chief-work", 1)
+            .unwrap();
+
+        let register = |id: &str, project_id: &str, project_path: &str, cwd: &std::path::Path| {
+            let draft: serde_json::Map<String, Value> = serde_json::from_value(json!({
+                "id": id,
+                "provider": "antigravity",
+                "project": project_id,
+                "cwd": cwd,
+                "title": id,
+                "permissionMode": "auto",
+                "terminal": true,
+            }))
+            .unwrap();
+            core.workspaces().put_agent_draft(draft).unwrap();
+            core.names().adopt(
+                crate::server::names::Adopted {
+                    agent_id: id,
+                    name: "Chief",
+                    project: project_path.to_owned(),
+                    parent: None,
+                    provider: "antigravity",
+                    reports: false,
+                    task: None,
+                },
+                [id.to_owned()].into(),
+            );
+        };
+        register("agent-chief-bench", &bench.id, &bench_path, &bench.path);
+        // Intentionally leave portfolio chief asleep/unregistered in open drafts to verify asleep resolution.
+        register(
+            "agent-chief-sikemux",
+            &sikemux.id,
+            &sikemux_path,
+            &sikemux.path,
+        );
+        register("agent-chief-work", &work.id, &work_path, &work.path);
+
+        let all_agents = listed(&core);
+
+        // chief:<project> resolves sibling in same Space (even asleep).
+        let resolved = resolve_for(
+            &core,
+            &all_agents,
+            "chief:react-portfolio",
+            &bench_path,
+            "agent-chief-bench",
+            AccessMode::Read,
+        )
+        .expect("sibling chief alias resolves");
+        assert_eq!(resolved.agent_id, "agent-chief-portfolio");
+        assert!(resolved.reach == Reach::Asleep);
+
+        // chief:<project> resolves across case differences.
+        let resolved_sikemux = resolve_for(
+            &core,
+            &all_agents,
+            "@Chief:SIKEMUX",
+            &bench_path,
+            "agent-chief-bench",
+            AccessMode::Read,
+        )
+        .expect("case-insensitive chief alias resolves");
+        assert_eq!(resolved_sikemux.agent_id, "agent-chief-sikemux");
+
+        // Space/Org fence blocks Personal -> Work org chief:<project> and explicit ID.
+        let blocked = resolve_for(
+            &core,
+            &all_agents,
+            "chief:marketingiq-web",
+            &bench_path,
+            "agent-chief-bench",
+            AccessMode::Read,
+        )
+        .err()
+        .expect("cross-org chief alias must be blocked");
+        assert!(blocked.contains("boundary guard"), "{blocked}");
+
+        let blocked_id = resolve_for(
+            &core,
+            &all_agents,
+            "agent-chief-work",
+            &bench_path,
+            "agent-chief-bench",
+            AccessMode::Send { explicit_id: false },
+        )
+        .err()
+        .expect("cross-org explicit id must be blocked");
+        assert!(blocked_id.contains("boundary guard"), "{blocked_id}");
+
+        // agent_list(allProjects: true) respects the Space/Org fence.
+        let personal_all = rows_in_scope(&core, None, Some(&bench_path), "agent-chief-bench");
+        let personal_ids: Vec<&str> = personal_all
+            .iter()
+            .filter_map(|row| row["agentId"].as_str())
+            .collect();
+        assert!(personal_ids.contains(&"agent-chief-bench"));
+        assert!(personal_ids.contains(&"agent-chief-sikemux"));
+        assert!(
+            !personal_ids.contains(&"agent-chief-work"),
+            "work org agent leaked into personal allProjects list: {personal_ids:?}"
+        );
+
+        let work_all = rows_in_scope(&core, None, Some(&work_path), "agent-chief-work");
+        let work_ids: Vec<&str> = work_all
+            .iter()
+            .filter_map(|row| row["agentId"].as_str())
+            .collect();
+        assert!(work_ids.contains(&"agent-chief-work"));
+        assert!(
+            !work_ids.contains(&"agent-chief-bench"),
+            "personal agent leaked into work allProjects list: {work_ids:?}"
+        );
+
+        // Rule #83 preservation: personal rule naming Sikemux @Chief's explicit agent ID
+        // allows explicit-ID agent_send from Work org, while agent_read and chief:sikemux stay blocked.
+        person_add(
+            &core,
+            Peer::Local,
+            MemoryAddParams {
+                project: sikemux_path.clone(),
+                entry: NewMemory::Rule {
+                    text: "Report Sikemux issues directly to @Chief (agent-chief-sikemux) via agent_send."
+                        .into(),
+                    goal: None,
+                    sensitive: false,
+                    store: Store::Personal,
+                    pinned: true,
+                    supersedes: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+        let rule83_send = resolve_for(
+            &core,
+            &all_agents,
+            "agent-chief-sikemux",
+            &work_path,
+            "agent-chief-work",
+            AccessMode::Send { explicit_id: false },
+        )
+        .expect("Rule #83 explicit-ID agent_send to Sikemux @Chief must remain allowed");
+        assert_eq!(rule83_send.agent_id, "agent-chief-sikemux");
+
+        assert!(
+            resolve_for(
+                &core,
+                &all_agents,
+                "agent-chief-sikemux",
+                &work_path,
+                "agent-chief-work",
+                AccessMode::Read,
+            )
+            .is_err(),
+            "agent_read across org boundary must remain blocked even with Rule #83"
+        );
+        assert!(
+            resolve_for(
+                &core,
+                &all_agents,
+                "chief:sikemux",
+                &work_path,
+                "agent-chief-work",
+                AccessMode::Send { explicit_id: false },
+            )
+            .is_err(),
+            "chief:<project> alias across org boundary must remain blocked"
+        );
     }
 }

@@ -514,6 +514,7 @@ pub(crate) fn person_wrote(core: &Core, agent_id: &str) {
     core.seen().person_wrote(agent_id);
     core.inbox().may_start(agent_id);
     core.harness().questions.steered(agent_id);
+    core.harness().mailbox.clear_consult_hop(agent_id);
     let_go(core, agent_id);
     core.changed(What::View);
 }
