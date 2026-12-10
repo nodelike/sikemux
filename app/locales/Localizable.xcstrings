@@ -1353,6 +1353,7 @@
         }
       }
     },
+    "1 host": {},
     "1 hour": {
       "localizations": {
         "fr": {
@@ -9569,6 +9570,7 @@
         }
       }
     },
+    "Add “{name}”": {},
     "Added": {
       "localizations": {
         "fr": {
@@ -12273,7 +12275,6 @@
         }
       }
     },
-    "All hosts": {},
     "All projects": {
       "localizations": {
         "fr": {
@@ -46855,58 +46856,6 @@
         }
       }
     },
-    "Every host's projects": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Les projets de chaque hôte"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Los proyectos de cada host"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Die Projekte aller Hosts"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "所有主机的项目"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "すべてのホストのプロジェクト"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "모든 호스트의 프로젝트"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Проекты всех хостов"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Os projetos de cada host"
-          }
-        }
-      }
-    },
     "Every hour": {
       "localizations": {
         "fr": {
@@ -49767,58 +49716,6 @@
         }
       }
     },
-    "Find a host": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Trouver un hôte"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Buscar un host"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Host suchen"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "查找主机"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ホストを検索"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "호스트 찾기"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Найти хост"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Encontrar um host"
-          }
-        }
-      }
-    },
     "Find a mod": {
       "localizations": {
         "fr": {
@@ -50132,6 +50029,7 @@
         }
       }
     },
+    "Find or add a host": {},
     "Finding devices…": {
       "localizations": {
         "fr": {
@@ -58708,58 +58606,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Hosts e celulares pareados"
-          }
-        }
-      }
-    },
-    "Hosts overview": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Vue d'ensemble des hôtes"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Resumen de hosts"
-          }
-        },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Hosts-Übersicht"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "主机概览"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ホストの概要"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "호스트 개요"
-          }
-        },
-        "ru": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Обзор хостов"
-          }
-        },
-        "pt-BR": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Visão geral dos hosts"
           }
         }
       }
@@ -80969,6 +80815,7 @@
         }
       }
     },
+    "No host added: {error}": {},
     "No host matches": {
       "localizations": {
         "fr": {
@@ -172541,6 +172388,7 @@
         }
       }
     },
+    "new Host block in ~/.ssh/config": {},
     "new git repository in your projects folder": {
       "localizations": {
         "fr": {

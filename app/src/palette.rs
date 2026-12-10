@@ -202,6 +202,9 @@ pub struct Spec {
     pub asides: Vec<Aside>,
     /// A row made from what is typed, offered first, such as a folder named by its path.
     typed: Option<Typed>,
+    /// A row offered under a hairline at the end of every list, such as editing the file the
+    /// rows come from.
+    last: Option<Row>,
     /// A strip under the list about the row chosen, such as the project folder it lies in.
     foot: Option<Foot>,
     /// Drawn as the command deck: wider and taller, its rows' words in tracked capitals and
@@ -258,6 +261,7 @@ impl Spec {
             choice: None,
             asides: Vec::new(),
             typed: None,
+            last: None,
             foot: None,
             deck: false,
             numbered: false,
@@ -308,6 +312,11 @@ impl Spec {
 
     pub fn typed(mut self, typed: impl Fn(&str) -> Option<Row> + 'static) -> Self {
         self.typed = Some(Rc::new(typed));
+        self
+    }
+
+    pub fn last(mut self, row: Row) -> Self {
+        self.last = Some(row);
         self
     }
 
@@ -432,23 +441,40 @@ impl Palette {
                 .map(Line::Row)
                 .collect()
         };
+        let mut trailing = 0;
         if let Some(row) = typed {
             let line = Line::Row(self.spec.rows.len());
             let trails = row.trailing || (row.after_whole && holds_whole(rows, query.trim()));
             match trails {
-                true => self.lines.push(line),
+                true => {
+                    self.lines.push(line);
+                    trailing += 1;
+                }
                 false => self.lines.insert(0, line),
             }
             self.spec.rows.push(row);
         }
+        if let Some(row) = self.spec.last.clone() {
+            let tail = self.lines.len() - trailing;
+            self.lines.push(Line::Row(self.spec.rows.len()));
+            self.spec.rows.push(row);
+            if tail > 0 {
+                self.lines.insert(tail, Line::Rule);
+            }
+        }
         self.list.reset(self.lines.len());
+        self.select(self.opening_line(query));
+    }
+
+    /// The line highlighted when the list is drawn afresh for `query`.
+    fn opening_line(&self, query: &str) -> Option<usize> {
         let start = self
             .spec
             .start
             .clone()
             .filter(|_| query.trim().is_empty())
             .and_then(|key| self.line_of(&key));
-        self.select(start.or_else(|| self.step_from(None, 1)));
+        start.or_else(|| self.step_from(None, 1))
     }
 
     fn line_of(&self, key: &SharedString) -> Option<usize> {
@@ -475,13 +501,21 @@ impl Palette {
             .map(|row| row.key.clone())
     }
 
+    /// Puts `row` under the hairline in place of the last row its opener gave, from the next
+    /// refill on.
+    pub fn last_row(&mut self, row: Row) {
+        self.spec.last = Some(row);
+    }
+
     /// Offers `rows` in place of what it offered, keeping what the person typed
     /// and the row they had reached.
     pub fn refill(&mut self, rows: Vec<Row>, cx: &App) {
-        let reached = self.highlighted();
+        let query = self.input.read(cx).value().to_string();
+        let reached = (self.selected != self.opening_line(&query))
+            .then(|| self.highlighted())
+            .flatten();
         self.given = rows.len();
         self.spec.rows = rows;
-        let query = self.input.read(cx).value().to_string();
         self.filter(&query);
         if let Some(line) = reached.and_then(|key| self.line_of(&key)) {
             self.select(Some(line));

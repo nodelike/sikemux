@@ -994,6 +994,7 @@ pub struct Toggle {
     on_click: Option<OnClick>,
     /// How many its choice holds, in its tint, after the label.
     count: Option<(usize, Hsla)>,
+    small: bool,
 }
 
 impl Toggle {
@@ -1004,7 +1005,14 @@ impl Toggle {
             pressed,
             on_click: None,
             count: None,
+            small: false,
         }
+    }
+
+    /// The 18px chip beside a group's header, as the hosts' All, with no border.
+    pub fn small(mut self) -> Self {
+        self.small = true;
+        self
     }
 
     pub fn count(mut self, count: usize, tint: Hsla) -> Self {
@@ -1028,11 +1036,11 @@ impl RenderOnce for Toggle {
         BaseButton::new(self.id)
             .selected(self.pressed)
             .accessibility_label(self.label.clone())
-            .h(px(22.))
-            .px(SPACE_2)
+            .h(px(if self.small { 18. } else { 22. }))
+            .px(if self.small { SPACE_1H } else { SPACE_2 })
             .flex()
             .items_center()
-            .border(crate::theme::border())
+            .when(!self.small, |toggle| toggle.border(crate::theme::border()))
             .border_color(if self.pressed {
                 t.border
             } else {

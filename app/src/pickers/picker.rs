@@ -36,6 +36,8 @@ const HOST: &str = "host:";
 const NEW: &str = "new:";
 const CLONE: &str = "clone:";
 const CREATE: &str = "create:";
+const ADD_HOST: &str = "add-host:";
+const SSH_CONFIG: &str = "ssh-config";
 
 /// What happens once a place is picked, past bringing it forward.
 #[derive(Clone, Copy, PartialEq)]
@@ -117,6 +119,32 @@ fn typed(query: &str, make: bool) -> Option<Row> {
         .mark(Mark::Place(Icon::FolderPlus))
         .trailing()
     })
+}
+
+/// A name no SSH host has yet, offered as a new host in ~/.ssh/config.
+fn host_typed(query: &str, known: &[String]) -> Option<Row> {
+    let fresh = !query.is_empty()
+        && !query.contains(char::is_whitespace)
+        && !known.iter().any(|alias| alias == query);
+    fresh.then(|| {
+        Row::new(
+            format!("{ADD_HOST}{query}"),
+            t!("Add “{name}”", name = query),
+        )
+        .meta(t!("new Host block in ~/.ssh/config"))
+        .mark(Mark::Place(Icon::Plus))
+        .trailing()
+    })
+}
+
+fn edit_ssh_config_row(hosts: usize) -> Row {
+    let count = match hosts {
+        1 => t!("1 host").to_owned(),
+        count => t!("{count} hosts", count = count).to_owned(),
+    };
+    Row::new(SSH_CONFIG, t!("Edit ~/.ssh/config"))
+        .meta(count)
+        .mark(Mark::Icon(Icon::Pencil))
 }
 
 /// The folder a typed absolute or `~` path names, to open as a project, or to make first
@@ -472,6 +500,16 @@ impl Workbench {
                 }),
             false => spec,
         };
+        let spec = match picking {
+            Picking::Hosts => {
+                let known: Vec<String> = (self.reads.ssh_hosts.iter())
+                    .map(|host| host.alias.clone())
+                    .collect();
+                spec.typed(move |query| host_typed(query, &known))
+                    .last(edit_ssh_config_row(self.reads.ssh_hosts.len()))
+            }
+            _ => spec,
+        };
         self.toggle_palette(spec, window, cx);
     }
 
@@ -494,7 +532,11 @@ impl Workbench {
             return;
         };
         let rows = self.places(picking);
+        let hosts = self.reads.ssh_hosts.len();
         if let Some(palette) = self.overlays.palette.as_mut() {
+            if picking == Picking::Hosts {
+                palette.last_row(edit_ssh_config_row(hosts));
+            }
             palette.refill(rows, cx);
         }
         self.parts.redraw(&self.parts.finder, cx);
@@ -644,6 +686,10 @@ impl Workbench {
             self.made_project(made, ThenPicked::Open, window, cx);
         } else if let Some(alias) = key.strip_prefix(HOST) {
             self.show_strip(&Strip::Host(alias.to_owned()), cx);
+        } else if let Some(alias) = key.strip_prefix(ADD_HOST) {
+            self.add_ssh_host(alias.to_owned(), cx);
+        } else if key == SSH_CONFIG {
+            self.edit_ssh_config(None, cx);
         }
     }
 

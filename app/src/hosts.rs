@@ -6,6 +6,7 @@ pub mod install_pane;
 pub mod page;
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::WindowExt;
@@ -902,15 +903,7 @@ impl Workbench {
             let (line, included) = line.map_or((None, None), |(line, file)| (Some(line), file));
             let file = file.map(|main| included.unwrap_or(main));
             let _ = bench.update(cx, |bench, cx| match file {
-                Ok(path) => {
-                    bench.choose_host(HostChoice::This, cx);
-                    let at = crate::editor::OpenAt {
-                        path: path.into(),
-                        line: line.unwrap_or(0),
-                        column: None,
-                    };
-                    crate::editor::go_in(bench, at, &Strip::Terminals, "SSH config", cx);
-                }
+                Ok(path) => bench.open_ssh_config(path, line.unwrap_or(0), cx),
                 Err(error) => bench.notify(
                     toast::error(t!("~/.ssh/config did not open: {error}", error = error)),
                     cx,
@@ -918,6 +911,51 @@ impl Workbench {
             });
         })
         .detach();
+    }
+
+    /// Appends a `Host` block for `alias` to ~/.ssh/config and opens the file on it, or on the
+    /// block already there.
+    pub fn add_ssh_host(&mut self, alias: String, cx: &mut Context<Self>) {
+        if self.reads.ssh_hosts.iter().any(|host| host.alias == alias) {
+            return self.edit_ssh_config(Some(alias), cx);
+        }
+        let file = core::Target::here(&self.asks).request_typed::<call::SshConfigFile>(NoParams {});
+        cx.spawn(async move |bench, cx| {
+            let added = match file.await {
+                Ok(path) => {
+                    let written = path.clone();
+                    let line = cx
+                        .background_executor()
+                        .spawn(async move { append_ssh_host(Path::new(&written), &alias) })
+                        .await;
+                    line.map(|line| (path, line))
+                        .map_err(|error| error.to_string())
+                }
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = bench.update(cx, |bench, cx| match added {
+                Ok((path, line)) => {
+                    core::Target::here(&bench.asks)
+                        .answer::<call::SshHosts>(crate::reads::Read::SshHosts, NoParams {});
+                    bench.open_ssh_config(path, line, cx);
+                }
+                Err(error) => bench.notify(
+                    toast::error(t!("No host added: {error}", error = error)),
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
+    fn open_ssh_config(&mut self, path: String, line: u32, cx: &mut Context<Self>) {
+        self.choose_host(HostChoice::This, cx);
+        let at = crate::editor::OpenAt {
+            path: path.into(),
+            line,
+            column: None,
+        };
+        crate::editor::go_in(self, at, &Strip::Terminals, "SSH config", cx);
     }
 
     /// Says a device or host joined the account or a host on it, along with the others the core
@@ -1264,4 +1302,34 @@ fn named(device: String) -> String {
     } else {
         device
     }
+}
+
+/// Writes a `Host` block for `alias` at the end of the SSH config at `path`, making the file if
+/// there is none, and gives the line its `Host` is on, from 0.
+fn append_ssh_host(path: &Path, alias: &str) -> std::io::Result<u32> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error),
+    };
+    let mut before = String::new();
+    if !text.is_empty() && !text.ends_with('\n') {
+        before.push('\n');
+    }
+    if !text.trim().is_empty() {
+        before.push('\n');
+    }
+    let line = (text.matches('\n').count() + before.matches('\n').count()) as u32;
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    std::io::Write::write_all(
+        &mut file,
+        format!("{before}Host {alias}\n    HostName {alias}\n").as_bytes(),
+    )?;
+    Ok(line)
 }
