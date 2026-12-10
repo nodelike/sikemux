@@ -670,7 +670,7 @@ fn cards_count(n: usize) -> String {
 
 fn open_shared_context(space: &SpaceInfo, this: &Entity<Workbench>) -> AnyElement {
     let (this, id) = (this.clone(), space.id.clone());
-    Button::new(
+    let button = Button::new(
         SharedString::from(format!("workspace-shared-context-{}", space.id)),
         t!("Open in Playbook"),
         Variant::Outline,
@@ -682,8 +682,8 @@ fn open_shared_context(space: &SpaceInfo, this: &Entity<Workbench>) -> AnyElemen
             crate::settings::close(bench, window, cx);
             bench.open_space_memory(&id, cx);
         });
-    })
-    .into_any_element()
+    });
+    div().flex().child(button).into_any_element()
 }
 
 fn delete_line(

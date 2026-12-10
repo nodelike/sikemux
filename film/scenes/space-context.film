@@ -7,9 +7,14 @@ project storefront shop
 project checkout checkout-shop
 project ledger line-shop
 project field-notes mods-book
+core updateProject "{\"id\":\"storefront\",\"patch\":{\"space\":\"personal\"}}"
+core updateProject "{\"id\":\"checkout\",\"patch\":{\"space\":\"personal\"}}"
+core updateProject "{\"id\":\"ledger\",\"patch\":{\"space\":\"personal\"}}"
+core updateProject "{\"id\":\"field-notes\",\"patch\":{\"space\":\"personal\"}}"
+settle 2
 core memoryAdd "{\"project\":\"$project\",\"entry\":{\"kind\":\"rule\",\"text\":\"Run pnpm check before every commit.\",\"goal\":null,\"sensitive\":false,\"store\":\"space\"}}"
 core memoryAdd "{\"project\":\"$project\",\"entry\":{\"kind\":\"rule\",\"text\":\"Ask before touching the payments schema.\",\"goal\":null,\"sensitive\":false,\"store\":\"space\"}}"
-core memoryAdd "{\"project\":\"$project\",\"entry\":{\"kind\":\"note\",\"text\":\"Staging deploys from the release branch every night at 02:00.\",\"goal\":null,\"sensitive\":false,\"store\":\"space\"}}"
+core memoryAdd "{\"project\":\"$project\",\"entry\":{\"kind\":\"knowledge\",\"text\":\"Staging deploys from the release branch every night at 02:00.\",\"about\":[],\"check\":null,\"goal\":null,\"sensitive\":false,\"store\":\"space\"}}"
 settle 4
 settings Workspaces
 settle 3
@@ -19,12 +24,12 @@ snap space-context-settings
 click "Open in Playbook"
 settle 4
 snap space-context-memory
-click "@Chief sees"
+click 982,170
 settle 2
 snap space-context-preview
-click "@Chief sees"
+click 982,170
 settle 1
-click "Add a mission"
+click 540,439
 settle 1
 type "Notes from the field, published as a book"
 settle 1
