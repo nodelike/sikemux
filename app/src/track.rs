@@ -511,7 +511,6 @@ pub fn stage(
                 strip: &visit.strip,
                 tab,
                 in_front: place == 0,
-                lands_wider: bench.rails.stage_lands_wider,
             };
             Some((panes::tab(bench, drawn, window, cx), place))
         })

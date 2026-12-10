@@ -176,16 +176,6 @@ pub fn gap() -> f32 {
     SPACING.with(Cell::get).0
 }
 
-/// `length` moved onto whole device pixels, halves toward zero, as layout snaps every edge.
-pub fn on_pixels(length: f32, scale: f32) -> f32 {
-    let device = length * scale;
-    let whole = match device.fract().abs() == 0.5 {
-        true => device.trunc(),
-        false => device.round(),
-    };
-    whole / scale
-}
-
 /// The room between the window's edge and what is inside it in the worn theme.
 pub fn inset() -> f32 {
     SPACING.with(Cell::get).1

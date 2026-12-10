@@ -1088,7 +1088,6 @@ impl Render for Workbench {
         self.fit_rails(
             f32::from(window.viewport_size().width),
             [side_tuck, tab_tuck],
-            window.scale_factor(),
         );
         let parts = &self.parts;
         div()
