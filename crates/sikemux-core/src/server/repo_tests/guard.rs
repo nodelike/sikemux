@@ -9,7 +9,6 @@ use crate::server::chat_state::ChatParts;
 use crate::server::edits::guard;
 use crate::server::edits::tests_git::git_in;
 use crate::server::names::Starting;
-use crate::server::serving::ServeCore;
 use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
 use crate::server::workspace_state::WorkspaceParts;
 use crate::server::{Core, ServerCore};
@@ -117,6 +116,7 @@ async fn non_managed_shots_checkout_is_allowed_while_shared_project_checkout_is_
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_started_task_session_registers_caller_for_git_guard() {
+    use crate::server::serving::ServeCore;
     use sikemux_pty::task::{TaskSource, TaskSpawnRequest};
     use sikemux_wire::protocol::SpawnTarget;
     use std::collections::HashMap;
