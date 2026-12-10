@@ -14,15 +14,14 @@ use super::owners::{git, traced};
 use crate::cli::protocol::HarnessRequest;
 use crate::server::connection::blocking;
 use crate::server::listed::Reach;
-use crate::server::workspace::project_of;
 use crate::server::Core;
 
 /// The other agents than `agent_id` with uncommitted lines in `paths`, as
 /// given in `dir`, leaving out any outside its checkout. Lines it may have
 /// written among others at work then count as its own. With no paths, those
-/// with lines anywhere in the checkout, and those working in it. A checkout
-/// in no project, such as a scratch repository, has no lines on record, so
-/// only the agents working in it are looked for.
+/// with lines anywhere in the checkout, and those working in it. Checkouts
+/// outside every Sikemux-managed project (such as throwaway cache clones)
+/// return none.
 pub fn others(
     core: &Core,
     agent_id: &str,
@@ -33,15 +32,11 @@ pub fn others(
     let top = PathBuf::from(top.trim());
     let top = sikemux_process::files::real_path(&top).unwrap_or(top);
     let projects = core.workspaces().project_paths();
-    let project = project_of(&top, &projects);
-    let in_project = projects.iter().any(|known| {
-        sikemux_process::files::real_path(known).unwrap_or_else(|_| known.clone())
-            == Path::new(&project)
-    });
-    let mut others = BTreeSet::new();
-    if in_project {
-        others.extend(recorded(core, agent_id, dir, paths)?);
+    if !super::footer::is_managed_checkout(&top, &projects) {
+        return Ok(Vec::new());
     }
+    let mut others = BTreeSet::new();
+    others.extend(recorded(core, agent_id, dir, paths)?);
     if paths.is_empty() {
         others.extend(
             (core.repo_above().roster_listed)(core)
@@ -92,13 +87,10 @@ fn recorded(
 /// than a clone of an outside repository.
 pub fn in_project(core: &Core, dir: &Path) -> Result<bool, String> {
     let top = git(dir, &["rev-parse", "--show-toplevel"])?;
-    let top = PathBuf::from(top.trim());
-    let top = sikemux_process::files::real_path(&top).unwrap_or(top);
-    Ok(core.workspaces().project_paths().iter().any(|project| {
-        sikemux_process::files::real_path(project)
-            .unwrap_or_else(|_| project.clone())
-            .starts_with(&top)
-    }))
+    Ok(super::footer::is_managed_checkout(
+        Path::new(top.trim()),
+        &core.workspaces().project_paths(),
+    ))
 }
 
 /// What the git shim asks before a command that could take in or throw away

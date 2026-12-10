@@ -153,6 +153,24 @@ fn refused(
     others: &Others,
     in_project: &InProject,
 ) -> Option<String> {
+    refused_with_shots_roots(
+        args,
+        private_index,
+        git,
+        others,
+        in_project,
+        &shots_cache_roots(),
+    )
+}
+
+fn refused_with_shots_roots(
+    args: &[String],
+    private_index: bool,
+    git: &dyn Fn() -> Command,
+    others: &Others,
+    in_project: &InProject,
+    shots_roots: &[PathBuf],
+) -> Option<String> {
     let subcommand = git_args(args);
     if let Some(why) = pushes_shared_branch(subcommand, args, git, in_project) {
         return Some(why);
@@ -165,7 +183,10 @@ fn refused(
         .get(..args.len() - subcommand.len())
         .unwrap_or_default();
     let checkout = checkout(git(), options);
-    if checkout.as_ref().is_some_and(|checkout| checkout.linked) {
+    if checkout
+        .as_ref()
+        .is_some_and(|checkout| checkout.linked || is_under_any(&checkout.dir, shots_roots))
+    {
         return None;
     }
     let shown = format!("git {}", subcommand.join(" "));
@@ -571,6 +592,31 @@ fn is_commit(mut git: Command, options: &[String], word: &str) -> bool {
 struct Checkout {
     dir: PathBuf,
     linked: bool,
+}
+
+fn shots_cache_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(cache) = sikemux_process::paths::cache_dir() {
+        roots.push(cache.join("shots"));
+    }
+    if let Some(home) = sikemux_process::paths::home() {
+        let mac_shots = home
+            .join("Library")
+            .join("Caches")
+            .join("com.nodelike.sikemux")
+            .join("shots");
+        if !roots.contains(&mac_shots) {
+            roots.push(mac_shots);
+        }
+    }
+    roots
+}
+
+fn is_under_any(dir: &Path, roots: &[PathBuf]) -> bool {
+    let canonical =
+        |path: &Path| sikemux_process::files::real_path(path).unwrap_or_else(|_| path.to_owned());
+    let dir = canonical(dir);
+    roots.iter().any(|root| dir.starts_with(canonical(root)))
 }
 
 fn checkout(mut git: Command, options: &[String]) -> Option<Checkout> {
@@ -1826,5 +1872,50 @@ mod tests {
         assert!(touches(&to_args("restore ."), false).is_some());
         assert!(touches(&to_args("restore --staged --worktree ."), false).is_some());
         assert!(touches(&to_args("restore -SW ."), false).is_some());
+    }
+
+    #[test]
+    fn shots_cache_checkout_allows_git_clean_while_shared_checkout_stays_guarded() {
+        let top = tempfile::tempdir().unwrap();
+        let shots_root = top.path().join("Library/Caches/com.nodelike.sikemux/shots");
+        let shots_checkout = shots_root.join("checkout");
+        let shared_project = top.path().join("project");
+        let sibling_prefix = top
+            .path()
+            .join("Library/Caches/com.nodelike.sikemux/shots-other/checkout");
+        let git = |dir: &Path, args: &[&str]| {
+            std::fs::create_dir_all(dir).unwrap();
+            let mut git = sikemux_process::user_environment::command("git");
+            git.args(["-c", "user.name=t", "-c", "user.email=t@t"]);
+            assert!(git.args(args).current_dir(dir).status().unwrap().success());
+        };
+        for dir in [&shots_checkout, &shared_project, &sibling_prefix] {
+            git(dir, &["init", "-q"]);
+            std::fs::write(dir.join("dirty.txt"), "untracked\n").unwrap();
+        }
+        let clean: Vec<String> = ["clean", "-fdq"].into_iter().map(str::to_owned).collect();
+        let unsure = |_: &Path, _: &[String]| -> Option<Vec<String>> { None };
+        let occupied = |_: &Path, _: &[String]| Some(vec!["Cowslip".to_owned()]);
+        let in_project = |_: &Path| Some(true);
+        let roots = [shots_root.clone()];
+
+        let check = |dir: &Path, others: &Others| {
+            let git_cmd = || crate::git::git_command(dir);
+            refused_with_shots_roots(&clean, false, &git_cmd, others, &in_project, &roots)
+        };
+
+        assert_eq!(check(&shots_checkout, &unsure), None);
+        assert_eq!(check(&shots_checkout, &occupied), None);
+
+        assert!(check(&shared_project, &unsure).is_some());
+        assert!(check(&shared_project, &occupied).is_some());
+        assert!(check(&sibling_prefix, &unsure).is_some());
+
+        #[cfg(unix)]
+        {
+            let symlinked = shots_root.join("escape");
+            std::os::unix::fs::symlink(&shared_project, &symlinked).unwrap();
+            assert!(check(&symlinked, &unsure).is_some());
+        }
     }
 }

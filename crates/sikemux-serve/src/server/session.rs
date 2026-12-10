@@ -178,7 +178,14 @@ impl Session {
             parts.screen.status = Some(ProgramStatus::default());
         }
         let reported = parts.exit.is_some();
-        if let (Some(pid), Some(agent_id), false) = (parts.pid, &parts.owner.agent_id, reported) {
+        let caller_agent = parts.owner.agent_id.as_deref().or_else(|| {
+            parts
+                .owner
+                .task
+                .as_ref()
+                .and_then(|task| task.agent_id.as_deref())
+        });
+        if let (Some(pid), Some(agent_id), false) = (parts.pid, caller_agent, reported) {
             super::callers::started(pid, agent_id);
         }
         let session = Arc::new(Session {
