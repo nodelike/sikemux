@@ -254,7 +254,7 @@ fn find_latex_end<'a>(rest: &'a str, closer: &str) -> Option<(&'a str, usize)> {
     Some((math, end))
 }
 
-fn find_code_span_end(text: &str, at: usize, run: usize) -> Option<usize> {
+pub(crate) fn find_code_span_end(text: &str, at: usize, run: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut j = at + run;
     while let Some(&b) = bytes.get(j) {

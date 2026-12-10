@@ -6,6 +6,7 @@ mod autolink;
 mod delimiters;
 mod doc;
 mod fences;
+mod lists;
 mod mend;
 mod mentions;
 pub mod paths;
@@ -251,10 +252,15 @@ fn read(text: &str, options: MarkdownOptions, skip: usize) -> (Vec<MdElement>, V
         footnotes: Vec::new(),
         picture: None,
     };
-    let indented = fences::indent_item_fences(text);
+    let separated = lists::separate_continued_lists(text);
+    let (text_lists, list_moves) = match &separated {
+        Some((separated, moved)) => (separated.as_str(), Some(moved)),
+        None => (text, None),
+    };
+    let indented = fences::indent_item_fences(text_lists);
     let (text_read, indents) = match &indented {
         Some((indented, moved)) => (indented.as_str(), Some(moved)),
-        None => (text, None),
+        None => (text_lists, None),
     };
     let rewritten = options
         .math
@@ -268,6 +274,7 @@ fn read(text: &str, options: MarkdownOptions, skip: usize) -> (Vec<MdElement>, V
         if builder.stack.is_empty() {
             let start = moved.map_or(range.start, |moved| moved.original(range.start));
             let start = indents.map_or(start, |moved| moved.original(start));
+            let start = list_moves.map_or(start, |moved| moved.original(start));
             builder.opening.get_or_insert(start);
         }
         builder.event(event);

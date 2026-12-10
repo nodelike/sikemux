@@ -619,3 +619,119 @@ fn empty_list_items_and_bare_markers_produce_no_empty_bullets() {
         json!([{"p": [], "at": 0, "c": [{"t": "ul", "c": [{"t": "li", "c": ["one thing"]}]}]}])
     );
 }
+
+#[test]
+fn continued_numbered_lists_after_section_labels_keep_their_start() {
+    let text = concat!(
+        "### Full Verified Engineering & Research Board (14 Plays)\n\n",
+        "**A. Tier-1 Upstream Engine PRs (all verified 0 competing PRs today):**\n",
+        "1. First play\n",
+        "2. Second play\n",
+        "3. Third play\n",
+        "4. Fourth play\n",
+        "5. Fifth play\n",
+        "6. Sixth play\n",
+        "7. Seventh play\n",
+        "8. Eighth play\n\n",
+        "**B. Original Systems Research + Upstream PR Combos (`@Nagisa` live-code smoking guns):**\n",
+        "9. **`vLLM` 7-Bit BF16 GDN Recurrent State**\n",
+        "10. **`Qwen4` Chaos Floor**\n",
+        "11. **`Inkling-2-Mini` 3x Looped MoE**\n\n",
+        "**C. Benchmark, Hardware & Ecosystem Plays:**\n",
+        "12. **QuantCliff Session 2**\n",
+    );
+
+    let parsed = answer(text);
+    let blocks = parsed.as_array().unwrap();
+    assert_eq!(blocks.len(), 7);
+    assert_eq!(blocks[0]["t"], "h");
+    assert_eq!(blocks[1]["t"], "p");
+    assert_eq!(blocks[2]["t"], "ol");
+    assert_eq!(blocks[2].get("start"), None);
+    assert_eq!(blocks[2]["c"].as_array().unwrap().len(), 8);
+    assert_eq!(blocks[3]["t"], "p");
+    assert_eq!(blocks[4]["t"], "ol");
+    assert_eq!(blocks[4]["start"], 9);
+    assert_eq!(blocks[4]["c"].as_array().unwrap().len(), 3);
+    assert_eq!(blocks[5]["t"], "p");
+    assert_eq!(blocks[6]["t"], "ol");
+    assert_eq!(blocks[6]["start"], 12);
+    assert_eq!(blocks[6]["c"].as_array().unwrap().len(), 1);
+
+    let (_, starts) = sikemux_markdown::parse_blocks(text, ANSWER_MATH);
+    assert_eq!(starts[4], text.find("9. ").unwrap());
+    assert_eq!(starts[6], text.find("12. ").unwrap());
+
+    let whole = parse(text, ANSWER_MATH, 0);
+    for prefix in char_prefixes(text) {
+        let partial = parse(prefix, ANSWER_MATH, 0);
+        let settled = partial.len().saturating_sub(2);
+        assert_eq!(partial[..settled], whole[..settled], "after {prefix:?}");
+    }
+
+    assert_eq!(
+        chat("Section B\n9. first item\n   wrapped line\n10. second item"),
+        json!([
+            {"t": "p", "c": ["Section B"]},
+            {"t": "ol", "start": 9, "c": [
+                {"t": "li", "c": ["first item\nwrapped line"]},
+                {"t": "li", "c": ["second item"]},
+            ]},
+        ])
+    );
+
+    assert_eq!(
+        chat("**Phase B:**\n9) alpha\n10) beta"),
+        json!([
+            {"t": "p", "c": [{"t": "strong", "c": ["Phase B:"]}]},
+            {"t": "ol", "start": 9, "c": [
+                {"t": "li", "c": ["alpha"]},
+                {"t": "li", "c": ["beta"]},
+            ]},
+        ])
+    );
+
+    assert_eq!(
+        chat("> **B. Quoted:**\n> 9. alpha\n> 10. beta"),
+        json!([
+            {"t": "quote", "c": [
+                {"t": "p", "c": [{"t": "strong", "c": ["B. Quoted:"]}]},
+                {"t": "ol", "start": 9, "c": [
+                    {"t": "li", "c": ["alpha"]},
+                    {"t": "li", "c": ["beta"]},
+                ]},
+            ]}
+        ])
+    );
+}
+
+#[test]
+fn wrapped_prose_years_and_code_blocks_are_not_split_into_lists() {
+    assert_eq!(
+        chat("We shipped in\n2026. Everything worked."),
+        json!([{"t": "p", "c": ["We shipped in\n2026. Everything worked."]}])
+    );
+
+    assert_eq!(
+        chat("Note:\n2026. Everything worked."),
+        json!([{"t": "p", "c": ["Note:\n2026. Everything worked."]}])
+    );
+
+    assert_eq!(
+        chat("```\nHeader:\n9. foo\n10. bar\n```"),
+        json!([{"t": "pre", "v": "Header:\n9. foo\n10. bar\n"}])
+    );
+
+    assert_eq!(
+        chat("Example:\n\n    Header:\n    9. foo\n    10. bar\n"),
+        json!([
+            {"t": "p", "c": ["Example:"]},
+            {"t": "pre", "v": "Header:\n9. foo\n10. bar\n"},
+        ])
+    );
+
+    assert_eq!(
+        chat("Run `Header:\n9. foo\n10. bar`"),
+        json!([{"t": "p", "c": ["Run ", {"t": "code", "v": "Header: 9. foo 10. bar"}]}])
+    );
+}
