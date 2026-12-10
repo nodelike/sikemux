@@ -7,7 +7,7 @@ use std::rc::Rc;
 use crate::ui::Clicks;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, App, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    div, px, AnyElement, App, InteractiveElement, IntoElement, MouseButton, ParentElement,
     SharedString, Styled, WeakEntity,
 };
 use gpui_transcript::FilePress;
@@ -25,34 +25,48 @@ use crate::workbench::Workbench;
 const WIDTH: f32 = 620.;
 const HEIGHT: f32 = 440.;
 
-/// A picture a reply's markdown shows, which opens over the window when clicked: a file on
-/// this host, or a page's picture the core fetches.
+/// A picture a reply's markdown shows: a file on this host, or a page's picture the core
+/// fetches.
+fn shown(
+    src: &str,
+    files: &Rc<RefCell<super::files::Files>>,
+    asks: &UnboundedSender<Ask>,
+) -> Picture {
+    let local = {
+        let files = files.borrow();
+        link::local_path_in(src, files.cwd(), files.home())
+    };
+    match local {
+        Some(path) => Picture::File(path),
+        None => Picture::Remote(Remote::new(src.to_owned(), asks.clone())),
+    }
+}
+
+/// A picture a reply's markdown shows, filling its place in the reply, which opens over the
+/// window when clicked.
 pub fn image(
     src: &str,
     files: &Rc<RefCell<super::files::Files>>,
     bench: &WeakEntity<Workbench>,
     asks: &UnboundedSender<Ask>,
-    quiet: Hsla,
     cx: &mut App,
 ) -> AnyElement {
-    let local = {
-        let files = files.borrow();
-        link::local_path_in(src, files.cwd(), files.home())
-    };
-    let picture = match local {
-        Some(path) => Picture::File(path),
-        None => Picture::Remote(Remote::new(src.to_owned(), asks.clone())),
-    };
-    picture::thumb(
+    picture::tile(
         SharedString::from(format!("image:{src}")),
-        picture,
-        px(WIDTH),
-        px(HEIGHT),
+        shown(src, files, asks),
         bench.clone(),
-        quiet,
         cx,
     )
-    .into_any_element()
+}
+
+/// The own size of a picture a reply's markdown shows, while it is known.
+pub fn natural(
+    src: &str,
+    files: &Rc<RefCell<super::files::Files>>,
+    asks: &UnboundedSender<Ask>,
+    cx: &mut App,
+) -> Option<gpui_kit::Size<gpui_kit::Pixels>> {
+    shown(src, files, asks).natural(cx)
 }
 
 fn filled(text: &str) -> Option<&str> {

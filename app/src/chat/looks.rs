@@ -290,14 +290,16 @@ impl Looks {
                 }
             })),
             image: Some(Rc::new({
-                let (bench, quiet, dark, files) =
-                    (bench.clone(), t.text_tertiary, t.dark, files.clone());
+                let (bench, dark, files, asks) =
+                    (bench.clone(), t.dark, files.clone(), asks.clone());
                 move |pic: &gpui_transcript::Picture, _: &mut Window, cx: &mut App| {
-                    let src = match dark {
-                        true => pic.dark.as_deref().unwrap_or(pic.src.as_ref()),
-                        false => pic.light.as_deref().unwrap_or(pic.src.as_ref()),
-                    };
-                    content::image(src, &files, &bench, &asks, quiet, cx)
+                    content::image(pic.themed(dark), &files, &bench, &asks, cx)
+                }
+            })),
+            picture_size: Some(Rc::new({
+                let (dark, files) = (t.dark, files.clone());
+                move |pic: &gpui_transcript::Picture, cx: &mut App| {
+                    content::natural(pic.themed(dark), &files, &asks, cx)
                 }
             })),
             ..Style::default()

@@ -257,6 +257,16 @@ pub struct Picture {
     pub link: Option<SharedString>,
 }
 
+impl Picture {
+    /// Where the picture drawn in a dark or a light theme comes from.
+    pub fn themed(&self, dark: bool) -> &str {
+        match dark {
+            true => self.dark.as_deref().unwrap_or(&self.src),
+            false => self.light.as_deref().unwrap_or(&self.src),
+        }
+    }
+}
+
 /// An element's content in reading order: runs of inline text, and the
 /// children that stand as blocks of their own.
 #[derive(Clone, Debug)]

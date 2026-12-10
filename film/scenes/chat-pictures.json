@@ -1,0 +1,26 @@
+[
+  {
+    "when": "check the cart page on desktop and phone",
+    "steps": [
+      {
+        "say": "Both sizes load and the totals match.\n\n![Cart on desktop](cart.jpg)\n![Cart on a phone](cart-phone.jpg)\n\nThe phone layout stacks the summary under the items, as it should."
+      }
+    ]
+  },
+  {
+    "when": "screenshot the invoice page on desktop",
+    "steps": [
+      {
+        "say": "Here is the invoice at 1440 wide.\n\n![Invoice on desktop](invoice.jpg)\n\nThe pay button sits under the total."
+      }
+    ]
+  },
+  {
+    "when": "screenshot the invoice page on a phone",
+    "steps": [
+      {
+        "say": "Here is the invoice on a phone.\n\n![Invoice on a phone](invoice-phone.jpg)\n\nThe pay button stays above the fold."
+      }
+    ]
+  }
+]

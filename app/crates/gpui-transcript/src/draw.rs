@@ -99,6 +99,9 @@ pub type CodeIcon = Rc<dyn Fn(Option<&str>, &str, Pixels, &mut App) -> Option<An
 pub type CodeTitle = Rc<dyn Fn(Option<&str>, &str) -> (SharedString, bool)>;
 /// Draws a picture from its markdown node.
 pub type DrawImage = Rc<dyn Fn(&Picture, &mut Window, &mut App) -> AnyElement>;
+/// A picture's own size, when it is known before the picture is drawn. Given one, pictures
+/// side by side share a strip and each `image` fills the room the strip gives it.
+pub type PictureSize = Rc<dyn Fn(&Picture, &mut App) -> Option<Size<Pixels>>>;
 
 /// What a name the message wrote turned out to be, once the host looked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -233,6 +236,7 @@ pub struct Style {
     pub fences: Option<Fences>,
     pub code: Option<CodeColours>,
     pub image: Option<DrawImage>,
+    pub picture_size: Option<PictureSize>,
     pub chips: Rc<[Chip]>,
     /// Draws the links it knows as chips in place of their words.
     pub link_chip: Option<LinkChip>,
@@ -299,6 +303,7 @@ impl Default for Style {
             fences: None,
             code: None,
             image: None,
+            picture_size: None,
             chips: Rc::from(Vec::new()),
             link_chip: None,
             numbered_sections: false,
@@ -1290,6 +1295,12 @@ impl Draw<'_> {
         cx: &mut App,
     ) -> AnyElement {
         let style = self.on.style.clone();
+        let naturals: Option<Vec<_>> = style.picture_size.as_ref().map(|natural| {
+            pictures
+                .iter()
+                .map(|picture| natural(picture, cx).unwrap_or(UNSIZED_PICTURE))
+                .collect()
+        });
         let drawn: Vec<_> = pictures
             .into_iter()
             .map(|picture| {
@@ -1314,6 +1325,7 @@ impl Draw<'_> {
                 div()
                     .id(self.id("picture"))
                     .max_w_full()
+                    .when(naturals.is_some(), |linked| linked.size_full())
                     .clicks(move |_, window, cx| match &on_link {
                         Some(on_link) => on_link(&href, window, cx),
                         None => cx.open_url(&href),
@@ -1322,6 +1334,13 @@ impl Draw<'_> {
                     .into_any_element()
             })
             .collect();
+        if let Some(naturals) = naturals {
+            return Strip {
+                tiles: drawn,
+                naturals,
+            }
+            .into_any_element();
+        }
         div()
             .flex()
             .flex_wrap()
@@ -3043,6 +3062,181 @@ impl Element for LazyImage {
             .is_ok()
         {
             cx.decoded_image_drawn::<ImgResourceLoader>(&self.resource, data);
+        }
+    }
+}
+
+const UNSIZED_PICTURE: Size<Pixels> = size(px(320.), px(120.));
+const STRIP_GAP: f32 = 8.;
+const STRIP_TALLEST: f32 = 440.;
+const STRIP_SHORTEST: f32 = 140.;
+/// A picture at least this much wider than tall fills the column when it stands alone.
+const WIDE_PICTURE: f32 = 4. / 3.;
+
+/// Where each picture of a strip sits inside `width`, and how tall the strip is. A lone
+/// wide picture fills the width and a lone narrow one is centred, no taller than
+/// `STRIP_TALLEST`. Pictures together share rows of one height edge to edge, starting a new
+/// row before one would fall under `STRIP_SHORTEST`. None is drawn larger than its own size.
+fn strip_tiles(naturals: &[Size<Pixels>], width: Pixels) -> (Vec<Bounds<Pixels>>, Pixels) {
+    let width = f32::from(width).max(0.);
+    let shape = |natural: &Size<Pixels>| {
+        f32::from(natural.width).max(1.) / f32::from(natural.height).max(1.)
+    };
+    let lone = |natural: &Size<Pixels>| {
+        let (w, h) = (f32::from(natural.width), f32::from(natural.height));
+        let tallest = if shape(natural) >= WIDE_PICTURE {
+            f32::INFINITY
+        } else {
+            STRIP_TALLEST
+        };
+        let scale = (width / w.max(1.)).min(tallest / h.max(1.)).min(1.);
+        (w * scale, h * scale)
+    };
+    let spanning = |row: &[Size<Pixels>]| {
+        let gaps = STRIP_GAP * row.len().saturating_sub(1) as f32;
+        let shapes: f32 = row.iter().map(shape).sum();
+        (width - gaps).max(0.) / shapes
+    };
+    let row_height = |row: &[Size<Pixels>]| {
+        let smallest = row
+            .iter()
+            .map(|natural| f32::from(natural.height))
+            .fold(STRIP_TALLEST, f32::min);
+        spanning(row).min(smallest)
+    };
+    let mut rows: Vec<Vec<Size<Pixels>>> = Vec::new();
+    for natural in naturals {
+        let joins = rows.last().is_some_and(|row| {
+            let wider: Vec<_> = row.iter().chain([natural]).copied().collect();
+            spanning(&wider) >= STRIP_SHORTEST
+        });
+        match rows.last_mut() {
+            Some(row) if joins => row.push(*natural),
+            _ => rows.push(vec![*natural]),
+        }
+    }
+    let mut tiles = Vec::with_capacity(naturals.len());
+    let mut top = 0.;
+    for (ix, row) in rows.iter().enumerate() {
+        if ix > 0 {
+            top += STRIP_GAP;
+        }
+        let sizes: Vec<(f32, f32)> = match row.as_slice() {
+            [one] => vec![lone(one)],
+            many => {
+                let height = row_height(many);
+                many.iter()
+                    .map(|natural| (height * shape(natural), height))
+                    .collect()
+            }
+        };
+        let used = sizes.iter().map(|(w, _)| w).sum::<f32>()
+            + STRIP_GAP * sizes.len().saturating_sub(1) as f32;
+        let mut left = ((width - used) / 2.).max(0.);
+        let mut tallest: f32 = 0.;
+        for (w, h) in sizes {
+            tiles.push(Bounds::new(point(px(left), px(top)), size(px(w), px(h))));
+            left += w + STRIP_GAP;
+            tallest = tallest.max(h);
+        }
+        top += tallest;
+    }
+    (tiles, px(top))
+}
+
+/// Pictures laid out by `strip_tiles`, each drawn to fill its place.
+struct Strip {
+    tiles: Vec<AnyElement>,
+    naturals: Vec<Size<Pixels>>,
+}
+
+impl IntoElement for Strip {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for Strip {
+    type RequestLayoutState = ();
+    type PrepaintState = Vec<AnyElement>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        _: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let naturals = self.naturals.clone();
+        let mut style = gpui::Style::default();
+        style.size.width = relative(1.).into();
+        style.min_size.width = px(0.).into();
+        let layout = window.request_measured_layout(style, move |known, available, _, _| {
+            let width = known.width.unwrap_or(match available.width {
+                AvailableSpace::Definite(width) => width,
+                AvailableSpace::MinContent => px(0.),
+                AvailableSpace::MaxContent => naturals.iter().map(|natural| natural.width).sum(),
+            });
+            size(
+                width,
+                known.height.unwrap_or(strip_tiles(&naturals, width).1),
+            )
+        });
+        (layout, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let (places, _) = strip_tiles(&self.naturals, bounds.size.width);
+        std::mem::take(&mut self.tiles)
+            .into_iter()
+            .zip(places)
+            .map(|(tile, place)| {
+                let mut placed = div()
+                    .w(place.size.width)
+                    .h(place.size.height)
+                    .child(tile)
+                    .into_any_element();
+                placed.prepaint_as_root(
+                    bounds.origin + place.origin,
+                    place.size.map(AvailableSpace::Definite),
+                    window,
+                    cx,
+                );
+                placed
+            })
+            .collect()
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        placed: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        for tile in placed {
+            tile.paint(window, cx);
         }
     }
 }
