@@ -346,12 +346,20 @@ struct BlockView: View, Equatable {
         case .p(let paragraph):
             let set =
                 lead ? ProseStyle(size: style.size * 1.07, lineHeight: style.lineHeight, color: style.color) : style
-            Prose(
-                text: Inline(
-                    palette: palette, style: set, marks: marks, cursor: marks.map { FindCursor($0.base) }, why: why,
-                    crew: crew
-                )
-                .string(paragraph.c).fading(fading, color: set.color), style: set)
+            let words = Inline(
+                palette: palette, style: set, marks: marks, cursor: marks.map { FindCursor($0.base) }, why: why,
+                crew: crew)
+            if let pieces = paragraphPieces(paragraph.c) {
+                PictureParagraph(pieces: pieces, inline: words, style: set, fading: fading)
+            } else {
+                Prose(text: words.string(paragraph.c).fading(fading, color: set.color), style: set)
+            }
+        case .img(let image):
+            if let source = PictureSource(image) {
+                MarkdownPicture(image: image, source: source)
+            } else {
+                Prose(text: inline.string(block), style: style)
+            }
         default:
             Prose(text: inline.string(block), style: style)
         }
@@ -540,11 +548,14 @@ struct Contents: View {
             ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
                 switch group {
                 case .words(let run, let start):
-                    Prose(
-                        text: Inline(
-                            palette: palette, style: style, marks: marks?.from(start),
-                            cursor: marks.map { _ in FindCursor(start) }, why: why, crew: crew
-                        ).string(run), style: style)
+                    let words = Inline(
+                        palette: palette, style: style, marks: marks?.from(start),
+                        cursor: marks.map { _ in FindCursor(start) }, why: why, crew: crew)
+                    if let pieces = paragraphPieces(run) {
+                        PictureParagraph(pieces: pieces, inline: words, style: style)
+                    } else {
+                        Prose(text: words.string(run), style: style)
+                    }
                 case .block(let block, let start):
                     BlockView(
                         block: block, style: style, palette: palette, marks: marks?.from(start), depth: depth,
